@@ -2,15 +2,18 @@
 
 `Prototype v0`의 2D route proof-of-concept 다음 단계로, 승인된 프로젝트 설계의 **M0 Physics Foundation** 일부를 코드 형태로 만든 프로토타입입니다.
 
-## 이번 버전 (v1.4: Human-like Humanoid Fidelity Upgrade)이 검증하는 것
+## 이번 버전 (v1.4.1: Human Morphology & Stance Refinement)이 검증하는 것
 
 - `BoulderScene`을 simulation/planning 공통 scene 형식으로 사용
-- **v1.4 인체형 휴머노이드 (25 Actuated DoF)**:
+- **v1.4.1 고충실도 인체형 휴머노이드 (25 Actuated DoF)**:
   - 척추/허리 (3 DoF: `waist_yaw`, `waist_pitch`, `waist_roll`)
   - 양팔 (5 DoF x 2 = 10 DoF: 3축 어깨, 1축 팔꿈치, 1축 손목)
   - 양다리 (6 DoF x 2 = 12 DoF: 3축 고관절, 1축 무릎, 2축 발목)
-  - 명시적 신체 세그먼트: `pelvis`, `abdomen`, `chest`, `head`, `upper_arm`, `forearm`, `hand`, `thigh`, `shin`, `foot`
-  - 인체 비례 질량 분포 (~76.5 kg 기준) 및 관절군별 클라이밍 토크 기어(90–140 N·m)
+  - **해부학적 기하 형상 개선**: 골반대(Pelvis basin) 타원체, 테이퍼형 허리(Abdomen) 타원체, 넓은 흉곽(Chest) 타원체로 블록형 원통형 탈피
+  - **물리적 회전 관성(Inertia) 보존**: 타원체 부피 적분에 따른 회전 관성 결손을 방지하기 위해 상체 세그먼트별 명시적 생체 관성 텐서(`<inertial>`) 선언
+  - **슬림형 목/두개골 및 사지 비례 개선**: 슬림형 목 캡슐(반경 0.038), 두개골 타원체, 테이퍼형 팔/다리 캡슐 비례 적용
+  - **날렵한 클라이밍 슈즈**: 9cm 폭, 5.6cm 두께의 슬릭 슈즈 지오메트리 및 고마찰 끈적한 고무(마찰계수 1.8) 적용
+  - **시각적 컬러 팔레트**: 테크니컬 클라이밍 반바지(네이비), 셔츠(블루), 자연스러운 피부톤, 오렌지 슈즈 배색
 - `ClimberProfile`의 morphology / ROM / strength / mass가 생성되는 MuJoCo MJCF에 실제 반영
 - GRASP / STEP / SMEAR / PRESS affordance 구분
 - Wall, Holds/Contact Regions, Humanoid Climber를 한 씬에서 보는 MuJoCo 3D Viewer (`scripts/view_scene.py`)
@@ -18,13 +21,12 @@
 - 액추에이터가 사전 정의된 클라이밍 자세로 캐릭터를 안정적으로 구동하는 25축 결정론적 PD 자세 제어 (`run_pose_control`)
 - 결정론적 접촉 자격 평가 레이어 (`can_attach`) — 거리, 노멀 방향 일치도, 어포던스 적합성 검사
 - 사전 선언된 MuJoCo `<connect>` equality constraint를 통한 런타임 손-홀드 부착/해제 (`GraspManager`) — 시뮬레이션 중 모델 재컴파일 없음
-- **v1.3.1 & v1.4 물리적 파지 하중 통합**:
+- **물리적 파지 하중 통합 및 실시간 파단 가능 그립(Breakable Grip)**:
   - 홀드-손 충돌체 제외(`contact exclude`)를 통해 인공적 충돌 반력 왜곡을 제거하고 순수 물리 구속 반력 측정 ($F_{\text{load}} = \|\mathbf{f}_{\text{eq}}\|$ in N)
-  - `GripController`와 연동된 실시간 파단 가능 그립(Breakable Grip) — 실제 물리 반력이 프로파일 유효 파지력을 초과하면 결정론적 자동 탈락
-  - 프로파일 조건부 파지 실패 검증 — 실제 물리 하중 하에서 약한 그립 프로파일은 탈락하고 강한 그립 프로파일은 유지
-- **v1.4 리타게팅된 결정론적 정적 4점 지지 클라이밍 스탠스 (`simulate_static_stance`)**:
-  - 25축 인체형 모델에 맞추어 H3, H4(손) 및 H1, H2(발)에 오차 1mm 이내 정밀 배치
-  - 루트 고정/안정화 없는 순수 자유 루트 + 전신 중력(750N) 하에서 500스텝 동안 벽면 지지 유지
+  - `GripController`와 연동된 실시간 파단 가능 그립 — 실제 물리 반력이 프로파일 유효 파지력을 초과하면 결정론적 자동 탈락
+- **정밀 정적 4점 지지 클라이밍 스탠스 (`simulate_static_stance`)**:
+  - 발바닥이 풋홀드(H1, H2) 상단에 $t=0$부터 정확히 접촉하도록 높이 미세조정 ($z_{\text{root}} = 1.2630\,\text{m}$)
+  - 낙하 충격 및 진동 없이 순수 자유 루트 + 전신 중력(750N) 하에서 500스텝 동안 완벽한 벽면 지지 유지
 - 3D 뷰어 `--mode stance`, `--mode pose`, `--mode free` 지원 및 완전한 Headless SSH 검증
 
 ## 아직 하지 않는 것

@@ -10,13 +10,13 @@ from .runtime import _import_mujoco, compute_pose_control
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, Vec3
 
 # Verified deterministic static four-point climbing stance for 25-DoF humanoid:
-# Root (pelvis): x=-0.0134, y=-0.6419, z=1.2730, quat=[0.9968, -0.0794, -0.0096, -0.0006]
+# Root (pelvis): x=-0.0134, y=-0.6419, z=1.2630, quat=[0.9968, -0.0794, -0.0096, -0.0006]
 # Left hand matches H3 (-0.38, -0.02, 1.48)
 # Right hand matches H4 (0.35, -0.02, 1.55)
-# Left foot rests on H1 (-0.33, -0.06, 0.822)
-# Right foot rests on H2 (0.33, -0.06, 0.822)
+# Left foot rests on H1 (-0.33, -0.06, 0.812)
+# Right foot rests on H2 (0.33, -0.06, 0.812)
 STATIC_STANCE_QPOS: tuple[float, ...] = (
-    -0.0134, -0.6419, 1.2730, 0.9968, -0.0794, -0.0096, -0.0006,
+    -0.0134, -0.6419, 1.2630, 0.9968, -0.0794, -0.0096, -0.0006,
     -0.0066, -0.2412, -0.0088,
     1.0590, 0.3250, 0.0027, 0.9960, -0.0031,
     1.1033, -0.3555, 0.0027, 1.0786, -0.0015,

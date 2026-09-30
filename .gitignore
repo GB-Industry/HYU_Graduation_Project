@@ -9,3 +9,4 @@ wandb/
 *.pt 
 *.pth 
 *.ckpt 
+MUJOCO_LOG.TXT

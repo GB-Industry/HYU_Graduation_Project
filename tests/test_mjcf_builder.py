@@ -177,6 +177,58 @@ class MJCFBuilderTests(unittest.TestCase):
                 ex = contact_section.find(f"./exclude[@body1='{b}'][@body2='{wall.id}']")
                 self.assertIsNotNone(ex, f"Missing contact exclusion for {b} and {wall.id}")
 
+    def test_refined_morphology_ellipsoids_and_inertias(self):
+        """Verify v1.4.1 anatomical ellipsoids and explicit segmental inertias on torso."""
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+
+        # Torso segment geometries are now ellipsoids rather than blocky boxes/cylinders
+        for body_name, geom_name in [
+            ("pelvis", "pelvis_geom"),
+            ("abdomen", "abdomen_geom"),
+            ("chest", "chest_geom"),
+        ]:
+            geom = root.find(f".//body[@name='{body_name}']/geom[@name='geom_name']".replace("geom_name", geom_name))
+            self.assertIsNotNone(geom, f"Missing {geom_name} on {body_name}")
+            self.assertEqual(geom.attrib.get("type"), "ellipsoid", f"{geom_name} must be an ellipsoid")
+
+        # Explicit physiological inertias on torso bodies
+        for body_name in ("pelvis", "abdomen", "chest"):
+            inertial = root.find(f".//body[@name='{body_name}']/inertial")
+            self.assertIsNotNone(inertial, f"Missing explicit <inertial> on {body_name}")
+            self.assertGreater(float(inertial.attrib["mass"]), 0.0)
+            iner_diag = [float(v) for v in inertial.attrib["diaginertia"].split()]
+            self.assertEqual(len(iner_diag), 3)
+            self.assertTrue(all(v > 0.0 for v in iner_diag))
+
+        # Cranial ellipsoid and neck capsule
+        neck = root.find(".//geom[@name='neck_geom']")
+        self.assertIsNotNone(neck)
+        self.assertEqual(neck.attrib.get("type"), "capsule")
+        self.assertLessEqual(float(neck.attrib.get("size")), 0.04)
+
+        head = root.find(".//geom[@name='head_geom']")
+        self.assertIsNotNone(head)
+        self.assertEqual(head.attrib.get("type"), "ellipsoid")
+
+    def test_climbing_shoe_geometry(self):
+        """Verify sleek climbing shoe geometry with high-friction sticky rubber."""
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+
+        for side in ("left", "right"):
+            shoe = root.find(f".//geom[@name='{side}_foot_geom']")
+            self.assertIsNotNone(shoe)
+            self.assertEqual(shoe.attrib.get("type"), "box")
+            sizes = [float(s) for s in shoe.attrib.get("size").split()]
+            self.assertEqual(len(sizes), 3)
+            # Width <= 5cm half-width (10cm total), thickness <= 3cm half-height
+            self.assertLessEqual(sizes[0], 0.05)
+            self.assertLessEqual(sizes[2], 0.03)
+
+            frictions = [float(f) for f in shoe.attrib.get("friction").split()]
+            self.assertGreaterEqual(frictions[0], 1.5, "Shoe sliding friction must be >= 1.5 for bouldering rubber")
+
 
 if __name__ == "__main__":
     unittest.main()
