@@ -1,0 +1,69 @@
+import re
+import unittest
+import xml.etree.ElementTree as ET
+
+from boulder_v1.mjcf_builder import build_mjcf
+from boulder_v1.scene_factory import make_synthetic_scene
+from boulder_v1.schema import ClimberProfile
+
+
+def motor_gear(xml: str, motor_name: str) -> float:
+    root = ET.fromstring(xml)
+    for motor in root.findall("./actuator/motor"):
+        if motor.attrib.get("name") == motor_name:
+            return float(motor.attrib["gear"])
+    raise KeyError(motor_name)
+
+
+def joint_range(xml: str, joint_name: str) -> tuple[float, float]:
+    root = ET.fromstring(xml)
+    for joint in root.findall(".//joint"):
+        if joint.attrib.get("name") == joint_name:
+            lo, hi = joint.attrib["range"].split()
+            return float(lo), float(hi)
+    raise KeyError(joint_name)
+
+
+class MJCFBuilderTests(unittest.TestCase):
+    def setUp(self):
+        self.scene = make_synthetic_scene()
+
+    def test_generated_xml_is_well_formed(self):
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+        self.assertEqual(root.tag, "mujoco")
+        self.assertIsNotNone(root.find("./worldbody/body[@name='climber_root']/body[@name='climber']"))
+
+    def test_free_root_has_positive_inertial(self):
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+        inertial = root.find("./worldbody/body[@name='climber_root']/inertial")
+        self.assertIsNotNone(inertial)
+        self.assertGreater(float(inertial.attrib["mass"]), 0.0)
+        self.assertTrue(all(float(v) > 0.0 for v in inertial.attrib["diaginertia"].split()))
+
+    def test_morphology_changes_segment_length(self):
+        short = build_mjcf(self.scene, ClimberProfile(name="short", upper_arm_length=0.25))
+        long = build_mjcf(self.scene, ClimberProfile(name="long", upper_arm_length=0.38))
+        self.assertIn('fromto="0 0 0 0 0 -0.25"', short)
+        self.assertIn('fromto="0 0 0 0 0 -0.38"', long)
+
+    def test_strength_changes_actuator_gear(self):
+        weak = build_mjcf(self.scene, ClimberProfile(name="weak", strength_scale=0.7))
+        strong = build_mjcf(self.scene, ClimberProfile(name="strong", strength_scale=1.3))
+        self.assertLess(motor_gear(weak, "act_left_shoulder_pitch"), motor_gear(strong, "act_left_shoulder_pitch"))
+
+    def test_rom_changes_joint_range(self):
+        tight = build_mjcf(self.scene, ClimberProfile(name="tight", rom_scale=0.8))
+        mobile = build_mjcf(self.scene, ClimberProfile(name="mobile", rom_scale=1.2))
+        self.assertLess(joint_range(tight, "left_shoulder_pitch")[1], joint_range(mobile, "left_shoulder_pitch")[1])
+
+    def test_mass_scale_changes_density(self):
+        light = build_mjcf(self.scene, ClimberProfile(name="light", mass_scale=0.8))
+        heavy = build_mjcf(self.scene, ClimberProfile(name="heavy", mass_scale=1.2))
+        self.assertIn('density="520"', light)
+        self.assertIn('density="780"', heavy)
+
+
+if __name__ == "__main__":
+    unittest.main()
