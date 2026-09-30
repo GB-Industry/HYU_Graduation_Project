@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "src"))
@@ -57,8 +58,50 @@ def is_ssh_session() -> bool:
     )
 
 
+def configure_camera(cam: Any, model: Any) -> None:
+    """Configure default viewer camera framing wall, holds, and humanoid.
+
+    Derives lookat point and viewing distance dynamically from model.stat
+    (scene bounding center and extent) rather than hard-coded screen coordinates.
+    """
+    center = model.stat.center
+    extent = model.stat.extent
+
+    # Center camera between wall (y ~ 0.05) and humanoid climber (y ~ -0.55)
+    cam.lookat[0] = float(center[0])
+    cam.lookat[1] = float(center[1] - 0.30)
+    cam.lookat[2] = float(center[2] * 0.95)
+
+    # Frame the full extent with comfortable margin
+    cam.distance = float(extent * 1.15)
+    cam.elevation = -12.0
+    cam.azimuth = 105.0
+
+
+def print_mode_banner(mode: str) -> None:
+    print("=" * 60)
+    if mode == "pose":
+        print("[Viewer Mode: POSE (Actuator & Morphology Visualization)]")
+        print("Selection Note: Selected via CLI flag '--mode pose'.")
+        print("                (This cannot be toggled from within the MuJoCo GUI window)")
+        print("Stabilization:  Temporary root support is ACTIVE for debug visualization.")
+        print("                Enables inspecting joint actuation, morphology, and end-effector")
+        print("                sites without falling under gravity.")
+        print("                (NOTE: This is NOT a balance controller; hold grasp constraints")
+        print("                 will be introduced in v1.3).")
+    else:
+        print("[Viewer Mode: FREE (Real Free-Root Physics)]")
+        print("Selection Note: Selected via CLI flag '--mode free'.")
+        print("                (This cannot be toggled from within the MuJoCo GUI window)")
+        print("Stabilization:  NONE (Unconstrained free-root physics under gravity).")
+        print("                Falling to the floor is expected as the character has no")
+        print("                standing balance policy or hold attachments yet.")
+    print("=" * 60)
+
+
 def validate_scene_headlessly(
     profile_name: str = "base",
+    mode: str = "pose",
     steps: int = 400,
     verbose: bool = True,
 ) -> bool:
@@ -76,6 +119,7 @@ def validate_scene_headlessly(
 
     _log("=" * 60)
     _log(f"=== Boulder Prototype v1.2 Scene & Model Validation ({profile.name}) ===")
+    _log(f"Mode: {mode.upper()}")
     _log("=" * 60)
     _log(f"Scene: {scene.metadata.get('name', 'boulder_scene')}")
     _log(f"  Walls: {len(scene.walls)} ({', '.join(w.id for w in scene.walls)})")
@@ -98,7 +142,9 @@ def validate_scene_headlessly(
         )
 
     _log("\n--- Deterministic Pose Control Sanity Check ---")
-    result = run_pose_control(xml, steps=steps)
+    stabilize_root = (mode == "pose")
+    result = run_pose_control(xml, steps=steps, stabilize_root=stabilize_root)
+    _log(f"  Root stabilization:  {stabilize_root}")
     _log(f"  Simulation steps:    {result.steps} ({result.time:.3f} s simulated)")
     _log(f"  Initial mean error:  {math.degrees(result.initial_error):.2f} deg")
     _log(f"  Final mean error:    {math.degrees(result.final_error):.2f} deg")
@@ -128,10 +174,7 @@ def launch_visual_viewer(
 
     import mujoco.viewer
 
-    print("=" * 60)
-    print(f"Launching MuJoCo 3D Visual Viewer ({profile.name})")
-    print(f"Mode: {mode}")
-    print("=" * 60)
+    print_mode_banner(mode)
     print("Elements displayed:")
     print(f"  - Wall ({scene.walls[0].id})")
     print(f"  - Holds / Contact Regions: {len(scene.contact_regions)} holds with visual markers")
@@ -146,13 +189,27 @@ def launch_visual_viewer(
     print("  - Close window or Ctrl+C to exit")
     print("=" * 60)
 
+    init_root_qpos = data.qpos[0:7].copy()
+
     with mujoco.viewer.launch_passive(model, data) as viewer:
+        configure_camera(viewer.cam, model)
+        viewer.sync()
+
         start_time = time.time()
         while viewer.is_running():
             step_start = time.time()
             if mode == "pose":
                 compute_pose_control(model, data)
+                # Temporary root support for debug visualization only (v1.2.1)
+                data.qpos[0:7] = init_root_qpos
+                data.qvel[0:6] = 0.0
+
             mujoco.mj_step(model, data)
+
+            if mode == "pose":
+                data.qpos[0:7] = init_root_qpos
+                data.qvel[0:6] = 0.0
+
             viewer.sync()
             if duration is not None and (time.time() - start_time) >= duration:
                 break
@@ -177,9 +234,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["pose", "passive"],
+        choices=["pose", "free", "passive"],
         default="pose",
-        help="Simulation mode: 'pose' (deterministic PD control) or 'passive' (gravity only)",
+        help=(
+            "Simulation mode: "
+            "'pose' (actuator/morphology visualization with temporary root support) or "
+            "'free' (real unconstrained free-root physics under gravity; falling expected)"
+        ),
     )
     parser.add_argument(
         "--duration",
@@ -199,6 +260,7 @@ def main() -> int:
     )
 
     args = parser.parse_args()
+    normalized_mode = "free" if args.mode in ("free", "passive") else "pose"
 
     if not mujoco_available():
         print("Error: MuJoCo is not installed in this environment.")
@@ -206,35 +268,35 @@ def main() -> int:
         return 1
 
     if args.headless:
-        validate_scene_headlessly(profile_name=args.profile)
+        validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode)
         return 0
 
     if is_ssh_session() and not args.gui:
         print("[Notice] SSH remote session detected.")
         print("Windows desktop window stations are not directly accessible over standard SSH.")
         print("Performing complete headless verification of model, sites, and control...\n")
-        validate_scene_headlessly(profile_name=args.profile)
+        validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode)
         print("=" * 60)
         print("TO LAUNCH THE 3D VISUAL VIEWER ON LOCAL WINDOWS:")
         print(f"1. Open a PowerShell or CMD terminal on your local Windows desktop.")
         print(f"2. Navigate to: {HERE}")
         print(f"3. Run:")
-        print(f"   .venv\\Scripts\\python.exe scripts\\view_scene.py --profile {args.profile} --mode {args.mode}")
+        print(f"   .venv\\Scripts\\python.exe scripts\\view_scene.py --profile {args.profile} --mode {normalized_mode}")
         print("=" * 60)
         return 0
 
     try:
         return launch_visual_viewer(
             profile_name=args.profile,
-            mode=args.mode,
+            mode=normalized_mode,
             duration=args.duration,
         )
     except Exception as exc:
         print(f"\n[Warning] Graphical viewer launch was unable to open a window: {exc}")
         print("Falling back to headless scene and physics validation...\n")
-        validate_scene_headlessly(profile_name=args.profile)
+        validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode)
         print("To launch the visual viewer, run from a local interactive Windows terminal:")
-        print(f"   .venv\\Scripts\\python.exe scripts\\view_scene.py --profile {args.profile} --mode {args.mode}")
+        print(f"   .venv\\Scripts\\python.exe scripts\\view_scene.py --profile {args.profile} --mode {normalized_mode}")
         return 0
 
 

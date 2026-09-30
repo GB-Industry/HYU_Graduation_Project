@@ -46,7 +46,16 @@ class RuntimeTests(unittest.TestCase):
     @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
     def test_deterministic_pose_control_stays_finite(self):
         xml = build_mjcf(make_synthetic_scene(), ClimberProfile(name="base"))
-        result = run_pose_control(xml, steps=300)
+        result = run_pose_control(xml, steps=300, stabilize_root=False)
+        self.assertTrue(result.finite)
+        self.assertTrue(result.error_reduced)
+        self.assertLess(result.final_error, result.initial_error)
+        self.assertEqual(len(result.end_effector_positions), 4)
+
+    @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
+    def test_deterministic_pose_control_with_stabilize_root(self):
+        xml = build_mjcf(make_synthetic_scene(), ClimberProfile(name="base"))
+        result = run_pose_control(xml, steps=300, stabilize_root=True)
         self.assertTrue(result.finite)
         self.assertTrue(result.error_reduced)
         self.assertLess(result.final_error, result.initial_error)

@@ -121,6 +121,7 @@ def run_pose_control(
     steps: int = 400,
     kp: float = 5.0,
     kd: float = 0.5,
+    stabilize_root: bool = False,
 ) -> PoseControlResult:
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -130,6 +131,7 @@ def run_pose_control(
     targets = target_pose if target_pose is not None else DEFAULT_TARGET_POSE
 
     mujoco.mj_forward(model, data)
+    init_root_qpos = data.qpos[0:7].copy() if stabilize_root else None
 
     # Initial joint tracking error
     initial_errors: list[float] = []
@@ -143,7 +145,13 @@ def run_pose_control(
     # Simulate steps under deterministic PD pose control
     for _ in range(steps):
         compute_pose_control(model, data, targets, kp=kp, kd=kd)
+        if stabilize_root and init_root_qpos is not None:
+            data.qpos[0:7] = init_root_qpos
+            data.qvel[0:6] = 0.0
         mujoco.mj_step(model, data)
+        if stabilize_root and init_root_qpos is not None:
+            data.qpos[0:7] = init_root_qpos
+            data.qvel[0:6] = 0.0
 
     # Final joint tracking error
     final_errors: list[float] = []

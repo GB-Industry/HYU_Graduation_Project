@@ -107,6 +107,37 @@ Available options:
 ---
 
 ## Known Limitations
-- No active contact equality constraints (hand-to-hold attachment) are engaged during free pose control; the root remains a freejoint.
+- No active contact equality constraints (hand-to-hold attachment) are engaged during free pose control; the root remains a freejoint in `free` mode.
 - Actuators are 14 DoF prototype motors rather than the planned 23–27 full humanoid biomechanical actuators.
 - Contact friction dynamics on the wall are computed by MuJoCo solver, but temporary adhesive grasping is reserved for Prototype v1.3.
+
+---
+
+## v1.2.1 Usability & Control Stabilization Note
+
+### 1. Root Cause Analysis
+- **Falling and Jittering in `pose` mode**:
+  - Initial state: Root pos at `(0.0, -0.55, 1.55)`, feet at $z \approx 0.485$m. There is no ground or wall contact support at $t=0$.
+  - The humanoid is in mid-air and falls under gravity ($g = -9.81$ m/s$^2$) to the floor ($z=0$) in ~1.0s.
+  - The PD controller only drives the 14 actuated joints; the 6-DoF root is unactuated and unsupported.
+  - After landing on the floor, the limbs collide with the floor plane. The PD controller continues applying torques fighting floor contact constraints, resulting in continuous micro-chatter/jitter.
+- **Initial Camera Zoom**:
+  - Default MuJoCo camera points at $(0, 0, 0)$ with a fixed 2m distance, clipping the 3m wall and placing the humanoid at the screen edge.
+
+### 2. Implemented Fixes
+- **Dynamic Camera Framing**:
+  - Camera parameters are dynamically computed from `model.stat.center` and `model.stat.extent`:
+    - `lookat`: `(center[0], center[1] - 0.30, center[2] * 0.95)` (centers between wall and climber at mid-height: `[0.0, -0.25, 1.42]`).
+    - `distance`: `extent * 1.15` ($\approx 4.35$m), comfortably framing the full 2.3m $\times$ 3.0m wall and humanoid.
+    - `elevation`: $-12.0^\circ$, `azimuth`: $105.0^\circ$ (slight 3/4 perspective for clear 3D depth).
+  - User camera mouse interaction remains fully available.
+- **Explicit Viewer Modes**:
+  - `--mode pose` (default): Deterministic actuator/morphology/site visualization. Temporary root support holds the root at initial position so the character can be inspected assuming its target pose without falling or floor jitter. (Explicitly documented as an inspection aid, not a balance policy).
+  - `--mode free`: Real free-root physics without stabilization. Falling under gravity is expected and unconstrained.
+  - Startup banner explicitly states active mode and clarifies CLI selection.
+- **Deterministic Headless Tests**:
+  - Added unit test for camera calculation (`test_camera_framing_derived_from_model_stat`).
+  - Added tests for `run_pose_control(..., stabilize_root=True)`.
+  - Added CLI tests for `--headless --mode pose` and `--headless --mode free`.
+  - Full suite: **24 tests total: 23 passed, 1 expected skip**.
+

@@ -50,13 +50,22 @@ $env:PYTHONPATH="src;.venv\Lib\site-packages;."
 ### 3D 씬 뷰어 실행 (Local Windows Desktop)
 로컬 윈도우 터미널(PowerShell 또는 CMD)에서 실행:
 ```powershell
+# 1. 포즈/형태/사이트 검사 모드 (임시 루트 지지 활성화, 관절 구동 및 타깃 포즈 시각화)
 .venv\Scripts\python.exe scripts\view_scene.py --profile compact_strong --mode pose
+
+# 2. 자유 물리 모드 (비구속 자유 루트 물리, 중력 낙하 허용)
+.venv\Scripts\python.exe scripts\view_scene.py --profile compact_strong --mode free
 ```
 
-옵션:
+> **주의:** `--mode`는 MuJoCo GUI 창 안에서 변경하는 것이 아니라, **CLI 커맨드라인 옵션(`--mode pose` 또는 `--mode free`)**으로 지정하여 실행합니다.
+
+모드 설명:
+- `--mode pose` (기본값): 관절 액추에이터 구동 및 엔드이펙터 사이트 시각적 디버깅을 위한 모드입니다. 자유 직립 밸런스 제어기가 아니므로, 시각 검사를 위해 임시 루트 지지가 적용되어 바닥으로 넘어지거나 지면 충돌로 인한 떨림 없이 타깃 포즈를 확인합니다.
+- `--mode free` (또는 `passive`): 어떠한 루트 지지도 없는 실제 자유 루트 물리 모드입니다. 홀드 고정이나 밸런스 제어기가 없는 상태이므로 중력에 의해 바닥으로 낙하하는 것이 정상 동작입니다.
+
+기타 옵션:
 - `--profile {base, compact_strong, long_reach_lower_grip}`
-- `--mode {pose, passive}` (pose: 결정론적 PD 자세 제어, passive: 중력 낙하)
-- `--headless` (GUI 창 없이 모델/물리/사이트 무결성 검증)
+- `--headless` (GUI 창 없이 모델/물리/사이트 무결성 검증, SSH 환경용)
 - `--duration SECONDS` (지정 시간 후 자동 종료)
 
 ## 설계상 다음 단계
