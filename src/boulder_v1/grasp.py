@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any
+
+from .contact import GripController, GripDecision, can_attach as pure_can_attach
+from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
+from .runtime import _import_mujoco, compute_pose_control
+from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, Vec3
+
+# Verified deterministic static four-point climbing stance:
+# Root: x=-0.0144, y=-0.5779, z=1.4337, quat=[1, 0, 0, 0]
+# Left hand matches H3 (-0.38, -0.02, 1.48)
+# Right hand matches H4 (0.35, -0.02, 1.55)
+# Left foot rests on H1 (-0.33, -0.02, 0.72)
+# Right foot rests on H2 (0.33, -0.02, 0.72)
+STATIC_STANCE_QPOS: tuple[float, ...] = (
+    -0.0144, -0.5779, 1.4337, 1.0, 0.0, 0.0, 0.0,
+    -0.2975, -0.0283, 1.0734, 0.3230, 1.0248, 1.1234, -0.3666, 1.0959,
+    0.6869, 0.2776, 1.3359, 0.6804, -0.2747, 1.3039,
+)
+
+STATIC_STANCE_TARGETS: dict[str, float] = {
+    "torso_pitch": -0.2975,
+    "torso_roll": -0.0283,
+    "left_shoulder_pitch": 1.0734,
+    "left_shoulder_roll": 0.3230,
+    "left_elbow": 1.0248,
+    "right_shoulder_pitch": 1.1234,
+    "right_shoulder_roll": -0.3666,
+    "right_elbow": 1.0959,
+    "left_hip_pitch": 0.6869,
+    "left_hip_roll": 0.2776,
+    "left_knee": 1.3359,
+    "right_hip_pitch": 0.6804,
+    "right_hip_roll": -0.2747,
+    "right_knee": 1.3039,
+}
+
+
+@dataclass(frozen=True)
+class GraspAttachment:
+    limb: Limb
+    region: ContactRegion
+    eq_id: int
+    eq_name: str
+
+
+class GraspManager:
+    """Manages runtime hand-to-hold GRASP attachments in MuJoCo.
+
+    Backed by predeclared MuJoCo connect equality constraints.
+    Supports runtime activation/deactivation without model recompilation.
+    Integrates physical load measurement with GripController for breakable grips.
+    """
+
+    def __init__(self, model: Any, data: Any, scene: BoulderScene):
+        self.model = model
+        self.data = data
+        self.scene = scene
+        self.grip_controller = GripController()
+        self._attachments: dict[Limb, GraspAttachment] = {}
+        self._mujoco = _import_mujoco()
+
+    def _get_site_pos_and_normal(self, limb: Limb) -> tuple[Vec3, Vec3]:
+        site_name = END_EFFECTOR_SITES[limb]
+        site_data = self.data.site(site_name)
+        pos = (float(site_data.xpos[0]), float(site_data.xpos[1]), float(site_data.xpos[2]))
+        xmat = site_data.xmat.reshape((3, 3))
+        if limb.is_hand:
+            # Arm reaches along local -Z towards hand site
+            normal = (-float(xmat[0, 2]), -float(xmat[1, 2]), -float(xmat[2, 2]))
+        else:
+            # Foot points along local -Y
+            normal = (-float(xmat[0, 1]), -float(xmat[1, 1]), -float(xmat[2, 1]))
+        return pos, normal
+
+    def can_attach(
+        self,
+        limb: Limb,
+        region: ContactRegion,
+        max_distance: float = 0.15,
+        min_orientation: float = 0.2,
+    ) -> bool:
+        """Check whether limb end-effector is currently eligible to attach to region."""
+        if not limb.is_hand:
+            return False
+        pos, normal = self._get_site_pos_and_normal(limb)
+        return pure_can_attach(
+            limb=limb,
+            region=region,
+            effector_pos=pos,
+            effector_normal=normal,
+            affordance=Affordance.GRASP,
+            max_distance=max_distance,
+            min_orientation=min_orientation,
+        )
+
+    def attach(self, limb: Limb, region: ContactRegion, force: bool = False) -> bool:
+        """Attach limb to contact region via predeclared connect equality constraint."""
+        if not limb.is_hand:
+            raise ValueError(f"Limb {limb} cannot form a GRASP attachment (hands only)")
+        if not force and not self.can_attach(limb, region):
+            return False
+
+        if limb in self._attachments:
+            self.detach(limb)
+
+        eq_name = get_grasp_equality_name(limb, region.id)
+        eq_id = self._mujoco.mj_name2id(self.model, self._mujoco.mjtObj.mjOBJ_EQUALITY, eq_name)
+        if eq_id < 0:
+            raise KeyError(f"Equality constraint '{eq_name}' not found in compiled model")
+
+        self.data.eq_active[eq_id] = True
+        self._attachments[limb] = GraspAttachment(
+            limb=limb,
+            region=region,
+            eq_id=eq_id,
+            eq_name=eq_name,
+        )
+        return True
+
+    def detach(self, limb: Limb) -> bool:
+        """Detach limb from its current hold."""
+        if limb not in self._attachments:
+            return False
+        att = self._attachments.pop(limb)
+        self.data.eq_active[att.eq_id] = False
+        return True
+
+    def detach_all(self) -> None:
+        """Detach all currently attached limbs."""
+        for limb in list(self._attachments.keys()):
+            self.detach(limb)
+
+    def is_attached(self, limb: Limb) -> bool:
+        """Return True if limb is currently attached to a hold."""
+        return limb in self._attachments
+
+    def active_attachment(self, limb: Limb) -> ContactRegion | None:
+        """Return ContactRegion attached to limb, or None if unattached."""
+        att = self._attachments.get(limb)
+        return att.region if att is not None else None
+
+    def get_grasp_load(self, limb: Limb) -> float:
+        """Measure the scalar magnitude of constraint reaction force on an active grasp (in Newtons).
+
+        Extracts the 3D reaction force vector [fx, fy, fz] from data.efc_force for the
+        limb's active equality constraint and computes its Euclidean norm: ||f|| = sqrt(fx^2 + fy^2 + fz^2).
+        """
+        att = self._attachments.get(limb)
+        if att is None:
+            return 0.0
+
+        eq_id = att.eq_id
+        # Rows in efc_force belonging to this equality constraint
+        eq_rows = [
+            i
+            for i in range(self.data.nefc)
+            if self.data.efc_type[i] == self._mujoco.mjtConstraint.mjCNSTR_EQUALITY
+            and self.data.efc_id[i] == eq_id
+        ]
+        if not eq_rows:
+            return 0.0
+
+        forces = self.data.efc_force[eq_rows]
+        return float(math.sqrt(sum(float(f) * float(f) for f in forces)))
+
+    def evaluate_and_update(self, profile: ClimberProfile) -> dict[Limb, GripDecision]:
+        """Evaluate active grasp loads against profile grip capacity; break attachments if overloaded."""
+        decisions: dict[Limb, GripDecision] = {}
+        for limb in list(self._attachments.keys()):
+            att = self._attachments[limb]
+            load = self.get_grasp_load(limb)
+            _, normal = self._get_site_pos_and_normal(limb)
+            decision = self.grip_controller.evaluate(
+                profile=profile,
+                region=att.region,
+                hand_normal=normal,
+                required_load=load,
+            )
+            decisions[limb] = decision
+            if not decision.maintain:
+                self.detach(limb)
+        return decisions
+
+
+def setup_static_stance(
+    model: Any,
+    data: Any,
+    scene: BoulderScene,
+    manager: GraspManager | None = None,
+) -> GraspManager:
+    """Initialize model and data into the verified static four-point wall stance."""
+    mujoco = _import_mujoco()
+    data.qpos[: len(STATIC_STANCE_QPOS)] = STATIC_STANCE_QPOS
+    data.qvel[:] = 0.0
+    mujoco.mj_forward(model, data)
+
+    gm = manager if manager is not None else GraspManager(model, data, scene)
+    gm.attach(Limb.LEFT_HAND, scene.region("H3"), force=True)
+    gm.attach(Limb.RIGHT_HAND, scene.region("H4"), force=True)
+    mujoco.mj_forward(model, data)
+    return gm
+
+
+@dataclass(frozen=True)
+class StanceResult:
+    steps: int
+    time: float
+    finite: bool
+    supported: bool
+    left_hand_attached: bool
+    right_hand_attached: bool
+    left_hand_load: float
+    right_hand_load: float
+    min_root_z: float
+    final_root_z: float
+
+
+def simulate_static_stance(
+    model: Any,
+    data: Any,
+    scene: BoulderScene,
+    profile: ClimberProfile,
+    steps: int = 500,
+    check_grip: bool = False,
+    kp: float = 5.0,
+    kd: float = 0.5,
+) -> StanceResult:
+    """Simulate the static four-point stance under full gravity with a free root (NO root stabilization)."""
+    mujoco = _import_mujoco()
+    manager = setup_static_stance(model, data, scene)
+
+    min_root_z = float(data.qpos[2])
+
+    for _ in range(steps):
+        # Joint hold controller holding the static stance angles against gravity
+        compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=kp, kd=kd)
+        mujoco.mj_step(model, data)
+
+        curr_z = float(data.qpos[2])
+        if curr_z < min_root_z:
+            min_root_z = curr_z
+
+        if check_grip:
+            manager.evaluate_and_update(profile)
+
+    values = list(data.qpos) + list(data.qvel)
+    finite = all(math.isfinite(float(v)) for v in values)
+    supported = float(data.qpos[2]) > 1.0  # Remained supported on wall above 1.0m (did not fall to floor)
+
+    return StanceResult(
+        steps=steps,
+        time=float(data.time),
+        finite=finite,
+        supported=supported,
+        left_hand_attached=manager.is_attached(Limb.LEFT_HAND),
+        right_hand_attached=manager.is_attached(Limb.RIGHT_HAND),
+        left_hand_load=manager.get_grasp_load(Limb.LEFT_HAND),
+        right_hand_load=manager.get_grasp_load(Limb.RIGHT_HAND),
+        min_root_z=min_root_z,
+        final_root_z=float(data.qpos[2]),
+    )

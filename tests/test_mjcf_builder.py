@@ -89,6 +89,31 @@ class MJCFBuilderTests(unittest.TestCase):
             self.assertIsNotNone(site)
             self.assertIn("rgba", site.attrib)
 
+    def test_grasp_equality_constraints_predeclared(self):
+        from boulder_v1.mjcf_builder import get_grasp_equality_name
+        from boulder_v1.schema import Affordance, Limb
+
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+
+        eq_section = root.find("./equality")
+        self.assertIsNotNone(eq_section, "Missing <equality> element in MJCF")
+
+        grasp_regions = [r for r in self.scene.contact_regions if Affordance.GRASP in r.affordances]
+        self.assertEqual(len(grasp_regions), 6)  # H1 through H6
+
+        for region in grasp_regions:
+            for limb, site_name in [
+                (Limb.LEFT_HAND, "left_hand_site"),
+                (Limb.RIGHT_HAND, "right_hand_site"),
+            ]:
+                eq_name = get_grasp_equality_name(limb, region.id)
+                conn = eq_section.find(f"./connect[@name='{eq_name}']")
+                self.assertIsNotNone(conn, f"Missing equality constraint {eq_name}")
+                self.assertEqual(conn.attrib.get("site1"), site_name)
+                self.assertEqual(conn.attrib.get("site2"), f"site_{region.id}")
+                self.assertEqual(conn.attrib.get("active"), "false")
+
 
 if __name__ == "__main__":
     unittest.main()

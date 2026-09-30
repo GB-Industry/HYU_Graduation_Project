@@ -34,6 +34,43 @@ def orientation_compatibility(effector_normal: Vec3, region_normal: Vec3) -> flo
     return max(0.0, min(1.0, _dot(e, (-r[0], -r[1], -r[2]))))
 
 
+def can_attach(
+    limb: Limb,
+    region: ContactRegion,
+    effector_pos: Vec3,
+    effector_normal: Vec3,
+    affordance: Affordance = Affordance.GRASP,
+    max_distance: float = 0.15,
+    min_orientation: float = 0.2,
+) -> bool:
+    """Evaluate whether a limb end-effector is eligible to attach to a contact region.
+
+    Reuses existing contact_allowed(...) and orientation_compatibility(...).
+    Conditions:
+    1. Limb and affordance must be compatible with the target region.
+    2. End-effector must be within max_distance of the contact region position.
+    3. Effector normal must have compatible orientation (>= min_orientation).
+    4. Target region must have positive friction and radius.
+    """
+    if not contact_allowed(limb, affordance, region):
+        return False
+    if region.friction <= 0 or region.radius <= 0:
+        return False
+
+    dx = effector_pos[0] - region.position[0]
+    dy = effector_pos[1] - region.position[1]
+    dz = effector_pos[2] - region.position[2]
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > max_distance:
+        return False
+
+    orient = orientation_compatibility(effector_normal, region.normal)
+    if orient < min_orientation:
+        return False
+
+    return True
+
+
 def effective_grip_capacity(
     profile: ClimberProfile,
     region: ContactRegion,

@@ -1,5 +1,14 @@
-from .contact import GripController, contact_allowed, effective_grip_capacity
-from .mjcf_builder import END_EFFECTOR_SITE_NAMES, END_EFFECTOR_SITES, build_mjcf
+from .contact import GripController, can_attach, contact_allowed, effective_grip_capacity
+from .grasp import (
+    STATIC_STANCE_QPOS,
+    STATIC_STANCE_TARGETS,
+    GraspAttachment,
+    GraspManager,
+    StanceResult,
+    setup_static_stance,
+    simulate_static_stance,
+)
+from .mjcf_builder import END_EFFECTOR_SITE_NAMES, END_EFFECTOR_SITES, build_mjcf, get_grasp_equality_name
 from .runtime import (
     DEFAULT_TARGET_POSE,
     PoseControlResult,
@@ -22,21 +31,30 @@ __all__ = [
     "DEFAULT_TARGET_POSE",
     "END_EFFECTOR_SITES",
     "END_EFFECTOR_SITE_NAMES",
+    "GraspAttachment",
+    "GraspManager",
     "GripController",
     "Limb",
     "PoseControlResult",
+    "STATIC_STANCE_QPOS",
+    "STATIC_STANCE_TARGETS",
     "SmokeResult",
     "SourceType",
+    "StanceResult",
     "WallSurface",
     "build_mjcf",
+    "can_attach",
     "compile_model",
     "compute_pose_control",
     "contact_allowed",
     "effective_grip_capacity",
     "get_end_effector_positions",
+    "get_grasp_equality_name",
     "make_synthetic_scene",
     "mujoco_available",
     "run_pose_control",
+    "setup_static_stance",
+    "simulate_static_stance",
     "smoke_step",
 ]
 

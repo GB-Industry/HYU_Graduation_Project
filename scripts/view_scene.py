@@ -15,6 +15,8 @@ from boulder_v1 import (
     ClimberProfile,
     END_EFFECTOR_SITE_NAMES,
     END_EFFECTOR_SITES,
+    GraspManager,
+    STATIC_STANCE_TARGETS,
     build_mjcf,
     compile_model,
     compute_pose_control,
@@ -22,6 +24,8 @@ from boulder_v1 import (
     make_synthetic_scene,
     mujoco_available,
     run_pose_control,
+    setup_static_stance,
+    simulate_static_stance,
 )
 from boulder_v1.runtime import _import_mujoco
 
@@ -80,7 +84,17 @@ def configure_camera(cam: Any, model: Any) -> None:
 
 def print_mode_banner(mode: str) -> None:
     print("=" * 60)
-    if mode == "pose":
+    if mode == "stance":
+        print("[Viewer Mode: STANCE (Deterministic Static 4-Point Climbing Stance)]")
+        print("Selection Note: Selected via CLI flag '--mode stance'.")
+        print("                (This cannot be toggled from within the MuJoCo GUI window)")
+        print("Physics:        REAL free-root physics under full gravity (NO root weld).")
+        print("Grasp:          Left hand attached to H3, right hand attached to H4")
+        print("                via MuJoCo connect equality constraints.")
+        print("Feet:           Left foot resting on H1, right foot resting on H2")
+        print("                via passive contact.")
+        print("Actuation:      Deterministic joint hold controller maintaining climbing pose.")
+    elif mode == "pose":
         print("[Viewer Mode: POSE (Actuator & Morphology Visualization)]")
         print("Selection Note: Selected via CLI flag '--mode pose'.")
         print("                (This cannot be toggled from within the MuJoCo GUI window)")
@@ -88,7 +102,7 @@ def print_mode_banner(mode: str) -> None:
         print("                Enables inspecting joint actuation, morphology, and end-effector")
         print("                sites without falling under gravity.")
         print("                (NOTE: This is NOT a balance controller; hold grasp constraints")
-        print("                 will be introduced in v1.3).")
+        print("                 are demonstrated in '--mode stance').")
     else:
         print("[Viewer Mode: FREE (Real Free-Root Physics)]")
         print("Selection Note: Selected via CLI flag '--mode free'.")
@@ -101,7 +115,7 @@ def print_mode_banner(mode: str) -> None:
 
 def validate_scene_headlessly(
     profile_name: str = "base",
-    mode: str = "pose",
+    mode: str = "stance",
     steps: int = 400,
     verbose: bool = True,
 ) -> bool:
@@ -118,7 +132,7 @@ def validate_scene_headlessly(
     mujoco.mj_forward(model, data)
 
     _log("=" * 60)
-    _log(f"=== Boulder Prototype v1.2 Scene & Model Validation ({profile.name}) ===")
+    _log(f"=== Boulder Prototype Scene & Model Validation ({profile.name}) ===")
     _log(f"Mode: {mode.upper()}")
     _log("=" * 60)
     _log(f"Scene: {scene.metadata.get('name', 'boulder_scene')}")
@@ -141,28 +155,42 @@ def validate_scene_headlessly(
             f"world pos = ({pos[0]:+.3f}, {pos[1]:+.3f}, {pos[2]:+.3f}) m"
         )
 
-    _log("\n--- Deterministic Pose Control Sanity Check ---")
-    stabilize_root = (mode == "pose")
-    result = run_pose_control(xml, steps=steps, stabilize_root=stabilize_root)
-    _log(f"  Root stabilization:  {stabilize_root}")
-    _log(f"  Simulation steps:    {result.steps} ({result.time:.3f} s simulated)")
-    _log(f"  Initial mean error:  {math.degrees(result.initial_error):.2f} deg")
-    _log(f"  Final mean error:    {math.degrees(result.final_error):.2f} deg")
-    _log(f"  Error reduced:       {result.error_reduced}")
-    _log(f"  Numerically finite:  {result.finite}")
+    if mode == "stance":
+        _log("\n--- Deterministic Static Four-Point Stance Verification ---")
+        result = simulate_static_stance(model, data, scene, profile, steps=steps)
+        _log(f"  Steps simulated:     {result.steps} ({result.time:.3f} s)")
+        _log(f"  Numerically finite:  {result.finite}")
+        _log(f"  Supported on wall:   {result.supported} (final root z = {result.final_root_z:+.3f} m)")
+        _log(f"  Left hand attached:  {result.left_hand_attached} (load = {result.left_hand_load:.1f} N)")
+        _log(f"  Right hand attached: {result.right_hand_attached} (load = {result.right_hand_load:.1f} N)")
 
-    if not result.finite:
-        raise RuntimeError("Pose control sanity check resulted in non-finite values!")
-    if not result.error_reduced:
-        raise RuntimeError("Pose control failed to reduce error toward target pose!")
+        if not result.finite:
+            raise RuntimeError("Static stance simulation resulted in non-finite values!")
+        if not result.supported:
+            raise RuntimeError("Climber fell from wall in static stance simulation!")
+    else:
+        _log("\n--- Deterministic Pose Control Sanity Check ---")
+        stabilize_root = (mode == "pose")
+        res = run_pose_control(xml, steps=steps, stabilize_root=stabilize_root)
+        _log(f"  Root stabilization:  {stabilize_root}")
+        _log(f"  Simulation steps:    {res.steps} ({res.time:.3f} s simulated)")
+        _log(f"  Initial mean error:  {math.degrees(res.initial_error):.2f} deg")
+        _log(f"  Final mean error:    {math.degrees(res.final_error):.2f} deg")
+        _log(f"  Error reduced:       {res.error_reduced}")
+        _log(f"  Numerically finite:  {res.finite}")
 
-    _log("\n[SUCCESS] Headless physics, morphology, end-effector, and pose control verified.\n")
+        if not res.finite:
+            raise RuntimeError("Pose control sanity check resulted in non-finite values!")
+        if not res.error_reduced:
+            raise RuntimeError("Pose control failed to reduce error toward target pose!")
+
+    _log("\n[SUCCESS] Headless physics, morphology, end-effector, and grasp foundation verified.\n")
     return True
 
 
 def launch_visual_viewer(
     profile_name: str = "base",
-    mode: str = "pose",
+    mode: str = "stance",
     duration: float | None = None,
 ) -> int:
     profile = PROFILES.get(profile_name, PROFILES["base"])
@@ -189,6 +217,8 @@ def launch_visual_viewer(
     print("  - Close window or Ctrl+C to exit")
     print("=" * 60)
 
+    if mode == "stance":
+        setup_static_stance(model, data, scene)
     init_root_qpos = data.qpos[0:7].copy()
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
@@ -198,7 +228,9 @@ def launch_visual_viewer(
         start_time = time.time()
         while viewer.is_running():
             step_start = time.time()
-            if mode == "pose":
+            if mode == "stance":
+                compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
+            elif mode == "pose":
                 compute_pose_control(model, data)
                 # Temporary root support for debug visualization only (v1.2.1)
                 data.qpos[0:7] = init_root_qpos
@@ -224,7 +256,7 @@ def launch_visual_viewer(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="MuJoCo 3D Scene Viewer for Boulder Prototype v1.2: Visible Physics Foundation"
+        description="MuJoCo 3D Scene Viewer for Boulder Prototype v1.3: Contact & Grasp Foundation"
     )
     parser.add_argument(
         "--profile",
@@ -234,12 +266,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["pose", "free", "passive"],
-        default="pose",
+        choices=["stance", "pose", "free", "passive"],
+        default="stance",
         help=(
             "Simulation mode: "
-            "'pose' (actuator/morphology visualization with temporary root support) or "
-            "'free' (real unconstrained free-root physics under gravity; falling expected)"
+            "'stance' (deterministic static 4-point climbing stance with active grasps; real free-root physics under gravity), "
+            "'pose' (actuator/morphology visualization with temporary root support), or "
+            "'free' (unconstrained free-root physics under gravity; falling expected)"
         ),
     )
     parser.add_argument(
@@ -260,7 +293,12 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-    normalized_mode = "free" if args.mode in ("free", "passive") else "pose"
+    if args.mode in ("free", "passive"):
+        normalized_mode = "free"
+    elif args.mode == "pose":
+        normalized_mode = "pose"
+    else:
+        normalized_mode = "stance"
 
     if not mujoco_available():
         print("Error: MuJoCo is not installed in this environment.")

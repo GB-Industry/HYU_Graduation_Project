@@ -10,12 +10,14 @@ from scripts.view_scene import PROFILES, configure_camera, validate_scene_headle
 
 class ViewSceneTests(unittest.TestCase):
     def test_headless_validation_base_profile(self):
+        self.assertTrue(validate_scene_headlessly("base", mode="stance", steps=50, verbose=False))
         self.assertTrue(validate_scene_headlessly("base", mode="pose", steps=50, verbose=False))
         self.assertTrue(validate_scene_headlessly("base", mode="free", steps=50, verbose=False))
 
     def test_headless_validation_all_profiles(self):
         for profile_name in PROFILES:
             with self.subTest(profile=profile_name):
+                self.assertTrue(validate_scene_headlessly(profile_name, mode="stance", steps=50, verbose=False))
                 self.assertTrue(validate_scene_headlessly(profile_name, mode="pose", steps=50, verbose=False))
                 self.assertTrue(validate_scene_headlessly(profile_name, mode="free", steps=50, verbose=False))
 
@@ -42,7 +44,7 @@ class ViewSceneTests(unittest.TestCase):
 
     def test_cli_headless_flag(self):
         root = Path(__file__).resolve().parents[1]
-        for mode in ("pose", "free"):
+        for mode in ("stance", "pose", "free"):
             with self.subTest(mode=mode):
                 cmd = [sys.executable, str(root / "scripts" / "view_scene.py"), "--headless", "--mode", mode]
                 proc = subprocess.run(

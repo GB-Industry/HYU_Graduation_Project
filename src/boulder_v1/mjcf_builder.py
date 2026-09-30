@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from html import escape
 
-from .schema import BoulderScene, ClimberProfile, Limb, SourceType
+from .schema import Affordance, BoulderScene, ClimberProfile, Limb, SourceType
 
 END_EFFECTOR_SITES: dict[Limb, str] = {
     Limb.LEFT_HAND: "left_hand_site",
@@ -11,6 +11,10 @@ END_EFFECTOR_SITES: dict[Limb, str] = {
     Limb.RIGHT_FOOT: "right_foot_site",
 }
 END_EFFECTOR_SITE_NAMES: tuple[str, ...] = tuple(END_EFFECTOR_SITES.values())
+
+
+def get_grasp_equality_name(limb: Limb, region_id: str) -> str:
+    return f"grasp_{limb.value.lower()}_{region_id}"
 
 
 def _f(v: float) -> str:
@@ -148,6 +152,17 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
         for j, g in actuator_joints
     )
 
+    equality_xml = []
+    for region in scene.contact_regions:
+        if Affordance.GRASP not in region.affordances:
+            continue
+        for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
+            site_name = END_EFFECTOR_SITES[limb]
+            eq_name = get_grasp_equality_name(limb, region.id)
+            equality_xml.append(
+                f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_{escape(region.id)}" active="false"/>'
+            )
+
     xml = f'''<mujoco model="boulder_prototype_v1_{escape(profile.name)}">
   <compiler angle="degree" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
@@ -164,6 +179,9 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
   <actuator>
     {actuators}
   </actuator>
+  <equality>
+    {''.join(equality_xml)}
+  </equality>
 </mujoco>
 '''
     return xml
