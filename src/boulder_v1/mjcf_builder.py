@@ -2,7 +2,15 @@ from __future__ import annotations
 
 from html import escape
 
-from .schema import BoulderScene, ClimberProfile, SourceType
+from .schema import BoulderScene, ClimberProfile, Limb, SourceType
+
+END_EFFECTOR_SITES: dict[Limb, str] = {
+    Limb.LEFT_HAND: "left_hand_site",
+    Limb.RIGHT_HAND: "right_hand_site",
+    Limb.LEFT_FOOT: "left_foot_site",
+    Limb.RIGHT_FOOT: "right_foot_site",
+}
+END_EFFECTOR_SITE_NAMES: tuple[str, ...] = tuple(END_EFFECTOR_SITES.values())
 
 
 def _f(v: float) -> str:
@@ -46,7 +54,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             f'<body name="contact_{escape(region.id)}" pos="{_f(x)} {_f(y)} {_f(z)}">'
             f'<geom name="geom_{escape(region.id)}" type="sphere" size="{_f(region.radius)}" '
             f'friction="{_f(region.friction)} 0.05 0.005" rgba="0.25 0.45 0.8 1"/>'
-            f'<site name="site_{escape(region.id)}" size="0.012"/>'
+            f'<site name="site_{escape(region.id)}" size="0.016" rgba="1.0 0.82 0.1 0.9"/>'
             f'</body>'
         )
 
@@ -74,7 +82,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           <geom type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="{_f(limb_radius * 0.88)}" density="{_f(body_density * 0.62)}"/>
           <body name="left_hand" pos="0 0 {_f(-fa)}">
             <geom type="sphere" size="0.055" density="{_f(body_density * 0.45)}"/>
-            <site name="left_grasp_site" pos="0 0 -0.04" size="0.018"/>
+            <site name="left_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
+            <site name="left_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
           </body>
         </body>
       </body>
@@ -88,7 +97,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           <geom type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="{_f(limb_radius * 0.88)}" density="{_f(body_density * 0.62)}"/>
           <body name="right_hand" pos="0 0 {_f(-fa)}">
             <geom type="sphere" size="0.055" density="{_f(body_density * 0.45)}"/>
-            <site name="right_grasp_site" pos="0 0 -0.04" size="0.018"/>
+            <site name="right_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
+            <site name="right_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
           </body>
         </body>
       </body>
@@ -102,7 +112,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           <geom type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="{_f(limb_radius * 0.92)}" density="{_f(body_density * 0.78)}"/>
           <body name="left_foot" pos="0 -0.04 {_f(-sh)}">
             <geom type="box" size="0.07 0.12 0.035" density="{_f(body_density * 0.48)}"/>
-            <site name="left_foot_site" pos="0 -0.10 -0.02" size="0.018"/>
+            <site name="left_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.92 0.58 0.12 0.9" type="sphere"/>
           </body>
         </body>
       </body>
@@ -116,7 +126,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           <geom type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="{_f(limb_radius * 0.92)}" density="{_f(body_density * 0.78)}"/>
           <body name="right_foot" pos="0 -0.04 {_f(-sh)}">
             <geom type="box" size="0.07 0.12 0.035" density="{_f(body_density * 0.48)}"/>
-            <site name="right_foot_site" pos="0 -0.10 -0.02" size="0.018"/>
+            <site name="right_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.18 0.82 0.38 0.9" type="sphere"/>
           </body>
         </body>
       </body>

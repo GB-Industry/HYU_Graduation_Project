@@ -64,6 +64,31 @@ class MJCFBuilderTests(unittest.TestCase):
         self.assertIn('density="520"', light)
         self.assertIn('density="780"', heavy)
 
+    def test_end_effector_sites_defined(self):
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+        expected_sites = {
+            "left_hand": "left_hand_site",
+            "right_hand": "right_hand_site",
+            "left_foot": "left_foot_site",
+            "right_foot": "right_foot_site",
+        }
+        for body_name, site_name in expected_sites.items():
+            site = root.find(f".//body[@name='{body_name}']//site[@name='{site_name}']")
+            self.assertIsNotNone(site, f"Missing site {site_name} in body {body_name}")
+            self.assertGreater(float(site.attrib.get("size", "0")), 0.0)
+            self.assertIn("rgba", site.attrib)
+
+    def test_contact_region_sites_have_rgba(self):
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+        for region in self.scene.contact_regions:
+            if region.source_type.value == "WALL":
+                continue
+            site = root.find(f".//body[@name='contact_{region.id}']//site[@name='site_{region.id}']")
+            self.assertIsNotNone(site)
+            self.assertIn("rgba", site.attrib)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "src"))
 
 from boulder_v1 import ClimberProfile, GripController, build_mjcf, make_synthetic_scene
-from boulder_v1.runtime import mujoco_available, smoke_step
+from boulder_v1.runtime import mujoco_available, run_pose_control, smoke_step
 from boulder_v1.visualize import render_profile_comparison
 
 
@@ -63,8 +63,16 @@ def main() -> None:
     print("Generated canonical scene, two profile-conditioned MJCF models, and schematic image.")
     if mujoco_available():
         for profile in (long_reach, compact_strong):
-            result = smoke_step(build_mjcf(scene, profile), steps=200)
+            xml = build_mjcf(scene, profile)
+            result = smoke_step(xml, steps=200)
             print(profile.name, result)
+            ctrl_result = run_pose_control(xml, steps=300)
+            print(
+                f"{profile.name} pose control: steps={ctrl_result.steps} "
+                f"initial_err={ctrl_result.initial_error:.3f}rad final_err={ctrl_result.final_error:.3f}rad "
+                f"error_reduced={ctrl_result.error_reduced} finite={ctrl_result.finite} "
+                f"sites={list(ctrl_result.end_effector_positions.keys())}"
+            )
     else:
         print("MuJoCo package is not installed in this environment; runtime compile/step smoke test skipped.")
         print("Install with: pip install 'mujoco>=3.2,<4'")
