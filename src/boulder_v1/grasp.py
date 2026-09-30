@@ -9,33 +9,47 @@ from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
 from .runtime import _import_mujoco, compute_pose_control
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, Vec3
 
-# Verified deterministic static four-point climbing stance:
-# Root: x=-0.0144, y=-0.5779, z=1.4337, quat=[1, 0, 0, 0]
+# Verified deterministic static four-point climbing stance for 25-DoF humanoid:
+# Root (pelvis): x=-0.0134, y=-0.6419, z=1.2730, quat=[0.9968, -0.0794, -0.0096, -0.0006]
 # Left hand matches H3 (-0.38, -0.02, 1.48)
 # Right hand matches H4 (0.35, -0.02, 1.55)
-# Left foot rests on H1 (-0.33, -0.02, 0.72)
-# Right foot rests on H2 (0.33, -0.02, 0.72)
+# Left foot rests on H1 (-0.33, -0.06, 0.822)
+# Right foot rests on H2 (0.33, -0.06, 0.822)
 STATIC_STANCE_QPOS: tuple[float, ...] = (
-    -0.0144, -0.5779, 1.4337, 1.0, 0.0, 0.0, 0.0,
-    -0.2975, -0.0283, 1.0734, 0.3230, 1.0248, 1.1234, -0.3666, 1.0959,
-    0.6869, 0.2776, 1.3359, 0.6804, -0.2747, 1.3039,
+    -0.0134, -0.6419, 1.2730, 0.9968, -0.0794, -0.0096, -0.0006,
+    -0.0066, -0.2412, -0.0088,
+    1.0590, 0.3250, 0.0027, 0.9960, -0.0031,
+    1.1033, -0.3555, 0.0027, 1.0786, -0.0015,
+    0.6459, 0.2761, -0.0021, 1.3399, -0.3639, -0.0001,
+    0.6516, -0.2832, -0.0016, 1.2952, -0.3568, -0.0001,
 )
 
 STATIC_STANCE_TARGETS: dict[str, float] = {
-    "torso_pitch": -0.2975,
-    "torso_roll": -0.0283,
-    "left_shoulder_pitch": 1.0734,
-    "left_shoulder_roll": 0.3230,
-    "left_elbow": 1.0248,
-    "right_shoulder_pitch": 1.1234,
-    "right_shoulder_roll": -0.3666,
-    "right_elbow": 1.0959,
-    "left_hip_pitch": 0.6869,
-    "left_hip_roll": 0.2776,
-    "left_knee": 1.3359,
-    "right_hip_pitch": 0.6804,
-    "right_hip_roll": -0.2747,
-    "right_knee": 1.3039,
+    "waist_yaw": -0.0066,
+    "waist_pitch": -0.2412,
+    "waist_roll": -0.0088,
+    "left_shoulder_pitch": 1.0590,
+    "left_shoulder_roll": 0.3250,
+    "left_shoulder_yaw": 0.0027,
+    "left_elbow": 0.9960,
+    "left_wrist": -0.0031,
+    "right_shoulder_pitch": 1.1033,
+    "right_shoulder_roll": -0.3555,
+    "right_shoulder_yaw": 0.0027,
+    "right_elbow": 1.0786,
+    "right_wrist": -0.0015,
+    "left_hip_pitch": 0.6459,
+    "left_hip_roll": 0.2761,
+    "left_hip_yaw": -0.0021,
+    "left_knee": 1.3399,
+    "left_ankle_pitch": -0.3639,
+    "left_ankle_roll": -0.0001,
+    "right_hip_pitch": 0.6516,
+    "right_hip_roll": -0.2832,
+    "right_hip_yaw": -0.0016,
+    "right_knee": 1.2952,
+    "right_ankle_pitch": -0.3568,
+    "right_ankle_roll": -0.0001,
 }
 
 
@@ -197,10 +211,11 @@ def setup_static_stance(
     mujoco = _import_mujoco()
     data.qpos[: len(STATIC_STANCE_QPOS)] = STATIC_STANCE_QPOS
     if profile is not None:
-        # Adapt root Y based on arm reach relative to base profile (base reach = 0.31 + 0.27 = 0.58m)
-        arm_reach = profile.upper_arm_length + profile.forearm_length
-        delta_reach = arm_reach - 0.58
-        data.qpos[1] -= delta_reach
+        # Adapt root based on reach deltas relative to base profile (arm=0.58m, leg=0.82m)
+        delta_arm = profile.arm_reach - 0.58
+        delta_leg = profile.leg_reach - 0.82
+        data.qpos[1] -= delta_arm * 0.70
+        data.qpos[2] += delta_leg * 0.85
     data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
 
@@ -232,9 +247,9 @@ def simulate_static_stance(
     profile: ClimberProfile,
     steps: int = 500,
     check_grip: bool = False,
-    settle_steps: int = 20,
-    kp: float = 5.0,
-    kd: float = 0.5,
+    settle_steps: int = 30,
+    kp: float = 20.0,
+    kd: float = 2.0,
 ) -> StanceResult:
     """Simulate the static four-point stance under full gravity with a free root (NO root stabilization)."""
     mujoco = _import_mujoco()
@@ -256,7 +271,7 @@ def simulate_static_stance(
 
     values = list(data.qpos) + list(data.qvel)
     finite = all(math.isfinite(float(v)) for v in values)
-    supported = float(data.qpos[2]) > 1.0  # Remained supported on wall above 1.0m (did not fall to floor)
+    supported = float(data.qpos[2]) > 0.8  # Remained supported on wall above 0.8m (did not fall to floor)
 
     return StanceResult(
         steps=steps,

@@ -7,20 +7,34 @@ from typing import Any
 from .mjcf_builder import END_EFFECTOR_SITE_NAMES
 
 DEFAULT_TARGET_POSE: dict[str, float] = {
-    "torso_pitch": 0.0,
-    "torso_roll": 0.0,
+    # Torso / Waist
+    "waist_yaw": 0.0,
+    "waist_pitch": 0.087266,   # ~5 deg forward lean
+    "waist_roll": 0.0,
+    # Arms
     "left_shoulder_pitch": 0.785398,   # +45 deg forward reach
     "left_shoulder_roll": 0.261799,    # +15 deg abduction
+    "left_shoulder_yaw": 0.0,
+    "left_elbow": 1.047198,            # +60 deg flexion
+    "left_wrist": 0.0,
     "right_shoulder_pitch": 0.785398,  # +45 deg forward reach
     "right_shoulder_roll": -0.261799,  # -15 deg abduction
-    "left_elbow": 1.047198,            # +60 deg flexion
+    "right_shoulder_yaw": 0.0,
     "right_elbow": 1.047198,           # +60 deg flexion
+    "right_wrist": 0.0,
+    # Legs
     "left_hip_pitch": 0.523599,        # +30 deg flexion
-    "left_hip_roll": 0.0,
-    "right_hip_pitch": 0.523599,       # +30 deg flexion
-    "right_hip_roll": 0.0,
+    "left_hip_roll": 0.174533,         # +10 deg abduction
+    "left_hip_yaw": 0.0,
     "left_knee": 0.785398,             # +45 deg flexion
+    "left_ankle_pitch": -0.261799,     # -15 deg dorsiflexion
+    "left_ankle_roll": 0.0,
+    "right_hip_pitch": 0.523599,       # +30 deg flexion
+    "right_hip_roll": -0.174533,       # -10 deg abduction
+    "right_hip_yaw": 0.0,
     "right_knee": 0.785398,            # +45 deg flexion
+    "right_ankle_pitch": -0.261799,    # -15 deg dorsiflexion
+    "right_ankle_roll": 0.0,
 }
 
 

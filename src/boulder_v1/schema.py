@@ -50,7 +50,7 @@ class ClimberProfile:
     rom_scale: float = 1.0
     strength_scale: float = 1.0
     power_scale: float = 1.0
-    grip_capacity: float = 550.0
+    grip_capacity: float = 850.0
 
     def __post_init__(self) -> None:
         positive = {

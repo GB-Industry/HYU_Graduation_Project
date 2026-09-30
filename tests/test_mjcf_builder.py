@@ -32,7 +32,7 @@ class MJCFBuilderTests(unittest.TestCase):
         xml = build_mjcf(self.scene, ClimberProfile(name="base"))
         root = ET.fromstring(xml)
         self.assertEqual(root.tag, "mujoco")
-        self.assertIsNotNone(root.find("./worldbody/body[@name='climber_root']/body[@name='climber']"))
+        self.assertIsNotNone(root.find("./worldbody/body[@name='climber_root']/body[@name='pelvis']"))
 
     def test_free_root_has_positive_inertial(self):
         xml = build_mjcf(self.scene, ClimberProfile(name="base"))
@@ -58,11 +58,54 @@ class MJCFBuilderTests(unittest.TestCase):
         mobile = build_mjcf(self.scene, ClimberProfile(name="mobile", rom_scale=1.2))
         self.assertLess(joint_range(tight, "left_shoulder_pitch")[1], joint_range(mobile, "left_shoulder_pitch")[1])
 
-    def test_mass_scale_changes_density(self):
+    def test_mass_scale_changes_mass(self):
         light = build_mjcf(self.scene, ClimberProfile(name="light", mass_scale=0.8))
         heavy = build_mjcf(self.scene, ClimberProfile(name="heavy", mass_scale=1.2))
-        self.assertIn('density="520"', light)
-        self.assertIn('density="780"', heavy)
+        root_light = ET.fromstring(light)
+        root_heavy = ET.fromstring(heavy)
+        pelvis_light = float(root_light.find(".//geom[@name='pelvis_geom']").attrib["mass"])
+        pelvis_heavy = float(root_heavy.find(".//geom[@name='pelvis_geom']").attrib["mass"])
+        self.assertLess(pelvis_light, pelvis_heavy)
+        self.assertAlmostEqual(pelvis_light, 9.0 * 0.8, places=2)
+        self.assertAlmostEqual(pelvis_heavy, 9.0 * 1.2, places=2)
+
+    def test_humanoid_topology_and_dof(self):
+        """Verify 25 actuated DoF (in target range 23-27) and anthropomorphic body segments."""
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+
+        motors = root.findall("./actuator/motor")
+        self.assertEqual(len(motors), 25, "Expected exactly 25 actuated motors")
+        self.assertTrue(23 <= len(motors) <= 27, "Actuated DoF must be in 23-27 range")
+
+        # Key anthropomorphic body segments
+        expected_bodies = [
+            "pelvis", "abdomen", "chest", "head",
+            "left_upper_arm", "left_forearm", "left_hand",
+            "right_upper_arm", "right_forearm", "right_hand",
+            "left_thigh", "left_shin", "left_foot",
+            "right_thigh", "right_shin", "right_foot",
+        ]
+        for b in expected_bodies:
+            body = root.find(f".//body[@name='{b}']")
+            self.assertIsNotNone(body, f"Missing required body segment '{b}'")
+
+        # Bilateral symmetry in limb actuator gears
+        symmetric_pairs = [
+            ("act_left_shoulder_pitch", "act_right_shoulder_pitch"),
+            ("act_left_shoulder_roll", "act_right_shoulder_roll"),
+            ("act_left_shoulder_yaw", "act_right_shoulder_yaw"),
+            ("act_left_elbow", "act_right_elbow"),
+            ("act_left_wrist", "act_right_wrist"),
+            ("act_left_hip_pitch", "act_right_hip_pitch"),
+            ("act_left_hip_roll", "act_right_hip_roll"),
+            ("act_left_hip_yaw", "act_right_hip_yaw"),
+            ("act_left_knee", "act_right_knee"),
+            ("act_left_ankle_pitch", "act_right_ankle_pitch"),
+            ("act_left_ankle_roll", "act_right_ankle_roll"),
+        ]
+        for left_act, right_act in symmetric_pairs:
+            self.assertEqual(motor_gear(xml, left_act), motor_gear(xml, right_act))
 
     def test_end_effector_sites_defined(self):
         xml = build_mjcf(self.scene, ClimberProfile(name="base"))
@@ -125,9 +168,14 @@ class MJCFBuilderTests(unittest.TestCase):
 
         hold_regions = [r for r in self.scene.contact_regions if r.source_type != SourceType.WALL]
         for region in hold_regions:
-            for b in ("left_hand", "left_forearm", "right_hand", "right_forearm"):
+            for b in ("left_hand", "left_forearm", "right_hand", "right_forearm", "left_shin", "right_shin"):
                 ex = contact_section.find(f"./exclude[@body1='{b}'][@body2='contact_{region.id}']")
                 self.assertIsNotNone(ex, f"Missing contact exclusion for {b} and contact_{region.id}")
+
+        for wall in self.scene.walls:
+            for b in ("left_hand", "right_hand"):
+                ex = contact_section.find(f"./exclude[@body1='{b}'][@body2='{wall.id}']")
+                self.assertIsNotNone(ex, f"Missing contact exclusion for {b} and {wall.id}")
 
 
 if __name__ == "__main__":

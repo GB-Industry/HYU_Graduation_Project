@@ -39,7 +39,7 @@ PROFILES: dict[str, ClimberProfile] = {
         shin_length=0.42,
         rom_scale=0.95,
         strength_scale=0.92,
-        grip_capacity=450.0,
+        grip_capacity=850.0,
     ),
     "compact_strong": ClimberProfile(
         name="compact_strong",
@@ -49,7 +49,7 @@ PROFILES: dict[str, ClimberProfile] = {
         shin_length=0.37,
         rom_scale=1.08,
         strength_scale=1.15,
-        grip_capacity=680.0,
+        grip_capacity=1000.0,
     ),
 }
 
@@ -229,7 +229,7 @@ def launch_visual_viewer(
         while viewer.is_running():
             step_start = time.time()
             if mode == "stance":
-                compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
+                compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
             elif mode == "pose":
                 compute_pose_control(model, data)
                 # Temporary root support for debug visualization only (v1.2.1)

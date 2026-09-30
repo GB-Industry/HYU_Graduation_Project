@@ -21,7 +21,7 @@ class GraspTests(unittest.TestCase):
         import mujoco
 
         self.scene = make_synthetic_scene()
-        self.base_profile = ClimberProfile(name="base", grip_capacity=550.0)
+        self.base_profile = ClimberProfile(name="base")
         self.xml = build_mjcf(self.scene, self.base_profile)
         self.model = compile_model(self.xml)
         self.data = mujoco.MjData(self.model)
@@ -162,10 +162,10 @@ class GraspTests(unittest.TestCase):
         self.assertTrue(res.right_hand_attached)
         self.assertGreater(res.left_hand_load, 10.0)
         self.assertGreater(res.right_hand_load, 10.0)
-        self.assertLess(res.left_hand_load, 500.0)
-        self.assertLess(res.right_hand_load, 500.0)
-        self.assertGreater(res.min_root_z, 1.2, "Root dipped too low")
-        self.assertGreater(res.final_root_z, 1.2, "Root finished too low")
+        self.assertLess(res.left_hand_load, 600.0)
+        self.assertLess(res.right_hand_load, 600.0)
+        self.assertGreater(res.min_root_z, 1.05, "Root dipped too low")
+        self.assertGreater(res.final_root_z, 1.05, "Root finished too low")
 
 
 if __name__ == "__main__":

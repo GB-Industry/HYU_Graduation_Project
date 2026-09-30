@@ -18,25 +18,24 @@ def get_grasp_equality_name(limb: Limb, region_id: str) -> str:
 
 
 def _f(v: float) -> str:
-    return f"{v:.6g}"
+    return f"{v:.4f}".rstrip("0").rstrip(".")
 
 
-def _range(lo: float, hi: float, scale: float) -> str:
-    return f"{_f(lo * scale)} {_f(hi * scale)}"
+def _range(lo: float, hi: float, scale: float = 1.0) -> str:
+    r_lo = lo * scale if lo < 0 else lo / scale
+    r_hi = hi * scale if hi > 0 else hi / scale
+    return f"{_f(r_lo)} {_f(r_hi)}"
 
 
 def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
-    """Generate a reduced-DoF humanoid MJCF for Prototype v1.
+    """Generate an anthropomorphic 25-DoF humanoid MJCF for Prototype v1.4.
 
-    Prototype topology is intentionally smaller than the final 23–27 DoF design.
-    It exists to validate scene/profile bindings before RL.
+    Features 25 actuated degrees of freedom across physiological joint groups:
+      - Torso / Spine: 3 DoF (waist yaw, pitch, roll)
+      - Arms: 5 DoF x 2 (shoulder pitch, roll, yaw; elbow pitch; wrist pitch)
+      - Legs: 6 DoF x 2 (hip pitch, roll, yaw; knee pitch; ankle pitch, roll)
     """
     p = profile
-    torso_radius = 0.10
-    limb_radius = 0.045
-    body_density = 650.0 * p.mass_scale
-    strength = 65.0 * p.strength_scale
-    torso_strength = 85.0 * p.strength_scale
 
     wall_xml = []
     for wall in scene.walls:
@@ -62,94 +61,149 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             f'</body>'
         )
 
+    # Anthropometric dimensions derived from ClimberProfile
     shoulder_x = p.shoulder_width / 2.0
     hip_x = p.hip_width / 2.0
-    torso_half = p.torso_length / 2.0
-    ua, fa, th, sh = p.upper_arm_length, p.forearm_length, p.thigh_length, p.shin_length
+    ua, fa = p.upper_arm_length, p.forearm_length
+    th, sh = p.thigh_length, p.shin_length
+    m_scale = p.mass_scale
+    s_scale = p.strength_scale
+    rom = p.rom_scale
 
-    # 14 actuated DoF: torso 2, shoulders 2x2, elbows 2, hips 2x2, knees 2.
+    # Torso split: pelvis, abdomen, chest based on p.torso_length (default 0.55)
+    torso_scale = p.torso_length / 0.55
+    pelvis_h = 0.14 * torso_scale
+    abdomen_h = 0.16 * torso_scale
+    chest_h = 0.25 * torso_scale
+
+    # 25-DoF Humanoid Character XML
     character_xml = f'''
-    <body name="climber_root" pos="0 -0.55 1.55">
+    <body name="climber_root" pos="0 -0.55 1.35">
       <freejoint name="root"/>
-      <inertial pos="0 0 0" mass="{_f(1.5 * p.mass_scale)}" diaginertia="{_f(0.02 * p.mass_scale)} {_f(0.02 * p.mass_scale)} {_f(0.02 * p.mass_scale)}"/>
-      <body name="climber">
-        <joint name="torso_pitch" type="hinge" axis="1 0 0" range="{_range(-28, 28, p.rom_scale)}" damping="3"/>
-        <joint name="torso_roll" type="hinge" axis="0 1 0" range="{_range(-24, 24, p.rom_scale)}" damping="3"/>
-        <geom name="torso_geom" type="capsule" fromto="0 0 {_f(-torso_half)} 0 0 {_f(torso_half)}" size="{_f(torso_radius)}" density="{_f(body_density)}"/>
+      <inertial pos="0 0 0" mass="{_f(1.0 * m_scale)}" diaginertia="{_f(0.01 * m_scale)} {_f(0.01 * m_scale)} {_f(0.01 * m_scale)}"/>
+      <body name="pelvis" pos="0 0 0">
+        <geom name="pelvis_geom" type="box" size="{_f(hip_x * 0.95)} 0.11 {_f(pelvis_h / 2.0)}" pos="0 0 0" mass="{_f(9.0 * m_scale)}" rgba="0.25 0.45 0.75 1"/>
 
-      <body name="left_upper_arm" pos="{_f(-shoulder_x)} 0 {_f(torso_half * 0.72)}">
-        <joint name="left_shoulder_pitch" axis="1 0 0" range="{_range(-120, 150, p.rom_scale)}" damping="1.5"/>
-        <joint name="left_shoulder_roll" axis="0 1 0" range="{_range(-110, 110, p.rom_scale)}" damping="1.5"/>
-        <geom type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="{_f(limb_radius)}" density="{_f(body_density * 0.72)}"/>
-        <body name="left_forearm" pos="0 0 {_f(-ua)}">
-          <joint name="left_elbow" axis="1 0 0" range="{_range(0, 145, p.rom_scale)}" damping="1.2"/>
-          <geom type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="{_f(limb_radius * 0.88)}" density="{_f(body_density * 0.62)}"/>
-          <body name="left_hand" pos="0 0 {_f(-fa)}">
-            <geom type="sphere" size="0.055" density="{_f(body_density * 0.45)}"/>
-            <site name="left_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
-            <site name="left_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
+        <!-- Spine / Torso chain -->
+        <body name="abdomen" pos="0 0 {_f(pelvis_h / 2.0 + abdomen_h / 2.0)}">
+          <joint name="waist_yaw" type="hinge" axis="0 0 1" range="{_range(-35, 35, rom)}" damping="4"/>
+          <joint name="waist_pitch" type="hinge" axis="1 0 0" range="{_range(-25, 45, rom)}" damping="4"/>
+          <joint name="waist_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="4"/>
+          <geom name="abdomen_geom" type="capsule" fromto="0 0 {_f(-abdomen_h / 2.0)} 0 0 {_f(abdomen_h / 2.0)}" size="0.105" mass="{_f(12.0 * m_scale)}" rgba="0.30 0.50 0.80 1"/>
+
+          <body name="chest" pos="0 0 {_f(abdomen_h / 2.0 + chest_h / 2.0)}">
+            <geom name="chest_geom" type="capsule" fromto="0 0 {_f(-chest_h / 2.0)} 0 0 {_f(chest_h / 2.0)}" size="0.13" mass="{_f(18.0 * m_scale)}" rgba="0.35 0.55 0.85 1"/>
+
+            <!-- Neck and Head -->
+            <body name="head" pos="0 0 {_f(chest_h / 2.0)}">
+              <geom name="neck_geom" type="capsule" fromto="0 0 0 0 0 0.06" size="0.05" mass="{_f(1.5 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+              <geom name="head_geom" type="sphere" pos="0 0 0.15" size="0.095" mass="{_f(3.5 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+            </body>
+
+            <!-- Left Arm -->
+            <body name="left_upper_arm" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.35)}">
+              <joint name="left_shoulder_pitch" type="hinge" axis="1 0 0" range="{_range(-120, 160, rom)}" damping="2"/>
+              <joint name="left_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-95, 120, rom)}" damping="2"/>
+              <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
+              <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.048" mass="{_f(2.4 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+
+              <body name="left_forearm" pos="0 0 {_f(-ua)}">
+                <joint name="left_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
+                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.040" mass="{_f(1.5 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+
+                <body name="left_hand" pos="0 0 {_f(-fa)}">
+                  <joint name="left_wrist" type="hinge" axis="1 0 0" range="{_range(-60, 60, rom)}" damping="1.0"/>
+                  <geom name="left_hand_geom" type="sphere" size="0.048" mass="{_f(0.55 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+                  <site name="left_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
+                  <site name="left_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
+                </body>
+              </body>
+            </body>
+
+            <!-- Right Arm -->
+            <body name="right_upper_arm" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.35)}">
+              <joint name="right_shoulder_pitch" type="hinge" axis="1 0 0" range="{_range(-120, 160, rom)}" damping="2"/>
+              <joint name="right_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-120, 95, rom)}" damping="2"/>
+              <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
+              <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.048" mass="{_f(2.4 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+
+              <body name="right_forearm" pos="0 0 {_f(-ua)}">
+                <joint name="right_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
+                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.040" mass="{_f(1.5 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+
+                <body name="right_hand" pos="0 0 {_f(-fa)}">
+                  <joint name="right_wrist" type="hinge" axis="1 0 0" range="{_range(-60, 60, rom)}" damping="1.0"/>
+                  <geom name="right_hand_geom" type="sphere" size="0.048" mass="{_f(0.55 * m_scale)}" rgba="0.88 0.72 0.60 1"/>
+                  <site name="right_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
+                  <site name="right_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
+                </body>
+              </body>
+            </body>
           </body>
         </body>
-      </body>
 
-      <body name="right_upper_arm" pos="{_f(shoulder_x)} 0 {_f(torso_half * 0.72)}">
-        <joint name="right_shoulder_pitch" axis="1 0 0" range="{_range(-120, 150, p.rom_scale)}" damping="1.5"/>
-        <joint name="right_shoulder_roll" axis="0 1 0" range="{_range(-110, 110, p.rom_scale)}" damping="1.5"/>
-        <geom type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="{_f(limb_radius)}" density="{_f(body_density * 0.72)}"/>
-        <body name="right_forearm" pos="0 0 {_f(-ua)}">
-          <joint name="right_elbow" axis="1 0 0" range="{_range(0, 145, p.rom_scale)}" damping="1.2"/>
-          <geom type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="{_f(limb_radius * 0.88)}" density="{_f(body_density * 0.62)}"/>
-          <body name="right_hand" pos="0 0 {_f(-fa)}">
-            <geom type="sphere" size="0.055" density="{_f(body_density * 0.45)}"/>
-            <site name="right_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
-            <site name="right_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
+        <!-- Left Leg -->
+        <body name="left_thigh" pos="{_f(-hip_x)} 0 {_f(-pelvis_h * 0.4)}">
+          <joint name="left_hip_pitch" type="hinge" axis="1 0 0" range="{_range(-110, 120, rom)}" damping="3"/>
+          <joint name="left_hip_roll" type="hinge" axis="0 1 0" range="{_range(-50, 60, rom)}" damping="3"/>
+          <joint name="left_hip_yaw" type="hinge" axis="0 0 1" range="{_range(-45, 45, rom)}" damping="3"/>
+          <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.068" mass="{_f(7.5 * m_scale)}" rgba="0.20 0.35 0.65 1"/>
+
+          <body name="left_shin" pos="0 0 {_f(-th)}">
+            <joint name="left_knee" type="hinge" axis="1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
+            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.052" mass="{_f(3.5 * m_scale)}" rgba="0.20 0.35 0.65 1"/>
+
+            <body name="left_foot" pos="0 -0.04 {_f(-sh)}">
+              <joint name="left_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 30, rom)}" damping="2.0"/>
+              <joint name="left_ankle_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="2.0"/>
+              <geom name="left_foot_geom" type="box" size="0.065 0.11 0.035" pos="0 0 0" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.85 0.50 0.15 1"/>
+              <site name="left_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.92 0.58 0.12 0.9" type="sphere"/>
+            </body>
           </body>
         </body>
-      </body>
 
-      <body name="left_thigh" pos="{_f(-hip_x)} 0 {_f(-torso_half * 0.82)}">
-        <joint name="left_hip_pitch" axis="1 0 0" range="{_range(-105, 120, p.rom_scale)}" damping="2"/>
-        <joint name="left_hip_roll" axis="0 1 0" range="{_range(-55, 55, p.rom_scale)}" damping="2"/>
-        <geom type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="{_f(limb_radius * 1.05)}" density="{_f(body_density * 0.88)}"/>
-        <body name="left_shin" pos="0 0 {_f(-th)}">
-          <joint name="left_knee" axis="1 0 0" range="{_range(0, 150, p.rom_scale)}" damping="1.5"/>
-          <geom type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="{_f(limb_radius * 0.92)}" density="{_f(body_density * 0.78)}"/>
-          <body name="left_foot" pos="0 -0.04 {_f(-sh)}">
-            <geom type="box" size="0.07 0.12 0.035" density="{_f(body_density * 0.48)}"/>
-            <site name="left_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.92 0.58 0.12 0.9" type="sphere"/>
+        <!-- Right Leg -->
+        <body name="right_thigh" pos="{_f(hip_x)} 0 {_f(-pelvis_h * 0.4)}">
+          <joint name="right_hip_pitch" type="hinge" axis="1 0 0" range="{_range(-110, 120, rom)}" damping="3"/>
+          <joint name="right_hip_roll" type="hinge" axis="0 1 0" range="{_range(-60, 50, rom)}" damping="3"/>
+          <joint name="right_hip_yaw" type="hinge" axis="0 0 1" range="{_range(-45, 45, rom)}" damping="3"/>
+          <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.068" mass="{_f(7.5 * m_scale)}" rgba="0.20 0.35 0.65 1"/>
+
+          <body name="right_shin" pos="0 0 {_f(-th)}">
+            <joint name="right_knee" type="hinge" axis="1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
+            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.052" mass="{_f(3.5 * m_scale)}" rgba="0.20 0.35 0.65 1"/>
+
+            <body name="right_foot" pos="0 -0.04 {_f(-sh)}">
+              <joint name="right_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 30, rom)}" damping="2.0"/>
+              <joint name="right_ankle_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="2.0"/>
+              <geom name="right_foot_geom" type="box" size="0.065 0.11 0.035" pos="0 0 0" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.85 0.50 0.15 1"/>
+              <site name="right_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.18 0.82 0.38 0.9" type="sphere"/>
+            </body>
           </body>
         </body>
-      </body>
-
-      <body name="right_thigh" pos="{_f(hip_x)} 0 {_f(-torso_half * 0.82)}">
-        <joint name="right_hip_pitch" axis="1 0 0" range="{_range(-105, 120, p.rom_scale)}" damping="2"/>
-        <joint name="right_hip_roll" axis="0 1 0" range="{_range(-55, 55, p.rom_scale)}" damping="2"/>
-        <geom type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="{_f(limb_radius * 1.05)}" density="{_f(body_density * 0.88)}"/>
-        <body name="right_shin" pos="0 0 {_f(-th)}">
-          <joint name="right_knee" axis="1 0 0" range="{_range(0, 150, p.rom_scale)}" damping="1.5"/>
-          <geom type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="{_f(limb_radius * 0.92)}" density="{_f(body_density * 0.78)}"/>
-          <body name="right_foot" pos="0 -0.04 {_f(-sh)}">
-            <geom type="box" size="0.07 0.12 0.035" density="{_f(body_density * 0.48)}"/>
-            <site name="right_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.18 0.82 0.38 0.9" type="sphere"/>
-          </body>
-        </body>
-      </body>
       </body>
     </body>
     '''
 
-    actuator_joints = [
-        ("torso_pitch", torso_strength), ("torso_roll", torso_strength),
-        ("left_shoulder_pitch", strength), ("left_shoulder_roll", strength),
-        ("right_shoulder_pitch", strength), ("right_shoulder_roll", strength),
-        ("left_elbow", strength * 0.75), ("right_elbow", strength * 0.75),
-        ("left_hip_pitch", strength * 1.2), ("left_hip_roll", strength),
-        ("right_hip_pitch", strength * 1.2), ("right_hip_roll", strength),
-        ("left_knee", strength * 1.1), ("right_knee", strength * 1.1),
+    # Actuators: 25 motors scaled by p.strength_scale
+    actuator_specs = [
+        # Torso / Waist (3)
+        ("waist_yaw", 90.0), ("waist_pitch", 110.0), ("waist_roll", 90.0),
+        # Arms (5x2 = 10)
+        ("left_shoulder_pitch", 85.0), ("left_shoulder_roll", 85.0), ("left_shoulder_yaw", 75.0),
+        ("left_elbow", 65.0), ("left_wrist", 35.0),
+        ("right_shoulder_pitch", 85.0), ("right_shoulder_roll", 85.0), ("right_shoulder_yaw", 75.0),
+        ("right_elbow", 65.0), ("right_wrist", 35.0),
+        # Legs (6x2 = 12)
+        ("left_hip_pitch", 140.0), ("left_hip_roll", 110.0), ("left_hip_yaw", 80.0),
+        ("left_knee", 130.0), ("left_ankle_pitch", 55.0), ("left_ankle_roll", 40.0),
+        ("right_hip_pitch", 140.0), ("right_hip_roll", 110.0), ("right_hip_yaw", 80.0),
+        ("right_knee", 130.0), ("right_ankle_pitch", 55.0), ("right_ankle_roll", 40.0),
     ]
+
     actuators = "\n".join(
-        f'<motor name="act_{j}" joint="{j}" ctrllimited="true" ctrlrange="-1 1" gear="{_f(g)}"/>'
-        for j, g in actuator_joints
+        f'<motor name="act_{name}" joint="{name}" ctrllimited="true" ctrlrange="-1 1" gear="{_f(g * s_scale)}"/>'
+        for name, g in actuator_specs
     )
 
     equality_xml = []
@@ -164,13 +218,38 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             )
 
     contact_excludes_xml = []
+    # Hold exclusions with hands, forearms, and shins
     for region in scene.contact_regions:
         if region.source_type == SourceType.WALL:
             continue
-        for b in ("left_hand", "left_forearm", "right_hand", "right_forearm"):
+        for b in ("left_hand", "left_forearm", "right_hand", "right_forearm", "left_shin", "right_shin"):
             contact_excludes_xml.append(
                 f'<exclude body1="{b}" body2="contact_{escape(region.id)}"/>'
             )
+    # Wall exclusions with hands
+    for wall in scene.walls:
+        for b in ("left_hand", "right_hand"):
+            contact_excludes_xml.append(f'<exclude body1="{b}" body2="{escape(wall.id)}"/>')
+    # Self-collision exclusions for adjacent torso/head/limb segments
+    self_excludes = [
+        ("pelvis", "abdomen"),
+        ("abdomen", "chest"),
+        ("chest", "head"),
+        ("pelvis", "left_thigh"),
+        ("pelvis", "right_thigh"),
+        ("chest", "left_upper_arm"),
+        ("chest", "right_upper_arm"),
+        ("left_thigh", "left_shin"),
+        ("right_thigh", "right_shin"),
+        ("left_shin", "left_foot"),
+        ("right_shin", "right_foot"),
+        ("left_upper_arm", "left_forearm"),
+        ("right_upper_arm", "right_forearm"),
+        ("left_forearm", "left_hand"),
+        ("right_forearm", "right_hand"),
+    ]
+    for b1, b2 in self_excludes:
+        contact_excludes_xml.append(f'<exclude body1="{b1}" body2="{b2}"/>')
 
     xml = f'''<mujoco model="boulder_prototype_v1_{escape(profile.name)}">
   <compiler angle="degree" autolimits="true"/>
