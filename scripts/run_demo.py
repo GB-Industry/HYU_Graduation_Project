@@ -133,6 +133,42 @@ def main() -> None:
             f"  compact_strong (cap={dec_strong[Limb.LEFT_HAND].effective_capacity:.1f} N): "
             f"maintain={dec_strong[Limb.LEFT_HAND].maintain} -> physically held={strong_held}"
         )
+
+        print("\n--- Prototype v1.5: Retargeting, 3-Point Support & Reach Transition ---")
+        from boulder_v1 import (
+            simulate_single_limb_reach,
+            simulate_three_point_support,
+            solve_retargeted_stance,
+        )
+
+        retarget_res = solve_retargeted_stance(model, scene, long_reach)
+        print(
+            f"Stance Retargeter ({long_reach.name}): converged={retarget_res.converged} "
+            f"iters={retarget_res.iterations} "
+            f"max_err={max(retarget_res.errors.values()) * 1000.0:.2f}mm"
+        )
+
+        three_pt_res = simulate_three_point_support(
+            model, data, scene, long_reach, released_limb=Limb.RIGHT_HAND, steps=200
+        )
+        print(
+            f"3-Point Support ({long_reach.name}, RH released): "
+            f"finite={three_pt_res.finite} supported={three_pt_res.supported} "
+            f"min_z={three_pt_res.min_root_z:.3f}m "
+            f"LH_load={three_pt_res.supporting_loads[Limb.LEFT_HAND]:.1f}N"
+        )
+
+        reach_data = mujoco.MjData(model)
+        reach_res = simulate_single_limb_reach(
+            model, reach_data, scene, long_reach, limb=Limb.RIGHT_HAND, steps=200
+        )
+        print(
+            f"Single-Limb Reach ({long_reach.name}, RH): "
+            f"finite={reach_res.finite} supported={reach_res.supported} "
+            f"eligibility={reach_res.eligibility_detected} reattached={reach_res.reattached} "
+            f"final_z={reach_res.final_root_z:.3f}m\n"
+            f"Phases traversed: {' -> '.join(reach_res.phase_history)}"
+        )
     else:
         print("MuJoCo package is not installed in this environment; runtime compile/step smoke test skipped.")
         print("Install with: pip install 'mujoco>=3.2,<4'")

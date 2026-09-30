@@ -8,7 +8,15 @@ from .grasp import (
     setup_static_stance,
     simulate_static_stance,
 )
+from .locomotion import (
+    SingleLimbTransitionResult,
+    ThreePointSupportResult,
+    TransitionPhase,
+    simulate_single_limb_reach,
+    simulate_three_point_support,
+)
 from .mjcf_builder import END_EFFECTOR_SITE_NAMES, END_EFFECTOR_SITES, build_mjcf, get_grasp_equality_name
+from .retargeter import RetargetResult, StanceSpecification, solve_retargeted_stance
 from .runtime import (
     DEFAULT_TARGET_POSE,
     PoseControlResult,
@@ -36,11 +44,16 @@ __all__ = [
     "GripController",
     "Limb",
     "PoseControlResult",
+    "RetargetResult",
+    "SingleLimbTransitionResult",
+    "StanceSpecification",
     "STATIC_STANCE_QPOS",
     "STATIC_STANCE_TARGETS",
     "SmokeResult",
     "SourceType",
     "StanceResult",
+    "ThreePointSupportResult",
+    "TransitionPhase",
     "WallSurface",
     "build_mjcf",
     "can_attach",
@@ -54,7 +67,10 @@ __all__ = [
     "mujoco_available",
     "run_pose_control",
     "setup_static_stance",
+    "simulate_single_limb_reach",
     "simulate_static_stance",
+    "simulate_three_point_support",
     "smoke_step",
+    "solve_retargeted_stance",
 ]
 

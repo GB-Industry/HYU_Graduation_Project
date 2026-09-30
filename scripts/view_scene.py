@@ -16,6 +16,7 @@ from boulder_v1 import (
     END_EFFECTOR_SITE_NAMES,
     END_EFFECTOR_SITES,
     GraspManager,
+    Limb,
     STATIC_STANCE_TARGETS,
     build_mjcf,
     compile_model,
@@ -25,7 +26,10 @@ from boulder_v1 import (
     mujoco_available,
     run_pose_control,
     setup_static_stance,
+    simulate_single_limb_reach,
     simulate_static_stance,
+    simulate_three_point_support,
+    solve_retargeted_stance,
 )
 from boulder_v1.runtime import _import_mujoco
 
@@ -94,6 +98,14 @@ def print_mode_banner(mode: str) -> None:
         print("Feet:           Left foot resting on H1, right foot resting on H2")
         print("                via passive contact.")
         print("Actuation:      Deterministic joint hold controller maintaining climbing pose.")
+    elif mode == "transition":
+        print("[Viewer Mode: TRANSITION (Deterministic Single-Limb Reach Transition)]")
+        print("Selection Note: Selected via CLI flag '--mode transition'.")
+        print("                (This cannot be toggled from within the MuJoCo GUI window)")
+        print("Physics:        REAL free-root physics under full gravity (NO root weld).")
+        print("Cadence:        6-stage deterministic transition sequence:")
+        print("                initial_stance -> release_limb -> support_phase -> reach_phase -> attach_phase -> stabilized_stance")
+        print("Grasp:          Dynamic detach and deterministic reattachment via GraspManager.")
     elif mode == "pose":
         print("[Viewer Mode: POSE (Actuator & Morphology Visualization)]")
         print("Selection Note: Selected via CLI flag '--mode pose'.")
@@ -155,7 +167,26 @@ def validate_scene_headlessly(
             f"world pos = ({pos[0]:+.3f}, {pos[1]:+.3f}, {pos[2]:+.3f}) m"
         )
 
-    if mode == "stance":
+    if mode == "transition":
+        _log("\n--- Deterministic Single-Limb Reach Transition Verification ---")
+        trans_steps = max(steps, 150)
+        result = simulate_single_limb_reach(model, data, scene, profile, steps=trans_steps)
+        _log(f"  Steps simulated:      {result.steps} ({result.time:.3f} s)")
+        _log(f"  Numerically finite:   {result.finite}")
+        _log(f"  Supported on wall:    {result.supported} (final root z = {result.final_root_z:+.3f} m)")
+        _log(f"  Eligibility detected: {result.eligibility_detected}")
+        _log(f"  Limb reattached:      {result.reattached}")
+        _log(f"  Phase sequence:       {' -> '.join(result.phase_history)}")
+        _log(f"  LH active load:       {result.attachment_loads[Limb.LEFT_HAND]:.1f} N")
+        _log(f"  RH active load:       {result.attachment_loads[Limb.RIGHT_HAND]:.1f} N")
+
+        if not result.finite:
+            raise RuntimeError("Reach transition resulted in non-finite values!")
+        if not result.supported:
+            raise RuntimeError("Climber fell below 0.8m during reach transition!")
+        if not result.reattached:
+            raise RuntimeError("Limb failed to reattach to hold during reach transition!")
+    elif mode == "stance":
         _log("\n--- Deterministic Static Four-Point Stance Verification ---")
         result = simulate_static_stance(model, data, scene, profile, steps=steps)
         _log(f"  Steps simulated:     {result.steps} ({result.time:.3f} s)")
@@ -217,18 +248,51 @@ def launch_visual_viewer(
     print("  - Close window or Ctrl+C to exit")
     print("=" * 60)
 
-    if mode == "stance":
-        setup_static_stance(model, data, scene)
+    gm = None
+    if mode in ("stance", "transition"):
+        gm = setup_static_stance(model, data, scene, profile=profile)
     init_root_qpos = data.qpos[0:7].copy()
+
+    if mode == "transition":
+        retarget_4pt = solve_retargeted_stance(model, scene, profile)
+        targets_hover = dict(retarget_4pt.target_pose)
+        targets_hover["right_elbow"] = 1.15
+        targets_hover["right_shoulder_pitch"] = 0.95
+        target_h4 = scene.region("H4")
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
         configure_camera(viewer.cam, model)
         viewer.sync()
 
         start_time = time.time()
+        step_count = 0
         while viewer.is_running():
             step_start = time.time()
-            if mode == "stance":
+            if mode == "transition":
+                cycle = step_count % 240
+                if cycle == 0:
+                    setup_static_stance(model, data, scene, profile=profile, manager=gm)
+                elif cycle == 30 and gm is not None:
+                    gm.detach(Limb.RIGHT_HAND)
+                elif 80 <= cycle < 120 and gm is not None:
+                    if not gm.is_attached(Limb.RIGHT_HAND) and cycle >= 86:
+                        if gm.can_attach(Limb.RIGHT_HAND, target_h4, max_distance=0.15):
+                            gm.attach(Limb.RIGHT_HAND, target_h4)
+
+                if cycle < 50:
+                    t = retarget_4pt.target_pose
+                elif cycle < 80:
+                    alpha = (cycle - 50) / 30.0
+                    t = {k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * targets_hover[k] for k in retarget_4pt.target_pose}
+                elif cycle < 120:
+                    alpha = (cycle - 80) / 40.0
+                    t = {k: (1.0 - alpha) * targets_hover[k] + alpha * retarget_4pt.target_pose[k] for k in targets_hover}
+                else:
+                    t = retarget_4pt.target_pose
+
+                compute_pose_control(model, data, target_pose=t, kp=30.0, kd=3.0)
+                step_count += 1
+            elif mode == "stance":
                 compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
             elif mode == "pose":
                 compute_pose_control(model, data)
@@ -256,7 +320,7 @@ def launch_visual_viewer(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="MuJoCo 3D Scene Viewer for Boulder Prototype v1.3: Contact & Grasp Foundation"
+        description="MuJoCo 3D Scene Viewer for Boulder Prototype v1.5: Retargeting, 3-Point Support & Reach Transition"
     )
     parser.add_argument(
         "--profile",
@@ -266,11 +330,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["stance", "pose", "free", "passive"],
+        choices=["stance", "transition", "pose", "free", "passive"],
         default="stance",
         help=(
             "Simulation mode: "
             "'stance' (deterministic static 4-point climbing stance with active grasps; real free-root physics under gravity), "
+            "'transition' (deterministic single-limb reach and reattach transition under free-root physics), "
             "'pose' (actuator/morphology visualization with temporary root support), or "
             "'free' (unconstrained free-root physics under gravity; falling expected)"
         ),
@@ -297,6 +362,8 @@ def main() -> int:
         normalized_mode = "free"
     elif args.mode == "pose":
         normalized_mode = "pose"
+    elif args.mode == "transition":
+        normalized_mode = "transition"
     else:
         normalized_mode = "stance"
 
