@@ -114,6 +114,21 @@ class MJCFBuilderTests(unittest.TestCase):
                 self.assertEqual(conn.attrib.get("site2"), f"site_{region.id}")
                 self.assertEqual(conn.attrib.get("active"), "false")
 
+    def test_contact_exclusions_predeclared(self):
+        from boulder_v1.schema import SourceType
+
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        root = ET.fromstring(xml)
+
+        contact_section = root.find("./contact")
+        self.assertIsNotNone(contact_section, "Missing <contact> element in MJCF")
+
+        hold_regions = [r for r in self.scene.contact_regions if r.source_type != SourceType.WALL]
+        for region in hold_regions:
+            for b in ("left_hand", "left_forearm", "right_hand", "right_forearm"):
+                ex = contact_section.find(f"./exclude[@body1='{b}'][@body2='contact_{region.id}']")
+                self.assertIsNotNone(ex, f"Missing contact exclusion for {b} and contact_{region.id}")
+
 
 if __name__ == "__main__":
     unittest.main()

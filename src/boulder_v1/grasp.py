@@ -190,11 +190,17 @@ def setup_static_stance(
     model: Any,
     data: Any,
     scene: BoulderScene,
+    profile: ClimberProfile | None = None,
     manager: GraspManager | None = None,
 ) -> GraspManager:
     """Initialize model and data into the verified static four-point wall stance."""
     mujoco = _import_mujoco()
     data.qpos[: len(STATIC_STANCE_QPOS)] = STATIC_STANCE_QPOS
+    if profile is not None:
+        # Adapt root Y based on arm reach relative to base profile (base reach = 0.31 + 0.27 = 0.58m)
+        arm_reach = profile.upper_arm_length + profile.forearm_length
+        delta_reach = arm_reach - 0.58
+        data.qpos[1] -= delta_reach
     data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
 
@@ -226,16 +232,17 @@ def simulate_static_stance(
     profile: ClimberProfile,
     steps: int = 500,
     check_grip: bool = False,
+    settle_steps: int = 20,
     kp: float = 5.0,
     kd: float = 0.5,
 ) -> StanceResult:
     """Simulate the static four-point stance under full gravity with a free root (NO root stabilization)."""
     mujoco = _import_mujoco()
-    manager = setup_static_stance(model, data, scene)
+    manager = setup_static_stance(model, data, scene, profile=profile)
 
     min_root_z = float(data.qpos[2])
 
-    for _ in range(steps):
+    for step_idx in range(steps):
         # Joint hold controller holding the static stance angles against gravity
         compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=kp, kd=kd)
         mujoco.mj_step(model, data)
@@ -244,7 +251,7 @@ def simulate_static_stance(
         if curr_z < min_root_z:
             min_root_z = curr_z
 
-        if check_grip:
+        if check_grip and step_idx >= settle_steps:
             manager.evaluate_and_update(profile)
 
     values = list(data.qpos) + list(data.qvel)

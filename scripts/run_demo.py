@@ -8,11 +8,13 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "src"))
 
 from boulder_v1 import (
+    STATIC_STANCE_TARGETS,
     ClimberProfile,
     GripController,
     build_mjcf,
     can_attach,
     compile_model,
+    compute_pose_control,
     make_synthetic_scene,
     setup_static_stance,
     simulate_static_stance,
@@ -93,27 +95,44 @@ def main() -> None:
         ineligible_limb = can_attach(Limb.LEFT_FOOT, h3, h3.position, (0.0, 1.0, 0.0))
         print(f"Contact eligibility check (H3): Hand={eligible}, Foot={ineligible_limb}")
 
-        # Demonstrate static four-point stance simulation under full gravity
+        # Demonstrate static four-point stance simulation under full gravity with continuous grip checking
         for profile in (long_reach, compact_strong):
             xml = build_mjcf(scene, profile)
             model = compile_model(xml)
             data = mujoco.MjData(model)
-            stance_res = simulate_static_stance(model, data, scene, profile, steps=400)
+            stance_res = simulate_static_stance(model, data, scene, profile, steps=400, check_grip=True)
             print(
-                f"{profile.name} static stance: steps={stance_res.steps} "
+                f"{profile.name} static stance (check_grip=True): steps={stance_res.steps} "
                 f"finite={stance_res.finite} supported={stance_res.supported} "
                 f"root_z={stance_res.final_root_z:+.3f}m "
-                f"LH_load={stance_res.left_hand_load:.1f}N RH_load={stance_res.right_hand_load:.1f}N"
+                f"LH_load={stance_res.left_hand_load:.1f}N RH_load={stance_res.right_hand_load:.1f}N "
+                f"LH_attached={stance_res.left_hand_attached} RH_attached={stance_res.right_hand_attached}"
             )
 
-        # Demonstrate breakable grip failure: identical load evaluated against both profiles
-        # Load of 480 N on H3 (effective capacity: long_reach ~377 N, compact_strong ~570 N)
-        weak_eval = grip_controller.evaluate(long_reach, h3, (0.0, 1.0, 0.0), required_load=480.0)
-        strong_eval = grip_controller.evaluate(compact_strong, h3, (0.0, 1.0, 0.0), required_load=480.0)
+        # Demonstrate real-physics breakable grip: actual MuJoCo constraint load drives detach
+        xml = build_mjcf(scene, long_reach)
+        model = compile_model(xml)
+        data = mujoco.MjData(model)
+        gm = setup_static_stance(model, data, scene, profile=long_reach)
+        for _ in range(30):
+            compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
+            mujoco.mj_step(model, data)
+
+        real_load = gm.get_grasp_load(Limb.LEFT_HAND)
+        weak_prof = ClimberProfile(name="weak", grip_capacity=30.0)
+        dec_weak = gm.evaluate_and_update(weak_prof)
+        weak_detached = not gm.is_attached(Limb.LEFT_HAND)
+
+        gm.attach(Limb.LEFT_HAND, h3, force=True)
+        dec_strong = gm.evaluate_and_update(compact_strong)
+        strong_held = gm.is_attached(Limb.LEFT_HAND)
+
         print(
-            f"Breakable grip failure test (load=480N on H3):\n"
-            f"  {long_reach.name} (cap={weak_eval.effective_capacity:.1f}N): maintain={weak_eval.maintain} (BREAKS)\n"
-            f"  {compact_strong.name} (cap={strong_eval.effective_capacity:.1f}N): maintain={strong_eval.maintain} (HOLDS)"
+            f"Real physics breakable grip test (actual MuJoCo LH load = {real_load:.1f} N):\n"
+            f"  weak profile (cap={dec_weak[Limb.LEFT_HAND].effective_capacity:.1f} N): "
+            f"maintain={dec_weak[Limb.LEFT_HAND].maintain} -> physically detached={weak_detached}\n"
+            f"  compact_strong (cap={dec_strong[Limb.LEFT_HAND].effective_capacity:.1f} N): "
+            f"maintain={dec_strong[Limb.LEFT_HAND].maintain} -> physically held={strong_held}"
         )
     else:
         print("MuJoCo package is not installed in this environment; runtime compile/step smoke test skipped.")

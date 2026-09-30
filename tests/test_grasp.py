@@ -9,7 +9,7 @@ from boulder_v1.grasp import (
     simulate_static_stance,
 )
 from boulder_v1.mjcf_builder import build_mjcf
-from boulder_v1.runtime import compile_model, mujoco_available
+from boulder_v1.runtime import compile_model, compute_pose_control, mujoco_available
 from boulder_v1.scene_factory import make_synthetic_scene
 from boulder_v1.schema import Affordance, ClimberProfile, ContactRegion, Limb
 
@@ -96,63 +96,62 @@ class GraspTests(unittest.TestCase):
         lh_load = gm.get_grasp_load(Limb.LEFT_HAND)
         rh_load = gm.get_grasp_load(Limb.RIGHT_HAND)
 
-        # Physical reaction forces must be positive and non-zero
+        # Physical reaction forces must be positive and non-zero, within realistic physical range
         self.assertGreater(lh_load, 10.0)
         self.assertGreater(rh_load, 10.0)
-        self.assertLess(lh_load, 5000.0)
-        self.assertLess(rh_load, 5000.0)
+        self.assertLess(lh_load, 500.0)
+        self.assertLess(rh_load, 500.0)
 
     def test_profile_conditioned_breakable_grip(self):
-        """Verify identical physical load causes weak grip to break and strong grip to hold."""
+        """Verify identical real physical load causes weak grip to break and strong grip to hold."""
         import mujoco
 
-        # Settle the static stance under gravity to generate realistic holding load
-        setup_static_stance(self.model, self.data, self.scene)
-        for _ in range(50):
+        # Settle the static stance under gravity to generate realistic physical holding load
+        gm = setup_static_stance(self.model, self.data, self.scene, profile=self.base_profile)
+        for _ in range(30):
+            compute_pose_control(self.model, self.data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
             mujoco.mj_step(self.model, self.data)
 
-        # Re-attach hands to ensure clean test state
-        gm_weak = GraspManager(self.model, self.data, self.scene)
-        gm_weak.attach(Limb.LEFT_HAND, self.h3, force=True)
-        gm_weak.attach(Limb.RIGHT_HAND, self.h4, force=True)
-        mujoco.mj_forward(self.model, self.data)
+        # Measure actual physical constraint load directly from MuJoCo
+        actual_lh_load = gm.get_grasp_load(Limb.LEFT_HAND)
+        self.assertGreater(actual_lh_load, 15.0, "Expected non-trivial physical grasp load")
+        self.assertLess(actual_lh_load, 300.0, "Expected realistic physical grasp load without collision fight")
 
-        actual_lh_load = gm_weak.get_grasp_load(Limb.LEFT_HAND)
-        self.assertGreater(actual_lh_load, 20.0, "Expected non-trivial grasp load")
+        from boulder_v1.mjcf_builder import get_grasp_equality_name
 
-        # Weak profile with grip capacity lower than current load
-        weak_profile = ClimberProfile(name="weak", grip_capacity=100.0)
-        decisions_weak = gm_weak.evaluate_and_update(weak_profile)
+        lh_eq_name = get_grasp_equality_name(Limb.LEFT_HAND, "H3")
+        lh_eq_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_EQUALITY, lh_eq_name)
+
+        # 1. Weak profile: base capacity below actual physical load (effective capacity ~25 N < actual load)
+        weak_profile = ClimberProfile(name="weak", grip_capacity=30.0)
+        decisions_weak = gm.evaluate_and_update(weak_profile)
         self.assertIn(Limb.LEFT_HAND, decisions_weak)
         self.assertFalse(decisions_weak[Limb.LEFT_HAND].maintain)
-        # Weak profile must detach
-        self.assertFalse(gm_weak.is_attached(Limb.LEFT_HAND))
+        # Weak profile must physically detach in GraspManager and in MuJoCo equality state
+        self.assertFalse(gm.is_attached(Limb.LEFT_HAND))
+        self.assertEqual(self.data.eq_active[lh_eq_id], 0)
 
-        # Reset to identical state and test strong profile with capacity well above load
-        setup_static_stance(self.model, self.data, self.scene)
-        for _ in range(50):
-            mujoco.mj_step(self.model, self.data)
-        gm_strong = GraspManager(self.model, self.data, self.scene)
-        gm_strong.attach(Limb.LEFT_HAND, self.h3, force=True)
-        gm_strong.attach(Limb.RIGHT_HAND, self.h4, force=True)
-        mujoco.mj_forward(self.model, self.data)
+        # 2. Strong profile: canonical capacity well above actual physical load (effective capacity ~377 N > actual load)
+        gm.attach(Limb.LEFT_HAND, self.h3, force=True)
+        self.assertEqual(self.data.eq_active[lh_eq_id], 1)
 
-        strong_profile = ClimberProfile(name="strong", grip_capacity=10000.0)
-        decisions_strong = gm_strong.evaluate_and_update(strong_profile)
+        strong_profile = ClimberProfile(name="strong", grip_capacity=450.0)
+        decisions_strong = gm.evaluate_and_update(strong_profile)
         self.assertIn(Limb.LEFT_HAND, decisions_strong)
         self.assertTrue(decisions_strong[Limb.LEFT_HAND].maintain)
-        # Strong profile must remain attached
-        self.assertTrue(gm_strong.is_attached(Limb.LEFT_HAND))
+        # Strong profile must remain physically attached
+        self.assertTrue(gm.is_attached(Limb.LEFT_HAND))
+        self.assertEqual(self.data.eq_active[lh_eq_id], 1)
 
     def test_simulate_static_stance(self):
-        """Deterministic static four-point climbing stance remains suspended without root stabilization."""
+        """Deterministic static four-point climbing stance remains suspended with check_grip=True."""
         res = simulate_static_stance(
             self.model,
             self.data,
             self.scene,
             self.base_profile,
             steps=500,
-            check_grip=False,
+            check_grip=True,
         )
 
         self.assertEqual(res.steps, 500)
@@ -163,6 +162,8 @@ class GraspTests(unittest.TestCase):
         self.assertTrue(res.right_hand_attached)
         self.assertGreater(res.left_hand_load, 10.0)
         self.assertGreater(res.right_hand_load, 10.0)
+        self.assertLess(res.left_hand_load, 500.0)
+        self.assertLess(res.right_hand_load, 500.0)
         self.assertGreater(res.min_root_z, 1.2, "Root dipped too low")
         self.assertGreater(res.final_root_z, 1.2, "Root finished too low")
 

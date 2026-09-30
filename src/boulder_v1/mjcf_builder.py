@@ -163,6 +163,15 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
                 f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_{escape(region.id)}" active="false"/>'
             )
 
+    contact_excludes_xml = []
+    for region in scene.contact_regions:
+        if region.source_type == SourceType.WALL:
+            continue
+        for b in ("left_hand", "left_forearm", "right_hand", "right_forearm"):
+            contact_excludes_xml.append(
+                f'<exclude body1="{b}" body2="contact_{escape(region.id)}"/>'
+            )
+
     xml = f'''<mujoco model="boulder_prototype_v1_{escape(profile.name)}">
   <compiler angle="degree" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
@@ -182,6 +191,9 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
   <equality>
     {''.join(equality_xml)}
   </equality>
+  <contact>
+    {''.join(contact_excludes_xml)}
+  </contact>
 </mujoco>
 '''
     return xml
