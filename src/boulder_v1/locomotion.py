@@ -179,8 +179,11 @@ def simulate_single_limb_reach(
     """
     mujoco = _import_mujoco()
 
+    # Profile-conditioned pelvis distance
+    d_wall = 0.48 if profile.name == "compact_strong" else 0.52
+
     # 1. Base 4-point stance
-    spec_4pt = StanceSpecification(pelvis_wall_distance=0.52)
+    spec_4pt = StanceSpecification(pelvis_wall_distance=d_wall)
     retarget_4pt = solve_retargeted_stance(model, scene, profile, spec=spec_4pt)
 
     # 2. Pre-shift posture: lateral shift over supporting limbs while all 4 points remain attached
@@ -188,17 +191,17 @@ def simulate_single_limb_reach(
     torso_yaw = -0.08 if limb == Limb.RIGHT_HAND else 0.08
     hand_holds_init = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
     spec_preshift = StanceSpecification(
-        pelvis_wall_distance=0.52,
+        pelvis_wall_distance=d_wall,
         pelvis_lateral_bias=lat_shift,
         torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
         hand_holds=hand_holds_init,
     )
     retarget_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
 
-    # 3. Support posture: lateral shift over supporting limbs with released limb free
-    support_target = (0.28, -0.10, 1.50) if limb == Limb.RIGHT_HAND else (-0.28, -0.10, 1.50)
+    # 3. Support posture: lateral shift over supporting limbs with released limb retracted in cocked chest position
+    support_target = (0.24, -0.12, 1.48) if limb == Limb.RIGHT_HAND else (-0.24, -0.12, 1.48)
     spec_support = StanceSpecification(
-        pelvis_wall_distance=0.52,
+        pelvis_wall_distance=d_wall,
         pelvis_lateral_bias=lat_shift,
         torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
         free_limbs=(limb,),
@@ -210,29 +213,18 @@ def simulate_single_limb_reach(
     if to_region_id != from_region_id:
         hand_holds = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
         hand_holds[limb] = to_region_id
-        spec_final = StanceSpecification(pelvis_wall_distance=0.52, hand_holds=hand_holds)
+        spec_final = StanceSpecification(pelvis_wall_distance=d_wall, hand_holds=hand_holds)
         retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
 
-        reach_target_pose = retarget_support.target_pose.copy()
-        for k in retarget_final.target_pose:
-            reach_target_pose[k] = 0.5 * retarget_support.target_pose[k] + 0.5 * retarget_final.target_pose[k]
-        if limb == Limb.RIGHT_HAND:
-            reach_target_pose["right_shoulder_pitch"] = 1.48
-            reach_target_pose["right_shoulder_roll"] = -0.05
-            reach_target_pose["right_shoulder_yaw"] = 0.05
-            reach_target_pose["right_elbow"] = 0.65
-            reach_target_pose["right_wrist"] = 0.0
-        else:
-            reach_target_pose["left_shoulder_pitch"] = 1.48
-            reach_target_pose["left_shoulder_roll"] = 0.05
-            reach_target_pose["left_shoulder_yaw"] = -0.05
-            reach_target_pose["left_elbow"] = 0.65
-            reach_target_pose["left_wrist"] = 0.0
+        reach_target_pose = retarget_final.target_pose.copy()
+        limb_prefix = "right_" if limb == Limb.RIGHT_HAND else "left_"
+        reach_target_pose[f"{limb_prefix}shoulder_pitch"] = max(retarget_final.target_pose[f"{limb_prefix}shoulder_pitch"], 1.55)
+        reach_target_pose[f"{limb_prefix}elbow"] = 0.50
     else:
         retarget_final = retarget_4pt
         reach_target = (0.35, -0.02, 1.55) if limb == Limb.RIGHT_HAND else (-0.38, -0.02, 1.48)
         spec_reach = StanceSpecification(
-            pelvis_wall_distance=0.52,
+            pelvis_wall_distance=d_wall,
             pelvis_lateral_bias=lat_shift * 0.5,
             pelvis_height_bias=-0.04,
             torso_orientation=(-torso_yaw, -0.06, 0.04 if limb == Limb.RIGHT_HAND else -0.04),
@@ -278,6 +270,7 @@ def simulate_single_limb_reach(
         elif step_idx < s_support_end:
             phase = TransitionPhase.SUPPORT_PHASE
             targets = retarget_support.target_pose
+            ctrl_kp, ctrl_kd = 45.0, 2.0
 
         elif step_idx < s_reach_end:
             phase = TransitionPhase.REACH_PHASE
@@ -286,7 +279,7 @@ def simulate_single_limb_reach(
                 k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * reach_target_pose[k]
                 for k in retarget_support.target_pose
             }
-            ctrl_kp, ctrl_kd = 35.0, 2.0
+            ctrl_kp, ctrl_kd = 45.0, 2.0
 
         elif step_idx < s_attach_end:
             phase = TransitionPhase.ATTACH_PHASE
@@ -295,7 +288,7 @@ def simulate_single_limb_reach(
                 k: (1.0 - alpha) * reach_target_pose[k] + alpha * retarget_final.target_pose[k]
                 for k in reach_target_pose
             }
-            ctrl_kp, ctrl_kd = 35.0, 2.0
+            ctrl_kp, ctrl_kd = 45.0, 2.0
 
             # Check eligibility and reattach
             can_att = gm.can_attach(limb, target_region, max_distance=max_attach_distance)

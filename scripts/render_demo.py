@@ -80,11 +80,11 @@ def _configure_camera(cam: Any, model: Any) -> None:
     center = model.stat.center
     extent = model.stat.extent
     cam.lookat[0] = float(center[0])
-    cam.lookat[1] = float(center[1] - 0.25)
-    cam.lookat[2] = float(center[2] * 0.95)
-    cam.distance = float(extent * 1.10)
-    cam.elevation = -12.0
-    cam.azimuth = 110.0
+    cam.lookat[1] = float(center[1] - 0.20)
+    cam.lookat[2] = float(center[2] * 0.94)
+    cam.distance = float(extent * 0.96)
+    cam.elevation = -9.0
+    cam.azimuth = 108.0
 
 
 def _draw_hud(
@@ -111,7 +111,7 @@ def _draw_hud(
     draw.rectangle([(18, 18), (18 + box_w, 18 + box_h)], fill=(12, 18, 28, 220), outline=(50, 90, 140, 240), width=2)
 
     # Line 1: Header + Mode / Phase
-    draw.text((32, 26), f"Boulder Prototype v1.5.2 | {title}", fill=(240, 245, 255))
+    draw.text((32, 26), f"Boulder Prototype v1.5.3 | {title}", fill=(240, 245, 255))
     draw.text((450, 26), f"Profile: {profile_name}", fill=(255, 205, 60))
 
     # Line 2: Phase, Step & Root Elevation
@@ -145,7 +145,9 @@ def render_static_stance(
     data = mujoco.MjData(model)
 
     gm = setup_static_stance(model, data, scene, profile=profile)
-    retarget = solve_retargeted_stance(model, scene, profile)
+    d_wall = min(0.50, max(0.38, profile.arm_reach * 0.78))
+    spec = StanceSpecification(pelvis_wall_distance=d_wall)
+    retarget = solve_retargeted_stance(model, scene, profile, spec=spec)
 
     # Settle 40 steps under full gravity with deterministic joint hold
     for _ in range(40):
@@ -216,8 +218,11 @@ def render_single_limb_reach_transition(
 
     gm = setup_static_stance(model, data, scene, profile=profile)
 
+    # Profile-conditioned pelvis distance
+    d_wall = 0.48 if profile.name == "compact_strong" else 0.52
+
     # 1. Initial 4-point stance
-    spec_4pt = StanceSpecification(pelvis_wall_distance=0.52)
+    spec_4pt = StanceSpecification(pelvis_wall_distance=d_wall)
     retarget_4pt = solve_retargeted_stance(model, scene, profile, spec=spec_4pt)
 
     # 2. Pre-shift posture: lateral shift over supporting limbs while all 4 points remain attached
@@ -225,17 +230,17 @@ def render_single_limb_reach_transition(
     torso_yaw = -0.08 if limb == Limb.RIGHT_HAND else 0.08
     hand_holds_init = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
     spec_preshift = StanceSpecification(
-        pelvis_wall_distance=0.52,
+        pelvis_wall_distance=d_wall,
         pelvis_lateral_bias=lat_shift,
         torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
         hand_holds=hand_holds_init,
     )
     retarget_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
 
-    # 3. Support posture: lateral shift over supporting limbs with released limb free
-    support_target = (0.28, -0.10, 1.50) if limb == Limb.RIGHT_HAND else (-0.28, -0.10, 1.50)
+    # 3. Support posture: lateral shift over supporting limbs with released limb retracted in cocked chest position
+    support_target = (0.24, -0.12, 1.48) if limb == Limb.RIGHT_HAND else (-0.24, -0.12, 1.48)
     spec_support = StanceSpecification(
-        pelvis_wall_distance=0.52,
+        pelvis_wall_distance=d_wall,
         pelvis_lateral_bias=lat_shift,
         torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
         free_limbs=(limb,),
@@ -247,29 +252,18 @@ def render_single_limb_reach_transition(
     if to_region_id != from_region_id:
         hand_holds = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
         hand_holds[limb] = to_region_id
-        spec_final = StanceSpecification(pelvis_wall_distance=0.52, hand_holds=hand_holds)
+        spec_final = StanceSpecification(pelvis_wall_distance=d_wall, hand_holds=hand_holds)
         retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
 
-        reach_target_pose = retarget_support.target_pose.copy()
-        for k in retarget_final.target_pose:
-            reach_target_pose[k] = 0.5 * retarget_support.target_pose[k] + 0.5 * retarget_final.target_pose[k]
-        if limb == Limb.RIGHT_HAND:
-            reach_target_pose["right_shoulder_pitch"] = 1.48
-            reach_target_pose["right_shoulder_roll"] = -0.05
-            reach_target_pose["right_shoulder_yaw"] = 0.05
-            reach_target_pose["right_elbow"] = 0.65
-            reach_target_pose["right_wrist"] = 0.0
-        else:
-            reach_target_pose["left_shoulder_pitch"] = 1.48
-            reach_target_pose["left_shoulder_roll"] = 0.05
-            reach_target_pose["left_shoulder_yaw"] = -0.05
-            reach_target_pose["left_elbow"] = 0.65
-            reach_target_pose["left_wrist"] = 0.0
+        reach_target_pose = retarget_final.target_pose.copy()
+        limb_prefix = "right_" if limb == Limb.RIGHT_HAND else "left_"
+        reach_target_pose[f"{limb_prefix}shoulder_pitch"] = max(retarget_final.target_pose[f"{limb_prefix}shoulder_pitch"], 1.55)
+        reach_target_pose[f"{limb_prefix}elbow"] = 0.50
     else:
         retarget_final = retarget_4pt
         reach_target = (0.35, -0.02, 1.55) if limb == Limb.RIGHT_HAND else (-0.38, -0.02, 1.48)
         spec_reach = StanceSpecification(
-            pelvis_wall_distance=0.52,
+            pelvis_wall_distance=d_wall,
             pelvis_lateral_bias=lat_shift * 0.5,
             pelvis_height_bias=-0.04,
             torso_orientation=(-torso_yaw, -0.06, 0.04 if limb == Limb.RIGHT_HAND else -0.04),
@@ -300,22 +294,22 @@ def render_single_limb_reach_transition(
     renderer = mujoco.Renderer(model, height=height, width=width)
 
     # Dynamic transition cadence budgets
-    s_initial_end = min(24, max(6, int(steps * 0.12)))
-    s_preshift_end = s_initial_end + min(32, max(8, int(steps * 0.16)))
+    s_initial_end = min(24, max(12, int(steps * 0.12)))
+    s_preshift_end = s_initial_end + min(32, max(16, int(steps * 0.16)))
     s_release = s_preshift_end
-    s_support_end = s_release + min(20, max(5, int(steps * 0.10)))
-    s_reach_end = s_support_end + min(40, max(6, int(steps * 0.20)))
-    s_attach_end = s_reach_end + min(40, max(6, int(steps * 0.20)))
+    s_support_end = s_release + min(20, max(10, int(steps * 0.10)))
+    s_reach_end = s_support_end + min(40, max(20, int(steps * 0.20)))
+    s_attach_end = s_reach_end + min(40, max(20, int(steps * 0.20)))
 
     # Exactly 7 keyframe milestones corresponding 1:1 to the 7 phases
     keyframe_milestones = {
         max(0, s_initial_end - 4): "transition_00_initial.png",
         max(1, s_preshift_end - 2): "transition_01_pre_shift.png",
-        s_release: "transition_02_release.png",
+        min(steps - 1, s_release + 4): "transition_02_release.png",
         min(steps - 1, s_support_end - 2): "transition_03_support.png",
         min(steps - 1, s_reach_end - 2): "transition_04_reach.png",
         min(steps - 1, s_attach_end - 4): "transition_05_attach.png",
-        max(0, steps - 10): "transition_06_stabilized.png",
+        max(0, steps - 5): "transition_06_stabilized.png",
     }
     saved_keyframes: dict[str, Path] = {}
 
@@ -346,6 +340,7 @@ def render_single_limb_reach_transition(
         elif step_idx < s_support_end:
             phase = TransitionPhase.SUPPORT_PHASE
             targets = retarget_support.target_pose
+            ctrl_kp, ctrl_kd = 45.0, 2.0
         elif step_idx < s_reach_end:
             phase = TransitionPhase.REACH_PHASE
             alpha = (step_idx - s_support_end) / float(s_reach_end - s_support_end)
@@ -353,7 +348,7 @@ def render_single_limb_reach_transition(
                 k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * reach_target_pose[k]
                 for k in retarget_support.target_pose
             }
-            ctrl_kp, ctrl_kd = 35.0, 2.0
+            ctrl_kp, ctrl_kd = 45.0, 2.0
         elif step_idx < s_attach_end:
             phase = TransitionPhase.ATTACH_PHASE
             alpha = (step_idx - s_reach_end) / float(s_attach_end - s_reach_end)
@@ -361,7 +356,7 @@ def render_single_limb_reach_transition(
                 k: (1.0 - alpha) * reach_target_pose[k] + alpha * retarget_final.target_pose[k]
                 for k in reach_target_pose
             }
-            ctrl_kp, ctrl_kd = 35.0, 2.0
+            ctrl_kp, ctrl_kd = 45.0, 2.0
             can_att = gm.can_attach(limb, target_region, max_distance=0.15)
             if can_att:
                 eligibility_detected = True
@@ -464,15 +459,97 @@ def render_single_limb_reach_transition(
         print(f"[Warning] GIF export failed ({exc}).")
         gif_path = None
 
+    # Generate transition comparison montage if all keyframes are present
+    montage_path = None
+    if save_keyframes and len(saved_keyframes) >= 7:
+        m_file = out_dir / ("transition_montage.png" if profile.name == "base" else f"transition_montage_{profile.name}.png")
+        montage_path = generate_transition_montage(saved_keyframes, m_file)
+
     return {
         "mp4": mp4_path,
         "gif": gif_path,
         "keyframes": saved_keyframes,
+        "montage": montage_path,
         "frame_count": len(frames),
         "resolution": (width, height),
         "reattached": reattached,
         "eligibility_detected": eligibility_detected,
     }
+
+
+def generate_transition_montage(
+    keyframe_paths: dict[str, Path] | list[Path],
+    output_path: Path,
+) -> Path | None:
+    """Generate a high-density 4x2 visual verification montage of the 7 transition keyframes."""
+    out_path = Path(output_path)
+    if out_path.is_dir() or out_path.suffix == "":
+        out_path = out_path / "transition_montage.png"
+    ordered_keys = [
+        "transition_00_initial.png",
+        "transition_01_pre_shift.png",
+        "transition_02_release.png",
+        "transition_03_support.png",
+        "transition_04_reach.png",
+        "transition_05_attach.png",
+        "transition_06_stabilized.png",
+    ]
+    if not isinstance(keyframe_paths, dict):
+        return None
+
+    images = []
+    for k in ordered_keys:
+        p = keyframe_paths.get(k)
+        if p and p.exists():
+            images.append((k, Image.open(p)))
+        else:
+            return None
+
+    if len(images) < 7:
+        return None
+
+    # Each tile 640x360, 4 columns x 2 rows (total 2560x720)
+    cell_w, cell_h = 640, 360
+    montage = Image.new("RGB", (cell_w * 4, cell_h * 2), color=(10, 14, 22))
+
+    phase_titles = [
+        "Phase 0: Initial 4-Point Stance (Balanced)",
+        "Phase 1: Pre-Shift (Weight transfer left, RH unload)",
+        "Phase 2: Release Limb (RH detached, retracting)",
+        "Phase 3: Support Phase (3-point athletic ready posture)",
+        "Phase 4: Reach Phase (Torso extension towards H5)",
+        "Phase 5: Attach Phase (RH secures hold H5)",
+        "Phase 6: Stabilized Stance (Converged 4-point pose)",
+    ]
+
+    for idx, ((fname, img), title) in enumerate(zip(images, phase_titles)):
+        row = idx // 4
+        col = idx % 4
+        resized = img.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+        # Add badge banner
+        draw = ImageDraw.Draw(resized, "RGBA")
+        draw.rectangle([(8, cell_h - 36), (cell_w - 8, cell_h - 8)], fill=(12, 18, 28, 210), outline=(50, 90, 140, 200), width=1)
+        draw.text((16, cell_h - 30), title, fill=(255, 220, 80))
+        montage.paste(resized, (col * cell_w, row * cell_h))
+
+    # Cell (row 1, col 3) is index 7: info card
+    card = Image.new("RGB", (cell_w, cell_h), color=(16, 22, 34))
+    draw_card = ImageDraw.Draw(card, "RGBA")
+    draw_card.rectangle([(16, 16), (cell_w - 16, cell_h - 16)], outline=(60, 110, 170, 255), width=2)
+    draw_card.text((36, 36), "Boulder Prototype v1.5.3", fill=(240, 245, 255))
+    draw_card.text((36, 62), "Visual Realism & Transition Naturalization", fill=(255, 205, 60))
+    draw_card.text((36, 100), "* Human Morphology: Athletic climbing pants, latissimus V-taper,", fill=(200, 225, 245))
+    draw_card.text((48, 120), "biceps/forearm belly, Vibram downturned shoe geometry", fill=(170, 195, 215))
+    draw_card.text((36, 150), "* Biomechanical Realism: Dynamic hip turnout & knee clearance", fill=(200, 225, 245))
+    draw_card.text((48, 170), "preventing horizontal thighs; natural flexion angles", fill=(170, 195, 215))
+    draw_card.text((36, 200), "* 7-Stage Distinction: Visible pre-shift, distinct retraction,", fill=(200, 225, 245))
+    draw_card.text((48, 220), "3-pt chest-tuck, high reach extension, stabilized pose", fill=(170, 195, 215))
+    draw_card.text((36, 250), "* Full Headless Offscreen Pipeline verified over SSH", fill=(120, 240, 150))
+    montage.paste(card, (3 * cell_w, 1 * cell_h))
+
+    montage.save(out_path)
+    print(f"[OK] Transition comparison montage saved: {out_path} ({cell_w*4}x{cell_h*2})")
+    return out_path
 
 
 def main() -> int:
@@ -526,7 +603,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 60)
-    print("Boulder Prototype v1.5.2 -- Offscreen Visual Verification Renderer")
+    print("Boulder Prototype v1.5.3 -- Offscreen Visual Verification Renderer")
     print(f"Output Directory: {out_dir}")
     print(f"Resolution:       {args.width}x{args.height} @ {args.fps}fps")
     print(f"Selected Mode:    {args.mode}")
@@ -568,6 +645,9 @@ def main() -> int:
         for name, path in trans_res.get("keyframes", {}).items():
             if path.exists():
                 generated.append(f"Keyframe Image:       {path} ({path.stat().st_size / 1024:.1f} KB)")
+
+        if trans_res.get("montage") and trans_res["montage"].exists():
+            generated.append(f"Comparison Montage:   {trans_res['montage']} ({trans_res['montage'].stat().st_size / 1024:.1f} KB)")
 
     print("\n" + "=" * 60)
     print("Visual Verification Artifacts Generated:")

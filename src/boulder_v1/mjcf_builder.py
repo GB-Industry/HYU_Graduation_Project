@@ -77,18 +77,31 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     chest_h = 0.25 * torso_scale
 
     # 25-DoF Humanoid Character XML
+    # Anthropomorphic styling colors (v1.5.3 human climber identity)
+    c_pants = "0.20 0.24 0.34 1"        # Dark slate athletic climbing pants
+    c_pants_accent = "0.25 0.30 0.42 1" # Contour shading on quadriceps/calves
+    c_shirt = "0.85 0.36 0.20 1"        # Vibrant rust/coral athletic climbing shirt
+    c_shirt_accent = "0.75 0.30 0.16 1" # Latissimus dorsi back contours
+    c_skin = "0.86 0.72 0.60 1"         # Warm natural athletic skin tone
+    c_hair = "0.18 0.15 0.14 1"         # Dark hair / climbing beanie cap
+    c_shoe_rubber = "0.10 0.10 0.12 1"  # High-friction Vibram rubber sole & rand
+    c_shoe_upper = "0.15 0.75 0.65 1"   # Vibrant cyan climbing shoe upper
+
     character_xml = f'''
     <body name="climber_root" pos="0 -0.46 1.25">
       <freejoint name="root"/>
       <inertial pos="0 0 0" mass="{_f(1.0 * m_scale)}" diaginertia="{_f(0.01 * m_scale)} {_f(0.01 * m_scale)} {_f(0.01 * m_scale)}"/>
       <body name="pelvis" pos="0 0 0">
         <inertial pos="0 0 0" mass="{_f(9.0 * m_scale)}" diaginertia="{_f(0.051 * m_scale)} {_f(0.076 * m_scale)} {_f(0.097 * m_scale)}"/>
-        <!-- Anatomical athletic pelvis -->
-        <geom name="pelvis_geom" type="ellipsoid" size="{_f(hip_x * 0.90)} 0.095 {_f(pelvis_h * 0.48)}" pos="0 0 0" mass="{_f(9.0 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
-        <geom name="pelvis_hip_l" type="sphere" size="0.052" pos="{_f(-hip_x * 0.85)} 0 -0.02" rgba="0.22 0.35 0.55 1"/>
-        <geom name="pelvis_hip_r" type="sphere" size="0.052" pos="{_f(hip_x * 0.85)} 0 -0.02" rgba="0.22 0.35 0.55 1"/>
+        <!-- Anatomical athletic pelvis in climbing pants -->
+        <geom name="pelvis_geom" type="ellipsoid" size="{_f(hip_x * 0.90)} 0.095 {_f(pelvis_h * 0.48)}" pos="0 0 0" mass="{_f(9.0 * m_scale)}" rgba="{c_pants}"/>
+        <geom name="pelvis_hip_l" type="sphere" size="0.054" pos="{_f(-hip_x * 0.85)} 0 -0.02" rgba="{c_pants}"/>
+        <geom name="pelvis_hip_r" type="sphere" size="0.054" pos="{_f(hip_x * 0.85)} 0 -0.02" rgba="{c_pants}"/>
+        <!-- Gluteal / seat anatomical contours -->
+        <geom name="glute_l" type="ellipsoid" size="{_f(hip_x * 0.40)} 0.065 0.055" pos="{_f(-hip_x * 0.45)} -0.04 -0.015" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
+        <geom name="glute_r" type="ellipsoid" size="{_f(hip_x * 0.40)} 0.065 0.055" pos="{_f(hip_x * 0.45)} -0.04 -0.015" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
         <!-- Continuous visual waist bridge connecting pelvis seamlessly upward -->
-        <geom name="pelvis_waist_bridge" type="capsule" fromto="0 -0.008 0 0 -0.008 {_f(pelvis_h * 0.52)}" size="{_f(hip_x * 0.78)}" contype="0" conaffinity="0" mass="0" rgba="0.22 0.35 0.55 1"/>
+        <geom name="pelvis_waist_bridge" type="capsule" fromto="0 -0.008 0 0 -0.008 {_f(pelvis_h * 0.52)}" size="{_f(hip_x * 0.78)}" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
 
         <!-- Spine / Torso chain -->
         <body name="abdomen" pos="0 0 {_f(pelvis_h * 0.5 + abdomen_h * 0.45)}">
@@ -97,27 +110,32 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           <joint name="waist_pitch" type="hinge" axis="1 0 0" range="{_range(-25, 45, rom)}" damping="4"/>
           <joint name="waist_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="4"/>
           <!-- Seamless athletic waist connecting pelvis to chest -->
-          <geom name="abdomen_geom" type="ellipsoid" size="{_f(hip_x * 0.82)} 0.088 {_f(abdomen_h * 0.48)}" pos="0 0 0" mass="{_f(12.0 * m_scale)}" rgba="0.28 0.48 0.72 1"/>
-          <!-- Overlapping continuous abdominal core eliminating gaps -->
-          <geom name="abdomen_bridge" type="capsule" fromto="0 -0.005 {_f(-abdomen_h * 0.48)} 0 -0.005 {_f(abdomen_h * 0.48)}" size="{_f(hip_x * 0.76)}" contype="0" conaffinity="0" mass="0" rgba="0.28 0.48 0.72 1"/>
+          <geom name="abdomen_geom" type="ellipsoid" size="{_f(hip_x * 0.82)} 0.088 {_f(abdomen_h * 0.48)}" pos="0 0 0" mass="{_f(12.0 * m_scale)}" rgba="{c_shirt}"/>
+          <geom name="abdomen_bridge" type="capsule" fromto="0 -0.005 {_f(-abdomen_h * 0.48)} 0 -0.005 {_f(abdomen_h * 0.48)}" size="{_f(hip_x * 0.76)}" contype="0" conaffinity="0" mass="0" rgba="{c_shirt}"/>
 
           <body name="chest" pos="0 0 {_f(abdomen_h * 0.5 + chest_h * 0.45)}">
             <inertial pos="0 0 0" mass="{_f(18.0 * m_scale)}" diaginertia="{_f(0.355 * m_scale)} {_f(0.355 * m_scale)} {_f(0.140 * m_scale)}"/>
             <!-- Broad athletic V-tapered ribcage -->
-            <geom name="chest_geom" type="ellipsoid" size="{_f(shoulder_x * 0.88)} 0.115 {_f(chest_h * 0.48)}" pos="0 0 0" mass="{_f(18.0 * m_scale)}" rgba="0.32 0.52 0.78 1"/>
-            <!-- Lower chest visual bridge overlapping into abdomen -->
-            <geom name="chest_bridge" type="capsule" fromto="0 -0.005 {_f(-chest_h * 0.45)} 0 -0.005 {_f(chest_h * 0.28)}" size="{_f(shoulder_x * 0.76)}" contype="0" conaffinity="0" mass="0" rgba="0.32 0.52 0.78 1"/>
+            <geom name="chest_geom" type="ellipsoid" size="{_f(shoulder_x * 0.88)} 0.115 {_f(chest_h * 0.48)}" pos="0 0 0" mass="{_f(18.0 * m_scale)}" rgba="{c_shirt}"/>
+            <geom name="chest_bridge" type="capsule" fromto="0 -0.005 {_f(-chest_h * 0.45)} 0 -0.005 {_f(chest_h * 0.28)}" size="{_f(shoulder_x * 0.76)}" contype="0" conaffinity="0" mass="0" rgba="{c_shirt}"/>
+            <!-- Latissimus dorsi back flares (climber V-taper) -->
+            <geom name="lat_l" type="capsule" fromto="{_f(-shoulder_x * 0.82)} -0.02 {_f(chest_h * 0.20)} {_f(-hip_x * 0.72)} -0.015 {_f(-chest_h * 0.40)}" size="0.040" contype="0" conaffinity="0" mass="0" rgba="{c_shirt_accent}"/>
+            <geom name="lat_r" type="capsule" fromto="{_f(shoulder_x * 0.82)} -0.02 {_f(chest_h * 0.20)} {_f(hip_x * 0.72)} -0.015 {_f(-chest_h * 0.40)}" size="0.040" contype="0" conaffinity="0" mass="0" rgba="{c_shirt_accent}"/>
             <!-- Continuous shoulder girdle / clavicle spanning across upper chest -->
-            <geom name="shoulder_girdle" type="capsule" fromto="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)} {_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="0.32 0.52 0.78 1"/>
-            <geom name="deltoid_l" type="sphere" size="0.052" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="0.32 0.52 0.78 1"/>
-            <geom name="deltoid_r" type="sphere" size="0.052" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="0.32 0.52 0.78 1"/>
+            <geom name="shoulder_girdle" type="capsule" fromto="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)} {_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="{c_shirt}"/>
+            <geom name="deltoid_l" type="sphere" size="0.054" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="{c_shirt}"/>
+            <geom name="deltoid_r" type="sphere" size="0.054" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="{c_shirt}"/>
 
-            <!-- Neck and Head -->
+            <!-- Neck and Head with Hair & Facial Contour -->
             <body name="head" pos="0 0 {_f(chest_h * 0.52)}">
               <!-- Visual trapezius slope / neck base -->
-              <geom name="neck_base" type="capsule" fromto="0 -0.008 -0.015 0 -0.008 0.040" size="0.036" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-              <geom name="neck_geom" type="capsule" fromto="0 0 0 0 0 0.055" size="0.036" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
-              <geom name="head_geom" type="ellipsoid" pos="0 0.01 0.135" size="0.075 0.092 0.105" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+              <geom name="neck_base" type="capsule" fromto="0 -0.008 -0.015 0 -0.008 0.040" size="0.036" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+              <geom name="neck_geom" type="capsule" fromto="0 0 0 0 0 0.055" size="0.036" mass="{_f(1.5 * m_scale)}" rgba="{c_skin}"/>
+              <geom name="head_geom" type="ellipsoid" pos="0 0.01 0.135" size="0.075 0.092 0.105" mass="{_f(3.5 * m_scale)}" rgba="{c_skin}"/>
+              <!-- Cranial hair / beanie cap -->
+              <geom name="head_hair" type="ellipsoid" pos="0 0.005 0.155" size="0.076 0.090 0.082" contype="0" conaffinity="0" mass="0" rgba="{c_hair}"/>
+              <!-- Jawline contour -->
+              <geom name="head_jaw" type="capsule" fromto="0 0.025 0.080 0 0.045 0.115" size="0.042" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
             </body>
 
             <!-- Left Arm -->
@@ -126,21 +144,27 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
               <joint name="left_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-95, 120, rom)}" damping="2"/>
               <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
               <!-- Shoulder joint cap overlapping into torso -->
-              <geom name="left_shoulder_cap" type="sphere" size="0.046" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-              <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.038" mass="{_f(2.4 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+              <geom name="left_shoulder_cap" type="sphere" size="0.046" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+              <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.038" mass="{_f(2.4 * m_scale)}" rgba="{c_skin}"/>
+              <!-- Biceps/triceps anatomical contour -->
+              <geom name="left_biceps" type="capsule" fromto="0 0.006 {_f(-ua * 0.25)} 0 0.006 {_f(-ua * 0.72)}" size="0.042" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
 
               <body name="left_forearm" pos="0 0 {_f(-ua)}">
                 <joint name="left_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
                 <!-- Elbow joint cap -->
-                <geom name="left_elbow_cap" type="sphere" size="0.035" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+                <geom name="left_elbow_cap" type="sphere" size="0.035" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="{c_skin}"/>
+                <!-- Climber forearm muscle belly (flexor/extensor mass tapering to wrist) -->
+                <geom name="left_forearm_muscle" type="capsule" fromto="0 0.006 0 0 0.006 {_f(-fa * 0.65)}" size="0.037" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
 
                 <body name="left_hand" pos="0 0 {_f(-fa)}">
                   <joint name="left_wrist" type="hinge" axis="1 0 0" range="{_range(-60, 60, rom)}" damping="1.0"/>
                   <!-- Wrist cap & anatomical hand -->
-                  <geom name="left_wrist_cap" type="sphere" size="0.026" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-                  <geom name="left_hand_geom" type="box" size="0.026 0.038 0.016" pos="0 0 -0.03" mass="{_f(0.55 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
-                  <geom name="left_fingers_geom" type="box" size="0.022 0.032 0.010" pos="0 0.008 -0.048" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
+                  <geom name="left_wrist_cap" type="sphere" size="0.026" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+                  <geom name="left_hand_geom" type="box" size="0.026 0.038 0.016" pos="0 0 -0.03" mass="{_f(0.55 * m_scale)}" rgba="{c_skin}"/>
+                  <!-- Curled functional climbing fingers & thumb -->
+                  <geom name="left_fingers_geom" type="box" size="0.022 0.032 0.010" pos="0 0.008 -0.048" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+                  <geom name="left_thumb_geom" type="capsule" fromto="-0.024 0.012 -0.018 -0.026 0.025 -0.038" size="0.009" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
                   <site name="left_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
                   <site name="left_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
                 </body>
@@ -153,21 +177,24 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
               <joint name="right_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-120, 95, rom)}" damping="2"/>
               <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
               <!-- Shoulder joint cap overlapping into torso -->
-              <geom name="right_shoulder_cap" type="sphere" size="0.046" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-              <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.038" mass="{_f(2.4 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+              <geom name="right_shoulder_cap" type="sphere" size="0.046" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+              <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.038" mass="{_f(2.4 * m_scale)}" rgba="{c_skin}"/>
+              <geom name="right_biceps" type="capsule" fromto="0 0.006 {_f(-ua * 0.25)} 0 0.006 {_f(-ua * 0.72)}" size="0.042" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
 
               <body name="right_forearm" pos="0 0 {_f(-ua)}">
                 <joint name="right_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
                 <!-- Elbow joint cap -->
-                <geom name="right_elbow_cap" type="sphere" size="0.035" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+                <geom name="right_elbow_cap" type="sphere" size="0.035" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="{c_skin}"/>
+                <geom name="right_forearm_muscle" type="capsule" fromto="0 0.006 0 0 0.006 {_f(-fa * 0.65)}" size="0.037" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
 
                 <body name="right_hand" pos="0 0 {_f(-fa)}">
                   <joint name="right_wrist" type="hinge" axis="1 0 0" range="{_range(-60, 60, rom)}" damping="1.0"/>
                   <!-- Wrist cap & anatomical hand -->
-                  <geom name="right_wrist_cap" type="sphere" size="0.026" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-                  <geom name="right_hand_geom" type="box" size="0.026 0.038 0.016" pos="0 0 -0.03" mass="{_f(0.55 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
-                  <geom name="right_fingers_geom" type="box" size="0.022 0.032 0.010" pos="0 0.008 -0.048" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
+                  <geom name="right_wrist_cap" type="sphere" size="0.026" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+                  <geom name="right_hand_geom" type="box" size="0.026 0.038 0.016" pos="0 0 -0.03" mass="{_f(0.55 * m_scale)}" rgba="{c_skin}"/>
+                  <geom name="right_fingers_geom" type="box" size="0.022 0.032 0.010" pos="0 0.008 -0.048" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
+                  <geom name="right_thumb_geom" type="capsule" fromto="0.024 0.012 -0.018 0.026 0.025 -0.038" size="0.009" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
                   <site name="right_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
                   <site name="right_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
                 </body>
@@ -176,57 +203,66 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           </body>
         </body>
 
-        <!-- Left Leg -->
+        <!-- Left Leg in Cohesive Climbing Pants -->
         <body name="left_thigh" pos="{_f(-hip_x * 0.85)} 0 {_f(-pelvis_h * 0.35)}">
           <joint name="left_hip_pitch" type="hinge" axis="1 0 0" range="{_range(-110, 120, rom)}" damping="3"/>
           <joint name="left_hip_roll" type="hinge" axis="0 1 0" range="{_range(-50, 60, rom)}" damping="3"/>
           <joint name="left_hip_yaw" type="hinge" axis="0 0 1" range="{_range(-45, 45, rom)}" damping="3"/>
-          <!-- Hip cap & thigh -->
-          <geom name="left_hip_cap" type="sphere" size="0.052" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.22 0.35 0.55 1"/>
-          <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.052" mass="{_f(7.5 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
+          <!-- Hip cap & thigh in matching climbing pants -->
+          <geom name="left_hip_cap" type="sphere" size="0.052" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
+          <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.052" mass="{_f(7.5 * m_scale)}" rgba="{c_pants}"/>
+          <!-- Quadriceps muscle contour -->
+          <geom name="left_quad" type="capsule" fromto="0 0.008 {_f(-th * 0.18)} 0 0.008 {_f(-th * 0.75)}" size="0.057" contype="0" conaffinity="0" mass="0" rgba="{c_pants_accent}"/>
 
           <body name="left_shin" pos="0 0 {_f(-th)}">
             <joint name="left_knee" type="hinge" axis="-1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
-            <!-- Knee joint cap -->
-            <geom name="left_knee_cap" type="sphere" size="0.044" pos="0 0.008 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+            <!-- Knee joint cap in matching pants -->
+            <geom name="left_knee_cap" type="sphere" size="0.046" pos="0 0.008 0" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
+            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="{c_pants}"/>
+            <!-- Gastrocnemius calf muscle tapering to ankle -->
+            <geom name="left_calf" type="capsule" fromto="0 -0.012 {_f(-sh * 0.15)} 0 -0.012 {_f(-sh * 0.65)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="{c_pants_accent}"/>
 
             <body name="left_foot" pos="0 0.02 {_f(-sh)}">
               <joint name="left_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 35, rom)}" damping="2.0"/>
               <joint name="left_ankle_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="2.0"/>
               <!-- Sleek climbing shoe: Dark high-friction sticky rubber sole contacting holds -->
-              <geom name="left_foot_geom" type="box" size="0.040 0.095 0.018" pos="0 0.035 -0.018" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.12 0.12 0.14 1"/>
+              <geom name="left_foot_geom" type="box" size="0.040 0.095 0.018" pos="0 0.035 -0.018" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="{c_shoe_rubber}"/>
               <!-- Shoe upper (visual): vibrant climbing shoe body -->
-              <geom name="left_shoe_upper" type="box" size="0.038 0.090 0.014" pos="0 0.035 0.004" contype="0" conaffinity="0" mass="0" rgba="0.95 0.40 0.10 1"/>
-              <geom name="left_shoe_heel" type="capsule" fromto="0 -0.02 0.006 0 0.02 0.006" size="0.028" contype="0" conaffinity="0" mass="0" rgba="0.18 0.18 0.20 1"/>
+              <geom name="left_shoe_upper" type="box" size="0.038 0.090 0.014" pos="0 0.035 0.004" contype="0" conaffinity="0" mass="0" rgba="{c_shoe_upper}"/>
+              <!-- Downturned toe & heel tension rand -->
+              <geom name="left_shoe_toe" type="ellipsoid" size="0.034 0.038 0.018" pos="0 0.105 -0.014" contype="0" conaffinity="0" mass="0" rgba="{c_shoe_rubber}"/>
+              <geom name="left_shoe_heel" type="capsule" fromto="0 -0.02 0.006 0 0.02 0.006" size="0.028" contype="0" conaffinity="0" mass="0" rgba="{c_shoe_rubber}"/>
               <site name="left_foot_site" pos="0 0.09 -0.025" size="0.024" rgba="0.92 0.58 0.12 0.9" type="sphere"/>
             </body>
           </body>
         </body>
 
-        <!-- Right Leg -->
+        <!-- Right Leg in Cohesive Climbing Pants -->
         <body name="right_thigh" pos="{_f(hip_x * 0.85)} 0 {_f(-pelvis_h * 0.35)}">
           <joint name="right_hip_pitch" type="hinge" axis="1 0 0" range="{_range(-110, 120, rom)}" damping="3"/>
           <joint name="right_hip_roll" type="hinge" axis="0 1 0" range="{_range(-60, 50, rom)}" damping="3"/>
           <joint name="right_hip_yaw" type="hinge" axis="0 0 1" range="{_range(-45, 45, rom)}" damping="3"/>
-          <!-- Hip cap & thigh -->
-          <geom name="right_hip_cap" type="sphere" size="0.052" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="0.22 0.35 0.55 1"/>
-          <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.052" mass="{_f(7.5 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
+          <!-- Hip cap & thigh in matching climbing pants -->
+          <geom name="right_hip_cap" type="sphere" size="0.052" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
+          <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.052" mass="{_f(7.5 * m_scale)}" rgba="{c_pants}"/>
+          <geom name="right_quad" type="capsule" fromto="0 0.008 {_f(-th * 0.18)} 0 0.008 {_f(-th * 0.75)}" size="0.057" contype="0" conaffinity="0" mass="0" rgba="{c_pants_accent}"/>
 
           <body name="right_shin" pos="0 0 {_f(-th)}">
             <joint name="right_knee" type="hinge" axis="-1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
-            <!-- Knee joint cap -->
-            <geom name="right_knee_cap" type="sphere" size="0.044" pos="0 0.008 0" contype="0" conaffinity="0" mass="0" rgba="0.87 0.72 0.60 1"/>
-            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+            <!-- Knee joint cap in matching pants -->
+            <geom name="right_knee_cap" type="sphere" size="0.046" pos="0 0.008 0" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
+            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="{c_pants}"/>
+            <geom name="right_calf" type="capsule" fromto="0 -0.012 {_f(-sh * 0.15)} 0 -0.012 {_f(-sh * 0.65)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="{c_pants_accent}"/>
 
             <body name="right_foot" pos="0 0.02 {_f(-sh)}">
               <joint name="right_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 35, rom)}" damping="2.0"/>
               <joint name="right_ankle_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="2.0"/>
               <!-- Sleek climbing shoe: Dark high-friction sticky rubber sole contacting holds -->
-              <geom name="right_foot_geom" type="box" size="0.040 0.095 0.018" pos="0 0.035 -0.018" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.12 0.12 0.14 1"/>
+              <geom name="right_foot_geom" type="box" size="0.040 0.095 0.018" pos="0 0.035 -0.018" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="{c_shoe_rubber}"/>
               <!-- Shoe upper (visual): vibrant climbing shoe body -->
-              <geom name="right_shoe_upper" type="box" size="0.038 0.090 0.014" pos="0 0.035 0.004" contype="0" conaffinity="0" mass="0" rgba="0.95 0.40 0.10 1"/>
-              <geom name="right_shoe_heel" type="capsule" fromto="0 -0.02 0.006 0 0.02 0.006" size="0.028" contype="0" conaffinity="0" mass="0" rgba="0.18 0.18 0.20 1"/>
+              <geom name="right_shoe_upper" type="box" size="0.038 0.090 0.014" pos="0 0.035 0.004" contype="0" conaffinity="0" mass="0" rgba="{c_shoe_upper}"/>
+              <geom name="right_shoe_toe" type="ellipsoid" size="0.034 0.038 0.018" pos="0 0.105 -0.014" contype="0" conaffinity="0" mass="0" rgba="{c_shoe_rubber}"/>
+              <geom name="right_shoe_heel" type="capsule" fromto="0 -0.02 0.006 0 0.02 0.006" size="0.028" contype="0" conaffinity="0" mass="0" rgba="{c_shoe_rubber}"/>
               <site name="right_foot_site" pos="0 0.09 -0.025" size="0.024" rgba="0.18 0.82 0.38 0.9" type="sphere"/>
             </body>
           </body>
@@ -304,6 +340,9 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     xml = f'''<mujoco model="boulder_prototype_v1_{escape(profile.name)}">
   <compiler angle="degree" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+  <visual>
+    <global offwidth="1920" offheight="1080"/>
+  </visual>
   <default>
     <joint limited="true" armature="0.01"/>
     <geom contype="1" conaffinity="1" solref="0.01 1"/>

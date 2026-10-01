@@ -94,6 +94,12 @@ class RenderDemoTests(unittest.TestCase):
                 self.assertTrue(res["keyframes"][kf].exists(), f"Keyframe file missing: {kf}")
                 self.assertGreater(res["keyframes"][kf].stat().st_size, 1000)
 
+            from scripts.render_demo import generate_transition_montage
+            montage_path = generate_transition_montage(res["keyframes"], out_dir)
+            self.assertIsNotNone(montage_path)
+            self.assertTrue(montage_path.exists())
+            self.assertGreater(montage_path.stat().st_size, 5000)
+
     @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
     def test_cli_render_demo_stance(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -120,13 +120,18 @@ def solve_retargeted_stance(
     d.qpos[0:3] = target_pelvis
     d.qpos[3:7] = [0.9968, -0.0794, -0.0096, -0.0006]
 
-    # Posture priors based on high-level intent
+    # Posture priors based on high-level intent & biomechanical realism
     y_bias = s.torso_orientation[0]
     p_bias = s.torso_orientation[1]
     r_bias = s.torso_orientation[2]
     ef = s.preferred_elbow_flexion
     kf = s.preferred_knee_flexion
     ho = s.hip_openness
+
+    # Natural hip pitch & turnout conditioned on wall proximity:
+    # Closer wall distance requires lower hip pitch (thighs angled down) and higher turnout
+    hip_pitch_prior = min(1.68, max(0.85, 0.85 + (s.pelvis_wall_distance - 0.40) * 3.2))
+    hip_roll_prior = max(ho, 0.42 - (s.pelvis_wall_distance - 0.40) * 0.4)
 
     defaults: dict[str, float] = {
         "waist_yaw": y_bias,
@@ -142,17 +147,17 @@ def solve_retargeted_stance(
         "right_shoulder_yaw": 0.0027,
         "right_elbow": ef,
         "right_wrist": -0.0015,
-        "left_hip_pitch": 1.70,
-        "left_hip_roll": ho,
+        "left_hip_pitch": hip_pitch_prior,
+        "left_hip_roll": hip_roll_prior,
         "left_hip_yaw": -0.0021,
         "left_knee": kf,
-        "left_ankle_pitch": -0.30,
+        "left_ankle_pitch": -0.28,
         "left_ankle_roll": -0.0001,
-        "right_hip_pitch": 1.70,
-        "right_hip_roll": -ho,
+        "right_hip_pitch": hip_pitch_prior,
+        "right_hip_roll": -hip_roll_prior,
         "right_hip_yaw": -0.0016,
         "right_knee": kf,
-        "right_ankle_pitch": -0.30,
+        "right_ankle_pitch": -0.28,
         "right_ankle_roll": -0.0001,
     }
     for name, qval in defaults.items():
@@ -166,6 +171,11 @@ def solve_retargeted_stance(
     site_ids = {
         limb: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, END_EFFECTOR_SITES[limb])
         for limb in END_EFFECTOR_SITES
+    }
+
+    knee_bodies = {
+        "left_knee": (mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "left_shin"), "left_hip_roll", 1.0),
+        "right_knee": (mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "right_shin"), "right_hip_roll", -1.0),
     }
 
     jacp = np.zeros((3, model.nv))
@@ -204,10 +214,10 @@ def solve_retargeted_stance(
             converged = True
             break
 
-        # Task weighting: end-effectors have priority 1.0, pelvis position has lower priority 0.25
+        # Task weighting: end-effectors have priority 1.0, pelvis position has balanced priority 0.35
         m = J.shape[0]
         W = np.ones(m)
-        W[num_effector_constraints:] = 0.25
+        W[num_effector_constraints:] = 0.35
 
         # Damped Least-Squares solve: J^T (J J^T + lambda^2 I)^-1 err
         lambda_sq = 1e-4
@@ -226,6 +236,16 @@ def solve_retargeted_stance(
                 dof_adr = model.jnt_dofadr[jid]
                 if d.qpos[qadr] < 0.60:
                     dq_pref[dof_adr] += (1.00 - d.qpos[qadr]) * 1.5
+
+        # Knee wall-clearance preference: prevent knees pressing flat into wall
+        for kname, (bid, roll_name, sgn) in knee_bodies.items():
+            if bid >= 0:
+                knee_y = d.xpos[bid][1]
+                if knee_y > -0.08:
+                    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, roll_name)
+                    if jid >= 0:
+                        dof = model.jnt_dofadr[jid]
+                        dq_pref[dof] += sgn * (knee_y - (-0.08)) * 4.0
 
         for ename in ("left_elbow", "right_elbow"):
             jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, ename)
