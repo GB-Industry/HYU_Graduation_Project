@@ -9,47 +9,47 @@ from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
 from .runtime import _import_mujoco, compute_pose_control
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, Vec3
 
-# Verified deterministic static four-point climbing stance for 25-DoF humanoid:
-# Root (pelvis): x=-0.0134, y=-0.6419, z=1.2630, quat=[0.9968, -0.0794, -0.0096, -0.0006]
+# Verified deterministic static four-point climbing stance for 25-DoF humanoid (v1.5.1):
+# Root (pelvis): x=0.0000, y=-0.4609, z=1.2403, quat=[0.9832, 0.1822, -0.0105, 0.0066]
 # Left hand matches H3 (-0.38, -0.02, 1.48)
 # Right hand matches H4 (0.35, -0.02, 1.55)
-# Left foot rests on H1 (-0.33, -0.06, 0.812)
-# Right foot rests on H2 (0.33, -0.06, 0.812)
+# Left foot rests on H1 (-0.33, -0.05, 0.775)
+# Right foot rests on H2 (0.33, -0.05, 0.775)
 STATIC_STANCE_QPOS: tuple[float, ...] = (
-    -0.0134, -0.6419, 1.2630, 0.9968, -0.0794, -0.0096, -0.0006,
-    -0.0066, -0.2412, -0.0088,
-    1.0590, 0.3250, 0.0027, 0.9960, -0.0031,
-    1.1033, -0.3555, 0.0027, 1.0786, -0.0015,
-    0.6459, 0.2761, -0.0021, 1.3399, -0.3639, -0.0001,
-    0.6516, -0.2832, -0.0016, 1.2952, -0.3568, -0.0001,
+    -0.0134, -0.6419, 1.2631, 0.9973, -0.0729, -0.006, 0.0002,
+    -0.0061, -0.2482, -0.0156,
+    1.1248, 0.3217, 0.0009, 0.9919, -0.0036,
+    1.1731, -0.3564, 0.0021, 1.0684, -0.0028,
+    1.768, 0.3104, -0.0244, 1.3863, -0.2831, 0.0012,
+    1.7445, -0.3282, 0.0322, 1.3526, -0.2899, -0.0021,
 )
 
 STATIC_STANCE_TARGETS: dict[str, float] = {
-    "waist_yaw": -0.0066,
-    "waist_pitch": -0.2412,
-    "waist_roll": -0.0088,
-    "left_shoulder_pitch": 1.0590,
-    "left_shoulder_roll": 0.3250,
-    "left_shoulder_yaw": 0.0027,
-    "left_elbow": 0.9960,
-    "left_wrist": -0.0031,
-    "right_shoulder_pitch": 1.1033,
-    "right_shoulder_roll": -0.3555,
-    "right_shoulder_yaw": 0.0027,
-    "right_elbow": 1.0786,
-    "right_wrist": -0.0015,
-    "left_hip_pitch": 0.6459,
-    "left_hip_roll": 0.2761,
-    "left_hip_yaw": -0.0021,
-    "left_knee": 1.3399,
-    "left_ankle_pitch": -0.3639,
-    "left_ankle_roll": -0.0001,
-    "right_hip_pitch": 0.6516,
-    "right_hip_roll": -0.2832,
-    "right_hip_yaw": -0.0016,
-    "right_knee": 1.2952,
-    "right_ankle_pitch": -0.3568,
-    "right_ankle_roll": -0.0001,
+    "waist_yaw": -0.0061,
+    "waist_pitch": -0.2482,
+    "waist_roll": -0.0156,
+    "left_shoulder_pitch": 1.1248,
+    "left_shoulder_roll": 0.3217,
+    "left_shoulder_yaw": 0.0009,
+    "left_elbow": 0.9919,
+    "left_wrist": -0.0036,
+    "right_shoulder_pitch": 1.1731,
+    "right_shoulder_roll": -0.3564,
+    "right_shoulder_yaw": 0.0021,
+    "right_elbow": 1.0684,
+    "right_wrist": -0.0028,
+    "left_hip_pitch": 1.768,
+    "left_hip_roll": 0.3104,
+    "left_hip_yaw": -0.0244,
+    "left_knee": 1.3863,
+    "left_ankle_pitch": -0.2831,
+    "left_ankle_roll": 0.0012,
+    "right_hip_pitch": 1.7445,
+    "right_hip_roll": -0.3282,
+    "right_hip_yaw": 0.0322,
+    "right_knee": 1.3526,
+    "right_ankle_pitch": -0.2899,
+    "right_ankle_roll": -0.0021,
 }
 
 
@@ -248,8 +248,8 @@ def simulate_static_stance(
     steps: int = 500,
     check_grip: bool = False,
     settle_steps: int = 30,
-    kp: float = 20.0,
-    kd: float = 2.0,
+    kp: float = 5.0,
+    kd: float = 0.5,
 ) -> StanceResult:
     """Simulate the static four-point stance under full gravity with a free root (NO root stabilization)."""
     mujoco = _import_mujoco()

@@ -78,48 +78,52 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
 
     # 25-DoF Humanoid Character XML
     character_xml = f'''
-    <body name="climber_root" pos="0 -0.55 1.35">
+    <body name="climber_root" pos="0 -0.46 1.25">
       <freejoint name="root"/>
       <inertial pos="0 0 0" mass="{_f(1.0 * m_scale)}" diaginertia="{_f(0.01 * m_scale)} {_f(0.01 * m_scale)} {_f(0.01 * m_scale)}"/>
       <body name="pelvis" pos="0 0 0">
         <inertial pos="0 0 0" mass="{_f(9.0 * m_scale)}" diaginertia="{_f(0.051 * m_scale)} {_f(0.076 * m_scale)} {_f(0.097 * m_scale)}"/>
-        <!-- Anatomical pelvic basin (wider laterally than deep) -->
-        <geom name="pelvis_geom" type="ellipsoid" size="{_f(hip_x * 0.88)} 0.088 {_f(pelvis_h * 0.45)}" pos="0 0 0" mass="{_f(9.0 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
+        <!-- Anatomical athletic pelvis -->
+        <geom name="pelvis_geom" type="ellipsoid" size="{_f(hip_x * 0.90)} 0.095 {_f(pelvis_h * 0.48)}" pos="0 0 0" mass="{_f(9.0 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
+        <geom name="pelvis_hip_l" type="sphere" size="0.052" pos="{_f(-hip_x * 0.85)} 0 -0.02" rgba="0.22 0.35 0.55 1"/>
+        <geom name="pelvis_hip_r" type="sphere" size="0.052" pos="{_f(hip_x * 0.85)} 0 -0.02" rgba="0.22 0.35 0.55 1"/>
 
         <!-- Spine / Torso chain -->
-        <body name="abdomen" pos="0 0 {_f(pelvis_h / 2.0 + abdomen_h / 2.0)}">
+        <body name="abdomen" pos="0 0 {_f(pelvis_h * 0.5 + abdomen_h * 0.45)}">
           <inertial pos="0 0 0" mass="{_f(12.0 * m_scale)}" diaginertia="{_f(0.10 * m_scale)} {_f(0.10 * m_scale)} {_f(0.06 * m_scale)}"/>
           <joint name="waist_yaw" type="hinge" axis="0 0 1" range="{_range(-35, 35, rom)}" damping="4"/>
           <joint name="waist_pitch" type="hinge" axis="1 0 0" range="{_range(-25, 45, rom)}" damping="4"/>
           <joint name="waist_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="4"/>
-          <!-- Slimmer athletic waist connecting pelvis to chest -->
-          <geom name="abdomen_geom" type="ellipsoid" size="{_f(hip_x * 0.78)} 0.082 {_f(abdomen_h * 0.46)}" pos="0 0 0" mass="{_f(12.0 * m_scale)}" rgba="0.28 0.48 0.72 1"/>
+          <!-- Seamless athletic waist connecting pelvis to chest -->
+          <geom name="abdomen_geom" type="ellipsoid" size="{_f(hip_x * 0.82)} 0.088 {_f(abdomen_h * 0.48)}" pos="0 0 0" mass="{_f(12.0 * m_scale)}" rgba="0.28 0.48 0.72 1"/>
 
-          <body name="chest" pos="0 0 {_f(abdomen_h / 2.0 + chest_h / 2.0)}">
+          <body name="chest" pos="0 0 {_f(abdomen_h * 0.5 + chest_h * 0.45)}">
             <inertial pos="0 0 0" mass="{_f(18.0 * m_scale)}" diaginertia="{_f(0.355 * m_scale)} {_f(0.355 * m_scale)} {_f(0.140 * m_scale)}"/>
-            <!-- Broad athletic ribcage wider laterally than deep -->
-            <geom name="chest_geom" type="ellipsoid" size="{_f(shoulder_x * 0.85)} 0.11 {_f(chest_h * 0.48)}" pos="0 0 0" mass="{_f(18.0 * m_scale)}" rgba="0.32 0.52 0.78 1"/>
+            <!-- Broad athletic V-tapered ribcage -->
+            <geom name="chest_geom" type="ellipsoid" size="{_f(shoulder_x * 0.88)} 0.115 {_f(chest_h * 0.48)}" pos="0 0 0" mass="{_f(18.0 * m_scale)}" rgba="0.32 0.52 0.78 1"/>
+            <geom name="deltoid_l" type="sphere" size="0.052" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="0.32 0.52 0.78 1"/>
+            <geom name="deltoid_r" type="sphere" size="0.052" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="0.32 0.52 0.78 1"/>
 
             <!-- Neck and Head -->
-            <body name="head" pos="0 0 {_f(chest_h / 2.0)}">
-              <geom name="neck_geom" type="capsule" fromto="0 0 0 0 0 0.06" size="0.038" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
-              <geom name="head_geom" type="ellipsoid" pos="0 0 0.14" size="0.075 0.092 0.105" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+            <body name="head" pos="0 0 {_f(chest_h * 0.52)}">
+              <geom name="neck_geom" type="capsule" fromto="0 0 0 0 0 0.055" size="0.038" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+              <geom name="head_geom" type="ellipsoid" pos="0 0.01 0.135" size="0.075 0.092 0.105" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
             </body>
 
             <!-- Left Arm -->
-            <body name="left_upper_arm" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.35)}">
+            <body name="left_upper_arm" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}">
               <joint name="left_shoulder_pitch" type="hinge" axis="1 0 0" range="{_range(-120, 160, rom)}" damping="2"/>
               <joint name="left_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-95, 120, rom)}" damping="2"/>
               <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
-              <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.040" mass="{_f(2.4 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+              <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.038" mass="{_f(2.4 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
 
               <body name="left_forearm" pos="0 0 {_f(-ua)}">
                 <joint name="left_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
-                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.033" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
 
                 <body name="left_hand" pos="0 0 {_f(-fa)}">
                   <joint name="left_wrist" type="hinge" axis="1 0 0" range="{_range(-60, 60, rom)}" damping="1.0"/>
-                  <geom name="left_hand_geom" type="sphere" size="0.048" mass="{_f(0.55 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+                  <geom name="left_hand_geom" type="box" size="0.026 0.038 0.016" pos="0 0 -0.03" mass="{_f(0.55 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
                   <site name="left_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
                   <site name="left_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.92 0.22 0.20 0.9" type="sphere"/>
                 </body>
@@ -127,19 +131,19 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             </body>
 
             <!-- Right Arm -->
-            <body name="right_upper_arm" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.35)}">
+            <body name="right_upper_arm" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}">
               <joint name="right_shoulder_pitch" type="hinge" axis="1 0 0" range="{_range(-120, 160, rom)}" damping="2"/>
               <joint name="right_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-120, 95, rom)}" damping="2"/>
               <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
-              <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.040" mass="{_f(2.4 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+              <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-ua)}" size="0.038" mass="{_f(2.4 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
 
               <body name="right_forearm" pos="0 0 {_f(-ua)}">
                 <joint name="right_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
-                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.033" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
 
                 <body name="right_hand" pos="0 0 {_f(-fa)}">
                   <joint name="right_wrist" type="hinge" axis="1 0 0" range="{_range(-60, 60, rom)}" damping="1.0"/>
-                  <geom name="right_hand_geom" type="sphere" size="0.048" mass="{_f(0.55 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+                  <geom name="right_hand_geom" type="box" size="0.026 0.038 0.016" pos="0 0 -0.03" mass="{_f(0.55 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
                   <site name="right_hand_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
                   <site name="right_grasp_site" pos="0 0 -0.04" size="0.024" rgba="0.20 0.50 0.92 0.9" type="sphere"/>
                 </body>
@@ -149,43 +153,43 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
         </body>
 
         <!-- Left Leg -->
-        <body name="left_thigh" pos="{_f(-hip_x)} 0 {_f(-pelvis_h * 0.4)}">
+        <body name="left_thigh" pos="{_f(-hip_x * 0.85)} 0 {_f(-pelvis_h * 0.35)}">
           <joint name="left_hip_pitch" type="hinge" axis="1 0 0" range="{_range(-110, 120, rom)}" damping="3"/>
           <joint name="left_hip_roll" type="hinge" axis="0 1 0" range="{_range(-50, 60, rom)}" damping="3"/>
           <joint name="left_hip_yaw" type="hinge" axis="0 0 1" range="{_range(-45, 45, rom)}" damping="3"/>
-          <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.056" mass="{_f(7.5 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
+          <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.052" mass="{_f(7.5 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
 
           <body name="left_shin" pos="0 0 {_f(-th)}">
-            <joint name="left_knee" type="hinge" axis="1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
-            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.042" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+            <joint name="left_knee" type="hinge" axis="-1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
+            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
 
-            <body name="left_foot" pos="0 -0.04 {_f(-sh)}">
-              <joint name="left_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 30, rom)}" damping="2.0"/>
+            <body name="left_foot" pos="0 0.02 {_f(-sh)}">
+              <joint name="left_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 35, rom)}" damping="2.0"/>
               <joint name="left_ankle_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="2.0"/>
               <!-- Sleek climbing shoe with high-friction sticky rubber -->
-              <geom name="left_foot_geom" type="box" size="0.045 0.11 0.028" pos="0 0 0" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.85 0.35 0.15 1"/>
-              <site name="left_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.92 0.58 0.12 0.9" type="sphere"/>
+              <geom name="left_foot_geom" type="box" size="0.040 0.095 0.024" pos="0 0.035 -0.015" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.85 0.35 0.15 1"/>
+              <site name="left_foot_site" pos="0 0.09 -0.025" size="0.024" rgba="0.92 0.58 0.12 0.9" type="sphere"/>
             </body>
           </body>
         </body>
 
         <!-- Right Leg -->
-        <body name="right_thigh" pos="{_f(hip_x)} 0 {_f(-pelvis_h * 0.4)}">
+        <body name="right_thigh" pos="{_f(hip_x * 0.85)} 0 {_f(-pelvis_h * 0.35)}">
           <joint name="right_hip_pitch" type="hinge" axis="1 0 0" range="{_range(-110, 120, rom)}" damping="3"/>
           <joint name="right_hip_roll" type="hinge" axis="0 1 0" range="{_range(-60, 50, rom)}" damping="3"/>
           <joint name="right_hip_yaw" type="hinge" axis="0 0 1" range="{_range(-45, 45, rom)}" damping="3"/>
-          <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.056" mass="{_f(7.5 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
+          <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 {_f(-th)}" size="0.052" mass="{_f(7.5 * m_scale)}" rgba="0.22 0.35 0.55 1"/>
 
           <body name="right_shin" pos="0 0 {_f(-th)}">
-            <joint name="right_knee" type="hinge" axis="1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
-            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.042" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
+            <joint name="right_knee" type="hinge" axis="-1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
+            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="0.87 0.72 0.60 1"/>
 
-            <body name="right_foot" pos="0 -0.04 {_f(-sh)}">
-              <joint name="right_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 30, rom)}" damping="2.0"/>
+            <body name="right_foot" pos="0 0.02 {_f(-sh)}">
+              <joint name="right_ankle_pitch" type="hinge" axis="1 0 0" range="{_range(-45, 35, rom)}" damping="2.0"/>
               <joint name="right_ankle_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="2.0"/>
               <!-- Sleek climbing shoe with high-friction sticky rubber -->
-              <geom name="right_foot_geom" type="box" size="0.045 0.11 0.028" pos="0 0 0" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.85 0.35 0.15 1"/>
-              <site name="right_foot_site" pos="0 -0.10 -0.02" size="0.024" rgba="0.18 0.82 0.38 0.9" type="sphere"/>
+              <geom name="right_foot_geom" type="box" size="0.040 0.095 0.024" pos="0 0.035 -0.015" mass="{_f(1.2 * m_scale)}" friction="1.8 0.05 0.005" rgba="0.85 0.35 0.15 1"/>
+              <site name="right_foot_site" pos="0 0.09 -0.025" size="0.024" rgba="0.18 0.82 0.38 0.9" type="sphere"/>
             </body>
           </body>
         </body>

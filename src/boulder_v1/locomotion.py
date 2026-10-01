@@ -15,6 +15,7 @@ from .schema import BoulderScene, ClimberProfile, Limb
 
 class TransitionPhase(str, Enum):
     INITIAL_STANCE = "initial_stance"
+    PRE_SHIFT = "pre_shift"
     RELEASE_LIMB = "release_limb"
     SUPPORT_PHASE = "support_phase"
     REACH_PHASE = "reach_phase"
@@ -44,7 +45,7 @@ def simulate_three_point_support(
     profile: ClimberProfile,
     released_limb: Limb = Limb.RIGHT_HAND,
     steps: int = 300,
-    settle_steps: int = 60,
+    settle_steps: int = 40,
     check_grip: bool = False,
     kp: float = 30.0,
     kd: float = 3.0,
@@ -53,7 +54,7 @@ def simulate_three_point_support(
     """Simulate and validate deterministic 3-point support under free-root physics.
 
     Protocol:
-      1. Starts from the improved static four-point stance with both hands attached.
+      1. Starts from the verified static four-point stance with both hands attached.
       2. Settles for `settle_steps` to establish equilibrium.
       3. Smoothly shifts weight / posture toward supporting limbs (e.g. over LH and footholds).
       4. Detaches `released_limb` via GraspManager.detach().
@@ -67,8 +68,10 @@ def simulate_three_point_support(
 
     # Solve 3-point supporting posture with lateral shift over supporting limbs
     lateral_shift = -0.16 if released_limb == Limb.RIGHT_HAND else 0.16
+    torso_yaw = -0.08 if released_limb == Limb.RIGHT_HAND else 0.08
     spec_3pt = StanceSpecification(
         pelvis_lateral_bias=lateral_shift,
+        torso_orientation=(torso_yaw, -0.10, -0.05 if released_limb == Limb.RIGHT_HAND else 0.05),
         free_limbs=(released_limb,),
     )
     retarget_3pt = solve_retargeted_stance(model, scene, profile, spec=spec_3pt)
@@ -161,15 +164,16 @@ def simulate_single_limb_reach(
     max_attach_distance: float = 0.15,
     manager: GraspManager | None = None,
 ) -> SingleLimbTransitionResult:
-    """Execute a deterministic 6-stage single-limb release -> reach -> reattach transition.
+    """Execute a deterministic 7-stage single-limb release -> reach -> reattach transition.
 
     Structure:
       1. INITIAL_STANCE: Settle in initial supported 4-point stance.
-      2. RELEASE_LIMB: Detach target limb via real GraspManager.detach() event.
-      3. SUPPORT_PHASE: Maintain 3-point free-root support against gravity.
-      4. REACH_PHASE: Move reaching arm along an exploratory trajectory away from hold.
-      5. ATTACH_PHASE: Drive arm toward target hold, detect can_attach() eligibility, and attach.
-      6. STABILIZED_STANCE: Settle into stabilized four-point stance with both hands secured.
+      2. PRE_SHIFT: Shift pelvis, torso, and center of mass toward support side, reducing released limb load.
+      3. RELEASE_LIMB: Detach target limb via real GraspManager.detach() event when load is minimized.
+      4. SUPPORT_PHASE: Maintain 3-point free-root support against gravity.
+      5. REACH_PHASE: Whole-body coordinated reach (pelvis drive, torso rotation, shoulder opening).
+      6. ATTACH_PHASE: Drive arm toward target hold, detect can_attach() eligibility, and attach.
+      7. STABILIZED_STANCE: Settle into stabilized four-point stance with both hands secured.
 
     Preserves free root physics throughout all stages (NO artificial root stabilization).
     """
@@ -178,39 +182,53 @@ def simulate_single_limb_reach(
     # 1. Base 4-point stance
     retarget_4pt = solve_retargeted_stance(model, scene, profile)
 
-    # 2. Reach excursion posture: arm flexed back ~10-15 cm from hold
-    targets_hover = dict(retarget_4pt.target_pose)
-    if limb == Limb.RIGHT_HAND:
-        targets_hover["right_elbow"] = 1.15
-        targets_hover["right_shoulder_pitch"] = 0.95
-    else:
-        targets_hover["left_elbow"] = 1.15
-        targets_hover["left_shoulder_pitch"] = 0.95
+    # 2. Support posture: lateral shift over supporting limbs + subtle torso orientation
+    lat_shift = -0.16 if limb == Limb.RIGHT_HAND else 0.16
+    torso_yaw = -0.08 if limb == Limb.RIGHT_HAND else 0.08
+    support_target = (0.28, -0.10, 1.48) if limb == Limb.RIGHT_HAND else (-0.28, -0.10, 1.48)
+    spec_support = StanceSpecification(
+        pelvis_lateral_bias=lat_shift,
+        torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
+        free_limbs=(limb,),
+        custom_limb_targets={limb: support_target},
+    )
+    retarget_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
 
-    # 3. Target stance targeting to_region_id
+    # 3. Whole-body reach excursion posture: open torso towards target hold
+    reach_target = (0.35, -0.02, 1.55) if limb == Limb.RIGHT_HAND else (-0.38, -0.02, 1.48)
+    if to_region_id != ("H4" if limb == Limb.RIGHT_HAND else "H3"):
+        reach_target = tuple(float(v) for v in scene.region(to_region_id).position)
+    spec_reach = StanceSpecification(
+        pelvis_lateral_bias=lat_shift * 0.5,
+        pelvis_height_bias=-0.04,
+        torso_orientation=(-torso_yaw, -0.06, 0.04 if limb == Limb.RIGHT_HAND else -0.04),
+        custom_limb_targets={limb: reach_target},
+    )
+    retarget_reach = solve_retargeted_stance(model, scene, profile, spec=spec_reach)
+
+    # 4. Final stance on target hold
     if to_region_id != from_region_id:
         hand_holds = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
         hand_holds[limb] = to_region_id
-        spec_target = StanceSpecification(hand_holds=hand_holds)
-        retarget_target = solve_retargeted_stance(model, scene, profile, spec=spec_target)
-        targets_final = retarget_target.target_pose
+        spec_final = StanceSpecification(hand_holds=hand_holds)
+        retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
     else:
-        targets_final = retarget_4pt.target_pose
+        retarget_final = retarget_4pt
 
     gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile)
-
     target_region = scene.region(to_region_id)
 
     phase_history: list[str] = []
     eligibility_detected = False
     reattached = False
 
-    # Dynamic transition cadence budgets
-    s_initial_end = 30
-    s_release = 30
-    s_support_end = 50
-    s_reach_end = 80
-    s_attach_end = 120
+    # Dynamic transition cadence budgets (bounded so long simulations do not sag indefinitely before reattachment)
+    s_initial_end = min(24, max(12, int(steps * 0.12)))
+    s_preshift_end = s_initial_end + min(32, max(16, int(steps * 0.16)))
+    s_release = s_preshift_end
+    s_support_end = s_release + min(24, max(12, int(steps * 0.12)))
+    s_reach_end = s_support_end + min(30, max(15, int(steps * 0.15)))
+    s_attach_end = s_reach_end + min(40, max(20, int(steps * 0.20)))
 
     for step_idx in range(steps):
         # Determine current phase & control targets
@@ -218,41 +236,49 @@ def simulate_single_limb_reach(
             phase = TransitionPhase.INITIAL_STANCE
             targets = retarget_4pt.target_pose
 
+        elif step_idx < s_preshift_end:
+            phase = TransitionPhase.PRE_SHIFT
+            alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
+            targets = {
+                k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_support.target_pose[k]
+                for k in retarget_4pt.target_pose
+            }
+
         elif step_idx == s_release:
             phase = TransitionPhase.RELEASE_LIMB
             gm.detach(limb)
-            targets = retarget_4pt.target_pose
+            targets = retarget_support.target_pose
 
         elif step_idx < s_support_end:
             phase = TransitionPhase.SUPPORT_PHASE
-            targets = retarget_4pt.target_pose
+            targets = retarget_support.target_pose
 
         elif step_idx < s_reach_end:
             phase = TransitionPhase.REACH_PHASE
             alpha = (step_idx - s_support_end) / float(s_reach_end - s_support_end)
             targets = {
-                k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * targets_hover[k]
-                for k in retarget_4pt.target_pose
+                k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * retarget_reach.target_pose[k]
+                for k in retarget_support.target_pose
             }
 
         elif step_idx < s_attach_end:
             phase = TransitionPhase.ATTACH_PHASE
             alpha = (step_idx - s_reach_end) / float(s_attach_end - s_reach_end)
             targets = {
-                k: (1.0 - alpha) * targets_hover[k] + alpha * targets_final[k]
-                for k in targets_hover
+                k: (1.0 - alpha) * retarget_reach.target_pose[k] + alpha * retarget_final.target_pose[k]
+                for k in retarget_reach.target_pose
             }
 
             # Check eligibility and reattach
             can_att = gm.can_attach(limb, target_region, max_distance=max_attach_distance)
             if can_att:
                 eligibility_detected = True
-                if not reattached and step_idx >= s_reach_end + 6:
+                if not reattached:
                     reattached = gm.attach(limb, target_region)
 
         else:
             phase = TransitionPhase.STABILIZED_STANCE
-            targets = targets_final
+            targets = retarget_final.target_pose
 
         if not phase_history or phase_history[-1] != phase.value:
             phase_history.append(phase.value)

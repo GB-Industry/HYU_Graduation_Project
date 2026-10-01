@@ -30,6 +30,7 @@ from boulder_v1 import (
     simulate_static_stance,
     simulate_three_point_support,
     solve_retargeted_stance,
+    StanceSpecification,
 )
 from boulder_v1.runtime import _import_mujoco
 
@@ -255,9 +256,20 @@ def launch_visual_viewer(
 
     if mode == "transition":
         retarget_4pt = solve_retargeted_stance(model, scene, profile)
-        targets_hover = dict(retarget_4pt.target_pose)
-        targets_hover["right_elbow"] = 1.15
-        targets_hover["right_shoulder_pitch"] = 0.95
+        spec_support = StanceSpecification(
+            pelvis_lateral_bias=-0.16,
+            torso_orientation=(-0.08, -0.10, -0.05),
+            free_limbs=(Limb.RIGHT_HAND,),
+            custom_limb_targets={Limb.RIGHT_HAND: (0.28, -0.10, 1.48)},
+        )
+        retarget_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
+        spec_reach = StanceSpecification(
+            pelvis_lateral_bias=-0.08,
+            pelvis_height_bias=-0.04,
+            torso_orientation=(0.08, -0.06, 0.04),
+            custom_limb_targets={Limb.RIGHT_HAND: (0.35, -0.02, 1.55)},
+        )
+        retarget_reach = solve_retargeted_stance(model, scene, profile, spec=spec_reach)
         target_h4 = scene.region("H4")
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
@@ -272,21 +284,26 @@ def launch_visual_viewer(
                 cycle = step_count % 240
                 if cycle == 0:
                     setup_static_stance(model, data, scene, profile=profile, manager=gm)
-                elif cycle == 30 and gm is not None:
+                elif cycle == 56 and gm is not None:
                     gm.detach(Limb.RIGHT_HAND)
-                elif 80 <= cycle < 120 and gm is not None:
-                    if not gm.is_attached(Limb.RIGHT_HAND) and cycle >= 86:
+                elif 110 <= cycle < 150 and gm is not None:
+                    if not gm.is_attached(Limb.RIGHT_HAND):
                         if gm.can_attach(Limb.RIGHT_HAND, target_h4, max_distance=0.15):
                             gm.attach(Limb.RIGHT_HAND, target_h4)
 
-                if cycle < 50:
+                if cycle < 24:
                     t = retarget_4pt.target_pose
+                elif cycle < 56:
+                    alpha = (cycle - 24) / 32.0
+                    t = {k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_support.target_pose[k] for k in retarget_4pt.target_pose}
                 elif cycle < 80:
-                    alpha = (cycle - 50) / 30.0
-                    t = {k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * targets_hover[k] for k in retarget_4pt.target_pose}
-                elif cycle < 120:
-                    alpha = (cycle - 80) / 40.0
-                    t = {k: (1.0 - alpha) * targets_hover[k] + alpha * retarget_4pt.target_pose[k] for k in targets_hover}
+                    t = retarget_support.target_pose
+                elif cycle < 110:
+                    alpha = (cycle - 80) / 30.0
+                    t = {k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * retarget_reach.target_pose[k] for k in retarget_support.target_pose}
+                elif cycle < 150:
+                    alpha = (cycle - 110) / 40.0
+                    t = {k: (1.0 - alpha) * retarget_reach.target_pose[k] + alpha * retarget_4pt.target_pose[k] for k in retarget_reach.target_pose}
                 else:
                     t = retarget_4pt.target_pose
 

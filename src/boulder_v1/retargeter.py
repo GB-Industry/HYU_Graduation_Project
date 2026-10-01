@@ -45,7 +45,7 @@ class StanceSpecification:
     pelvis_height_bias: float = 0.0
     torso_orientation: tuple[float, float, float] = (0.0, -0.24, 0.0)  # yaw, pitch, roll
     preferred_elbow_flexion: float = 1.00
-    preferred_knee_flexion: float = 1.30
+    preferred_knee_flexion: float = 1.35
     hip_openness: float = 0.28
     free_limbs: tuple[Limb, ...] = ()
     custom_limb_targets: dict[Limb, Vec3] = field(default_factory=dict)
@@ -110,11 +110,9 @@ def solve_retargeted_stance(
         else:
             region = scene.region(hold_id)
             # Foothold shoe sole rests wedged against hold top hemisphere:
-            # hold top z is region.position[2] + region.radius (0.72 + 0.075 = 0.795)
-            # Foot site is near sole ball, wedged at y = -0.0595, z = region.position[2] + 0.0928
             fx = region.position[0]
-            fy = -0.0595
-            fz = region.position[2] + 0.0928
+            fy = -0.060
+            fz = region.position[2] + 0.098
             limb_targets[limb] = np.array([fx, fy, fz])
 
     # Initialize MjData
@@ -144,17 +142,17 @@ def solve_retargeted_stance(
         "right_shoulder_yaw": 0.0027,
         "right_elbow": ef,
         "right_wrist": -0.0015,
-        "left_hip_pitch": 0.6459,
+        "left_hip_pitch": 1.70,
         "left_hip_roll": ho,
         "left_hip_yaw": -0.0021,
         "left_knee": kf,
-        "left_ankle_pitch": -0.3639,
+        "left_ankle_pitch": -0.30,
         "left_ankle_roll": -0.0001,
-        "right_hip_pitch": 0.6516,
+        "right_hip_pitch": 1.70,
         "right_hip_roll": -ho,
         "right_hip_yaw": -0.0016,
         "right_knee": kf,
-        "right_ankle_pitch": -0.3568,
+        "right_ankle_pitch": -0.30,
         "right_ankle_roll": -0.0001,
     }
     for name, qval in defaults.items():
@@ -206,10 +204,10 @@ def solve_retargeted_stance(
             converged = True
             break
 
-        # Task weighting: end-effectors have priority 1.0, pelvis position has lower priority 0.35
+        # Task weighting: end-effectors have priority 1.0, pelvis position has lower priority 0.25
         m = J.shape[0]
         W = np.ones(m)
-        W[num_effector_constraints:] = 0.35
+        W[num_effector_constraints:] = 0.25
 
         # Damped Least-Squares solve: J^T (J J^T + lambda^2 I)^-1 err
         lambda_sq = 1e-4
@@ -219,10 +217,28 @@ def solve_retargeted_stance(
         # Nullspace projection towards biomechanically preferred angles
         dq_pref = np.zeros(model.nv)
         dq_pref[6:31] = q_pref - d.qpos[7:32]
+
+        # Bend-plane & pole-vector preference: penalize knee/elbow extension near singular limits
+        for kname in ("left_knee", "right_knee"):
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, kname)
+            if jid >= 0:
+                qadr = model.jnt_qposadr[jid]
+                dof_adr = model.jnt_dofadr[jid]
+                if d.qpos[qadr] < 0.60:
+                    dq_pref[dof_adr] += (1.00 - d.qpos[qadr]) * 1.5
+
+        for ename in ("left_elbow", "right_elbow"):
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, ename)
+            if jid >= 0:
+                qadr = model.jnt_qposadr[jid]
+                dof_adr = model.jnt_dofadr[jid]
+                if d.qpos[qadr] < 0.40:
+                    dq_pref[dof_adr] += (0.80 - d.qpos[qadr]) * 1.5
+
         dq_null = dq_pref - J.T @ np.linalg.solve(JJT, J @ dq_pref)
 
         # Update step
-        dq = (dq_task + 0.5 * dq_null) * 0.5
+        dq = (dq_task + 0.4 * dq_null) * 0.5
         qpos_new = d.qpos.copy()
         mujoco.mj_integratePos(model, qpos_new, dq, 1.0)
 
