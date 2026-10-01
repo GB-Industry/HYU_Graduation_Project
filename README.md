@@ -40,18 +40,23 @@
 
 따라서 이 버전은 **학습 결과나 완성된 climbing policy가 아니라**, 자세 리타기팅, 3점 지지 안정성 및 단일 사지 리치/재부착 물리 기초를 검증하는 단계입니다.
 
-## 실행
+## 실행 환경 (Canonical Environment: Ubuntu Linux 24.04)
+
+### 가상환경 활성화 및 환경변수 설정
+```bash
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src"
+```
+*(Windows PowerShell 사용 시: `$env:PYTHONPATH="src;.venv\Lib\site-packages;."`)*
 
 ### 테스트 실행 (Headless / SSH 지원)
-```powershell
-$env:PYTHONPATH="src;.venv\Lib\site-packages;."
-.venv\Scripts\python.exe -m unittest discover -s tests -v
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ### 데모 스크립트 실행
-```powershell
-$env:PYTHONPATH="src;.venv\Lib\site-packages;."
-.venv\Scripts\python.exe scripts\run_demo.py
+```bash
+python scripts/run_demo.py
 ```
 
 생성물:
@@ -61,18 +66,19 @@ $env:PYTHONPATH="src;.venv\Lib\site-packages;."
 - `outputs/profile_binding.png`
 - `outputs/grip_demo.json`
 
-### 오프스크린 시각 검증 렌더러 (SSH / Headless 환경 전용)
-SSH 원격 터미널 환경 또는 로컬 GLFW GUI 디스플레이가 없는 환경에서 MuJoCo Offscreen Renderer API를 사용하여 정적 4점 스탠스 검증 이미지와 단일 사지 전이 비디오/키프레임을 생성할 수 있습니다:
-```powershell
-# 1. 전체 시각 검증 에셋 일괄 생성 (스탠스 이미지 + 전이 비디오/GIF + 6단계 키프레임)
-.venv\Scripts\python.exe scripts\render_demo.py --mode all
+### 오프스크린 시각 검증 렌더러 (Headless / EGL)
+SSH 원격 터미널 환경 또는 로컬 GUI 디스플레이가 없는 환경에서 MuJoCo EGL Offscreen Renderer API를 사용하여 정적 4점 스탠스 검증 이미지와 단일 사지 전이 비디오/키프레임을 생성할 수 있습니다:
+```bash
+# EGL 기반 헤드리스 렌더링 (NVIDIA GPU / Linux)
+MUJOCO_GL=egl python scripts/render_demo.py --mode all
 
-# 2. 정적 4점 지지 스탠스 검증 이미지 생성
-.venv\Scripts\python.exe scripts\render_demo.py --mode stance --profile compact_strong
+# 정적 4점 지지 스탠스 검증 이미지 생성
+MUJOCO_GL=egl python scripts/render_demo.py --mode stance --profile compact_strong
 
-# 3. 단일 사지 리치 및 재부착 6단계 전이 비디오 생성
-.venv\Scripts\python.exe scripts\render_demo.py --mode transition --profile base
+# 단일 사지 리치 및 재부착 전이 비디오 생성
+MUJOCO_GL=egl python scripts/render_demo.py --mode transition --profile base
 ```
+*(Windows 환경에서는 `python scripts/render_demo.py --mode all` 실행)*
 
 생성물 (`outputs/visual/`):
 - `outputs/visual/stance_compact_strong.png` (1280x720 고해상도 정적 스탠스 검증 이미지)
@@ -85,20 +91,18 @@ SSH 원격 터미널 환경 또는 로컬 GLFW GUI 디스플레이가 없는 환
 - `outputs/visual/transition_04_attach.png` (홀드 자격 판정 및 재부착)
 - `outputs/visual/transition_05_stabilized.png` (안정화된 새 스탠스 안착)
 
-### 3D 씬 뷰어 실행 (Local Windows Desktop)
-로컬 윈도우 터미널(PowerShell 또는 CMD)에서 실행:
-```powershell
-# 1. 단일 사지 리치 전이 모드 (6단계 결정론적 전이 시퀀스 시각화)
-.venv\Scripts\python.exe scripts\view_scene.py --profile base --mode transition
+### 3D 씬 뷰어 실행 (대화형 뷰어)
+로컬 데스크톱 디스플레이 환경(X11/Wayland 또는 Windows)에서 대화형 GLFW 뷰어 실행 (주의: 대화형 로컬 렌더링 시에는 EGL 환경변수를 설정하지 않고 실행합니다):
+```bash
+# 단일 사지 리치 전이 모드 (결정론적 전이 시퀀스 시각화)
+python scripts/view_scene.py --profile base --mode transition
 
-# 2. 정적 4점 지지 클라이밍 스탠스 모드 (양손 홀드 결합, 양발 디딤, 자유 루트 전신 중력 물리)
-.venv\Scripts\python.exe scripts\view_scene.py --profile compact_strong --mode stance
+# 정적 4점 지지 클라이밍 스탠스 모드 (양손 홀드 결합, 양발 디딤, 자유 루트 전신 중력 물리)
+python scripts/view_scene.py --profile compact_strong --mode stance
 
-# 3. 포즈/형태/사이트 검사 모드 (임시 루트 지지 활성화, 25관절 구동 및 타깃 포즈 시각화)
-.venv\Scripts\python.exe scripts\view_scene.py --profile compact_strong --mode pose
-
-# 4. 자유 물리 모드 (비구속 자유 루트 물리, 홀드 미결합 상태 낙하)
-.venv\Scripts\python.exe scripts\view_scene.py --profile compact_strong --mode free
+# 헤드리스 무결성 검증 (SSH 환경용)
+python scripts/view_scene.py --headless --mode stance
+python scripts/view_scene.py --headless --mode transition
 ```
 
 > **주의:** `--mode`는 MuJoCo GUI 창 안에서 변경하는 것이 아니라, **CLI 커맨드라인 옵션(`--mode transition`, `--mode stance`, `--mode pose`, `--mode free`)**으로 지정하여 실행합니다.
