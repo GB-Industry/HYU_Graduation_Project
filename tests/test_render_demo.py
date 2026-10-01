@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from boulder_v1.runtime import mujoco_available
+from boulder_v1.schema import Limb
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,10 +51,48 @@ class RenderDemoTests(unittest.TestCase):
                 self.assertTrue(res["gif"].exists())
                 self.assertGreater(res["gif"].stat().st_size, 0)
 
-            # Milestones 20 and 30 should have triggered
+            # Keyframe milestones should trigger
             self.assertIn("transition_00_initial.png", res["keyframes"])
-            self.assertIn("transition_01_release.png", res["keyframes"])
+            self.assertIn("transition_01_pre_shift.png", res["keyframes"])
+            self.assertIn("transition_02_release.png", res["keyframes"])
             self.assertTrue(res["keyframes"]["transition_00_initial.png"].exists())
+            self.assertTrue(res["keyframes"]["transition_01_pre_shift.png"].exists())
+
+    @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
+    def test_render_single_limb_reach_transition_all_seven_keyframes(self):
+        from scripts.render_demo import render_single_limb_reach_transition
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            res = render_single_limb_reach_transition(
+                profile_name="base",
+                output_dir=out_dir,
+                limb=Limb.RIGHT_HAND,
+                from_region_id="H4",
+                to_region_id="H5",
+                steps=210,
+                fps=30,
+                width=640,
+                height=360,
+                save_keyframes=True,
+            )
+            self.assertEqual(res["frame_count"], 210)
+            self.assertTrue(res["reattached"])
+            self.assertTrue(res["eligibility_detected"])
+
+            expected_7_keyframes = [
+                "transition_00_initial.png",
+                "transition_01_pre_shift.png",
+                "transition_02_release.png",
+                "transition_03_support.png",
+                "transition_04_reach.png",
+                "transition_05_attach.png",
+                "transition_06_stabilized.png",
+            ]
+            for kf in expected_7_keyframes:
+                self.assertIn(kf, res["keyframes"], f"Missing required keyframe: {kf}")
+                self.assertTrue(res["keyframes"][kf].exists(), f"Keyframe file missing: {kf}")
+                self.assertGreater(res["keyframes"][kf].stat().st_size, 1000)
 
     @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
     def test_cli_render_demo_stance(self):

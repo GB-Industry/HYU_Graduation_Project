@@ -255,22 +255,40 @@ def launch_visual_viewer(
     init_root_qpos = data.qpos[0:7].copy()
 
     if mode == "transition":
-        retarget_4pt = solve_retargeted_stance(model, scene, profile)
+        spec_4pt = StanceSpecification(pelvis_wall_distance=0.52)
+        retarget_4pt = solve_retargeted_stance(model, scene, profile, spec=spec_4pt)
+        spec_preshift = StanceSpecification(
+            pelvis_wall_distance=0.52,
+            pelvis_lateral_bias=-0.16,
+            torso_orientation=(-0.08, -0.10, -0.05),
+            hand_holds={Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"},
+        )
+        retarget_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
         spec_support = StanceSpecification(
+            pelvis_wall_distance=0.52,
             pelvis_lateral_bias=-0.16,
             torso_orientation=(-0.08, -0.10, -0.05),
             free_limbs=(Limb.RIGHT_HAND,),
-            custom_limb_targets={Limb.RIGHT_HAND: (0.28, -0.10, 1.48)},
+            custom_limb_targets={Limb.RIGHT_HAND: (0.28, -0.10, 1.50)},
         )
         retarget_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
-        spec_reach = StanceSpecification(
-            pelvis_lateral_bias=-0.08,
-            pelvis_height_bias=-0.04,
-            torso_orientation=(0.08, -0.06, 0.04),
-            custom_limb_targets={Limb.RIGHT_HAND: (0.35, -0.02, 1.55)},
+
+        spec_final = StanceSpecification(
+            pelvis_wall_distance=0.52,
+            hand_holds={Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H5"},
         )
-        retarget_reach = solve_retargeted_stance(model, scene, profile, spec=spec_reach)
-        target_h4 = scene.region("H4")
+        retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
+
+        reach_target_pose = retarget_support.target_pose.copy()
+        for k in retarget_final.target_pose:
+            reach_target_pose[k] = 0.5 * retarget_support.target_pose[k] + 0.5 * retarget_final.target_pose[k]
+        reach_target_pose["right_shoulder_pitch"] = 1.48
+        reach_target_pose["right_shoulder_roll"] = -0.05
+        reach_target_pose["right_shoulder_yaw"] = 0.05
+        reach_target_pose["right_elbow"] = 0.65
+        reach_target_pose["right_wrist"] = 0.0
+
+        target_h5 = scene.region("H5")
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
         configure_camera(viewer.cam, model)
@@ -286,26 +304,26 @@ def launch_visual_viewer(
                     setup_static_stance(model, data, scene, profile=profile, manager=gm)
                 elif cycle == 56 and gm is not None:
                     gm.detach(Limb.RIGHT_HAND)
-                elif 110 <= cycle < 150 and gm is not None:
+                elif 116 <= cycle < 156 and gm is not None:
                     if not gm.is_attached(Limb.RIGHT_HAND):
-                        if gm.can_attach(Limb.RIGHT_HAND, target_h4, max_distance=0.15):
-                            gm.attach(Limb.RIGHT_HAND, target_h4)
+                        if gm.can_attach(Limb.RIGHT_HAND, target_h5, max_distance=0.15):
+                            gm.attach(Limb.RIGHT_HAND, target_h5)
 
                 if cycle < 24:
                     t = retarget_4pt.target_pose
                 elif cycle < 56:
                     alpha = (cycle - 24) / 32.0
-                    t = {k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_support.target_pose[k] for k in retarget_4pt.target_pose}
-                elif cycle < 80:
+                    t = {k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_preshift.target_pose[k] for k in retarget_4pt.target_pose}
+                elif cycle < 76:
                     t = retarget_support.target_pose
-                elif cycle < 110:
-                    alpha = (cycle - 80) / 30.0
-                    t = {k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * retarget_reach.target_pose[k] for k in retarget_support.target_pose}
-                elif cycle < 150:
-                    alpha = (cycle - 110) / 40.0
-                    t = {k: (1.0 - alpha) * retarget_reach.target_pose[k] + alpha * retarget_4pt.target_pose[k] for k in retarget_reach.target_pose}
+                elif cycle < 116:
+                    alpha = (cycle - 76) / 40.0
+                    t = {k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * reach_target_pose[k] for k in retarget_support.target_pose}
+                elif cycle < 156:
+                    alpha = (cycle - 116) / 40.0
+                    t = {k: (1.0 - alpha) * reach_target_pose[k] + alpha * retarget_final.target_pose[k] for k in reach_target_pose}
                 else:
-                    t = retarget_4pt.target_pose
+                    t = retarget_final.target_pose
 
                 compute_pose_control(model, data, target_pose=t, kp=30.0, kd=3.0)
                 step_count += 1

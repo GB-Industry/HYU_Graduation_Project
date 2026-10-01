@@ -98,7 +98,9 @@ def _draw_hud(
     rh_status: str,
     lh_load: float,
     rh_load: float,
-    target_hold: str = "H4",
+    target_hold: str = "H5",
+    from_hold: str = "H4",
+    is_initial_hold: bool = False,
     profile_name: str = "base",
 ) -> Image.Image:
     """Draw a clean, non-intrusive HUD overlay on the upper-left of the image."""
@@ -109,7 +111,7 @@ def _draw_hud(
     draw.rectangle([(18, 18), (18 + box_w, 18 + box_h)], fill=(12, 18, 28, 220), outline=(50, 90, 140, 240), width=2)
 
     # Line 1: Header + Mode / Phase
-    draw.text((32, 26), f"Boulder Prototype v1.5 | {title}", fill=(240, 245, 255))
+    draw.text((32, 26), f"Boulder Prototype v1.5.2 | {title}", fill=(240, 245, 255))
     draw.text((450, 26), f"Profile: {profile_name}", fill=(255, 205, 60))
 
     # Line 2: Phase, Step & Root Elevation
@@ -120,7 +122,8 @@ def _draw_hud(
     lh_color = (130, 240, 160) if "ATTACH" in lh_status else (255, 140, 100)
     rh_color = (130, 240, 160) if "ATTACH" in rh_status else ((255, 230, 80) if "ELIGIBLE" in rh_status else (255, 150, 60))
 
-    draw.text((32, 74), f"LH (H3): {lh_status} ({lh_load:.1f}N)  |  RH ({target_hold}): {rh_status} ({rh_load:.1f}N)", fill=(210, 230, 245))
+    rh_hold = from_hold if is_initial_hold else target_hold
+    draw.text((32, 74), f"LH (H3): {lh_status} ({lh_load:.1f}N)  |  RH ({rh_hold}): {rh_status} ({rh_load:.1f}N)", fill=(210, 230, 245))
     return img
 
 
@@ -193,14 +196,14 @@ def render_single_limb_reach_transition(
     output_dir: Path | None = None,
     limb: Limb = Limb.RIGHT_HAND,
     from_region_id: str = "H4",
-    to_region_id: str = "H4",
+    to_region_id: str = "H5",
     steps: int = 210,
     fps: int = 30,
     width: int = 1280,
     height: int = 720,
     save_keyframes: bool = True,
 ) -> dict[str, Any]:
-    """Render the full 6-stage single-limb reach transition to MP4, GIF, and keyframe images."""
+    """Render the full 7-stage single-limb reach transition to MP4, GIF, and keyframe images."""
     mujoco = _import_mujoco()
     profile = PROFILES.get(profile_name, PROFILES["base"])
     out_dir = output_dir or (HERE / "outputs" / "visual")
@@ -212,13 +215,27 @@ def render_single_limb_reach_transition(
     data = mujoco.MjData(model)
 
     gm = setup_static_stance(model, data, scene, profile=profile)
-    retarget_4pt = solve_retargeted_stance(model, scene, profile)
 
-    # Lateral shift over supporting limbs
+    # 1. Initial 4-point stance
+    spec_4pt = StanceSpecification(pelvis_wall_distance=0.52)
+    retarget_4pt = solve_retargeted_stance(model, scene, profile, spec=spec_4pt)
+
+    # 2. Pre-shift posture: lateral shift over supporting limbs while all 4 points remain attached
     lat_shift = -0.16 if limb == Limb.RIGHT_HAND else 0.16
     torso_yaw = -0.08 if limb == Limb.RIGHT_HAND else 0.08
-    support_target = (0.28, -0.10, 1.48) if limb == Limb.RIGHT_HAND else (-0.28, -0.10, 1.48)
+    hand_holds_init = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
+    spec_preshift = StanceSpecification(
+        pelvis_wall_distance=0.52,
+        pelvis_lateral_bias=lat_shift,
+        torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
+        hand_holds=hand_holds_init,
+    )
+    retarget_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
+
+    # 3. Support posture: lateral shift over supporting limbs with released limb free
+    support_target = (0.28, -0.10, 1.50) if limb == Limb.RIGHT_HAND else (-0.28, -0.10, 1.50)
     spec_support = StanceSpecification(
+        pelvis_wall_distance=0.52,
         pelvis_lateral_bias=lat_shift,
         torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
         free_limbs=(limb,),
@@ -226,34 +243,53 @@ def render_single_limb_reach_transition(
     )
     retarget_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
 
-    reach_target = (0.35, -0.02, 1.55) if limb == Limb.RIGHT_HAND else (-0.38, -0.02, 1.48)
-    if to_region_id != ("H4" if limb == Limb.RIGHT_HAND else "H3"):
-        reach_target = tuple(float(v) for v in scene.region(to_region_id).position)
-    spec_reach = StanceSpecification(
-        pelvis_lateral_bias=lat_shift * 0.5,
-        pelvis_height_bias=-0.04,
-        torso_orientation=(-torso_yaw, -0.06, 0.04 if limb == Limb.RIGHT_HAND else -0.04),
-        custom_limb_targets={limb: reach_target},
-    )
-    retarget_reach = solve_retargeted_stance(model, scene, profile, spec=spec_reach)
-
+    # 4. Final stance on target hold
     if to_region_id != from_region_id:
         hand_holds = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
         hand_holds[limb] = to_region_id
-        spec_final = StanceSpecification(hand_holds=hand_holds)
+        spec_final = StanceSpecification(pelvis_wall_distance=0.52, hand_holds=hand_holds)
         retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
+
+        reach_target_pose = retarget_support.target_pose.copy()
+        for k in retarget_final.target_pose:
+            reach_target_pose[k] = 0.5 * retarget_support.target_pose[k] + 0.5 * retarget_final.target_pose[k]
+        if limb == Limb.RIGHT_HAND:
+            reach_target_pose["right_shoulder_pitch"] = 1.48
+            reach_target_pose["right_shoulder_roll"] = -0.05
+            reach_target_pose["right_shoulder_yaw"] = 0.05
+            reach_target_pose["right_elbow"] = 0.65
+            reach_target_pose["right_wrist"] = 0.0
+        else:
+            reach_target_pose["left_shoulder_pitch"] = 1.48
+            reach_target_pose["left_shoulder_roll"] = 0.05
+            reach_target_pose["left_shoulder_yaw"] = -0.05
+            reach_target_pose["left_elbow"] = 0.65
+            reach_target_pose["left_wrist"] = 0.0
     else:
         retarget_final = retarget_4pt
+        reach_target = (0.35, -0.02, 1.55) if limb == Limb.RIGHT_HAND else (-0.38, -0.02, 1.48)
+        spec_reach = StanceSpecification(
+            pelvis_wall_distance=0.52,
+            pelvis_lateral_bias=lat_shift * 0.5,
+            pelvis_height_bias=-0.04,
+            torso_orientation=(-torso_yaw, -0.06, 0.04 if limb == Limb.RIGHT_HAND else -0.04),
+            custom_limb_targets={limb: reach_target},
+        )
+        reach_target_pose = solve_retargeted_stance(model, scene, profile, spec=spec_reach).target_pose
 
     target_region = scene.region(to_region_id)
 
-    # Visual hold identification: highlight target hold geom & site in emerald/gold
+    # Visual hold identification: highlight target hold (H5) in emerald/gold and start hold (H4)
     gid_target = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_{to_region_id}")
     sid_target = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"site_{to_region_id}")
     if gid_target >= 0:
-        model.geom_rgba[gid_target] = [0.18, 0.82, 0.42, 1.0]
+        model.geom_rgba[gid_target] = [0.18, 0.88, 0.45, 1.0]
     if sid_target >= 0:
         model.site_rgba[sid_target] = [1.0, 0.92, 0.15, 1.0]
+
+    gid_from = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_{from_region_id}")
+    if gid_from >= 0:
+        model.geom_rgba[gid_from] = [0.85, 0.45, 0.20, 1.0]
 
     sid_rh = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, END_EFFECTOR_SITES[Limb.RIGHT_HAND])
     sid_lh = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, END_EFFECTOR_SITES[Limb.LEFT_HAND])
@@ -264,20 +300,22 @@ def render_single_limb_reach_transition(
     renderer = mujoco.Renderer(model, height=height, width=width)
 
     # Dynamic transition cadence budgets
-    s_initial_end = min(24, max(12, int(steps * 0.12)))
-    s_preshift_end = s_initial_end + min(32, max(16, int(steps * 0.16)))
+    s_initial_end = min(24, max(6, int(steps * 0.12)))
+    s_preshift_end = s_initial_end + min(32, max(8, int(steps * 0.16)))
     s_release = s_preshift_end
-    s_support_end = s_release + min(24, max(12, int(steps * 0.12)))
-    s_reach_end = s_support_end + min(30, max(15, int(steps * 0.15)))
-    s_attach_end = s_reach_end + min(40, max(20, int(steps * 0.20)))
+    s_support_end = s_release + min(20, max(5, int(steps * 0.10)))
+    s_reach_end = s_support_end + min(40, max(6, int(steps * 0.20)))
+    s_attach_end = s_reach_end + min(40, max(6, int(steps * 0.20)))
 
+    # Exactly 7 keyframe milestones corresponding 1:1 to the 7 phases
     keyframe_milestones = {
-        s_initial_end - 4: "transition_00_initial.png",
-        s_release: "transition_01_release.png",
-        s_support_end - 4: "transition_02_support.png",
-        s_reach_end - 4: "transition_03_reach.png",
-        s_attach_end - 6: "transition_04_attach.png",
-        steps - 10: "transition_05_stabilized.png",
+        max(0, s_initial_end - 4): "transition_00_initial.png",
+        max(1, s_preshift_end - 2): "transition_01_pre_shift.png",
+        s_release: "transition_02_release.png",
+        min(steps - 1, s_support_end - 2): "transition_03_support.png",
+        min(steps - 1, s_reach_end - 2): "transition_04_reach.png",
+        min(steps - 1, s_attach_end - 4): "transition_05_attach.png",
+        max(0, steps - 10): "transition_06_stabilized.png",
     }
     saved_keyframes: dict[str, Path] = {}
 
@@ -289,6 +327,7 @@ def render_single_limb_reach_transition(
 
     print(f"[Renderer] Simulating and rendering {steps} transition steps ({profile.name})...")
     for step_idx in range(steps):
+        ctrl_kp, ctrl_kd = 30.0, 3.0
         # 1. State machine & control targets
         if step_idx < s_initial_end:
             phase = TransitionPhase.INITIAL_STANCE
@@ -297,7 +336,7 @@ def render_single_limb_reach_transition(
             phase = TransitionPhase.PRE_SHIFT
             alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
             targets = {
-                k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_support.target_pose[k]
+                k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_preshift.target_pose[k]
                 for k in retarget_4pt.target_pose
             }
         elif step_idx == s_release:
@@ -311,16 +350,18 @@ def render_single_limb_reach_transition(
             phase = TransitionPhase.REACH_PHASE
             alpha = (step_idx - s_support_end) / float(s_reach_end - s_support_end)
             targets = {
-                k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * retarget_reach.target_pose[k]
+                k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * reach_target_pose[k]
                 for k in retarget_support.target_pose
             }
+            ctrl_kp, ctrl_kd = 35.0, 2.0
         elif step_idx < s_attach_end:
             phase = TransitionPhase.ATTACH_PHASE
             alpha = (step_idx - s_reach_end) / float(s_attach_end - s_reach_end)
             targets = {
-                k: (1.0 - alpha) * retarget_reach.target_pose[k] + alpha * retarget_final.target_pose[k]
-                for k in retarget_reach.target_pose
+                k: (1.0 - alpha) * reach_target_pose[k] + alpha * retarget_final.target_pose[k]
+                for k in reach_target_pose
             }
+            ctrl_kp, ctrl_kd = 35.0, 2.0
             can_att = gm.can_attach(limb, target_region, max_distance=0.15)
             if can_att:
                 eligibility_detected = True
@@ -344,7 +385,18 @@ def render_single_limb_reach_transition(
                 model.site_rgba[sid_rh] = [1.0, 0.55, 0.10, 1.0]  # Free/reaching (orange)
 
         # 3. Step physics
-        compute_pose_control(model, data, target_pose=targets, kp=30.0, kd=3.0)
+        compute_pose_control(model, data, target_pose=targets, kp=ctrl_kp, kd=ctrl_kd)
+        if phase == TransitionPhase.PRE_SHIFT:
+            alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
+            if alpha > 0.5:
+                scale = 1.0 - (alpha - 0.5) / 0.5 * 0.8
+                limb_prefix = "right_" if limb == Limb.RIGHT_HAND else "left_"
+                for aid in range(model.nu):
+                    jid = int(model.actuator_trnid[aid, 0])
+                    jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+                    if jname and limb_prefix in jname and ("shoulder" in jname or "elbow" in jname or "wrist" in jname):
+                        data.ctrl[aid] *= scale
+
         mujoco.mj_step(model, data)
 
         # 4. Render frame
@@ -359,6 +411,7 @@ def render_single_limb_reach_transition(
         lh_text = "ATTACHED" if is_lh_attached else "FREE"
 
         phase_label = phase.value.replace("_", " ").upper()
+        is_initial_hold = (step_idx < s_release)
         img = _draw_hud(
             img,
             title="Single-Limb Reach Transition",
@@ -371,6 +424,8 @@ def render_single_limb_reach_transition(
             lh_load=lh_load,
             rh_load=rh_load,
             target_hold=to_region_id,
+            from_hold=from_region_id,
+            is_initial_hold=is_initial_hold,
             profile_name=profile.name,
         )
 
@@ -471,7 +526,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 60)
-    print("Boulder Prototype v1.5 -- Offscreen Visual Verification Renderer")
+    print("Boulder Prototype v1.5.2 -- Offscreen Visual Verification Renderer")
     print(f"Output Directory: {out_dir}")
     print(f"Resolution:       {args.width}x{args.height} @ {args.fps}fps")
     print(f"Selected Mode:    {args.mode}")
@@ -497,7 +552,8 @@ def main() -> int:
             profile_name=args.profile,
             output_dir=out_dir,
             limb=Limb.RIGHT_HAND,
-            to_region_id="H4",
+            from_region_id="H4",
+            to_region_id="H5",
             steps=210,
             fps=args.fps,
             width=args.width,

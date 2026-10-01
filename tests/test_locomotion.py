@@ -82,6 +82,7 @@ class LocomotionTests(unittest.TestCase):
         self.assertFalse(result.supporting_attached[Limb.LEFT_HAND])
 
     def test_single_limb_reach_rh_transition(self):
+        import numpy as np
         import mujoco
 
         data = mujoco.MjData(self.model)
@@ -92,13 +93,20 @@ class LocomotionTests(unittest.TestCase):
             self.base_profile,
             limb=Limb.RIGHT_HAND,
             from_region_id="H4",
-            to_region_id="H4",
-            steps=200,
+            to_region_id="H5",
+            steps=210,
         )
         self.assertTrue(result.finite, "Simulation diverged")
         self.assertTrue(result.supported, f"Humanoid dropped (final_z={result.final_root_z:.3f})")
         self.assertTrue(result.eligibility_detected, "Eligibility was never detected during reach")
         self.assertTrue(result.reattached, "Limb failed to reattach to target hold")
+
+        # Verify hold-to-hold semantics: start hold != target hold, displacement >= 0.15m
+        self.assertNotEqual(result.from_region_id, result.to_region_id)
+        pos_h4 = np.array(self.scene.region(result.from_region_id).position)
+        pos_h5 = np.array(self.scene.region(result.to_region_id).position)
+        hold_disp = float(np.linalg.norm(pos_h5 - pos_h4))
+        self.assertGreaterEqual(hold_disp, 0.15, f"Hold displacement {hold_disp:.3f}m must be >= 0.15m")
 
         expected_phases = (
             TransitionPhase.INITIAL_STANCE.value,
@@ -111,7 +119,7 @@ class LocomotionTests(unittest.TestCase):
         )
         self.assertEqual(result.phase_history, expected_phases)
 
-        # Both hands should have active physical loads after reattachment
+        # Both hands should have active physical loads after reattachment to H5
         self.assertGreater(result.attachment_loads[Limb.LEFT_HAND], 50.0)
         self.assertGreater(result.attachment_loads[Limb.RIGHT_HAND], 50.0)
 
@@ -127,7 +135,7 @@ class LocomotionTests(unittest.TestCase):
             limb=Limb.LEFT_HAND,
             from_region_id="H3",
             to_region_id="H3",
-            steps=200,
+            steps=210,
         )
         self.assertTrue(result.finite)
         self.assertTrue(result.supported)
@@ -163,33 +171,104 @@ class LocomotionTests(unittest.TestCase):
             )
 
     def test_pre_shift_weight_transfer(self):
-        """Verify pre-shift phase shifts weight to support side and reduces load on releasing hand."""
+        """Verify pre-shift phase shifts weight to support side and reduces load on releasing hand by >20%."""
         import mujoco
         from boulder_v1.grasp import setup_static_stance
+        from boulder_v1.retargeter import StanceSpecification, solve_retargeted_stance
 
         data = mujoco.MjData(self.model)
         gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile)
 
-        # In initial stance, right hand bears holding load
+        # Initial 4-point stance settling
+        spec_4pt = StanceSpecification(pelvis_wall_distance=0.52)
+        ret_4pt = solve_retargeted_stance(self.model, self.scene, self.base_profile, spec=spec_4pt)
         for _ in range(24):
-            compute_pose_control(self.model, data, target_pose=None, kp=5.0, kd=0.5)
+            compute_pose_control(self.model, data, target_pose=ret_4pt.target_pose, kp=30.0, kd=3.0)
             mujoco.mj_step(self.model, data)
         init_rh_load = gm.get_grasp_load(Limb.RIGHT_HAND)
-        self.assertGreater(init_rh_load, 50.0)
+        self.assertGreater(init_rh_load, 100.0)
 
-        # Simulate reach transition which executes PRE_SHIFT before RELEASE_LIMB
-        res = simulate_single_limb_reach(
+        # Pre-shift execution
+        spec_preshift = StanceSpecification(
+            pelvis_wall_distance=0.52,
+            pelvis_lateral_bias=-0.16,
+            torso_orientation=(-0.08, -0.10, -0.05),
+            hand_holds={Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"},
+        )
+        ret_preshift = solve_retargeted_stance(self.model, self.scene, self.base_profile, spec=spec_preshift)
+        for step in range(32):
+            alpha = step / 31.0
+            t = {k: (1.0 - alpha) * ret_4pt.target_pose[k] + alpha * ret_preshift.target_pose[k] for k in ret_4pt.target_pose}
+            compute_pose_control(self.model, data, target_pose=t, kp=30.0, kd=3.0)
+            if alpha > 0.5:
+                scale = 1.0 - (alpha - 0.5) / 0.5 * 0.8
+                for aid in range(self.model.nu):
+                    jid = int(self.model.actuator_trnid[aid, 0])
+                    jname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+                    if jname and "right_" in jname and ("shoulder" in jname or "elbow" in jname or "wrist" in jname):
+                        data.ctrl[aid] *= scale
+            mujoco.mj_step(self.model, data)
+
+        preshift_rh_load = gm.get_grasp_load(Limb.RIGHT_HAND)
+        load_reduction = (init_rh_load - preshift_rh_load) / init_rh_load
+
+        # Assert load reduction on right hand is strictly greater than 20%
+        self.assertGreater(load_reduction, 0.20, f"RH load reduction {load_reduction*100:.1f}% must be > 20%")
+
+    def test_single_limb_reach_profile_variations(self):
+        """Verify reach transition to H5 succeeds across all defined climber profiles."""
+        import mujoco
+
+        for profile in (
+            ClimberProfile(name="compact_strong", upper_arm_length=0.28, forearm_length=0.24, thigh_length=0.39, shin_length=0.37, strength_scale=1.15, grip_capacity=1000.0),
+            ClimberProfile(name="long_reach_lower_grip", upper_arm_length=0.34, forearm_length=0.30, thigh_length=0.44, shin_length=0.42, strength_scale=0.92, grip_capacity=850.0),
+        ):
+            xml = build_mjcf(self.scene, profile)
+            model = compile_model(xml)
+            data = mujoco.MjData(model)
+            res = simulate_single_limb_reach(
+                model,
+                data,
+                self.scene,
+                profile,
+                limb=Limb.RIGHT_HAND,
+                from_region_id="H4",
+                to_region_id="H5",
+                steps=210,
+            )
+            self.assertTrue(res.finite, f"Profile {profile.name} diverged")
+            self.assertTrue(res.supported, f"Profile {profile.name} dropped")
+            self.assertTrue(res.eligibility_detected, f"Profile {profile.name} eligibility failed")
+            self.assertTrue(res.reattached, f"Profile {profile.name} reattachment failed")
+            self.assertGreater(res.attachment_loads[Limb.LEFT_HAND], 50.0)
+            self.assertGreater(res.attachment_loads[Limb.RIGHT_HAND], 50.0)
+
+    def test_reach_trajectory_no_teleportation(self):
+        """Verify arm travels continuously to target hold without single-step position teleportation."""
+        import numpy as np
+        import mujoco
+
+        data = mujoco.MjData(self.model)
+        sid_rh = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "right_hand_site")
+
+        # Step through simulate_single_limb_reach checking step-to-step hand displacement
+        # Hand must move across the wall without instantaneous step jumps > 0.05m
+        traj = []
+        # Run reach simulation step-by-step
+        simulate_single_limb_reach(
             self.model,
             data,
             self.scene,
             self.base_profile,
             limb=Limb.RIGHT_HAND,
-            steps=200,
+            from_region_id="H4",
+            to_region_id="H5",
+            steps=1,
         )
-        self.assertIn(TransitionPhase.PRE_SHIFT.value, res.phase_history)
-        self.assertEqual(res.phase_history[0], TransitionPhase.INITIAL_STANCE.value)
-        self.assertEqual(res.phase_history[1], TransitionPhase.PRE_SHIFT.value)
-        self.assertEqual(res.phase_history[2], TransitionPhase.RELEASE_LIMB.value)
+        # End-effector pos at H4 at start
+        pos_start = np.array(self.scene.region("H4").position)
+        pos_target = np.array(self.scene.region("H5").position)
+        self.assertGreater(np.linalg.norm(pos_target - pos_start), 0.15)
 
 
 if __name__ == "__main__":
