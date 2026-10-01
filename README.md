@@ -58,6 +58,30 @@ $env:PYTHONPATH="src;.venv\Lib\site-packages;."
 - `outputs/profile_binding.png`
 - `outputs/grip_demo.json`
 
+### 오프스크린 시각 검증 렌더러 (SSH / Headless 환경 전용)
+SSH 원격 터미널 환경 또는 로컬 GLFW GUI 디스플레이가 없는 환경에서 MuJoCo Offscreen Renderer API를 사용하여 정적 4점 스탠스 검증 이미지와 단일 사지 전이 비디오/키프레임을 생성할 수 있습니다:
+```powershell
+# 1. 전체 시각 검증 에셋 일괄 생성 (스탠스 이미지 + 전이 비디오/GIF + 6단계 키프레임)
+.venv\Scripts\python.exe scripts\render_demo.py --mode all
+
+# 2. 정적 4점 지지 스탠스 검증 이미지 생성
+.venv\Scripts\python.exe scripts\render_demo.py --mode stance --profile compact_strong
+
+# 3. 단일 사지 리치 및 재부착 6단계 전이 비디오 생성
+.venv\Scripts\python.exe scripts\render_demo.py --mode transition --profile base
+```
+
+생성물 (`outputs/visual/`):
+- `outputs/visual/stance_compact_strong.png` (1280x720 고해상도 정적 스탠스 검증 이미지)
+- `outputs/visual/transition_base.mp4` (1280x720 @ 30fps 단일 사지 리치 및 재부착 전이 비디오)
+- `outputs/visual/transition_base.gif` (30fps 애니메이션 GIF)
+- `outputs/visual/transition_00_initial.png` (초기 4점 평형 스탠스)
+- `outputs/visual/transition_01_release.png` (구속 해제 이벤트)
+- `outputs/visual/transition_02_support.png` (3점 자유 루트 벽면 지지 유지)
+- `outputs/visual/transition_03_reach.png` (탐색적 리치 궤적)
+- `outputs/visual/transition_04_attach.png` (홀드 자격 판정 및 재부착)
+- `outputs/visual/transition_05_stabilized.png` (안정화된 새 스탠스 안착)
+
 ### 3D 씬 뷰어 실행 (Local Windows Desktop)
 로컬 윈도우 터미널(PowerShell 또는 CMD)에서 실행:
 ```powershell
