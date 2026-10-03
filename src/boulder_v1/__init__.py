@@ -1,10 +1,12 @@
 from .contact import GripController, can_attach, contact_allowed, effective_grip_capacity
 from .grasp import (
+    AttachmentStateError,
     STATIC_STANCE_QPOS,
     STATIC_STANCE_TARGETS,
     GraspAttachment,
     GraspManager,
     StanceResult,
+    initialize_episode,
     setup_static_stance,
     simulate_static_stance,
 )
@@ -13,6 +15,7 @@ from .locomotion import (
     StateSummary,
     ThreePointSupportResult,
     TransitionPhase,
+    TransitionObservation,
     TransitionRequest,
     TransitionResult,
     TransitionSequenceResult,
@@ -41,6 +44,7 @@ from .scene_factory import make_synthetic_scene
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, SourceType, WallSurface
 
 __all__ = [
+    "AttachmentStateError",
     "Affordance",
     "BoulderScene",
     "ClimberProfile",
@@ -64,6 +68,7 @@ __all__ = [
     "StateSummary",
     "ThreePointSupportResult",
     "TransitionPhase",
+    "TransitionObservation",
     "TransitionRequest",
     "TransitionResult",
     "TransitionSequenceResult",
@@ -81,6 +86,7 @@ __all__ = [
     "get_end_effector_positions",
     "get_grasp_equality_name",
     "get_state_summary",
+    "initialize_episode",
     "make_synthetic_scene",
     "mujoco_available",
     "run_pose_control",
@@ -91,4 +97,3 @@ __all__ = [
     "smoke_step",
     "solve_retargeted_stance",
 ]
-

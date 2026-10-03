@@ -15,6 +15,7 @@ from boulder_v1 import (
     can_attach,
     compile_model,
     compute_pose_control,
+    initialize_episode,
     make_synthetic_scene,
     setup_static_stance,
     simulate_static_stance,
@@ -148,8 +149,10 @@ def main() -> None:
             f"max_err={max(retarget_res.errors.values()) * 1000.0:.2f}mm"
         )
 
+        support_manager = initialize_episode(model, data, scene, profile=long_reach)
         three_pt_res = simulate_three_point_support(
-            model, data, scene, long_reach, released_limb=Limb.RIGHT_HAND, steps=200
+            model, data, scene, long_reach, released_limb=Limb.RIGHT_HAND, steps=200,
+            manager=support_manager,
         )
         print(
             f"3-Point Support ({long_reach.name}, RH released): "
@@ -159,11 +162,15 @@ def main() -> None:
         )
 
         reach_data = mujoco.MjData(model)
+        reach_manager = initialize_episode(model, reach_data, scene, profile=long_reach, attach_feet=True)
         reach_res = simulate_single_limb_reach(
-            model, reach_data, scene, long_reach, limb=Limb.RIGHT_HAND, steps=200
+            model, reach_data, scene, long_reach, limb=Limb.RIGHT_HAND, steps=200,
+            manager=reach_manager,
         )
         print(
             f"Single-Limb Reach ({long_reach.name}, RH): "
+            f"success={reach_res.success} status={reach_res.status.value} "
+            f"steps={reach_res.steps} duration={reach_res.duration:.3f}s "
             f"finite={reach_res.finite} supported={reach_res.supported} "
             f"eligibility={reach_res.eligibility_detected} reattached={reach_res.reattached} "
             f"final_z={reach_res.final_root_z:.3f}m\n"

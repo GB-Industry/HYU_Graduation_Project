@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import math
 import os
 from pathlib import Path
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "src"))
@@ -14,25 +15,23 @@ sys.path.insert(0, str(HERE / "src"))
 from boulder_v1 import (
     ClimberProfile,
     END_EFFECTOR_SITE_NAMES,
-    END_EFFECTOR_SITES,
     GraspManager,
     Limb,
     STATIC_STANCE_TARGETS,
     build_mjcf,
     compile_model,
     compute_pose_control,
+    execute_transition_sequence,
     get_end_effector_positions,
+    initialize_episode,
     make_synthetic_scene,
     mujoco_available,
     run_pose_control,
     setup_static_stance,
-    simulate_single_limb_reach,
     simulate_static_stance,
-    simulate_three_point_support,
-    solve_retargeted_stance,
-    StanceSpecification,
+    TransitionObservation,
     TransitionRequest,
-    execute_transition_sequence,
+    TransitionSequenceResult,
 )
 from boulder_v1.runtime import _import_mujoco
 
@@ -112,8 +111,7 @@ def print_mode_banner(mode: str) -> None:
         print("Selection Note: Selected via CLI flag '--mode transition'.")
         print("                (This cannot be toggled from within the MuJoCo GUI window)")
         print("Physics:        REAL free-root physics under full gravity (NO root weld).")
-        print("Cadence:        6-stage deterministic transition sequence:")
-        print("                initial_stance -> release_limb -> support_phase -> reach_phase -> attach_phase -> stabilized_stance")
+        print("Cadence:        Authoritative executor phases, including pre-shift and settling.")
         print("Grasp:          Dynamic detach and deterministic reattachment via GraspManager.")
     elif mode == "pose":
         print("[Viewer Mode: POSE (Actuator & Morphology Visualization)]")
@@ -124,6 +122,7 @@ def print_mode_banner(mode: str) -> None:
         print("                sites without falling under gravity.")
         print("                (NOTE: This is NOT a balance controller; hold grasp constraints")
         print("                 are demonstrated in '--mode stance').")
+        print("Validation:     Debug visualization only, NOT transition validation.")
     else:
         print("[Viewer Mode: FREE (Real Free-Root Physics)]")
         print("Selection Note: Selected via CLI flag '--mode free'.")
@@ -131,13 +130,64 @@ def print_mode_banner(mode: str) -> None:
         print("Stabilization:  NONE (Unconstrained free-root physics under gravity).")
         print("                Falling to the floor is expected as the character has no")
         print("                standing balance policy or hold attachments yet.")
+        print("Validation:     Free-physics debug only, NOT transition validation.")
+    if mode in ("transition", "sequence"):
+        print("Playback:       One execution only; success or failure endpoint stays frozen.")
     print("=" * 60)
+
+
+def _transition_requests(mode: str, steps: int) -> list[TransitionRequest]:
+    moves = [TransitionRequest(Limb.RIGHT_HAND, "H4", "H5", steps=steps)]
+    if mode == "sequence":
+        moves.extend([
+            TransitionRequest(Limb.LEFT_FOOT, "H1", "H6", steps=steps),
+            TransitionRequest(Limb.LEFT_HAND, "H3", "H7", steps=steps),
+        ])
+    return moves
+
+
+def _format_contacts(contacts: dict[Limb, str]) -> str:
+    return ", ".join(f"{limb.value}:{hold}" for limb, hold in contacts.items()) or "none"
+
+
+def _report_sequence_result(
+    result: TransitionSequenceResult,
+    total_moves: int,
+    log: Callable[[str], None] = print,
+) -> bool:
+    for index, move in enumerate(result.transition_results):
+        phase = move.phases_traversed[-1] if move.phases_traversed else "none"
+        log(
+            f"  Move {index + 1}/{total_moves}: {move.limb.value} "
+            f"{move.source_hold} -> {move.target_hold} "
+            f"status={move.status.value} phase={phase}"
+        )
+        log(f"    Phases: {' -> '.join(move.phases_traversed)}")
+        log(f"    Steps: {move.steps}; duration: {move.duration:.3f} s; time: {move.time:.3f} s")
+        log(f"    Finite: {move.final_state.finite}; root z: {move.final_state.root_pos[2]:+.3f} m")
+        log(f"    Attachments: {_format_contacts(move.final_contact_configuration)}")
+        log(f"    Reason: {move.reason}")
+    log(f"  Completed moves: {result.completed_moves}/{total_moves}")
+    if result.failed_move_index is not None:
+        log(f"  Failed move: {result.failed_move_index + 1}")
+    log(f"  Total steps: {result.total_steps}; duration: {result.total_time:.3f} s")
+    log(f"  Final time: {result.final_state_summary.time:.3f} s; finite: {result.final_state_summary.finite}")
+    log(f"  Final attachments: {_format_contacts(result.final_contact_configuration)}")
+    if result.success:
+        log("[SUCCESS] Requested movement completed and settled.")
+    else:
+        log("[FAILURE] Requested movement did not complete.")
+    return result.success
+
+
+class _ViewerInterrupted(RuntimeError):
+    """Cancel executor playback when its observer can no longer display it."""
 
 
 def validate_scene_headlessly(
     profile_name: str = "base",
     mode: str = "stance",
-    steps: int = 400,
+    steps: int = 210,
     verbose: bool = True,
 ) -> bool:
     def _log(msg: str = "") -> None:
@@ -176,42 +226,12 @@ def validate_scene_headlessly(
             f"world pos = ({pos[0]:+.3f}, {pos[1]:+.3f}, {pos[2]:+.3f}) m"
         )
 
-    if mode == "sequence":
-        _log("\n--- Deterministic Multi-Limb Sequence Verification (No Reset) ---")
-        gm = setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
-        trans_steps = max(steps, 150)
-        moves = [
-            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=trans_steps),
-            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=trans_steps),
-            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=trans_steps),
-        ]
-        seq_res = execute_transition_sequence(model, data, scene, profile, moves, manager=gm)
-        _log(f"  Success:            {seq_res.success}")
-        _log(f"  Completed moves:    {seq_res.completed_moves} / {len(moves)}")
-        _log(f"  Total time:         {seq_res.total_time:.3f} s (monotonic, no reset)")
-        _log(f"  Final root z:       {seq_res.final_state_summary.root_pos[2]:+.3f} m")
-        _log(f"  Final contacts:     {', '.join(f'{l.value}:{h}' for l, h in seq_res.final_contact_configuration.items())}")
-        if not seq_res.success:
-            raise RuntimeError(f"Sequence execution failed on move {seq_res.failed_move_index}!")
-    elif mode == "transition":
-        _log("\n--- Deterministic Single-Limb Reach Transition Verification ---")
-        trans_steps = max(steps, 150)
-        result = simulate_single_limb_reach(model, data, scene, profile, steps=trans_steps)
-        _log(f"  Steps simulated:      {result.steps} ({result.time:.3f} s)")
-        _log(f"  Numerically finite:   {result.finite}")
-        _log(f"  Supported on wall:    {result.supported} (final root z = {result.final_root_z:+.3f} m)")
-        _log(f"  Eligibility detected: {result.eligibility_detected}")
-        _log(f"  Limb reattached:      {result.reattached}")
-        _log(f"  Phase sequence:       {' -> '.join(result.phase_history)}")
-        _log(f"  LH active load:       {result.attachment_loads[Limb.LEFT_HAND]:.1f} N")
-        _log(f"  RH active load:       {result.attachment_loads[Limb.RIGHT_HAND]:.1f} N")
-
-        if not result.finite:
-            raise RuntimeError("Reach transition resulted in non-finite values!")
-        if not result.supported:
-            raise RuntimeError("Climber fell below 0.8m during reach transition!")
-        if not result.reattached:
-            raise RuntimeError("Limb failed to reattach to hold during reach transition!")
+    if mode in ("transition", "sequence"):
+        _log(f"\n--- Authoritative {mode.title()} Execution (No Reset) ---")
+        gm = initialize_episode(model, data, scene, profile=profile, attach_feet=True)
+        moves = _transition_requests(mode, steps)
+        result = execute_transition_sequence(model, data, scene, profile, moves, manager=gm)
+        return _report_sequence_result(result, len(moves), _log)
     elif mode == "stance":
         _log("\n--- Deterministic Static Four-Point Stance Verification ---")
         result = simulate_static_stance(model, data, scene, profile, steps=steps)
@@ -226,7 +246,7 @@ def validate_scene_headlessly(
         if not result.supported:
             raise RuntimeError("Climber fell from wall in static stance simulation!")
     else:
-        _log("\n--- Deterministic Pose Control Sanity Check ---")
+        _log("\n--- Pose/Free Debug Sanity Check (NOT Transition Validation) ---")
         stabilize_root = (mode == "pose")
         res = run_pose_control(xml, steps=steps, stabilize_root=stabilize_root)
         _log(f"  Root stabilization:  {stabilize_root}")
@@ -241,7 +261,10 @@ def validate_scene_headlessly(
         if not res.error_reduced:
             raise RuntimeError("Pose control failed to reduce error toward target pose!")
 
-    _log("\n[SUCCESS] Headless physics, morphology, end-effector, and grasp foundation verified.\n")
+    if mode == "stance":
+        _log("\n[SUCCESS] Static stance sanity check passed; no transition was requested.\n")
+    else:
+        _log("\n[SUCCESS] Debug sanity check passed; NOT transition validation.\n")
     return True
 
 
@@ -249,6 +272,7 @@ def launch_visual_viewer(
     profile_name: str = "base",
     mode: str = "stance",
     duration: float | None = None,
+    steps: int = 210,
 ) -> int:
     profile = PROFILES.get(profile_name, PROFILES["base"])
     scene = make_synthetic_scene()
@@ -270,112 +294,125 @@ def launch_visual_viewer(
     print("  - Left click + drag: Rotate camera")
     print("  - Right click + drag: Pan camera")
     print("  - Scroll wheel: Zoom")
-    print("  - Space: Pause / Unpause simulation")
     print("  - Close window or Ctrl+C to exit")
     print("=" * 60)
 
-    gm = None
-    if mode in ("stance", "transition"):
-        gm = setup_static_stance(model, data, scene, profile=profile)
-    init_root_qpos = data.qpos[0:7].copy()
+    if mode in ("transition", "sequence"):
+        gm = initialize_episode(model, data, scene, profile=profile, attach_feet=True)
+    elif mode == "stance":
+        setup_static_stance(model, data, scene, profile=profile)
+    if mode == "pose":
+        init_root_qpos = data.qpos[0:7].copy()
 
-    if mode == "transition":
-        spec_4pt = StanceSpecification(pelvis_wall_distance=0.52)
-        retarget_4pt = solve_retargeted_stance(model, scene, profile, spec=spec_4pt)
-        spec_preshift = StanceSpecification(
-            pelvis_wall_distance=0.52,
-            pelvis_lateral_bias=-0.16,
-            torso_orientation=(-0.08, -0.10, -0.05),
-            hand_holds={Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"},
-        )
-        retarget_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
-        spec_support = StanceSpecification(
-            pelvis_wall_distance=0.52,
-            pelvis_lateral_bias=-0.16,
-            torso_orientation=(-0.08, -0.10, -0.05),
-            free_limbs=(Limb.RIGHT_HAND,),
-            custom_limb_targets={Limb.RIGHT_HAND: (0.28, -0.10, 1.50)},
-        )
-        retarget_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
+    exit_code = 0
+    display_model, display_data = model, data
+    if mode in ("transition", "sequence"):
+        # Passive launch/GUI sync can forward, reset, perturb, and edit both inputs.
+        display_model = copy.copy(model)
+        display_data = mujoco.MjData(display_model)
+        mujoco.mj_copyData(display_data, display_model, data)
+    with mujoco.viewer.launch_passive(display_model, display_data) as viewer:
+        configure_camera(viewer.cam, display_model)
 
-        spec_final = StanceSpecification(
-            pelvis_wall_distance=0.52,
-            hand_holds={Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H5"},
-        )
-        retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
-
-        reach_target_pose = retarget_support.target_pose.copy()
-        for k in retarget_final.target_pose:
-            reach_target_pose[k] = 0.5 * retarget_support.target_pose[k] + 0.5 * retarget_final.target_pose[k]
-        reach_target_pose["right_shoulder_pitch"] = 1.48
-        reach_target_pose["right_shoulder_roll"] = -0.05
-        reach_target_pose["right_shoulder_yaw"] = 0.05
-        reach_target_pose["right_elbow"] = 0.65
-        reach_target_pose["right_wrist"] = 0.0
-
-        target_h5 = scene.region("H5")
-
-    with mujoco.viewer.launch_passive(model, data) as viewer:
-        configure_camera(viewer.cam, model)
-        viewer.sync()
-
-        start_time = time.time()
-        step_count = 0
-        while viewer.is_running():
-            step_start = time.time()
-            if mode == "transition":
-                cycle = step_count % 240
-                if cycle == 0:
-                    setup_static_stance(model, data, scene, profile=profile, manager=gm)
-                elif cycle == 56 and gm is not None:
-                    gm.detach(Limb.RIGHT_HAND)
-                elif 116 <= cycle < 156 and gm is not None:
-                    if not gm.is_attached(Limb.RIGHT_HAND):
-                        if gm.can_attach(Limb.RIGHT_HAND, target_h5, max_distance=0.15):
-                            gm.attach(Limb.RIGHT_HAND, target_h5)
-
-                if cycle < 24:
-                    t = retarget_4pt.target_pose
-                elif cycle < 56:
-                    alpha = (cycle - 24) / 32.0
-                    t = {k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_preshift.target_pose[k] for k in retarget_4pt.target_pose}
-                elif cycle < 76:
-                    t = retarget_support.target_pose
-                elif cycle < 116:
-                    alpha = (cycle - 76) / 40.0
-                    t = {k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * reach_target_pose[k] for k in retarget_support.target_pose}
-                elif cycle < 156:
-                    alpha = (cycle - 116) / 40.0
-                    t = {k: (1.0 - alpha) * reach_target_pose[k] + alpha * retarget_final.target_pose[k] for k in reach_target_pose}
-                else:
-                    t = retarget_final.target_pose
-
-                compute_pose_control(model, data, target_pose=t, kp=30.0, kd=3.0)
-                step_count += 1
-            elif mode == "stance":
-                compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
-            elif mode == "pose":
-                compute_pose_control(model, data)
-                # Temporary root support for debug visualization only (v1.2.1)
-                data.qpos[0:7] = init_root_qpos
-                data.qvel[0:6] = 0.0
-
-            mujoco.mj_step(model, data)
-
-            if mode == "pose":
-                data.qpos[0:7] = init_root_qpos
-                data.qvel[0:6] = 0.0
-
+        def sync_display(source: Any = data) -> None:
+            if display_data is not data:
+                with viewer.lock():
+                    mujoco.mj_copyData(display_data, display_model, source)
+                    mujoco.mj_forward(display_model, display_data)
             viewer.sync()
-            if duration is not None and (time.time() - start_time) >= duration:
-                break
-            elapsed = time.time() - step_start
-            time_until_next = model.opt.timestep - elapsed
-            if time_until_next > 0:
-                time.sleep(time_until_next)
+
+        sync_display()
+
+        start_time = time.monotonic()
+        if mode in ("transition", "sequence"):
+            moves = _transition_requests(mode, steps)
+            last_progress = None
+            next_frame_at = start_time
+            last_sim_time = float(data.time)
+
+            def observe(observation: TransitionObservation, observed_data: Any, manager: GraspManager) -> None:
+                nonlocal last_progress, next_frame_at, last_sim_time
+                if not viewer.is_running():
+                    raise _ViewerInterrupted("viewer closed")
+                if duration is not None and time.monotonic() - start_time >= duration:
+                    raise _ViewerInterrupted("viewer duration expired")
+                request = observation.request
+                status = observation.status.value
+                label = status
+                if observation.result is not None and not observation.result.success:
+                    label = f"FAILURE/{status}"
+                phase = observation.phase.value if observation.phase is not None else "none"
+                state = observation.state
+                move_text = (
+                    f"Move {observation.move_index + 1}/{observation.total_moves}: "
+                    f"{request.limb.value} {request.source_hold} -> {request.target_hold} "
+                    f"{label} status={status} phase={phase}"
+                )
+                state_text = (
+                    f"steps={observation.steps} time={state.time:.3f} s finite={state.finite}\n"
+                    f"Attachments: {_format_contacts(state.contact_configuration)}"
+                )
+                if observation.result is not None:
+                    state_text += f"\nReason: {observation.result.reason}"
+                progress = (observation.move_index, phase, status)
+                if progress != last_progress:
+                    print(f"[Viewer] {move_text}\n  {state_text}")
+                    last_progress = progress
+                if hasattr(viewer, "set_texts"):
+                    viewer.set_texts([(None, None, f"{move_text}\n{state_text}", "")])
+                sync_display(observed_data)
+                next_frame_at += max(0.0, state.time - last_sim_time)
+                last_sim_time = state.time
+                wait = next_frame_at - time.monotonic()
+                if duration is not None:
+                    wait = min(wait, duration - (time.monotonic() - start_time))
+                if wait > 0:
+                    time.sleep(wait)
+                if not viewer.is_running():
+                    raise _ViewerInterrupted("viewer closed")
+                if duration is not None and time.monotonic() - start_time >= duration:
+                    raise _ViewerInterrupted("viewer duration expired")
+
+            try:
+                result = execute_transition_sequence(
+                    model, data, scene, profile, moves, manager=gm, frame_callback=observe
+                )
+            except (_ViewerInterrupted, KeyboardInterrupt) as exc:
+                print(f"[INTERRUPTED] Movement not complete: {exc or 'Ctrl+C'}; time={data.time:.3f} s.")
+                return 1
+            exit_code = 0 if _report_sequence_result(result, len(moves)) else 1
+            print("[Viewer] Endpoint frozen; no further physics steps or automatic replay.")
+            while viewer.is_running():
+                if duration is not None and time.monotonic() - start_time >= duration:
+                    break
+                sync_display()
+                time.sleep(model.opt.timestep)
+        else:
+            while viewer.is_running():
+                step_start = time.monotonic()
+                if duration is not None and step_start - start_time >= duration:
+                    break
+                if mode == "stance":
+                    compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
+                elif mode == "pose":
+                    compute_pose_control(model, data)
+                    # Temporary root support is confined to pose debug visualization.
+                    data.qpos[0:7] = init_root_qpos
+                    data.qvel[0:6] = 0.0
+
+                mujoco.mj_step(model, data)
+
+                if mode == "pose":
+                    data.qpos[0:7] = init_root_qpos
+                    data.qvel[0:6] = 0.0
+
+                viewer.sync()
+                wait = model.opt.timestep - (time.monotonic() - step_start)
+                if wait > 0:
+                    time.sleep(wait)
 
     print("[Viewer] Window closed cleanly.")
-    return 0
+    return exit_code
 
 
 def main() -> int:
@@ -400,6 +437,12 @@ def main() -> int:
             "'pose' (actuator/morphology visualization with temporary root support), or "
             "'free' (unconstrained free-root physics under gravity; falling expected)"
         ),
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=210,
+        help="Main physics-step budget per transition, excluding executor settling (default: 210); headless debug/stance steps",
     )
     parser.add_argument(
         "--duration",
@@ -436,36 +479,35 @@ def main() -> int:
         return 1
 
     if args.headless:
-        validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode)
-        return 0
+        return 0 if validate_scene_headlessly(
+            profile_name=args.profile, mode=normalized_mode, steps=args.steps
+        ) else 1
 
     if is_ssh_session() and not args.gui:
         print("[Notice] SSH remote session detected.")
-        print("Windows desktop window stations are not directly accessible over standard SSH.")
-        print("Performing complete headless verification of model, sites, and control...\n")
-        validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode)
+        print("A graphical desktop is not assumed over SSH; use --gui only when a display is available.")
+        print(f"Performing headless {normalized_mode} checks...\n")
+        success = validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode, steps=args.steps)
         print("=" * 60)
-        print("TO LAUNCH THE 3D VISUAL VIEWER ON LOCAL WINDOWS:")
-        print(f"1. Open a PowerShell or CMD terminal on your local Windows desktop.")
-        print(f"2. Navigate to: {HERE}")
-        print(f"3. Run:")
-        print(f"   .venv\\Scripts\\python.exe scripts\\view_scene.py --profile {args.profile} --mode {normalized_mode}")
+        print("To launch the viewer, run from a graphical desktop terminal:")
+        print(
+            f"   {sys.executable!r} {str(HERE / 'scripts' / 'view_scene.py')!r} "
+            f"--gui --profile {args.profile} --mode {normalized_mode} --steps {args.steps}"
+        )
         print("=" * 60)
-        return 0
+        return 0 if success else 1
 
     try:
         return launch_visual_viewer(
             profile_name=args.profile,
             mode=normalized_mode,
             duration=args.duration,
+            steps=args.steps,
         )
     except Exception as exc:
-        print(f"\n[Warning] Graphical viewer launch was unable to open a window: {exc}")
-        print("Falling back to headless scene and physics validation...\n")
-        validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode)
-        print("To launch the visual viewer, run from a local interactive Windows terminal:")
-        print(f"   .venv\\Scripts\\python.exe scripts\\view_scene.py --profile {args.profile} --mode {normalized_mode}")
-        return 0
+        print(f"\n[ERROR] Viewer unavailable or execution failed: {exc}")
+        print("No automatic rerun was attempted. Use --headless for an explicit headless run.")
+        return 1
 
 
 if __name__ == "__main__":

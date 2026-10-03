@@ -3,8 +3,10 @@ import unittest
 from boulder_v1.grasp import (
     STATIC_STANCE_QPOS,
     STATIC_STANCE_TARGETS,
+    AttachmentStateError,
     GraspAttachment,
     GraspManager,
+    initialize_episode,
     setup_static_stance,
     simulate_static_stance,
 )
@@ -166,6 +168,80 @@ class GraspTests(unittest.TestCase):
         self.assertLess(res.right_hand_load, 600.0)
         self.assertGreater(res.min_root_z, 1.05, "Root dipped too low")
         self.assertGreater(res.final_root_z, 1.05, "Root finished too low")
+
+    def test_duplicate_drift_and_wrong_constraint_identity_are_rejected(self):
+        import numpy as np
+
+        gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
+        source = self.model.equality("grasp_right_hand_H4").id
+        target = self.model.equality("grasp_right_hand_H5").id
+        self.data.eq_active[target] = True
+        flags = self.data.eq_active.copy()
+        for action in (gm.active_attachments, gm.synchronize_from_live):
+            with self.assertRaisesRegex(AttachmentStateError, "Multiple active"):
+                action()
+            np.testing.assert_array_equal(self.data.eq_active, flags)
+        self.data.eq_active[target] = False
+        self.data.eq_active[source] = False
+        with self.assertRaisesRegex(AttachmentStateError, "registry disagrees"):
+            gm.contact_configuration()
+        gm.synchronize_from_live()
+        self.assertNotIn(Limb.RIGHT_HAND, gm.contact_configuration())
+        self.data.eq_active[source] = True
+        self.model.eq_obj2id[source] = self.model.site("site_H5").id
+        with self.assertRaisesRegex(AttachmentStateError, "incorrect type or sites"):
+            gm.synchronize_from_live()
+        with self.assertRaisesRegex(AttachmentStateError, "incorrect type or sites"):
+            GraspManager(self.model, self.data, self.scene)
+
+    def test_new_owner_requires_explicit_adoption_or_initialization(self):
+        import mujoco
+        import numpy as np
+
+        original = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
+        original.attach(Limb.RIGHT_HAND, self.scene.region("H5"), force=True)
+        self.data.time = 8.0
+        self.data.qvel[:] = 0.1
+        self.data.ctrl[:] = 0.2
+        self.data.qacc_warmstart[:] = 0.3
+        spec = mujoco.mjtState.mjSTATE_INTEGRATION
+        before = np.empty(mujoco.mj_stateSize(self.model, spec))
+        mujoco.mj_getState(self.model, self.data, before, spec)
+        owner = GraspManager(self.model, self.data, self.scene)
+        self.assertFalse(owner.initialized)
+        with self.assertRaisesRegex(AttachmentStateError, "registry disagrees"):
+            owner.contact_configuration()
+        owner.synchronize_from_live()
+        after = np.empty_like(before)
+        mujoco.mj_getState(self.model, self.data, after, spec)
+        np.testing.assert_array_equal(before, after)
+        self.assertEqual(owner.contact_configuration(), original.contact_configuration())
+        self.assertEqual(owner.contact_configuration()[Limb.RIGHT_HAND], "H5")
+
+        # Explicit reset is also able to clear a duplicated/corrupt activation set.
+        self.data.eq_active[self.model.equality("grasp_right_hand_H4").id] = True
+        reset_owner = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
+        self.assertEqual(reset_owner.contact_configuration(), self.scene.start_configuration)
+        self.assertEqual(sum(self.data.eq_active), 4)
+        self.assertFalse(self.data.eq_active[self.model.equality("grasp_right_hand_H5").id])
+        self.assertEqual(self.data.time, 0)
+        np.testing.assert_array_equal(self.data.qvel, 0)
+        np.testing.assert_array_equal(self.data.ctrl, 0)
+        with self.assertRaises(AttachmentStateError):
+            owner.contact_configuration()
+
+    def test_failed_attachment_replacement_preserves_current_constraint(self):
+        from dataclasses import replace
+        import numpy as np
+
+        gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile)
+        before = self.data.eq_active.copy()
+        registry = dict(gm.active_attachments())
+        missing = replace(self.h3, id="missing_equality")
+        with self.assertRaises(KeyError):
+            gm.attach(Limb.LEFT_HAND, missing, force=True)
+        np.testing.assert_array_equal(self.data.eq_active, before)
+        self.assertEqual(gm.active_attachments(), registry)
 
 
 if __name__ == "__main__":

@@ -61,8 +61,12 @@ class GraspAttachment:
     eq_name: str
 
 
+class AttachmentStateError(RuntimeError):
+    """The live equality state and its attachment owner disagree."""
+
+
 class GraspManager:
-    """Manages runtime hand-to-hold GRASP attachments in MuJoCo.
+    """Owns the predeclared hand/foot attachments in one live MuJoCo episode.
 
     Backed by predeclared MuJoCo connect equality constraints.
     Supports runtime activation/deactivation without model recompilation.
@@ -76,6 +80,82 @@ class GraspManager:
         self.grip_controller = GripController()
         self._attachments: dict[Limb, GraspAttachment] = {}
         self._mujoco = _import_mujoco()
+        self.initialized = False
+        self._constraints: dict[int, GraspAttachment] = {}
+        for region in scene.contact_regions:
+            for limb in Limb:
+                affordance = Affordance.GRASP if limb.is_hand else Affordance.STEP
+                if affordance not in region.affordances:
+                    continue
+                name = get_grasp_equality_name(limb, region.id)
+                eq_id = self._mujoco.mj_name2id(model, self._mujoco.mjtObj.mjOBJ_EQUALITY, name)
+                if eq_id < 0:
+                    continue
+                att = GraspAttachment(limb, region, eq_id, name)
+                self._validate_constraint(att)
+                self._constraints[eq_id] = att
+
+    def _validate_constraint(self, att: GraspAttachment) -> None:
+        target = ("site_" if att.limb.is_hand else "site_step_") + att.region.id
+        site1 = self.model.site(END_EFFECTOR_SITES[att.limb]).id
+        site2 = self.model.site(target).id
+        eq_id = att.eq_id
+        if (self.model.equality(eq_id).name != att.eq_name
+                or self.model.eq_type[eq_id] != self._mujoco.mjtEq.mjEQ_CONNECT
+                or self.model.eq_objtype[eq_id] != self._mujoco.mjtObj.mjOBJ_SITE
+                or self.model.eq_obj1id[eq_id] != site1 or self.model.eq_obj2id[eq_id] != site2):
+            raise AttachmentStateError(f"Attachment equality {att.eq_name!r} has incorrect type or sites")
+
+    def _read_live_attachments(self) -> dict[Limb, GraspAttachment]:
+        active: dict[Limb, GraspAttachment] = {}
+        for eq_id in range(self.model.neq):
+            if not self.data.eq_active[eq_id]:
+                continue
+            att = self._constraints.get(eq_id)
+            if att is None:
+                name = self.model.equality(eq_id).name
+                if name.startswith("grasp_"):
+                    raise AttachmentStateError(f"Unregistered active attachment equality {name!r}")
+                continue
+            if att.limb in active:
+                raise AttachmentStateError(f"Multiple active attachment equalities for {att.limb.value}")
+            self._validate_constraint(att)
+            active[att.limb] = att
+        return active
+
+    def active_attachments(self) -> dict[Limb, GraspAttachment]:
+        """Derive live identities and reject registry drift without mutating state."""
+        active = self._read_live_attachments()
+        if active != self._attachments:
+            raise AttachmentStateError("Attachment registry disagrees with live eq_active; explicitly initialize or synchronize")
+        return active
+
+    def contact_configuration(self) -> dict[Limb, str]:
+        """Actual equality attachments, not desired holds or collision contacts."""
+        return {limb: att.region.id for limb, att in self.active_attachments().items()}
+
+    def registered_attachment(self, limb: Limb, region: ContactRegion) -> GraspAttachment:
+        """Validate even an inactive target before the executor mutates its source."""
+        name = get_grasp_equality_name(limb, region.id)
+        eq_id = self._mujoco.mj_name2id(self.model, self._mujoco.mjtObj.mjOBJ_EQUALITY, name)
+        att = self._constraints.get(eq_id)
+        if att is None or att.region != region:
+            raise AttachmentStateError(f"Attachment {name!r} does not match the registered scene")
+        self._validate_constraint(att)
+        return att
+
+    def synchronize_from_live(self) -> None:
+        """Explicitly adopt an existing, unambiguous live attachment state."""
+        active = self._read_live_attachments()
+        self._attachments = active
+        self.initialized = True
+
+    def require_session(self, model: Any, data: Any, scene: BoulderScene) -> None:
+        if self.model is not model or self.data is not data or self.scene is not scene:
+            raise AttachmentStateError("Manager is bound to a different model, data, or scene")
+        if not self.initialized:
+            raise AttachmentStateError("Episode is not initialized; call initialize_episode or synchronize_from_live")
+        self.active_attachments()
 
     def _get_site_pos_and_normal(self, limb: Limb) -> tuple[Vec3, Vec3]:
         site_name = END_EFFECTOR_SITES[limb]
@@ -116,31 +196,29 @@ class GraspManager:
 
     def attach(self, limb: Limb, region: ContactRegion, force: bool = False) -> bool:
         """Attach limb to contact region via predeclared connect equality constraint."""
+        self.active_attachments()
         affordance = Affordance.GRASP if limb.is_hand else Affordance.STEP
         if affordance not in region.affordances:
             raise ValueError(f"Limb {limb} cannot form an attachment on {region.id} with affordance {affordance}")
         if not force and not self.can_attach(limb, region):
             return False
 
-        if limb in self._attachments:
-            self.detach(limb)
-
         eq_name = get_grasp_equality_name(limb, region.id)
         eq_id = self._mujoco.mj_name2id(self.model, self._mujoco.mjtObj.mjOBJ_EQUALITY, eq_name)
         if eq_id < 0:
             raise KeyError(f"Equality constraint '{eq_name}' not found in compiled model")
+        att = self.registered_attachment(limb, region)
 
-        self.data.eq_active[eq_id] = True
-        self._attachments[limb] = GraspAttachment(
-            limb=limb,
-            region=region,
-            eq_id=eq_id,
-            eq_name=eq_name,
-        )
+        if limb in self._attachments:
+            self.detach(limb)
+
+        self.data.eq_active[att.eq_id] = True
+        self._attachments[limb] = att
         return True
 
     def detach(self, limb: Limb) -> bool:
         """Detach limb from its current hold."""
+        self.active_attachments()
         if limb not in self._attachments:
             return False
         att = self._attachments.pop(limb)
@@ -149,16 +227,17 @@ class GraspManager:
 
     def detach_all(self) -> None:
         """Detach all currently attached limbs."""
+        self.active_attachments()
         for limb in list(self._attachments.keys()):
             self.detach(limb)
 
     def is_attached(self, limb: Limb) -> bool:
         """Return True if limb is currently attached to a hold."""
-        return limb in self._attachments
+        return limb in self.active_attachments()
 
     def active_attachment(self, limb: Limb) -> ContactRegion | None:
         """Return ContactRegion attached to limb, or None if unattached."""
-        att = self._attachments.get(limb)
+        att = self.active_attachments().get(limb)
         return att.region if att is not None else None
 
     def get_grasp_load(self, limb: Limb) -> float:
@@ -167,7 +246,7 @@ class GraspManager:
         Extracts the 3D reaction force vector [fx, fy, fz] from data.efc_force for the
         limb's active equality constraint and computes its Euclidean norm: ||f|| = sqrt(fx^2 + fy^2 + fz^2).
         """
-        att = self._attachments.get(limb)
+        att = self.active_attachments().get(limb)
         if att is None:
             return 0.0
 
@@ -187,6 +266,7 @@ class GraspManager:
 
     def evaluate_and_update(self, profile: ClimberProfile) -> dict[Limb, GripDecision]:
         """Evaluate active grasp loads against profile grip capacity; break attachments if overloaded."""
+        self.active_attachments()
         decisions: dict[Limb, GripDecision] = {}
         for limb in list(self._attachments.keys()):
             att = self._attachments[limb]
@@ -204,7 +284,7 @@ class GraspManager:
         return decisions
 
 
-def setup_static_stance(
+def initialize_episode(
     model: Any,
     data: Any,
     scene: BoulderScene,
@@ -212,8 +292,26 @@ def setup_static_stance(
     manager: GraspManager | None = None,
     attach_feet: bool = False,
 ) -> GraspManager:
-    """Initialize model and data into the verified static four-point wall stance."""
+    """Explicitly reset an episode to the existing demo stance and attachments.
+
+    This operation is not a physical feasibility validation. Transition executors
+    never call it. Resetting clears all old equality activations and solver state.
+    """
     mujoco = _import_mujoco()
+    gm = manager if manager is not None else GraspManager(model, data, scene)
+    if gm.model is not model or gm.data is not data or gm.scene is not scene:
+        raise AttachmentStateError("Cannot initialize a manager bound to a different session")
+    initial = {limb: scene.region(hold) for limb, hold in scene.start_configuration.items()
+               if limb.is_hand or attach_feet}
+    for limb, region in initial.items():
+        name = get_grasp_equality_name(limb, region.id)
+        if not any(att.eq_name == name for att in gm._constraints.values()):
+            raise AttachmentStateError(f"Initial attachment {name!r} is not registered")
+
+    mujoco.mj_resetData(model, data)
+    data.eq_active[:] = False
+    gm._attachments.clear()
+    gm.initialized = False
     data.qpos[: len(STATIC_STANCE_QPOS)] = STATIC_STANCE_QPOS
     if profile is not None:
         # Adapt root based on reach deltas relative to base profile (arm=0.58m, leg=0.82m)
@@ -224,16 +322,24 @@ def setup_static_stance(
     data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
 
-    gm = manager if manager is not None else GraspManager(model, data, scene)
-    gm.attach(Limb.LEFT_HAND, scene.region("H3"), force=True)
-    gm.attach(Limb.RIGHT_HAND, scene.region("H4"), force=True)
-    if attach_feet:
-        if Limb.LEFT_FOOT in scene.start_configuration:
-            gm.attach(Limb.LEFT_FOOT, scene.region(scene.start_configuration[Limb.LEFT_FOOT]), force=True)
-        if Limb.RIGHT_FOOT in scene.start_configuration:
-            gm.attach(Limb.RIGHT_FOOT, scene.region(scene.start_configuration[Limb.RIGHT_FOOT]), force=True)
+    for limb, region in initial.items():
+        gm.attach(limb, region, force=True)
     mujoco.mj_forward(model, data)
+    gm.initialized = True
+    gm.active_attachments()
     return gm
+
+
+def setup_static_stance(
+    model: Any,
+    data: Any,
+    scene: BoulderScene,
+    profile: ClimberProfile | None = None,
+    manager: GraspManager | None = None,
+    attach_feet: bool = False,
+) -> GraspManager:
+    """Existing explicit initialization entry point; resets the whole episode."""
+    return initialize_episode(model, data, scene, profile, manager, attach_feet)
 
 
 @dataclass(frozen=True)
@@ -260,10 +366,12 @@ def simulate_static_stance(
     settle_steps: int = 30,
     kp: float = 5.0,
     kd: float = 0.5,
+    manager: GraspManager | None = None,
 ) -> StanceResult:
     """Simulate the static four-point stance under full gravity with a free root (NO root stabilization)."""
     mujoco = _import_mujoco()
-    manager = setup_static_stance(model, data, scene, profile=profile)
+    manager = manager if manager is not None else initialize_episode(model, data, scene, profile=profile)
+    manager.require_session(model, data, scene)
 
     min_root_z = float(data.qpos[2])
 

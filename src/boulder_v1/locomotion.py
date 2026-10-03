@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import copy
+from dataclasses import dataclass, replace
 from enum import Enum
 import math
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
 from .contact import Affordance
-from .grasp import GraspManager, setup_static_stance
+from .grasp import AttachmentStateError, GraspManager
 from .retargeter import StanceSpecification, solve_retargeted_stance
 from .runtime import _import_mujoco, compute_pose_control
 from .schema import BoulderScene, ClimberProfile, Limb
@@ -25,13 +26,15 @@ class TransitionPhase(str, Enum):
 
 
 class TransitionStatus(str, Enum):
+    RUNNING = "RUNNING"
     SUCCESS = "SUCCESS"
     INVALID_REQUEST = "INVALID_REQUEST"
     SOURCE_NOT_ATTACHED = "SOURCE_NOT_ATTACHED"
     INELIGIBLE_TARGET = "INELIGIBLE_TARGET"
     SUPPORT_FAILURE = "SUPPORT_FAILURE"
     GRIP_FAILURE = "GRIP_FAILURE"
-    REACH_FAILURE = "REACH_FAILURE"
+    INCOMPLETE = "INCOMPLETE"
+    NONFINITE_STATE = "NONFINITE_STATE"
     ATTACH_FAILURE = "ATTACH_FAILURE"
     UNSTABLE_FINAL_STATE = "UNSTABLE_FINAL_STATE"
 
@@ -47,6 +50,12 @@ class StateSummary:
     finite: bool
     contact_configuration: dict[Limb, str]
     attachment_loads: dict[Limb, float]
+    qpos: tuple[float, ...]
+    qvel: tuple[float, ...]
+    eq_active: tuple[bool, ...]
+    ctrl: tuple[float, ...]
+    qacc_warmstart: tuple[float, ...]
+    attachment_constraints: dict[Limb, str]
 
 
 @dataclass(frozen=True)
@@ -81,8 +90,30 @@ class TransitionResult:
     final_contact_configuration: dict[Limb, str]
     steps: int
     time: float
+    duration: float
     displacement: float = 0.0
     reason: str = ""
+    released: bool = False
+    target_captured: bool = False
+    eligibility_detected: bool = False
+    clock_discontinuity: bool = False
+
+
+@dataclass(frozen=True)
+class TransitionObservation:
+    """Read-only execution event; RUNNING is never a successful outcome."""
+
+    request: TransitionRequest
+    phase: TransitionPhase | None
+    steps: int
+    state: StateSummary
+    result: TransitionResult | None = None
+    move_index: int = 0
+    total_moves: int = 1
+
+    @property
+    def status(self) -> TransitionStatus:
+        return self.result.status if self.result is not None else TransitionStatus.RUNNING
 
 
 @dataclass(frozen=True)
@@ -130,19 +161,24 @@ class SingleLimbTransitionResult:
     final_root_z: float
     phase_history: tuple[str, ...]
     attachment_loads: dict[Limb, float]
+    success: bool
+    status: TransitionStatus
+    duration: float
 
 
 def get_state_summary(
     model: Any,
     data: Any,
     manager: GraspManager,
-    contacts: dict[Limb, str],
 ) -> StateSummary:
     """Extract a physical state and load summary snapshot from current MjData."""
+    manager.require_session(model, data, manager.scene)
+    attachments = manager.active_attachments()
+    contacts = {limb: att.region.id for limb, att in attachments.items()}
     root_pos = (float(data.qpos[0]), float(data.qpos[1]), float(data.qpos[2]))
     root_vel = (float(data.qvel[0]), float(data.qvel[1]), float(data.qvel[2]))
     qvel_norm = float(np.linalg.norm(data.qvel))
-    values = list(data.qpos) + list(data.qvel)
+    values = [data.time, *data.qpos, *data.qvel, *data.ctrl, *data.qacc, *data.qacc_warmstart]
     finite = all(math.isfinite(float(v)) for v in values)
     loads = {limb: manager.get_grasp_load(limb) for limb in contacts}
     return StateSummary(
@@ -153,6 +189,12 @@ def get_state_summary(
         finite=finite,
         contact_configuration=dict(contacts),
         attachment_loads=loads,
+        qpos=tuple(float(v) for v in data.qpos),
+        qvel=tuple(float(v) for v in data.qvel),
+        eq_active=tuple(bool(v) for v in data.eq_active),
+        ctrl=tuple(float(v) for v in data.ctrl),
+        qacc_warmstart=tuple(float(v) for v in data.qacc_warmstart),
+        attachment_constraints={limb: att.eq_name for limb, att in attachments.items()},
     )
 
 
@@ -167,6 +209,7 @@ def check_stabilization_readiness(
     qvel_thresh: float = 4.00,
 ) -> tuple[bool, str]:
     """Pragmatic stabilization criterion verifying character has settled enough for subsequent moves."""
+    manager.require_session(model, data, manager.scene)
     values = list(data.qpos) + list(data.qvel)
     if not all(math.isfinite(float(v)) for v in values):
         return False, "Non-finite values detected in simulation state"
@@ -175,7 +218,7 @@ def check_stabilization_readiness(
     if curr_z < min_root_z:
         return False, f"Root height {curr_z:.3f}m dropped below minimum threshold {min_root_z:.3f}m"
 
-    active_supports = sum(1 for limb in Limb if manager.is_attached(limb))
+    active_supports = len(manager.active_attachments())
     if active_supports < min_supports:
         return False, f"Active support count {active_supports} is less than minimum {min_supports}"
 
@@ -210,6 +253,10 @@ def simulate_three_point_support(
 ) -> ThreePointSupportResult:
     """Simulate and validate deterministic 3-point support under free-root physics."""
     mujoco = _import_mujoco()
+    if manager is None:
+        raise AttachmentStateError("Support execution requires an explicitly initialized manager")
+    gm = manager
+    gm.require_session(model, data, scene)
 
     # Solve base 4-point stance
     retarget_4pt = solve_retargeted_stance(model, scene, profile)
@@ -223,8 +270,6 @@ def simulate_three_point_support(
         free_limbs=(released_limb,),
     )
     retarget_3pt = solve_retargeted_stance(model, scene, profile, spec=spec_3pt)
-
-    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile)
 
     min_root_z = float(data.qpos[2])
     supporting_limbs = [Limb.LEFT_HAND] if released_limb == Limb.RIGHT_HAND else [Limb.RIGHT_HAND]
@@ -287,7 +332,7 @@ def execute_transition(
     current_contacts: dict[Limb, str] | None = None,
     frame_callback: Any = None,
 ) -> TransitionResult:
-    """Execute a generalized deterministic single-limb transition between holds without simulation reset.
+    """Continue an explicitly initialized episode; never reset or reconstruct live pose.
 
     Supports bilateral hands (LEFT_HAND, RIGHT_HAND) and feet (LEFT_FOOT, RIGHT_FOOT) through
     continuous 7-stage cadence:
@@ -301,114 +346,92 @@ def execute_transition(
     """
     mujoco = _import_mujoco()
 
-    # Determine current contact configuration
-    contacts = dict(current_contacts if current_contacts is not None else scene.start_configuration)
-    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+    if manager is None:
+        raise AttachmentStateError("Transition execution requires an explicitly initialized manager")
+    gm = manager
+    gm.require_session(model, data, scene)
+    contacts = gm.contact_configuration()
+    init_state = get_state_summary(model, data, gm)
+    phase_history: list[str] = []
+    actual_steps = 0
+    elapsed_duration = 0.0
+    clock_discontinuity = False
+    released = False
+    target_captured = False
+    eligibility_detected = False
+    phase: TransitionPhase | None = None
+    displacement = 0.0
 
-    init_state = get_state_summary(model, data, gm, contacts)
+    def observe(result: TransitionResult | None = None) -> None:
+        if frame_callback is not None:
+            # Native rendering/viewer sync may write derived data or model options.
+            # Observers receive detached copies, including mutable result mappings.
+            observed_model = copy.copy(model)
+            observed_data = mujoco.MjData(observed_model)
+            mujoco.mj_copyData(observed_data, observed_model, data)
+            observed_manager = GraspManager(observed_model, observed_data, copy.deepcopy(scene))
+            observed_manager.synchronize_from_live()
+            frame_callback(TransitionObservation(copy.deepcopy(request), phase, actual_steps,
+                                                  get_state_summary(model, data, gm), copy.deepcopy(result)),
+                           observed_data, observed_manager)
+
+    def finish(status: TransitionStatus, reason: str) -> TransitionResult:
+        final = get_state_summary(model, data, gm)
+        if status == TransitionStatus.SUCCESS and not final.finite:
+            status = TransitionStatus.NONFINITE_STATE
+            reason = "Final simulation state is non-finite"
+        result = TransitionResult(
+            success=status == TransitionStatus.SUCCESS, status=status,
+            limb=request.limb, source_hold=request.source_hold, target_hold=request.target_hold,
+            phases_traversed=tuple(phase_history), initial_state=init_state, final_state=final,
+            final_contact_configuration=dict(final.contact_configuration), steps=actual_steps,
+            time=final.time, duration=elapsed_duration, displacement=displacement,
+            reason=reason, released=released, target_captured=target_captured,
+            eligibility_detected=eligibility_detected,
+            clock_discontinuity=clock_discontinuity,
+        )
+        observe(result)
+        return result
+
+    # Caller configurations are assertions only. No validation below writes MjData.
+    if (not isinstance(request.limb, Limb)
+            or not isinstance(request.source_hold, str) or not isinstance(request.target_hold, str)
+            or type(request.steps) is not int or request.steps <= 0
+            or type(request.settle_steps_after) is not int or request.settle_steps_after < 0
+            or type(request.check_grip) is not bool
+            or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+                   for v in (request.kp, request.kd, request.max_attach_distance))
+            or request.max_attach_distance == 0
+            or request.source_hold == request.target_hold):
+        return finish(TransitionStatus.INVALID_REQUEST, "Invalid limb, holds, budgets, gains, or capture distance")
     known_hold_ids = {r.id for r in scene.contact_regions}
-
-    # 1. Validation: request parameters
-    if request.steps <= 0:
-        return TransitionResult(
-            success=False,
-            status=TransitionStatus.INVALID_REQUEST,
-            limb=request.limb,
-            source_hold=request.source_hold,
-            target_hold=request.target_hold,
-            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
-            initial_state=init_state,
-            final_state=init_state,
-            final_contact_configuration=dict(contacts),
-            steps=0,
-            time=float(data.time),
-            reason=f"Invalid request: steps ({request.steps}) must be positive",
-        )
-
-    if request.source_hold == request.target_hold:
-        return TransitionResult(
-            success=False,
-            status=TransitionStatus.INVALID_REQUEST,
-            limb=request.limb,
-            source_hold=request.source_hold,
-            target_hold=request.target_hold,
-            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
-            initial_state=init_state,
-            final_state=init_state,
-            final_contact_configuration=dict(contacts),
-            steps=0,
-            time=float(data.time),
-            reason=f"Invalid request: source_hold '{request.source_hold}' cannot equal target_hold '{request.target_hold}'",
-        )
-
-    # 2. Validation: source and target known in scene
     if request.source_hold not in known_hold_ids:
-        return TransitionResult(
-            success=False,
-            status=TransitionStatus.INVALID_REQUEST,
-            limb=request.limb,
-            source_hold=request.source_hold,
-            target_hold=request.target_hold,
-            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
-            initial_state=init_state,
-            final_state=init_state,
-            final_contact_configuration=dict(contacts),
-            steps=0,
-            time=float(data.time),
-            reason=f"Unknown source hold '{request.source_hold}' in scene",
-        )
+        return finish(TransitionStatus.INVALID_REQUEST, f"Unknown source hold {request.source_hold!r}")
     if request.target_hold not in known_hold_ids:
-        return TransitionResult(
-            success=False,
-            status=TransitionStatus.INELIGIBLE_TARGET,
-            limb=request.limb,
-            source_hold=request.source_hold,
-            target_hold=request.target_hold,
-            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
-            initial_state=init_state,
-            final_state=init_state,
-            final_contact_configuration=dict(contacts),
-            steps=0,
-            time=float(data.time),
-            reason=f"Unknown target hold '{request.target_hold}' in scene",
-        )
-
-    # 3. Validation: limb attached / located on source_hold
-    active_source = contacts.get(request.limb)
-    if active_source != request.source_hold:
-        return TransitionResult(
-            success=False,
-            status=TransitionStatus.SOURCE_NOT_ATTACHED,
-            limb=request.limb,
-            source_hold=request.source_hold,
-            target_hold=request.target_hold,
-            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
-            initial_state=init_state,
-            final_state=init_state,
-            final_contact_configuration=dict(contacts),
-            steps=0,
-            time=float(data.time),
-            reason=f"Limb {request.limb.value} is at '{active_source}', not source hold '{request.source_hold}'",
-        )
-
-    # 4. Validation: target hold affordance eligibility
+        return finish(TransitionStatus.INELIGIBLE_TARGET, f"Unknown target hold {request.target_hold!r}")
+    if contacts.get(request.limb) != request.source_hold:
+        return finish(TransitionStatus.SOURCE_NOT_ATTACHED, "Requested source is not the actual active attachment")
+    expected_contacts = dict(contacts)
+    expected_contacts[request.limb] = request.target_hold
+    if (current_contacts is not None and current_contacts != contacts
+            or request.source_contact_configuration is not None and request.source_contact_configuration != contacts
+            or request.target_contact_configuration is not None and request.target_contact_configuration != expected_contacts):
+        return finish(TransitionStatus.INVALID_REQUEST, "Contact configuration assertion disagrees with live state or requested move")
     target_region = scene.region(request.target_hold)
     expected_affordance = Affordance.GRASP if request.limb.is_hand else Affordance.STEP
     if expected_affordance not in target_region.affordances:
-        return TransitionResult(
-            success=False,
-            status=TransitionStatus.INELIGIBLE_TARGET,
-            limb=request.limb,
-            source_hold=request.source_hold,
-            target_hold=request.target_hold,
-            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
-            initial_state=init_state,
-            final_state=init_state,
-            final_contact_configuration=dict(contacts),
-            steps=0,
-            time=float(data.time),
-            reason=f"Target hold '{request.target_hold}' lacks required affordance {expected_affordance.value} for {request.limb.value}",
-        )
+        return finish(TransitionStatus.INELIGIBLE_TARGET, "Target lacks the required limb affordance")
+    target_eq = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY,
+                                 f"grasp_{request.limb.value.lower()}_{request.target_hold}")
+    if target_eq < 0:
+        return finish(TransitionStatus.INELIGIBLE_TARGET, "Target attachment is not registered in the compiled model")
+    gm.registered_attachment(request.limb, target_region)
+    source_eq = gm.active_attachments()[request.limb].eq_id
+    if set(contacts) != set(Limb):
+        return finish(TransitionStatus.SUPPORT_FAILURE, "Current scripted executor requires four actual starting attachments")
+    if not init_state.finite:
+        return finish(TransitionStatus.NONFINITE_STATE, "Initial simulation state is non-finite")
+    observe()
 
     # All pre-conditions passed! Now compute retargeted stances
     source_region = scene.region(request.source_hold)
@@ -496,13 +519,49 @@ def execute_transition(
     s_reach_end = s_support_end + min(40, max(20, int(steps * 0.20)))
     s_attach_end = s_reach_end + min(40, max(20, int(steps * 0.20)))
 
-    phase_history: list[str] = []
     reattached = False
-    status = TransitionStatus.SUCCESS
-    reason = "Transition executed and settled successfully"
+    status = TransitionStatus.RUNNING
+    reason = "Transition is running"
     limb_prefix = "right_" if request.limb in (Limb.RIGHT_HAND, Limb.RIGHT_FOOT) else "left_"
+    numerical_warnings = (mujoco.mjtWarning.mjWARN_BADQPOS, mujoco.mjtWarning.mjWARN_BADQVEL,
+                          mujoco.mjtWarning.mjWARN_BADQACC, mujoco.mjtWarning.mjWARN_BADCTRL)
+    warning_counts = tuple(int(data.warning[w].number) for w in numerical_warnings)
+
+    def integrate() -> bool:
+        nonlocal actual_steps, elapsed_duration, clock_discontinuity, status, reason
+        before = float(data.time)
+        timestep = float(model.opt.timestep)
+        mujoco.mj_step(model, data)
+        actual_steps += 1
+        delta = float(data.time) - before
+        continuous_clock = math.isclose(delta, timestep, rel_tol=1e-8, abs_tol=1e-12)
+        # Recovery may reset data.time. Preserve completed integration cadence as
+        # work duration while keeping the actual reset clock in the state snapshot.
+        elapsed_duration += delta if continuous_clock else timestep
+        clock_discontinuity = clock_discontinuity or not continuous_clock
+        if (tuple(int(data.warning[w].number) for w in numerical_warnings) != warning_counts
+                or not continuous_clock):
+            # MuJoCo numerical recovery may reset eq_active. Adopt that actual state
+            # explicitly before reporting failure; never restore old attachments.
+            gm.synchronize_from_live()
+            status = TransitionStatus.NONFINITE_STATE
+            reason = "Non-finite state or numerical recovery detected during integration"
+            return False
+        if not get_state_summary(model, data, gm).finite:
+            status = TransitionStatus.NONFINITE_STATE
+            reason = "Non-finite simulation state after integration"
+            return False
+        if data.qpos[2] < 0.70:
+            status = TransitionStatus.SUPPORT_FAILURE
+            reason = "Root collapsed below the existing 0.70m threshold"
+            return False
+        return True
 
     for step_idx in range(steps):
+        if not get_state_summary(model, data, gm).finite:
+            status = TransitionStatus.NONFINITE_STATE
+            reason = "Non-finite state before integration"
+            break
         ctrl_kp, ctrl_kd = request.kp, request.kd
         if step_idx < s_initial_end:
             phase = TransitionPhase.INITIAL_STANCE
@@ -513,7 +572,9 @@ def execute_transition(
             targets = {k: (1 - alpha) * ret_init.target_pose[k] + alpha * ret_preshift.target_pose[k] for k in ret_init.target_pose}
         elif step_idx == s_release:
             phase = TransitionPhase.RELEASE_LIMB
-            gm.detach(request.limb)
+            released = gm.detach(request.limb)
+            if not released or data.eq_active[source_eq]:
+                raise AttachmentStateError("Requested source attachment was not released")
             targets = ret_support.target_pose
         elif step_idx < s_support_end:
             phase = TransitionPhase.SUPPORT_PHASE
@@ -531,15 +592,19 @@ def execute_transition(
             ctrl_kp, ctrl_kd = (45.0 if request.limb.is_hand else 35.0), (2.0 if request.limb.is_hand else 3.0)
 
             can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
+            eligibility_detected = eligibility_detected or can_att
             if can_att and not reattached:
                 reattached = gm.attach(request.limb, target_region)
+                target_captured = target_captured or reattached
         else:
             phase = TransitionPhase.STABILIZED_STANCE
             targets = ret_final.target_pose
             if not reattached:
                 can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
+                eligibility_detected = eligibility_detected or can_att
                 if can_att:
                     reattached = gm.attach(request.limb, target_region)
+                    target_captured = target_captured or reattached
 
         if not phase_history or phase_history[-1] != phase.value:
             phase_history.append(phase.value)
@@ -557,12 +622,7 @@ def execute_transition(
                     if jname and limb_prefix in jname and ("shoulder" in jname or "elbow" in jname or "wrist" in jname or "knee" in jname or "ankle" in jname):
                         data.ctrl[aid] *= scale
 
-        mujoco.mj_step(model, data)
-
-        # Failure check: Root collapse
-        if data.qpos[2] < 0.70:
-            status = TransitionStatus.SUPPORT_FAILURE
-            reason = f"Support failed: climber root z ({data.qpos[2]:.3f}m) collapsed below 0.70m"
+        if not integrate():
             break
 
         # Failure check: Breakable grip
@@ -573,48 +633,42 @@ def execute_transition(
                 reason = "Grip failure: supporting limb grip capacity exceeded"
                 break
 
-        if frame_callback is not None:
-            frame_callback(step_idx, phase.value, targets, data, gm, contacts)
+        observe()
 
     # Post-transition verification & stabilization
-    if status == TransitionStatus.SUCCESS:
-        if not reattached and not gm.is_attached(request.limb):
+    if status == TransitionStatus.RUNNING:
+        if tuple(phase_history) != tuple(p.value for p in TransitionPhase):
+            status = TransitionStatus.INCOMPLETE
+            reason = "Execution budget ended before the full phase progression completed"
+        elif (not released or not target_captured
+              or gm.contact_configuration().get(request.limb) != request.target_hold
+              or not data.eq_active[target_eq] or data.eq_active[source_eq]):
             status = TransitionStatus.ATTACH_FAILURE
-            reason = f"Limb {request.limb.value} failed to attach to target hold '{request.target_hold}' within distance {request.max_attach_distance}m"
+            reason = f"Requested target {request.target_hold!r} was not acquired after releasing the source"
         else:
-            contacts[request.limb] = request.target_hold
-
             # Settle period
             for settle_idx in range(request.settle_steps_after):
+                if not get_state_summary(model, data, gm).finite:
+                    status = TransitionStatus.NONFINITE_STATE
+                    reason = "Non-finite state before settling integration"
+                    break
                 compute_pose_control(model, data, target_pose=ret_final.target_pose, kp=request.kp, kd=request.kd)
-                mujoco.mj_step(model, data)
-                if frame_callback is not None:
-                    frame_callback(steps + settle_idx, TransitionPhase.STABILIZED_STANCE.value, ret_final.target_pose, data, gm, contacts)
+                if not integrate():
+                    break
+                observe()
 
             # Check stabilization criterion
-            is_stable, stab_reason = check_stabilization_readiness(model, data, gm)
-            if not is_stable:
-                status = TransitionStatus.UNSTABLE_FINAL_STATE
-                reason = f"Unstable final state: {stab_reason}"
+            if status == TransitionStatus.RUNNING:
+                if gm.contact_configuration() != expected_contacts or not data.eq_active[target_eq] or data.eq_active[source_eq]:
+                    status = TransitionStatus.ATTACH_FAILURE
+                    reason = "Actual final attachments differ from the requested transition"
+                else:
+                    is_stable, stab_reason = check_stabilization_readiness(model, data, gm)
+                    status = TransitionStatus.SUCCESS if is_stable else TransitionStatus.UNSTABLE_FINAL_STATE
+                    reason = ("Source released, target captured, phase progression and existing readiness check completed"
+                              if is_stable else f"Existing readiness check rejected final state: {stab_reason}")
 
-    final_state = get_state_summary(model, data, gm, contacts)
-    success = (status == TransitionStatus.SUCCESS)
-
-    return TransitionResult(
-        success=success,
-        status=status,
-        limb=request.limb,
-        source_hold=request.source_hold,
-        target_hold=request.target_hold,
-        phases_traversed=tuple(phase_history),
-        initial_state=init_state,
-        final_state=final_state,
-        final_contact_configuration=dict(contacts),
-        steps=steps,
-        time=float(data.time),
-        displacement=displacement,
-        reason=reason,
-    )
+    return finish(status, reason)
 
 
 def execute_transition_sequence(
@@ -633,38 +687,31 @@ def execute_transition_sequence(
     active equality constraints, and contact configurations carry forward continuously.
     If any transition fails, execution halts immediately and returns failure information.
     """
-    contacts = dict(initial_contacts if initial_contacts is not None else scene.start_configuration)
-    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+    if manager is None:
+        raise AttachmentStateError("Sequence execution requires an explicitly initialized manager")
+    gm = manager
+    gm.require_session(model, data, scene)
+    if not requests:
+        raise ValueError("Sequence execution requires at least one transition request")
+    if initial_contacts is not None and initial_contacts != gm.contact_configuration():
+        raise AttachmentStateError("Initial sequence contact assertion disagrees with live attachments")
 
     results: list[TransitionResult] = []
     total_steps = 0
-    t_start = float(data.time)
 
     for idx, req in enumerate(requests):
-        # Forward current contacts into request if not explicitly specified
-        actual_req = TransitionRequest(
-            limb=req.limb,
-            source_hold=req.source_hold,
-            target_hold=req.target_hold,
-            source_contact_configuration=dict(contacts),
-            target_contact_configuration=req.target_contact_configuration,
-            steps=req.steps,
-            kp=req.kp,
-            kd=req.kd,
-            max_attach_distance=req.max_attach_distance,
-            check_grip=req.check_grip,
-            settle_steps_after=req.settle_steps_after,
-        )
+        def on_frame(observation: TransitionObservation, d: Any, manager: GraspManager) -> None:
+            if frame_callback is not None:
+                frame_callback(replace(observation, move_index=idx, total_moves=len(requests)), d, manager)
 
         res = execute_transition(
             model=model,
             data=data,
             scene=scene,
             profile=profile,
-            request=actual_req,
+            request=req,
             manager=gm,
-            current_contacts=contacts,
-            frame_callback=frame_callback,
+            frame_callback=on_frame if frame_callback is not None else None,
         )
         results.append(res)
         total_steps += res.steps
@@ -676,25 +723,22 @@ def execute_transition_sequence(
                 completed_moves=idx,
                 failed_move_index=idx,
                 transition_results=tuple(results),
-                final_contact_configuration=dict(contacts),
+                final_contact_configuration=dict(res.final_contact_configuration),
                 final_state_summary=res.final_state,
                 total_steps=total_steps,
-                total_time=float(data.time) - t_start,
+                total_time=sum(r.duration for r in results),
             )
 
-        # Update contact configuration for next move
-        contacts[req.limb] = req.target_hold
-
-    final_state = results[-1].final_state if results else get_state_summary(model, data, gm, contacts)
+    final_state = results[-1].final_state
     return TransitionSequenceResult(
         success=True,
         completed_moves=len(requests),
         failed_move_index=None,
         transition_results=tuple(results),
-        final_contact_configuration=dict(contacts),
+        final_contact_configuration=dict(final_state.contact_configuration),
         final_state_summary=final_state,
         total_steps=total_steps,
-        total_time=float(data.time) - t_start,
+        total_time=sum(r.duration for r in results),
     )
 
 
@@ -712,10 +756,10 @@ def simulate_single_limb_reach(
     max_attach_distance: float = 0.15,
     manager: GraspManager | None = None,
 ) -> SingleLimbTransitionResult:
-    """Execute a deterministic 7-stage single-limb reach transition (backward-compatible API)."""
-    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
-    curr_contacts = dict(scene.start_configuration)
-    curr_contacts[limb] = from_region_id
+    """Existing reach-result adapter; requires the same explicit episode lifecycle."""
+    if manager is None:
+        raise AttachmentStateError("Reach execution requires an explicitly initialized manager")
+    gm = manager
 
     req = TransitionRequest(
         limb=limb,
@@ -735,20 +779,22 @@ def simulate_single_limb_reach(
         profile=profile,
         request=req,
         manager=gm,
-        current_contacts=curr_contacts,
     )
 
     return SingleLimbTransitionResult(
-        steps=steps,
-        time=float(data.time),
+        steps=res.steps,
+        time=res.time,
         finite=res.final_state.finite,
         supported=(res.final_state.root_pos[2] > 0.8),
         limb=limb,
         from_region_id=from_region_id,
         to_region_id=to_region_id,
-        reattached=(res.status == TransitionStatus.SUCCESS or gm.is_attached(limb)),
-        eligibility_detected=(res.status == TransitionStatus.SUCCESS or gm.is_attached(limb)),
+        reattached=(res.target_captured and res.final_contact_configuration.get(limb) == to_region_id),
+        eligibility_detected=res.eligibility_detected,
         final_root_z=res.final_state.root_pos[2],
         phase_history=res.phases_traversed,
         attachment_loads=res.final_state.attachment_loads,
+        success=res.success,
+        status=res.status,
+        duration=res.duration,
     )
