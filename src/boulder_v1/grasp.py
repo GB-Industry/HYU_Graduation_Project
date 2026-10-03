@@ -86,8 +86,8 @@ class GraspManager:
             # Arm reaches along local -Z towards hand site
             normal = (-float(xmat[0, 2]), -float(xmat[1, 2]), -float(xmat[2, 2]))
         else:
-            # Foot points along local -Y
-            normal = (-float(xmat[0, 1]), -float(xmat[1, 1]), -float(xmat[2, 1]))
+            # Foot toe points along local +Y towards wall
+            normal = (float(xmat[0, 1]), float(xmat[1, 1]), float(xmat[2, 1]))
         return pos, normal
 
     def can_attach(
@@ -98,23 +98,27 @@ class GraspManager:
         min_orientation: float = 0.2,
     ) -> bool:
         """Check whether limb end-effector is currently eligible to attach to region."""
-        if not limb.is_hand:
+        affordance = Affordance.GRASP if limb.is_hand else Affordance.STEP
+        if affordance not in region.affordances:
             return False
         pos, normal = self._get_site_pos_and_normal(limb)
+        target_pos = (region.position[0], region.position[1] - 0.04, region.position[2] + 0.098) if limb.is_foot else region.position
         return pure_can_attach(
             limb=limb,
             region=region,
             effector_pos=pos,
             effector_normal=normal,
-            affordance=Affordance.GRASP,
+            affordance=affordance,
             max_distance=max_distance,
             min_orientation=min_orientation,
+            target_pos=target_pos,
         )
 
     def attach(self, limb: Limb, region: ContactRegion, force: bool = False) -> bool:
         """Attach limb to contact region via predeclared connect equality constraint."""
-        if not limb.is_hand:
-            raise ValueError(f"Limb {limb} cannot form a GRASP attachment (hands only)")
+        affordance = Affordance.GRASP if limb.is_hand else Affordance.STEP
+        if affordance not in region.affordances:
+            raise ValueError(f"Limb {limb} cannot form an attachment on {region.id} with affordance {affordance}")
         if not force and not self.can_attach(limb, region):
             return False
 
@@ -206,6 +210,7 @@ def setup_static_stance(
     scene: BoulderScene,
     profile: ClimberProfile | None = None,
     manager: GraspManager | None = None,
+    attach_feet: bool = False,
 ) -> GraspManager:
     """Initialize model and data into the verified static four-point wall stance."""
     mujoco = _import_mujoco()
@@ -222,6 +227,11 @@ def setup_static_stance(
     gm = manager if manager is not None else GraspManager(model, data, scene)
     gm.attach(Limb.LEFT_HAND, scene.region("H3"), force=True)
     gm.attach(Limb.RIGHT_HAND, scene.region("H4"), force=True)
+    if attach_feet:
+        if Limb.LEFT_FOOT in scene.start_configuration:
+            gm.attach(Limb.LEFT_FOOT, scene.region(scene.start_configuration[Limb.LEFT_FOOT]), force=True)
+        if Limb.RIGHT_FOOT in scene.start_configuration:
+            gm.attach(Limb.RIGHT_FOOT, scene.region(scene.start_configuration[Limb.RIGHT_FOOT]), force=True)
     mujoco.mj_forward(model, data)
     return gm
 

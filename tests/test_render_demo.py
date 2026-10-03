@@ -128,3 +128,28 @@ class RenderDemoTests(unittest.TestCase):
             self.assertIn("[SUCCESS]", proc.stdout)
             self.assertTrue((Path(tmpdir) / "stance_compact_strong.png").exists())
             self.assertTrue((Path(tmpdir) / "stance_base.png").exists())
+
+    @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
+    def test_render_transition_sequence(self):
+        from scripts.render_demo import render_transition_sequence
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            res = render_transition_sequence(
+                profile_name="base",
+                output_dir=out_dir,
+                steps_per_move=40,
+                fps=30,
+                width=640,
+                height=360,
+                save_keyframes=True,
+            )
+            self.assertGreater(res["frame_count"], 0)
+            if res.get("mp4") is not None:
+                self.assertTrue(res["mp4"].exists())
+            if res.get("gif") is not None:
+                self.assertTrue(res["gif"].exists())
+            if res.get("montage") is not None:
+                self.assertTrue(res["montage"].exists())
+            self.assertIn("00_initial", res["keyframes"])
+            self.assertTrue(res["keyframes"]["00_initial"].exists())

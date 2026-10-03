@@ -23,6 +23,11 @@ def make_synthetic_scene() -> BoulderScene:
                       affordance_set([Affordance.GRASP, Affordance.STEP]), 0.060, 0.86),
         ContactRegion("H5", SourceType.HOLD, (0.20, -0.02, 1.62), (0.0, -1.0, 0.0), 0.85,
                       affordance_set([Affordance.GRASP, Affordance.STEP]), 0.065, 0.90),
+        # Prototype v1.6 additions for bilateral transitions and foot repositioning
+        ContactRegion("H6", SourceType.HOLD, (-0.20, -0.02, 0.82), (0.0, -1.0, 0.0), 0.90,
+                      affordance_set([Affordance.STEP, Affordance.GRASP]), 0.070, 1.10),
+        ContactRegion("H7", SourceType.HOLD, (-0.22, -0.02, 1.68), (0.0, -1.0, 0.0), 0.85,
+                      affordance_set([Affordance.GRASP, Affordance.STEP]), 0.065, 0.90),
         ContactRegion("TOP", SourceType.HOLD, (0.24, -0.02, 2.60), (0.0, -1.0, 0.0), 0.88,
                       affordance_set([Affordance.GRASP]), 0.075, 1.05),
         ContactRegion("WALL_PATCH", SourceType.WALL, (0.60, 0.0, 1.05), (0.0, -1.0, 0.0), 1.05,

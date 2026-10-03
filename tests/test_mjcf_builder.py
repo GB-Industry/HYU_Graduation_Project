@@ -143,7 +143,7 @@ class MJCFBuilderTests(unittest.TestCase):
         self.assertIsNotNone(eq_section, "Missing <equality> element in MJCF")
 
         grasp_regions = [r for r in self.scene.contact_regions if Affordance.GRASP in r.affordances]
-        self.assertEqual(len(grasp_regions), 6)  # H1 through H6
+        self.assertEqual(len(grasp_regions), 8)  # H1 through H7 and TOP
 
         for region in grasp_regions:
             for limb, site_name in [

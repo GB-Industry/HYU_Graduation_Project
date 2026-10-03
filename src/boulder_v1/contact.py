@@ -42,13 +42,14 @@ def can_attach(
     affordance: Affordance = Affordance.GRASP,
     max_distance: float = 0.15,
     min_orientation: float = 0.2,
+    target_pos: Vec3 | None = None,
 ) -> bool:
     """Evaluate whether a limb end-effector is eligible to attach to a contact region.
 
     Reuses existing contact_allowed(...) and orientation_compatibility(...).
     Conditions:
     1. Limb and affordance must be compatible with the target region.
-    2. End-effector must be within max_distance of the contact region position.
+    2. End-effector must be within max_distance of the target position (defaulting to region.position).
     3. Effector normal must have compatible orientation (>= min_orientation).
     4. Target region must have positive friction and radius.
     """
@@ -57,9 +58,10 @@ def can_attach(
     if region.friction <= 0 or region.radius <= 0:
         return False
 
-    dx = effector_pos[0] - region.position[0]
-    dy = effector_pos[1] - region.position[1]
-    dz = effector_pos[2] - region.position[2]
+    ref_pos = target_pos if target_pos is not None else region.position
+    dx = effector_pos[0] - ref_pos[0]
+    dy = effector_pos[1] - ref_pos[1]
+    dz = effector_pos[2] - ref_pos[2]
     dist = math.sqrt(dx * dx + dy * dy + dz * dz)
     if dist > max_distance:
         return False

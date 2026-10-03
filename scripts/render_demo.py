@@ -36,6 +36,9 @@ from boulder_v1 import (
     setup_static_stance,
     solve_retargeted_stance,
     StanceSpecification,
+    TransitionRequest,
+    execute_transition,
+    execute_transition_sequence,
 )
 from boulder_v1.locomotion import TransitionPhase
 from boulder_v1.runtime import _import_mujoco
@@ -552,9 +555,261 @@ def generate_transition_montage(
     return out_path
 
 
+def _draw_sequence_hud(
+    img: Image.Image,
+    title: str,
+    move_idx: int,
+    total_moves: int,
+    limb: Limb,
+    src_hold: str,
+    tgt_hold: str,
+    phase: str,
+    step: int,
+    total_steps: int,
+    sim_time: float,
+    root_z: float,
+    contacts: dict[Limb, str],
+    loads: dict[Limb, float],
+    profile_name: str = "base",
+) -> Image.Image:
+    """Draw a clean, informative HUD overlay for sequential transition visualization."""
+    draw = ImageDraw.Draw(img, "RGBA")
+    box_w = 780
+    box_h = 104
+    # Semi-transparent dark slate backdrop
+    draw.rectangle([(18, 18), (18 + box_w, 18 + box_h)], fill=(12, 18, 28, 220), outline=(50, 90, 140, 240), width=2)
+
+    # Line 1: Header + Sequence Info
+    draw.text((32, 26), f"Boulder Prototype v1.6 | {title}", fill=(240, 245, 255))
+    draw.text((540, 26), f"Profile: {profile_name}  |  t = {sim_time:.2f}s", fill=(255, 205, 60))
+
+    # Line 2: Current Move & Phase
+    phase_color = (255, 215, 70) if ("ATTACH" in phase or "STEP" in phase) else (190, 225, 255)
+    move_str = f"Move {move_idx}/{total_moves}: {limb.value} ({src_hold} -> {tgt_hold})" if move_idx > 0 else "Initial Static Stance"
+    draw.text((32, 50), f"{move_str}  |  Phase: {phase}", fill=phase_color)
+
+    # Line 3: Contacts & Root Elevation
+    c_str = f"LH:{contacts.get(Limb.LEFT_HAND, '-')} RH:{contacts.get(Limb.RIGHT_HAND, '-')} LF:{contacts.get(Limb.LEFT_FOOT, '-')} RF:{contacts.get(Limb.RIGHT_FOOT, '-')}"
+    draw.text((32, 74), f"Contacts: {c_str}  |  Root z: {root_z:+.3f}m  |  Step: {step:3d}/{total_steps}", fill=(210, 230, 245))
+    return img
+
+
+def create_sequence_montage(
+    keyframe_paths: dict[str, Path],
+    out_path: Path,
+) -> Path | None:
+    """Create a high-resolution 2x2 comparison montage of the multi-limb climbing sequence."""
+    cell_w, cell_h = 640, 360
+    montage = Image.new("RGB", (cell_w * 2, cell_h * 2), color=(10, 14, 22))
+
+    tiles = [
+        ("00_initial", "1. Initial 4-Point Stance (H1, H2, H3, H4)"),
+        ("01_move1_rh", "2. Move 1: RH H4 -> H5 (Reach & Attach)"),
+        ("02_move2_lf", "3. Move 2: LF H1 -> H6 (Step Up & Support)"),
+        ("03_move3_lh", "4. Move 3: LH H3 -> H7 (Reach & Stabilize)"),
+    ]
+
+    for idx, (key, title) in enumerate(tiles):
+        p = keyframe_paths.get(key)
+        if not p or not p.exists():
+            continue
+        row = idx // 2
+        col = idx % 2
+        img = Image.open(p).resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+        draw = ImageDraw.Draw(img, "RGBA")
+        draw.rectangle([(8, cell_h - 36), (cell_w - 8, cell_h - 8)], fill=(12, 18, 28, 210), outline=(50, 90, 140, 200), width=1)
+        draw.text((16, cell_h - 30), title, fill=(255, 220, 80))
+        montage.paste(img, (col * cell_w, row * cell_h))
+
+    montage.save(out_path)
+    print(f"[OK] Sequence comparison montage saved: {out_path} ({cell_w*2}x{cell_h*2})")
+    return out_path
+
+
+def render_transition_sequence(
+    profile_name: str = "base",
+    output_dir: Path | None = None,
+    steps_per_move: int = 210,
+    fps: int = 30,
+    width: int = 1280,
+    height: int = 720,
+    save_keyframes: bool = True,
+) -> dict[str, Any]:
+    """Simulate and render a multi-limb deterministic climbing sequence without simulation reset."""
+    mujoco = _import_mujoco()
+    profile = PROFILES.get(profile_name, PROFILES["base"])
+    out_dir = output_dir or (HERE / "outputs" / "visual")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    scene = make_synthetic_scene()
+    xml = _ensure_offscreen_framebuffer(build_mjcf(scene, profile))
+    model = compile_model(xml)
+    data = mujoco.MjData(model)
+
+    gm = setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+
+    cam = mujoco.MjvCamera()
+    _configure_camera(cam, model)
+    renderer = mujoco.Renderer(model, height=height, width=width)
+
+    moves = [
+        TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=steps_per_move),
+        TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=steps_per_move),
+        TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=steps_per_move),
+    ]
+
+    total_sequence_steps = sum(m.steps + m.settle_steps_after for m in moves)
+    frames: list[np.ndarray] = []
+    pil_frames: list[Image.Image] = []
+    saved_keyframes: dict[str, Path] = {}
+
+    current_move_idx = 1
+    current_req = moves[0]
+    global_step = 0
+
+    # Initial stance frame & keyframe
+    renderer.update_scene(data, camera=cam)
+    initial_img = Image.fromarray(renderer.render())
+    initial_img = _draw_sequence_hud(
+        initial_img,
+        title="Multi-Limb Sequence (No Reset)",
+        move_idx=0,
+        total_moves=len(moves),
+        limb=moves[0].limb,
+        src_hold="H4",
+        tgt_hold="H5",
+        phase="INITIAL_STANCE",
+        step=0,
+        total_steps=total_sequence_steps,
+        sim_time=float(data.time),
+        root_z=float(data.qpos[2]),
+        contacts=dict(scene.start_configuration),
+        loads={l: gm.get_grasp_load(l) for l in Limb},
+        profile_name=profile.name,
+    )
+    if save_keyframes:
+        k0_path = out_dir / "sequence_00_initial.png"
+        initial_img.save(k0_path)
+        saved_keyframes["00_initial"] = k0_path
+
+    # Subsample frames: step % 2 == 0 for smooth 30fps playback
+    def on_frame(step_in_move: int, phase_val: str, targets: dict[str, float], d: Any, manager: GraspManager, contacts: dict[Limb, str]):
+        nonlocal global_step
+        global_step += 1
+
+        for limb in Limb:
+            sname = END_EFFECTOR_SITES[limb]
+            sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, sname)
+            if sid >= 0:
+                model.site_rgba[sid] = [0.15, 0.95, 0.40, 1.0] if manager.is_attached(limb) else [1.0, 0.55, 0.10, 1.0]
+
+        if global_step % 2 == 0:
+            renderer.update_scene(d, camera=cam)
+            img = Image.fromarray(renderer.render())
+            img = _draw_sequence_hud(
+                img,
+                title="Multi-Limb Sequence (No Reset)",
+                move_idx=current_move_idx,
+                total_moves=len(moves),
+                limb=current_req.limb,
+                src_hold=current_req.source_hold,
+                tgt_hold=current_req.target_hold,
+                phase=phase_val.upper(),
+                step=global_step,
+                total_steps=total_sequence_steps,
+                sim_time=float(d.time),
+                root_z=float(d.qpos[2]),
+                contacts=contacts,
+                loads={l: manager.get_grasp_load(l) for l in Limb},
+                profile_name=profile.name,
+            )
+            frames.append(np.array(img))
+            pil_frames.append(img)
+
+    contacts = dict(scene.start_configuration)
+    key_tags = ["01_move1_rh", "02_move2_lf", "03_move3_lh"]
+
+    print(f"[Renderer] Simulating and rendering 3-move sequence ({profile.name})...")
+    for m_idx, req in enumerate(moves, start=1):
+        current_move_idx = m_idx
+        current_req = req
+        res = execute_transition(
+            model=model,
+            data=data,
+            scene=scene,
+            profile=profile,
+            request=req,
+            manager=gm,
+            current_contacts=contacts,
+            frame_callback=on_frame,
+        )
+        contacts[req.limb] = req.target_hold
+
+        if save_keyframes:
+            renderer.update_scene(data, camera=cam)
+            k_img = Image.fromarray(renderer.render())
+            k_img = _draw_sequence_hud(
+                k_img,
+                title="Multi-Limb Sequence (No Reset)",
+                move_idx=m_idx,
+                total_moves=len(moves),
+                limb=req.limb,
+                src_hold=req.source_hold,
+                tgt_hold=req.target_hold,
+                phase="STABILIZED_STANCE",
+                step=global_step,
+                total_steps=total_sequence_steps,
+                sim_time=float(data.time),
+                root_z=float(data.qpos[2]),
+                contacts=contacts,
+                loads={l: gm.get_grasp_load(l) for l in Limb},
+                profile_name=profile.name,
+            )
+            tag = key_tags[m_idx - 1]
+            k_path = out_dir / f"sequence_{tag}.png"
+            k_img.save(k_path)
+            saved_keyframes[tag] = k_path
+
+    # Export MP4 video
+    mp4_path = out_dir / f"sequence_{profile.name}.mp4"
+    try:
+        import imageio.v3 as iio
+        iio.imwrite(str(mp4_path), np.stack(frames), fps=fps)
+        print(f"[OK] Sequence video saved: {mp4_path} ({len(frames)} frames @ {fps}fps)")
+    except Exception as exc:
+        print(f"[Warning] MP4 export failed ({exc}). Skipping MP4.")
+        mp4_path = None
+
+    # Export animated GIF
+    gif_path = out_dir / f"sequence_{profile.name}.gif"
+    try:
+        pil_frames[0].save(
+            gif_path,
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=int(1000.0 / fps),
+            loop=0,
+        )
+        print(f"[OK] Sequence GIF saved: {gif_path} ({len(pil_frames)} frames @ {fps}fps)")
+    except Exception as exc:
+        print(f"[Warning] GIF export failed ({exc}).")
+        gif_path = None
+
+    montage_path = out_dir / "sequence_montage.png"
+    create_sequence_montage(saved_keyframes, montage_path)
+
+    return {
+        "mp4": mp4_path,
+        "gif": gif_path,
+        "montage": montage_path,
+        "keyframes": saved_keyframes,
+        "frame_count": len(frames),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Offscreen Renderer for Boulder Prototype v1.5 Visual Verification (SSH/Headless Compatible)"
+        description="Offscreen Renderer for Boulder Prototype v1.6 Visual Verification (SSH/Headless Compatible)"
     )
     parser.add_argument(
         "--profile",
@@ -564,9 +819,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["all", "stance", "transition"],
+        choices=["all", "stance", "transition", "sequence"],
         default="all",
-        help="Visual render target: 'all', 'stance', or 'transition' (default: all)",
+        help="Visual render target: 'all', 'stance', 'transition', or 'sequence' (default: all)",
     )
     parser.add_argument(
         "--output",
@@ -603,7 +858,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 60)
-    print("Boulder Prototype v1.5.3 -- Offscreen Visual Verification Renderer")
+    print("Boulder Prototype v1.6 -- Offscreen Visual Verification Renderer")
     print(f"Output Directory: {out_dir}")
     print(f"Resolution:       {args.width}x{args.height} @ {args.fps}fps")
     print(f"Selected Mode:    {args.mode}")
@@ -648,6 +903,29 @@ def main() -> int:
 
         if trans_res.get("montage") and trans_res["montage"].exists():
             generated.append(f"Comparison Montage:   {trans_res['montage']} ({trans_res['montage'].stat().st_size / 1024:.1f} KB)")
+
+    # 3. Sequence Rendering
+    if args.mode in ("all", "sequence"):
+        seq_res = render_transition_sequence(
+            profile_name=args.profile,
+            output_dir=out_dir,
+            steps_per_move=210,
+            fps=args.fps,
+            width=args.width,
+            height=args.height,
+            save_keyframes=not args.no_keyframes,
+        )
+        if seq_res.get("mp4") and seq_res["mp4"].exists():
+            generated.append(f"Sequence Video:       {seq_res['mp4']} ({seq_res['mp4'].stat().st_size / 1024:.1f} KB, {seq_res['frame_count']} frames)")
+        if seq_res.get("gif") and seq_res["gif"].exists():
+            generated.append(f"Sequence GIF:         {seq_res['gif']} ({seq_res['gif'].stat().st_size / (1024*1024):.1f} MB, {seq_res['frame_count']} frames)")
+
+        for name, path in seq_res.get("keyframes", {}).items():
+            if path.exists():
+                generated.append(f"Sequence Keyframe:    {path} ({path.stat().st_size / 1024:.1f} KB)")
+
+        if seq_res.get("montage") and seq_res["montage"].exists():
+            generated.append(f"Sequence Montage:     {seq_res['montage']} ({seq_res['montage'].stat().st_size / 1024:.1f} KB)")
 
     print("\n" + "=" * 60)
     print("Visual Verification Artifacts Generated:")

@@ -2,34 +2,35 @@
 
 `Prototype v0`의 2D route proof-of-concept 다음 단계로, 승인된 프로젝트 설계의 **M0 Physics Foundation** 일부를 코드 형태로 만든 프로토타입입니다.
 
-## 이번 버전 (v1.5.3: Human Pose Realism & Transition Naturalization)이 검증하는 것
+## 이번 버전 (v1.6: Generalized Multi-Limb Transition & Sequential Execution)이 검증하는 것
 
 - `BoulderScene`을 simulation/planning 공통 scene 형식으로 사용
-- **고충실도 인체형 휴머노이드 & 생체역학적 형태학 (25 Actuated DoF)**:
-  - 인간적인 체형과 실루엣: 슬레이트 블루 클라이밍 팬츠(골반/대퇴/하퇴 근육 윤곽), 녹슨 테라코타 클라이밍 셔츠(광배근 V-테이퍼, 삼각근 캡), 비니/헤어 캡이 있는 두개골, 활대 경사형 목
-  - 하향식(Downturned) 비브람 클라이밍 슈즈: 고마찰 밑창 박스, 턴다운 토우 타원체, 청록색 힐 텐션 랜드
-  - 생체역학적 고관절 턴아웃(Turnout) 및 무릎 벽면 간격(Clearance) 자세 사전(Priors)을 통해 어색한 수평 다리 및 웅크린 관절 형태 해소
-- **결정론적 자세 리타기팅 엔진 (`solve_retargeted_stance`, `StanceSpecification`)**:
-  - 골반 벽면 거리, 횡방향 편향, 상체 요/피치 회전 편향을 반영한 고수준 스탠스 규격 정의
-  - 감쇠 최소자승법(DLS) 자코비안 IK 및 영공간 투영(Nullspace projection)을 통해 1mm 이하 오차로 수렴
-  - 프로파일 형태 변화(팔/다리 리치)에 따른 골반 위치 자동 적응
-- **결정론적 3점 지지 벽면 안정성 (`simulate_three_point_support`)**:
-  - 한 손 해제 후 인공적 루트 지지 없이 전신 중력 하에서 자유 루트 물리만으로 벽면 지지 유지 ($z_{\text{root}} > 1.0\,\text{m}$)
-  - 지지측으로의 매끄러운 무게중심 이동을 통한 균형 유지
-  - 실제 파지 하중 측정 및 파단 가능 그립(Breakable Grip) 물리 연동 확인
-- **자연화된 단일 사지 리치 및 재부착 7단계 전이 (`simulate_single_limb_reach`)**:
-  - 7단계 결정론적 전이 시퀀스:
-    1. `initial_stance`: 균형 잡힌 4점 지지 스탠스 (H3, H4)
-    2. `pre_shift`: 지지측(좌측)으로의 뚜렷한 골반/상체 무게중심 이동 및 해제 손 하중 경감 (>50% 감쇄)
-    3. `release_limb`: `GraspManager.detach()`를 통한 물리적 구속 해제 및 가슴 안쪽으로의 수축
-    4. `support_phase`: 안정적인 3점 자유 루트 지지 및 가슴 앞 대기 자세 (Ready Tuck)
-    5. `reach_phase`: 목표 홀드(H5)를 향해 상체와 고관절이 협응하는 상방/측방 팔 뻗기
-    6. `attach_phase`: 목표 홀드 도달, `can_attach()` 동적 자격 검사 및 `attach()` 구속 체결
-    7. `stabilized_stance`: 새로운 홀드 구성(H3, H5)으로 안정화된 최종 4점 스탠스 안착
-  - 오른손(RH -> H5) 및 왼손(LH -> H3) 양방향 대칭 전이 검증
-- **오프스크린 시각 검증 및 파노라마 비교 몽타주 (`transition_montage.png`)**:
-  - 7개 전이 핵심 프레임과 정보 카드를 결합한 4x2 파노라마 검증 몽타주 자동 생성
-  - 1080p 오프스크린 프레임버퍼 기본 내장으로 SSH 헤드리스 환경에서 왜곡 없는 고품질 렌더링 지원
+- **일반화된 다중 사지 전이 API (`TransitionRequest`, `TransitionResult`, `execute_transition`)**:
+  - 특정 사지나 홀드에 종속되지 않는 범용 사지 전이 프리미티브 구현
+  - 양손(`RIGHT_HAND`, `LEFT_HAND`) 및 양발(`LEFT_FOOT`, `RIGHT_FOOT`) 완전 지원
+  - 명시적이고 세분화된 전이 상태 코드(`TransitionStatus`): `SUCCESS`, `INVALID_REQUEST`, `SOURCE_NOT_ATTACHED`, `INELIGIBLE_TARGET`, `SUPPORT_FAILURE`, `GRIP_FAILURE`, `REACH_FAILURE`, `ATTACH_FAILURE`, `UNSTABLE_FINAL_STATE`
+- **양방향 대칭 손 전이 (Bilateral Hand Transitions)**:
+  - 동일한 일반화 전이 엔진을 통해 오른손(RH: H4 -> H5, $\Delta p = 0.166\,\text{m}$) 및 왼손(LH: H3 -> H7, $\Delta p = 0.256\,\text{m}$) 실제 개별 홀드 전이 완수
+  - 사지 엔드포인트 순간이동(Teleport) 없이 연속적이고 부드러운 전신 협응 궤적 생성
+- **발 재배치 물리 기반 (Foot Reposition Foundation)**:
+  - 왼발 발디딤 전이(LF: H1 -> H6, $\Delta p = 0.164\,\text{m}$, 0.10m 상방 스텝업) 구현
+  - 기존 지지 해제, 나머지 3개 사지만으로 전신 중력 지지 유지, 연속적 이동 및 상단 스텝 사이트(`site_step_H6`) 물리적 안착
+  - 생체역학적 발 방향 벡터(+Y 토우 방향) 및 기립 피치 바이어스를 통한 무릎 가동 범위 충돌 방지
+- **시뮬레이션 리셋 없는 다중 전이 순차 실행 (`execute_transition_sequence`)**:
+  - **시뮬레이션 상태 완전 보존**: 이전 전이에서 도출된 실제 물리 상태(`qpos`, `qvel`, 활성 구속조건, 실제 루트 위치)로부터 다음 전이를 즉시 연속 실행
+  - 전이 간 `mj_resetData`, 루트 상태 덮어쓰기, 좌표 텔레포트 일체 배제
+  - 3단계 연속 클라이밍 시퀀스 검증: Move 1 (RH H4->H5) $\to$ Move 2 (LF H1->H6) $\to$ Move 3 (LH H3->H7)
+  - 단조 증가하는 물리 타임스탬프 및 연속적인 루트 고도($z \approx 1.21\,\text{m} \to 1.23\,\text{m} \to 1.23\,\text{m}$) 유지
+- **상태 기반 실용적 안정화 판정 기준 (`check_stabilization_readiness`)**:
+  - 임의의 고정 딜레이가 아닌 물리 상태 기반 판정: 루트 선속도($<0.60\,\text{m/s}$), 각속도($<3.50\,\text{rad/s}$), 관절 속도 노름, 최소 지지 수($\ge 3$), 루트 최저 높이($\ge 0.85\,\text{m}$) 종합 평가
+  - 격렬한 흔들림/추락 상태와 다음 동작 수용 가능한 안정 상태를 확실히 판별
+- **시퀀스 실패 전파 제어**:
+  - 시퀀스 도중 한 전이가 실패할 경우 즉시 시뮬레이션을 중단하고 후속 전이 실행 배제, 실패 원인과 시점의 물리 상태를 명시적으로 반환
+- **다양한 클라이머 신체 프로파일 검증**:
+  - `base`, `compact_strong`, `long_reach_lower_grip` 3가지 프로파일 모두 3단계 전이 시퀀스 100% 성공
+- **오프스크린 시퀀스 렌더링 및 2x2 비교 몽타주 (`sequence_montage.png`)**:
+  - 375프레임 30fps 고해상도 시퀀스 비디오(`sequence_base.mp4`) 및 애니메이션 GIF(`sequence_base.gif`)
+  - 실시간 HUD 오버레이: Move 회차, 이동 사지, 출발/도착 홀드, 현재 페이즈, 접촉 상태, 물리 시뮬레이션 시간, 루트 z 고도 표시
 
 ## 아직 하지 않는 것
 
@@ -37,8 +38,9 @@
 - 임의 경로에 대한 전역 모션 플래닝 (global pathfinding over arbitrary routes)
 - DEADPOINT / DYNO
 - 3D reconstruction
+- 피로도(Fatigue) 모델링
 
-따라서 이 버전은 **학습 결과나 완성된 climbing policy가 아니라**, 자세 리타기팅, 3점 지지 안정성 및 단일 사지 리치/재부착 물리 기초를 검증하는 단계입니다.
+따라서 이 버전은 **학습 결과나 완성된 climbing policy가 아니라**, 다중 사지 전이 프리미티브와 상태 리셋 없는 순차 실행 물리 엔진 기초를 검증하는 단계입니다.
 
 ## 실행 환경 (Canonical Environment: Ubuntu Linux 24.04)
 

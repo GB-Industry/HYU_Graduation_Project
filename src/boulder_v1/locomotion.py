@@ -3,10 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
+from .contact import Affordance
 from .grasp import GraspManager, setup_static_stance
 from .retargeter import StanceSpecification, solve_retargeted_stance
 from .runtime import _import_mujoco, compute_pose_control
@@ -21,6 +22,81 @@ class TransitionPhase(str, Enum):
     REACH_PHASE = "reach_phase"
     ATTACH_PHASE = "attach_phase"
     STABILIZED_STANCE = "stabilized_stance"
+
+
+class TransitionStatus(str, Enum):
+    SUCCESS = "SUCCESS"
+    INVALID_REQUEST = "INVALID_REQUEST"
+    SOURCE_NOT_ATTACHED = "SOURCE_NOT_ATTACHED"
+    INELIGIBLE_TARGET = "INELIGIBLE_TARGET"
+    SUPPORT_FAILURE = "SUPPORT_FAILURE"
+    GRIP_FAILURE = "GRIP_FAILURE"
+    REACH_FAILURE = "REACH_FAILURE"
+    ATTACH_FAILURE = "ATTACH_FAILURE"
+    UNSTABLE_FINAL_STATE = "UNSTABLE_FINAL_STATE"
+
+
+@dataclass(frozen=True)
+class StateSummary:
+    """Snapshot summary of character physical and contact state."""
+
+    time: float
+    root_pos: tuple[float, float, float]
+    root_vel: tuple[float, float, float]
+    qvel_norm: float
+    finite: bool
+    contact_configuration: dict[Limb, str]
+    attachment_loads: dict[Limb, float]
+
+
+@dataclass(frozen=True)
+class TransitionRequest:
+    """Structured request defining a single-limb transition between holds."""
+
+    limb: Limb
+    source_hold: str
+    target_hold: str
+    source_contact_configuration: dict[Limb, str] | None = None
+    target_contact_configuration: dict[Limb, str] | None = None
+    steps: int = 210
+    kp: float = 30.0
+    kd: float = 3.0
+    max_attach_distance: float = 0.15
+    check_grip: bool = False
+    settle_steps_after: int = 40
+
+
+@dataclass(frozen=True)
+class TransitionResult:
+    """Outcome of a single-limb transition."""
+
+    success: bool
+    status: TransitionStatus
+    limb: Limb
+    source_hold: str
+    target_hold: str
+    phases_traversed: tuple[str, ...]
+    initial_state: StateSummary
+    final_state: StateSummary
+    final_contact_configuration: dict[Limb, str]
+    steps: int
+    time: float
+    displacement: float = 0.0
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class TransitionSequenceResult:
+    """Structured result of executing a multi-move sequential transition chain without reset."""
+
+    success: bool
+    completed_moves: int
+    failed_move_index: int | None
+    transition_results: tuple[TransitionResult, ...]
+    final_contact_configuration: dict[Limb, str]
+    final_state_summary: StateSummary
+    total_steps: int
+    total_time: float
 
 
 @dataclass(frozen=True)
@@ -38,6 +114,87 @@ class ThreePointSupportResult:
     final_root_z: float
 
 
+@dataclass(frozen=True)
+class SingleLimbTransitionResult:
+    """Backward-compatible outcome of deterministic single-limb reach-and-reattach transition."""
+
+    steps: int
+    time: float
+    finite: bool
+    supported: bool
+    limb: Limb
+    from_region_id: str
+    to_region_id: str
+    reattached: bool
+    eligibility_detected: bool
+    final_root_z: float
+    phase_history: tuple[str, ...]
+    attachment_loads: dict[Limb, float]
+
+
+def get_state_summary(
+    model: Any,
+    data: Any,
+    manager: GraspManager,
+    contacts: dict[Limb, str],
+) -> StateSummary:
+    """Extract a physical state and load summary snapshot from current MjData."""
+    root_pos = (float(data.qpos[0]), float(data.qpos[1]), float(data.qpos[2]))
+    root_vel = (float(data.qvel[0]), float(data.qvel[1]), float(data.qvel[2]))
+    qvel_norm = float(np.linalg.norm(data.qvel))
+    values = list(data.qpos) + list(data.qvel)
+    finite = all(math.isfinite(float(v)) for v in values)
+    loads = {limb: manager.get_grasp_load(limb) for limb in contacts}
+    return StateSummary(
+        time=float(data.time),
+        root_pos=root_pos,
+        root_vel=root_vel,
+        qvel_norm=qvel_norm,
+        finite=finite,
+        contact_configuration=dict(contacts),
+        attachment_loads=loads,
+    )
+
+
+def check_stabilization_readiness(
+    model: Any,
+    data: Any,
+    manager: GraspManager,
+    min_root_z: float = 0.85,
+    min_supports: int = 3,
+    v_lin_thresh: float = 0.60,
+    v_ang_thresh: float = 3.50,
+    qvel_thresh: float = 4.00,
+) -> tuple[bool, str]:
+    """Pragmatic stabilization criterion verifying character has settled enough for subsequent moves."""
+    values = list(data.qpos) + list(data.qvel)
+    if not all(math.isfinite(float(v)) for v in values):
+        return False, "Non-finite values detected in simulation state"
+
+    curr_z = float(data.qpos[2])
+    if curr_z < min_root_z:
+        return False, f"Root height {curr_z:.3f}m dropped below minimum threshold {min_root_z:.3f}m"
+
+    active_supports = sum(1 for limb in Limb if manager.is_attached(limb))
+    if active_supports < min_supports:
+        return False, f"Active support count {active_supports} is less than minimum {min_supports}"
+
+    v_lin = float(np.linalg.norm(data.qvel[:3]))
+    if v_lin > v_lin_thresh:
+        return False, f"Root linear velocity {v_lin:.3f} m/s exceeds threshold {v_lin_thresh:.3f} m/s"
+
+    v_ang = float(np.linalg.norm(data.qvel[3:6]))
+    if v_ang > v_ang_thresh:
+        return False, f"Root angular velocity {v_ang:.3f} rad/s exceeds threshold {v_ang_thresh:.3f} rad/s"
+
+    joint_qvel = data.qvel[6:]
+    mean_joint_vel = float(np.linalg.norm(joint_qvel) / math.sqrt(max(1, len(joint_qvel))))
+    if mean_joint_vel > qvel_thresh:
+        return False, f"Mean joint velocity {mean_joint_vel:.3f} rad/s exceeds threshold {qvel_thresh:.3f} rad/s"
+
+    return True, "Stabilized"
+
+
 def simulate_three_point_support(
     model: Any,
     data: Any,
@@ -51,16 +208,7 @@ def simulate_three_point_support(
     kd: float = 3.0,
     manager: GraspManager | None = None,
 ) -> ThreePointSupportResult:
-    """Simulate and validate deterministic 3-point support under free-root physics.
-
-    Protocol:
-      1. Starts from the verified static four-point stance with both hands attached.
-      2. Settles for `settle_steps` to establish equilibrium.
-      3. Smoothly shifts weight / posture toward supporting limbs (e.g. over LH and footholds).
-      4. Detaches `released_limb` via GraspManager.detach().
-      5. Simulates under full gravity with a free root (NO artificial root stabilization).
-      6. Verifies that the character remains supported on the wall without falling (z > 0.8m).
-    """
+    """Simulate and validate deterministic 3-point support under free-root physics."""
     mujoco = _import_mujoco()
 
     # Solve base 4-point stance
@@ -87,17 +235,14 @@ def simulate_three_point_support(
 
     for step_idx in range(steps):
         if step_idx < shift_start:
-            # Stage 1: Initial 4-point stance
             current_targets = retarget_4pt.target_pose
         elif step_idx < release_step:
-            # Stage 2: Smooth weight shift toward supporting side
             alpha = (step_idx - shift_start) / float(shift_steps)
             current_targets = {
                 k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_3pt.target_pose[k]
                 for k in retarget_4pt.target_pose
             }
         else:
-            # Stage 3: Detach released limb at release_step, then maintain 3-point support
             if step_idx == release_step:
                 gm.detach(released_limb)
             current_targets = retarget_3pt.target_pose
@@ -132,22 +277,425 @@ def simulate_three_point_support(
     )
 
 
-@dataclass(frozen=True)
-class SingleLimbTransitionResult:
-    """Outcome of deterministic single-limb reach-and-reattach transition."""
+def execute_transition(
+    model: Any,
+    data: Any,
+    scene: BoulderScene,
+    profile: ClimberProfile,
+    request: TransitionRequest,
+    manager: GraspManager | None = None,
+    current_contacts: dict[Limb, str] | None = None,
+    frame_callback: Any = None,
+) -> TransitionResult:
+    """Execute a generalized deterministic single-limb transition between holds without simulation reset.
 
-    steps: int
-    time: float
-    finite: bool
-    supported: bool
-    limb: Limb
-    from_region_id: str
-    to_region_id: str
-    reattached: bool
-    eligibility_detected: bool
-    final_root_z: float
-    phase_history: tuple[str, ...]
-    attachment_loads: dict[Limb, float]
+    Supports bilateral hands (LEFT_HAND, RIGHT_HAND) and feet (LEFT_FOOT, RIGHT_FOOT) through
+    continuous 7-stage cadence:
+      1. INITIAL_STANCE: Settle in current multi-point support stance.
+      2. PRE_SHIFT: Shift pelvis, torso, and center of mass toward supporting limbs, reducing load on moving limb.
+      3. RELEASE_LIMB: Detach target limb via GraspManager.detach() event.
+      4. SUPPORT_PHASE: Maintain 3-point free-root support against gravity while moving limb assumes clearance posture.
+      5. REACH_PHASE: Coordinated whole-body reach / stepping toward target hold.
+      6. ATTACH_PHASE: Move limb into target position, evaluate can_attach() eligibility, and attach.
+      7. STABILIZED_STANCE: Settle into stabilized stance with updated contact configuration.
+    """
+    mujoco = _import_mujoco()
+
+    # Determine current contact configuration
+    contacts = dict(current_contacts if current_contacts is not None else scene.start_configuration)
+    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+
+    init_state = get_state_summary(model, data, gm, contacts)
+    known_hold_ids = {r.id for r in scene.contact_regions}
+
+    # 1. Validation: request parameters
+    if request.steps <= 0:
+        return TransitionResult(
+            success=False,
+            status=TransitionStatus.INVALID_REQUEST,
+            limb=request.limb,
+            source_hold=request.source_hold,
+            target_hold=request.target_hold,
+            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
+            initial_state=init_state,
+            final_state=init_state,
+            final_contact_configuration=dict(contacts),
+            steps=0,
+            time=float(data.time),
+            reason=f"Invalid request: steps ({request.steps}) must be positive",
+        )
+
+    if request.source_hold == request.target_hold:
+        return TransitionResult(
+            success=False,
+            status=TransitionStatus.INVALID_REQUEST,
+            limb=request.limb,
+            source_hold=request.source_hold,
+            target_hold=request.target_hold,
+            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
+            initial_state=init_state,
+            final_state=init_state,
+            final_contact_configuration=dict(contacts),
+            steps=0,
+            time=float(data.time),
+            reason=f"Invalid request: source_hold '{request.source_hold}' cannot equal target_hold '{request.target_hold}'",
+        )
+
+    # 2. Validation: source and target known in scene
+    if request.source_hold not in known_hold_ids:
+        return TransitionResult(
+            success=False,
+            status=TransitionStatus.INVALID_REQUEST,
+            limb=request.limb,
+            source_hold=request.source_hold,
+            target_hold=request.target_hold,
+            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
+            initial_state=init_state,
+            final_state=init_state,
+            final_contact_configuration=dict(contacts),
+            steps=0,
+            time=float(data.time),
+            reason=f"Unknown source hold '{request.source_hold}' in scene",
+        )
+    if request.target_hold not in known_hold_ids:
+        return TransitionResult(
+            success=False,
+            status=TransitionStatus.INELIGIBLE_TARGET,
+            limb=request.limb,
+            source_hold=request.source_hold,
+            target_hold=request.target_hold,
+            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
+            initial_state=init_state,
+            final_state=init_state,
+            final_contact_configuration=dict(contacts),
+            steps=0,
+            time=float(data.time),
+            reason=f"Unknown target hold '{request.target_hold}' in scene",
+        )
+
+    # 3. Validation: limb attached / located on source_hold
+    active_source = contacts.get(request.limb)
+    if active_source != request.source_hold:
+        return TransitionResult(
+            success=False,
+            status=TransitionStatus.SOURCE_NOT_ATTACHED,
+            limb=request.limb,
+            source_hold=request.source_hold,
+            target_hold=request.target_hold,
+            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
+            initial_state=init_state,
+            final_state=init_state,
+            final_contact_configuration=dict(contacts),
+            steps=0,
+            time=float(data.time),
+            reason=f"Limb {request.limb.value} is at '{active_source}', not source hold '{request.source_hold}'",
+        )
+
+    # 4. Validation: target hold affordance eligibility
+    target_region = scene.region(request.target_hold)
+    expected_affordance = Affordance.GRASP if request.limb.is_hand else Affordance.STEP
+    if expected_affordance not in target_region.affordances:
+        return TransitionResult(
+            success=False,
+            status=TransitionStatus.INELIGIBLE_TARGET,
+            limb=request.limb,
+            source_hold=request.source_hold,
+            target_hold=request.target_hold,
+            phases_traversed=(TransitionPhase.INITIAL_STANCE.value,),
+            initial_state=init_state,
+            final_state=init_state,
+            final_contact_configuration=dict(contacts),
+            steps=0,
+            time=float(data.time),
+            reason=f"Target hold '{request.target_hold}' lacks required affordance {expected_affordance.value} for {request.limb.value}",
+        )
+
+    # All pre-conditions passed! Now compute retargeted stances
+    source_region = scene.region(request.source_hold)
+    displacement = float(np.linalg.norm(np.array(target_region.position) - np.array(source_region.position)))
+
+    d_wall = 0.48 if profile.name == "compact_strong" else 0.52
+    h_holds = {Limb.LEFT_HAND: contacts[Limb.LEFT_HAND], Limb.RIGHT_HAND: contacts[Limb.RIGHT_HAND]}
+    f_holds = {Limb.LEFT_FOOT: contacts[Limb.LEFT_FOOT], Limb.RIGHT_FOOT: contacts[Limb.RIGHT_FOOT]}
+
+    # Check foot level for natural pitch bias
+    p_bias = -0.10 if (contacts[Limb.LEFT_FOOT] == "H6" or contacts[Limb.RIGHT_FOOT] == "H6") else -0.24
+    spec_init = StanceSpecification(
+        pelvis_wall_distance=d_wall,
+        hand_holds=h_holds.copy(),
+        foot_holds=f_holds.copy(),
+        torso_orientation=(0.0, p_bias, 0.0),
+    )
+    ret_init = solve_retargeted_stance(model, scene, profile, spec=spec_init)
+
+    # Pre-shift posture: shift weight AWAY from releasing limb
+    if request.limb == Limb.RIGHT_HAND:
+        lat_shift, yaw, roll = -0.16, -0.08, -0.05
+    elif request.limb == Limb.LEFT_HAND:
+        lat_shift, yaw, roll = 0.14, 0.08, 0.05
+    elif request.limb == Limb.LEFT_FOOT:
+        lat_shift, yaw, roll = 0.12, 0.04, 0.02
+    else:
+        lat_shift, yaw, roll = -0.12, -0.04, -0.02
+
+    spec_preshift = StanceSpecification(
+        pelvis_wall_distance=d_wall,
+        pelvis_lateral_bias=lat_shift,
+        torso_orientation=(yaw, p_bias, roll),
+        hand_holds=h_holds.copy(),
+        foot_holds=f_holds.copy(),
+    )
+    ret_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
+
+    # Support posture: moving limb assumes cocked / clearance position
+    if request.limb.is_hand:
+        support_tgt = (0.24, -0.12, 1.48) if request.limb == Limb.RIGHT_HAND else (-0.24, -0.12, 1.48)
+    else:
+        spos = scene.region(request.source_hold).position
+        support_tgt = (spos[0] + (0.05 if request.limb == Limb.LEFT_FOOT else -0.05), -0.12, spos[2] + 0.06)
+
+    spec_support = StanceSpecification(
+        pelvis_wall_distance=d_wall,
+        pelvis_lateral_bias=lat_shift,
+        torso_orientation=(yaw, p_bias, roll),
+        hand_holds=h_holds.copy(),
+        foot_holds=f_holds.copy(),
+        free_limbs=(request.limb,),
+        custom_limb_targets={request.limb: support_tgt},
+    )
+    ret_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
+
+    # Final stance: target configuration
+    target_h = h_holds.copy()
+    target_f = f_holds.copy()
+    if request.limb.is_hand:
+        target_h[request.limb] = request.target_hold
+    else:
+        target_f[request.limb] = request.target_hold
+
+    target_p_bias = -0.10 if (target_f[Limb.LEFT_FOOT] == "H6" or target_f[Limb.RIGHT_FOOT] == "H6") else -0.24
+    spec_final = StanceSpecification(
+        pelvis_wall_distance=d_wall,
+        hand_holds=target_h,
+        foot_holds=target_f,
+        torso_orientation=(0.0, target_p_bias, 0.0),
+    )
+    ret_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
+
+    reach_target_pose = ret_final.target_pose.copy()
+    if request.limb == Limb.RIGHT_HAND and request.target_hold == "H5":
+        reach_target_pose["right_shoulder_pitch"] = max(ret_final.target_pose["right_shoulder_pitch"], 1.55)
+        reach_target_pose["right_elbow"] = 0.50
+
+    # Cadence budgets
+    steps = request.steps
+    s_initial_end = min(24, max(12, int(steps * 0.12)))
+    s_preshift_end = s_initial_end + min(32, max(16, int(steps * 0.16)))
+    s_release = s_preshift_end
+    s_support_end = s_release + min(20, max(10, int(steps * 0.10)))
+    s_reach_end = s_support_end + min(40, max(20, int(steps * 0.20)))
+    s_attach_end = s_reach_end + min(40, max(20, int(steps * 0.20)))
+
+    phase_history: list[str] = []
+    reattached = False
+    status = TransitionStatus.SUCCESS
+    reason = "Transition executed and settled successfully"
+    limb_prefix = "right_" if request.limb in (Limb.RIGHT_HAND, Limb.RIGHT_FOOT) else "left_"
+
+    for step_idx in range(steps):
+        ctrl_kp, ctrl_kd = request.kp, request.kd
+        if step_idx < s_initial_end:
+            phase = TransitionPhase.INITIAL_STANCE
+            targets = ret_init.target_pose
+        elif step_idx < s_preshift_end:
+            phase = TransitionPhase.PRE_SHIFT
+            alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
+            targets = {k: (1 - alpha) * ret_init.target_pose[k] + alpha * ret_preshift.target_pose[k] for k in ret_init.target_pose}
+        elif step_idx == s_release:
+            phase = TransitionPhase.RELEASE_LIMB
+            gm.detach(request.limb)
+            targets = ret_support.target_pose
+        elif step_idx < s_support_end:
+            phase = TransitionPhase.SUPPORT_PHASE
+            targets = ret_support.target_pose
+            ctrl_kp, ctrl_kd = (45.0 if request.limb.is_hand else 35.0), (2.0 if request.limb.is_hand else 3.0)
+        elif step_idx < s_reach_end:
+            phase = TransitionPhase.REACH_PHASE
+            alpha = (step_idx - s_support_end) / float(s_reach_end - s_support_end)
+            targets = {k: (1 - alpha) * ret_support.target_pose[k] + alpha * reach_target_pose[k] for k in reach_target_pose}
+            ctrl_kp, ctrl_kd = (45.0 if request.limb.is_hand else 35.0), (2.0 if request.limb.is_hand else 3.0)
+        elif step_idx < s_attach_end:
+            phase = TransitionPhase.ATTACH_PHASE
+            alpha = (step_idx - s_reach_end) / float(s_attach_end - s_reach_end)
+            targets = {k: (1 - alpha) * reach_target_pose[k] + alpha * ret_final.target_pose[k] for k in reach_target_pose}
+            ctrl_kp, ctrl_kd = (45.0 if request.limb.is_hand else 35.0), (2.0 if request.limb.is_hand else 3.0)
+
+            can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
+            if can_att and not reattached:
+                reattached = gm.attach(request.limb, target_region)
+        else:
+            phase = TransitionPhase.STABILIZED_STANCE
+            targets = ret_final.target_pose
+            if not reattached:
+                can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
+                if can_att:
+                    reattached = gm.attach(request.limb, target_region)
+
+        if not phase_history or phase_history[-1] != phase.value:
+            phase_history.append(phase.value)
+
+        compute_pose_control(model, data, target_pose=targets, kp=ctrl_kp, kd=ctrl_kd)
+
+        # Relax releasing limb actuators during pre-shift
+        if phase == TransitionPhase.PRE_SHIFT:
+            alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
+            if alpha > 0.5:
+                scale = 1.0 - (alpha - 0.5) / 0.5 * 0.8
+                for aid in range(model.nu):
+                    jid = int(model.actuator_trnid[aid, 0])
+                    jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+                    if jname and limb_prefix in jname and ("shoulder" in jname or "elbow" in jname or "wrist" in jname or "knee" in jname or "ankle" in jname):
+                        data.ctrl[aid] *= scale
+
+        mujoco.mj_step(model, data)
+
+        # Failure check: Root collapse
+        if data.qpos[2] < 0.70:
+            status = TransitionStatus.SUPPORT_FAILURE
+            reason = f"Support failed: climber root z ({data.qpos[2]:.3f}m) collapsed below 0.70m"
+            break
+
+        # Failure check: Breakable grip
+        if request.check_grip and step_idx >= s_release:
+            decisions = gm.evaluate_and_update(profile)
+            if any(not d.maintain for d in decisions.values()):
+                status = TransitionStatus.GRIP_FAILURE
+                reason = "Grip failure: supporting limb grip capacity exceeded"
+                break
+
+        if frame_callback is not None:
+            frame_callback(step_idx, phase.value, targets, data, gm, contacts)
+
+    # Post-transition verification & stabilization
+    if status == TransitionStatus.SUCCESS:
+        if not reattached and not gm.is_attached(request.limb):
+            status = TransitionStatus.ATTACH_FAILURE
+            reason = f"Limb {request.limb.value} failed to attach to target hold '{request.target_hold}' within distance {request.max_attach_distance}m"
+        else:
+            contacts[request.limb] = request.target_hold
+
+            # Settle period
+            for settle_idx in range(request.settle_steps_after):
+                compute_pose_control(model, data, target_pose=ret_final.target_pose, kp=request.kp, kd=request.kd)
+                mujoco.mj_step(model, data)
+                if frame_callback is not None:
+                    frame_callback(steps + settle_idx, TransitionPhase.STABILIZED_STANCE.value, ret_final.target_pose, data, gm, contacts)
+
+            # Check stabilization criterion
+            is_stable, stab_reason = check_stabilization_readiness(model, data, gm)
+            if not is_stable:
+                status = TransitionStatus.UNSTABLE_FINAL_STATE
+                reason = f"Unstable final state: {stab_reason}"
+
+    final_state = get_state_summary(model, data, gm, contacts)
+    success = (status == TransitionStatus.SUCCESS)
+
+    return TransitionResult(
+        success=success,
+        status=status,
+        limb=request.limb,
+        source_hold=request.source_hold,
+        target_hold=request.target_hold,
+        phases_traversed=tuple(phase_history),
+        initial_state=init_state,
+        final_state=final_state,
+        final_contact_configuration=dict(contacts),
+        steps=steps,
+        time=float(data.time),
+        displacement=displacement,
+        reason=reason,
+    )
+
+
+def execute_transition_sequence(
+    model: Any,
+    data: Any,
+    scene: BoulderScene,
+    profile: ClimberProfile,
+    requests: list[TransitionRequest] | tuple[TransitionRequest, ...],
+    manager: GraspManager | None = None,
+    initial_contacts: dict[Limb, str] | None = None,
+    frame_callback: Any = None,
+) -> TransitionSequenceResult:
+    """Execute an ordered sequence of transitions strictly from the accumulated physical state of each previous move.
+
+    Critical invariant: The simulation MUST NOT reset between moves. Simulation time, qpos, qvel,
+    active equality constraints, and contact configurations carry forward continuously.
+    If any transition fails, execution halts immediately and returns failure information.
+    """
+    contacts = dict(initial_contacts if initial_contacts is not None else scene.start_configuration)
+    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+
+    results: list[TransitionResult] = []
+    total_steps = 0
+    t_start = float(data.time)
+
+    for idx, req in enumerate(requests):
+        # Forward current contacts into request if not explicitly specified
+        actual_req = TransitionRequest(
+            limb=req.limb,
+            source_hold=req.source_hold,
+            target_hold=req.target_hold,
+            source_contact_configuration=dict(contacts),
+            target_contact_configuration=req.target_contact_configuration,
+            steps=req.steps,
+            kp=req.kp,
+            kd=req.kd,
+            max_attach_distance=req.max_attach_distance,
+            check_grip=req.check_grip,
+            settle_steps_after=req.settle_steps_after,
+        )
+
+        res = execute_transition(
+            model=model,
+            data=data,
+            scene=scene,
+            profile=profile,
+            request=actual_req,
+            manager=gm,
+            current_contacts=contacts,
+            frame_callback=frame_callback,
+        )
+        results.append(res)
+        total_steps += res.steps
+
+        if not res.success:
+            # Halt immediately on failure
+            return TransitionSequenceResult(
+                success=False,
+                completed_moves=idx,
+                failed_move_index=idx,
+                transition_results=tuple(results),
+                final_contact_configuration=dict(contacts),
+                final_state_summary=res.final_state,
+                total_steps=total_steps,
+                total_time=float(data.time) - t_start,
+            )
+
+        # Update contact configuration for next move
+        contacts[req.limb] = req.target_hold
+
+    final_state = results[-1].final_state if results else get_state_summary(model, data, gm, contacts)
+    return TransitionSequenceResult(
+        success=True,
+        completed_moves=len(requests),
+        failed_move_index=None,
+        transition_results=tuple(results),
+        final_contact_configuration=dict(contacts),
+        final_state_summary=final_state,
+        total_steps=total_steps,
+        total_time=float(data.time) - t_start,
+    )
 
 
 def simulate_single_limb_reach(
@@ -164,183 +712,43 @@ def simulate_single_limb_reach(
     max_attach_distance: float = 0.15,
     manager: GraspManager | None = None,
 ) -> SingleLimbTransitionResult:
-    """Execute a deterministic 7-stage single-limb release -> reach -> reattach transition.
+    """Execute a deterministic 7-stage single-limb reach transition (backward-compatible API)."""
+    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+    curr_contacts = dict(scene.start_configuration)
+    curr_contacts[limb] = from_region_id
 
-    Structure:
-      1. INITIAL_STANCE: Settle in initial supported 4-point stance.
-      2. PRE_SHIFT: Shift pelvis, torso, and center of mass toward support side, reducing released limb load.
-      3. RELEASE_LIMB: Detach target limb via real GraspManager.detach() event when load is minimized.
-      4. SUPPORT_PHASE: Maintain 3-point free-root support against gravity.
-      5. REACH_PHASE: Whole-body coordinated reach (pelvis drive, torso rotation, shoulder opening).
-      6. ATTACH_PHASE: Drive arm toward target hold, detect can_attach() eligibility, and attach.
-      7. STABILIZED_STANCE: Settle into stabilized four-point stance with both hands secured.
-
-    Preserves free root physics throughout all stages (NO artificial root stabilization).
-    """
-    mujoco = _import_mujoco()
-
-    # Profile-conditioned pelvis distance
-    d_wall = 0.48 if profile.name == "compact_strong" else 0.52
-
-    # 1. Base 4-point stance
-    spec_4pt = StanceSpecification(pelvis_wall_distance=d_wall)
-    retarget_4pt = solve_retargeted_stance(model, scene, profile, spec=spec_4pt)
-
-    # 2. Pre-shift posture: lateral shift over supporting limbs while all 4 points remain attached
-    lat_shift = -0.16 if limb == Limb.RIGHT_HAND else 0.16
-    torso_yaw = -0.08 if limb == Limb.RIGHT_HAND else 0.08
-    hand_holds_init = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
-    spec_preshift = StanceSpecification(
-        pelvis_wall_distance=d_wall,
-        pelvis_lateral_bias=lat_shift,
-        torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
-        hand_holds=hand_holds_init,
+    req = TransitionRequest(
+        limb=limb,
+        source_hold=from_region_id,
+        target_hold=to_region_id,
+        steps=steps,
+        kp=kp,
+        kd=kd,
+        max_attach_distance=max_attach_distance,
+        settle_steps_after=0,
     )
-    retarget_preshift = solve_retargeted_stance(model, scene, profile, spec=spec_preshift)
 
-    # 3. Support posture: lateral shift over supporting limbs with released limb retracted in cocked chest position
-    support_target = (0.24, -0.12, 1.48) if limb == Limb.RIGHT_HAND else (-0.24, -0.12, 1.48)
-    spec_support = StanceSpecification(
-        pelvis_wall_distance=d_wall,
-        pelvis_lateral_bias=lat_shift,
-        torso_orientation=(torso_yaw, -0.10, -0.05 if limb == Limb.RIGHT_HAND else 0.05),
-        free_limbs=(limb,),
-        custom_limb_targets={limb: support_target},
+    res = execute_transition(
+        model=model,
+        data=data,
+        scene=scene,
+        profile=profile,
+        request=req,
+        manager=gm,
+        current_contacts=curr_contacts,
     )
-    retarget_support = solve_retargeted_stance(model, scene, profile, spec=spec_support)
-
-    # 4. Final stance on target hold
-    if to_region_id != from_region_id:
-        hand_holds = {Limb.LEFT_HAND: "H3", Limb.RIGHT_HAND: "H4"}
-        hand_holds[limb] = to_region_id
-        spec_final = StanceSpecification(pelvis_wall_distance=d_wall, hand_holds=hand_holds)
-        retarget_final = solve_retargeted_stance(model, scene, profile, spec=spec_final)
-
-        reach_target_pose = retarget_final.target_pose.copy()
-        limb_prefix = "right_" if limb == Limb.RIGHT_HAND else "left_"
-        reach_target_pose[f"{limb_prefix}shoulder_pitch"] = max(retarget_final.target_pose[f"{limb_prefix}shoulder_pitch"], 1.55)
-        reach_target_pose[f"{limb_prefix}elbow"] = 0.50
-    else:
-        retarget_final = retarget_4pt
-        reach_target = (0.35, -0.02, 1.55) if limb == Limb.RIGHT_HAND else (-0.38, -0.02, 1.48)
-        spec_reach = StanceSpecification(
-            pelvis_wall_distance=d_wall,
-            pelvis_lateral_bias=lat_shift * 0.5,
-            pelvis_height_bias=-0.04,
-            torso_orientation=(-torso_yaw, -0.06, 0.04 if limb == Limb.RIGHT_HAND else -0.04),
-            custom_limb_targets={limb: reach_target},
-        )
-        reach_target_pose = solve_retargeted_stance(model, scene, profile, spec=spec_reach).target_pose
-
-    gm = manager if manager is not None else setup_static_stance(model, data, scene, profile=profile)
-    target_region = scene.region(to_region_id)
-
-    phase_history: list[str] = []
-    eligibility_detected = False
-    reattached = False
-
-    # Dynamic transition cadence budgets
-    s_initial_end = min(24, max(12, int(steps * 0.12)))
-    s_preshift_end = s_initial_end + min(32, max(16, int(steps * 0.16)))
-    s_release = s_preshift_end
-    s_support_end = s_release + min(20, max(10, int(steps * 0.10)))
-    s_reach_end = s_support_end + min(40, max(20, int(steps * 0.20)))
-    s_attach_end = s_reach_end + min(40, max(20, int(steps * 0.20)))
-
-    for step_idx in range(steps):
-        ctrl_kp, ctrl_kd = kp, kd
-        # Determine current phase & control targets
-        if step_idx < s_initial_end:
-            phase = TransitionPhase.INITIAL_STANCE
-            targets = retarget_4pt.target_pose
-
-        elif step_idx < s_preshift_end:
-            phase = TransitionPhase.PRE_SHIFT
-            alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
-            targets = {
-                k: (1.0 - alpha) * retarget_4pt.target_pose[k] + alpha * retarget_preshift.target_pose[k]
-                for k in retarget_4pt.target_pose
-            }
-
-        elif step_idx == s_release:
-            phase = TransitionPhase.RELEASE_LIMB
-            gm.detach(limb)
-            targets = retarget_support.target_pose
-
-        elif step_idx < s_support_end:
-            phase = TransitionPhase.SUPPORT_PHASE
-            targets = retarget_support.target_pose
-            ctrl_kp, ctrl_kd = 45.0, 2.0
-
-        elif step_idx < s_reach_end:
-            phase = TransitionPhase.REACH_PHASE
-            alpha = (step_idx - s_support_end) / float(s_reach_end - s_support_end)
-            targets = {
-                k: (1.0 - alpha) * retarget_support.target_pose[k] + alpha * reach_target_pose[k]
-                for k in retarget_support.target_pose
-            }
-            ctrl_kp, ctrl_kd = 45.0, 2.0
-
-        elif step_idx < s_attach_end:
-            phase = TransitionPhase.ATTACH_PHASE
-            alpha = (step_idx - s_reach_end) / float(s_attach_end - s_reach_end)
-            targets = {
-                k: (1.0 - alpha) * reach_target_pose[k] + alpha * retarget_final.target_pose[k]
-                for k in reach_target_pose
-            }
-            ctrl_kp, ctrl_kd = 45.0, 2.0
-
-            # Check eligibility and reattach
-            can_att = gm.can_attach(limb, target_region, max_distance=max_attach_distance)
-            if can_att:
-                eligibility_detected = True
-                if not reattached:
-                    reattached = gm.attach(limb, target_region)
-
-        else:
-            phase = TransitionPhase.STABILIZED_STANCE
-            targets = retarget_final.target_pose
-
-        if not phase_history or phase_history[-1] != phase.value:
-            phase_history.append(phase.value)
-
-        compute_pose_control(model, data, target_pose=targets, kp=ctrl_kp, kd=ctrl_kd)
-
-        # In pre-shift, actively relax the releasing limb actuators in the latter half
-        if phase == TransitionPhase.PRE_SHIFT:
-            alpha = (step_idx - s_initial_end) / float(s_preshift_end - s_initial_end)
-            if alpha > 0.5:
-                scale = 1.0 - (alpha - 0.5) / 0.5 * 0.8
-                limb_prefix = "right_" if limb == Limb.RIGHT_HAND else "left_"
-                for aid in range(model.nu):
-                    jid = int(model.actuator_trnid[aid, 0])
-                    jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
-                    if jname and limb_prefix in jname and ("shoulder" in jname or "elbow" in jname or "wrist" in jname):
-                        data.ctrl[aid] *= scale
-
-        mujoco.mj_step(model, data)
-
-    values = list(data.qpos) + list(data.qvel)
-    finite = all(math.isfinite(float(v)) for v in values)
-    final_z = float(data.qpos[2])
-    supported = final_z > 0.8
-
-    attachment_loads = {
-        Limb.LEFT_HAND: gm.get_grasp_load(Limb.LEFT_HAND),
-        Limb.RIGHT_HAND: gm.get_grasp_load(Limb.RIGHT_HAND),
-    }
 
     return SingleLimbTransitionResult(
         steps=steps,
         time=float(data.time),
-        finite=finite,
-        supported=supported,
+        finite=res.final_state.finite,
+        supported=(res.final_state.root_pos[2] > 0.8),
         limb=limb,
         from_region_id=from_region_id,
         to_region_id=to_region_id,
-        reattached=reattached,
-        eligibility_detected=eligibility_detected,
-        final_root_z=final_z,
-        phase_history=tuple(phase_history),
-        attachment_loads=attachment_loads,
+        reattached=(res.status == TransitionStatus.SUCCESS or gm.is_attached(limb)),
+        eligibility_detected=(res.status == TransitionStatus.SUCCESS or gm.is_attached(limb)),
+        final_root_z=res.final_state.root_pos[2],
+        phase_history=res.phases_traversed,
+        attachment_loads=res.final_state.attachment_loads,
     )

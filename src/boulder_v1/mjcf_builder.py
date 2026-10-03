@@ -53,11 +53,15 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
         if region.source_type == SourceType.WALL:
             continue
         x, y, z = region.position
+        step_site_xml = ""
+        if Affordance.STEP in region.affordances:
+            step_site_xml = f'<site name="site_step_{escape(region.id)}" pos="0 -0.04 0.098" size="0.016" rgba="0.2 0.8 0.4 0.9"/>'
         contact_xml.append(
             f'<body name="contact_{escape(region.id)}" pos="{_f(x)} {_f(y)} {_f(z)}">'
             f'<geom name="geom_{escape(region.id)}" type="sphere" size="{_f(region.radius)}" '
             f'friction="{_f(region.friction)} 0.05 0.005" rgba="0.25 0.45 0.8 1"/>'
             f'<site name="site_{escape(region.id)}" size="0.016" rgba="1.0 0.82 0.1 0.9"/>'
+            f'{step_site_xml}'
             f'</body>'
         )
 
@@ -294,14 +298,20 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
 
     equality_xml = []
     for region in scene.contact_regions:
-        if Affordance.GRASP not in region.affordances:
-            continue
-        for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
-            site_name = END_EFFECTOR_SITES[limb]
-            eq_name = get_grasp_equality_name(limb, region.id)
-            equality_xml.append(
-                f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_{escape(region.id)}" active="false"/>'
-            )
+        if Affordance.GRASP in region.affordances:
+            for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
+                site_name = END_EFFECTOR_SITES[limb]
+                eq_name = get_grasp_equality_name(limb, region.id)
+                equality_xml.append(
+                    f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_{escape(region.id)}" active="false"/>'
+                )
+        if Affordance.STEP in region.affordances:
+            for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
+                site_name = END_EFFECTOR_SITES[limb]
+                eq_name = get_grasp_equality_name(limb, region.id)
+                equality_xml.append(
+                    f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_step_{escape(region.id)}" active="false"/>'
+                )
 
     contact_excludes_xml = []
     # Hold exclusions with hands, forearms, and shins

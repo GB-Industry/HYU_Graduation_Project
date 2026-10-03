@@ -31,6 +31,8 @@ from boulder_v1 import (
     simulate_three_point_support,
     solve_retargeted_stance,
     StanceSpecification,
+    TransitionRequest,
+    execute_transition_sequence,
 )
 from boulder_v1.runtime import _import_mujoco
 
@@ -99,6 +101,12 @@ def print_mode_banner(mode: str) -> None:
         print("Feet:           Left foot resting on H1, right foot resting on H2")
         print("                via passive contact.")
         print("Actuation:      Deterministic joint hold controller maintaining climbing pose.")
+    elif mode == "sequence":
+        print("[Viewer Mode: SEQUENCE (Deterministic Multi-Limb Sequence Without Reset)]")
+        print("Selection Note: Selected via CLI flag '--mode sequence'.")
+        print("Physics:        REAL continuous physical simulation without resets between moves.")
+        print("Sequence:       Move 1: RH H4 -> H5 | Move 2: LF H1 -> H6 | Move 3: LH H3 -> H7")
+        print("Grasp:          Dynamic multi-limb equality attachments on hands and feet.")
     elif mode == "transition":
         print("[Viewer Mode: TRANSITION (Deterministic Single-Limb Reach Transition)]")
         print("Selection Note: Selected via CLI flag '--mode transition'.")
@@ -168,7 +176,24 @@ def validate_scene_headlessly(
             f"world pos = ({pos[0]:+.3f}, {pos[1]:+.3f}, {pos[2]:+.3f}) m"
         )
 
-    if mode == "transition":
+    if mode == "sequence":
+        _log("\n--- Deterministic Multi-Limb Sequence Verification (No Reset) ---")
+        gm = setup_static_stance(model, data, scene, profile=profile, attach_feet=True)
+        trans_steps = max(steps, 150)
+        moves = [
+            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=trans_steps),
+            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=trans_steps),
+            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=trans_steps),
+        ]
+        seq_res = execute_transition_sequence(model, data, scene, profile, moves, manager=gm)
+        _log(f"  Success:            {seq_res.success}")
+        _log(f"  Completed moves:    {seq_res.completed_moves} / {len(moves)}")
+        _log(f"  Total time:         {seq_res.total_time:.3f} s (monotonic, no reset)")
+        _log(f"  Final root z:       {seq_res.final_state_summary.root_pos[2]:+.3f} m")
+        _log(f"  Final contacts:     {', '.join(f'{l.value}:{h}' for l, h in seq_res.final_contact_configuration.items())}")
+        if not seq_res.success:
+            raise RuntimeError(f"Sequence execution failed on move {seq_res.failed_move_index}!")
+    elif mode == "transition":
         _log("\n--- Deterministic Single-Limb Reach Transition Verification ---")
         trans_steps = max(steps, 150)
         result = simulate_single_limb_reach(model, data, scene, profile, steps=trans_steps)
@@ -365,12 +390,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["stance", "transition", "pose", "free", "passive"],
+        choices=["stance", "transition", "sequence", "pose", "free", "passive"],
         default="stance",
         help=(
             "Simulation mode: "
             "'stance' (deterministic static 4-point climbing stance with active grasps; real free-root physics under gravity), "
             "'transition' (deterministic single-limb reach and reattach transition under free-root physics), "
+            "'sequence' (deterministic multi-limb transition sequence without simulation reset), "
             "'pose' (actuator/morphology visualization with temporary root support), or "
             "'free' (unconstrained free-root physics under gravity; falling expected)"
         ),
@@ -399,6 +425,8 @@ def main() -> int:
         normalized_mode = "pose"
     elif args.mode == "transition":
         normalized_mode = "transition"
+    elif args.mode == "sequence":
+        normalized_mode = "sequence"
     else:
         normalized_mode = "stance"
 

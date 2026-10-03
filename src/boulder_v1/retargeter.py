@@ -115,6 +115,10 @@ def solve_retargeted_stance(
             fz = region.position[2] + 0.098
             limb_targets[limb] = np.array([fx, fy, fz])
 
+    for limb, tgt in s.custom_limb_targets.items():
+        if limb not in limb_targets:
+            limb_targets[limb] = np.array(tgt)
+
     # Initialize MjData
     d = mujoco.MjData(model)
     d.qpos[0:3] = target_pelvis

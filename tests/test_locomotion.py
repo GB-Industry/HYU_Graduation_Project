@@ -1,17 +1,25 @@
 import unittest
 
-from boulder_v1.grasp import GraspManager
+from boulder_v1.grasp import GraspManager, setup_static_stance
 from boulder_v1.locomotion import (
     SingleLimbTransitionResult,
+    StateSummary,
     ThreePointSupportResult,
     TransitionPhase,
+    TransitionRequest,
+    TransitionResult,
+    TransitionSequenceResult,
+    TransitionStatus,
+    check_stabilization_readiness,
+    execute_transition,
+    execute_transition_sequence,
     simulate_single_limb_reach,
     simulate_three_point_support,
 )
 from boulder_v1.mjcf_builder import build_mjcf
 from boulder_v1.runtime import compile_model, compute_pose_control, mujoco_available
 from boulder_v1.scene_factory import make_synthetic_scene
-from boulder_v1.schema import ClimberProfile, Limb
+from boulder_v1.schema import Affordance, ClimberProfile, Limb
 
 
 class LocomotionTests(unittest.TestCase):
@@ -134,7 +142,7 @@ class LocomotionTests(unittest.TestCase):
             self.base_profile,
             limb=Limb.LEFT_HAND,
             from_region_id="H3",
-            to_region_id="H3",
+            to_region_id="H7",
             steps=210,
         )
         self.assertTrue(result.finite)
@@ -269,6 +277,221 @@ class LocomotionTests(unittest.TestCase):
         pos_start = np.array(self.scene.region("H4").position)
         pos_target = np.array(self.scene.region("H5").position)
         self.assertGreater(np.linalg.norm(pos_target - pos_start), 0.15)
+
+    def test_transition_request_validation(self):
+        """Verify explicit validation errors for invalid transition requests."""
+        import mujoco
+
+        data = mujoco.MjData(self.model)
+        gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile)
+        contacts = dict(self.scene.start_configuration)
+
+        # 1. Source equals target
+        req_same = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H4")
+        res_same = execute_transition(self.model, data, self.scene, self.base_profile, req_same, manager=gm, current_contacts=contacts)
+        self.assertFalse(res_same.success)
+        self.assertEqual(res_same.status, TransitionStatus.INVALID_REQUEST)
+
+        # 2. Non-positive steps
+        req_steps = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=0)
+        res_steps = execute_transition(self.model, data, self.scene, self.base_profile, req_steps, manager=gm, current_contacts=contacts)
+        self.assertFalse(res_steps.success)
+        self.assertEqual(res_steps.status, TransitionStatus.INVALID_REQUEST)
+
+        # 3. Source hold not currently attached
+        req_not_att = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H5", target_hold="H4")
+        res_not_att = execute_transition(self.model, data, self.scene, self.base_profile, req_not_att, manager=gm, current_contacts=contacts)
+        self.assertFalse(res_not_att.success)
+        self.assertEqual(res_not_att.status, TransitionStatus.SOURCE_NOT_ATTACHED)
+
+        # 4. Ineligible target: unknown hold
+        req_unknown = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H_NONEXISTENT")
+        res_unknown = execute_transition(self.model, data, self.scene, self.base_profile, req_unknown, manager=gm, current_contacts=contacts)
+        self.assertFalse(res_unknown.success)
+        self.assertEqual(res_unknown.status, TransitionStatus.INELIGIBLE_TARGET)
+
+    def test_bilateral_hand_transitions(self):
+        """Verify bilateral hand transitions: RH H4->H5 and LH H3->H7 using generalized machinery."""
+        import mujoco
+        import numpy as np
+
+        # Test RH transition H4 -> H5
+        data_rh = mujoco.MjData(self.model)
+        gm_rh = setup_static_stance(self.model, data_rh, self.scene, profile=self.base_profile, attach_feet=True)
+        req_rh = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210)
+        res_rh = execute_transition(
+            self.model, data_rh, self.scene, self.base_profile, req_rh, manager=gm_rh, current_contacts=dict(self.scene.start_configuration)
+        )
+        self.assertTrue(res_rh.success, f"RH transition failed: {res_rh.reason}")
+        self.assertEqual(res_rh.status, TransitionStatus.SUCCESS)
+        self.assertGreaterEqual(res_rh.displacement, 0.15)
+        self.assertTrue(gm_rh.is_attached(Limb.RIGHT_HAND))
+        self.assertEqual(len(res_rh.phases_traversed), 7)
+
+        # Test LH transition H3 -> H7 (using the exact same generalized execute_transition)
+        data_lh = mujoco.MjData(self.model)
+        gm_lh = setup_static_stance(self.model, data_lh, self.scene, profile=self.base_profile, attach_feet=True)
+        req_lh = TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210)
+        res_lh = execute_transition(
+            self.model, data_lh, self.scene, self.base_profile, req_lh, manager=gm_lh, current_contacts=dict(self.scene.start_configuration)
+        )
+        self.assertTrue(res_lh.success, f"LH transition failed: {res_lh.reason}")
+        self.assertEqual(res_lh.status, TransitionStatus.SUCCESS)
+        self.assertGreaterEqual(res_lh.displacement, 0.15)
+        self.assertTrue(gm_lh.is_attached(Limb.LEFT_HAND))
+        self.assertEqual(len(res_lh.phases_traversed), 7)
+
+    def test_foot_reposition_foundation(self):
+        """Verify foot reposition transition: LF H1->H6 release, 3-point support, step site attach."""
+        import mujoco
+
+        data = mujoco.MjData(self.model)
+        gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
+        req = TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210)
+        res = execute_transition(
+            self.model, data, self.scene, self.base_profile, req, manager=gm, current_contacts=dict(self.scene.start_configuration)
+        )
+        self.assertTrue(res.success, f"LF foot reposition failed: {res.reason}")
+        self.assertEqual(res.status, TransitionStatus.SUCCESS)
+        self.assertGreaterEqual(res.displacement, 0.15)
+        self.assertTrue(gm.is_attached(Limb.LEFT_FOOT))
+        self.assertGreater(res.final_state.root_pos[2], 1.15, "Climber root dropped significantly during foot reposition")
+        self.assertEqual(len(res.phases_traversed), 7)
+
+    def test_stabilization_readiness_criterion(self):
+        """Verify stabilization readiness checking root/joint velocities and support count."""
+        import mujoco
+        from boulder_v1.grasp import STATIC_STANCE_TARGETS
+
+        data = mujoco.MjData(self.model)
+        gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
+        # Settle in static stance
+        for _ in range(40):
+            compute_pose_control(self.model, data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
+            mujoco.mj_step(self.model, data)
+
+        is_stable, reason = check_stabilization_readiness(self.model, data, gm)
+        self.assertTrue(is_stable, f"Settled stance should be stable: {reason}")
+
+        # Inject artificial high root velocity
+        data.qvel[0] = 2.0
+        is_stable_vel, reason_vel = check_stabilization_readiness(self.model, data, gm)
+        self.assertFalse(is_stable_vel)
+        self.assertIn("Root linear velocity", reason_vel)
+
+    def test_multi_move_sequence_without_reset(self):
+        """Verify multi-move sequence execution without simulation reset across 3 continuous moves."""
+        import mujoco
+        import numpy as np
+
+        data = mujoco.MjData(self.model)
+        gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
+
+        moves = [
+            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
+            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210),
+            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
+        ]
+
+        seq_res = execute_transition_sequence(
+            self.model,
+            data,
+            self.scene,
+            self.base_profile,
+            moves,
+            manager=gm,
+        )
+
+        self.assertTrue(seq_res.success, f"Sequence failed to execute: {seq_res.transition_results[-1].reason if seq_res.transition_results else 'empty'}")
+        self.assertEqual(seq_res.completed_moves, 3)
+        self.assertIsNone(seq_res.failed_move_index)
+        self.assertEqual(len(seq_res.transition_results), 3)
+
+        # Verify STRICT simulation continuity between moves (NO mj_resetData, NO teleport)
+        r0 = seq_res.transition_results[0]
+        r1 = seq_res.transition_results[1]
+        r2 = seq_res.transition_results[2]
+
+        # Time continuity: move N+1 starts at the exact timestamp move N ended
+        self.assertAlmostEqual(r1.initial_state.time, r0.final_state.time, places=5)
+        self.assertAlmostEqual(r2.initial_state.time, r1.final_state.time, places=5)
+
+        # Pose continuity: root pos starts at the exact pos previous move finished
+        np.testing.assert_allclose(r1.initial_state.root_pos, r0.final_state.root_pos, atol=1e-5)
+        np.testing.assert_allclose(r2.initial_state.root_pos, r1.final_state.root_pos, atol=1e-5)
+
+        # Final contact configuration verification
+        expected_contacts = {
+            Limb.RIGHT_HAND: "H5",
+            Limb.LEFT_FOOT: "H6",
+            Limb.LEFT_HAND: "H7",
+            Limb.RIGHT_FOOT: "H2",
+        }
+        self.assertEqual(seq_res.final_contact_configuration, expected_contacts)
+
+        # Verify all 4 limbs are actively attached in GraspManager at end of sequence
+        for limb in Limb:
+            self.assertTrue(gm.is_attached(limb), f"Limb {limb.value} not attached at sequence end")
+
+        # Climber remains suspended in realistic climbing zone
+        self.assertGreater(seq_res.final_state_summary.root_pos[2], 1.15)
+        self.assertTrue(seq_res.final_state_summary.finite)
+
+    def test_sequence_failure_propagation(self):
+        """Verify that an invalid move in a sequence halts execution immediately without running subsequent moves."""
+        import mujoco
+
+        data = mujoco.MjData(self.model)
+        gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
+
+        # Move 2 targets a non-existent hold
+        moves = [
+            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
+            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H_INVALID", steps=210),
+            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
+        ]
+
+        seq_res = execute_transition_sequence(
+            self.model,
+            data,
+            self.scene,
+            self.base_profile,
+            moves,
+            manager=gm,
+        )
+
+        self.assertFalse(seq_res.success)
+        self.assertEqual(seq_res.completed_moves, 1)
+        self.assertEqual(seq_res.failed_move_index, 1)
+        # Move 3 was NEVER executed
+        self.assertEqual(len(seq_res.transition_results), 2)
+        self.assertEqual(seq_res.transition_results[0].status, TransitionStatus.SUCCESS)
+        self.assertEqual(seq_res.transition_results[1].status, TransitionStatus.INELIGIBLE_TARGET)
+
+    def test_sequence_profile_variations(self):
+        """Verify 3-move sequence succeeds across compact_strong and long_reach_lower_grip profiles."""
+        import mujoco
+
+        moves = [
+            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
+            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210),
+            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
+        ]
+
+        for profile in (
+            ClimberProfile(name="compact_strong", upper_arm_length=0.28, forearm_length=0.24, thigh_length=0.39, shin_length=0.37, strength_scale=1.15, grip_capacity=1000.0),
+            ClimberProfile(name="long_reach_lower_grip", upper_arm_length=0.34, forearm_length=0.30, thigh_length=0.44, shin_length=0.42, strength_scale=0.92, grip_capacity=850.0),
+        ):
+            xml = build_mjcf(self.scene, profile)
+            model = compile_model(xml)
+            data = mujoco.MjData(model)
+            gm = setup_static_stance(model, data, self.scene, profile=profile, attach_feet=True)
+
+            seq_res = execute_transition_sequence(model, data, self.scene, profile, moves, manager=gm)
+            self.assertTrue(seq_res.success, f"Sequence failed for profile {profile.name}")
+            self.assertEqual(seq_res.completed_moves, 3)
+            self.assertTrue(seq_res.final_state_summary.finite)
+            self.assertGreater(seq_res.final_state_summary.root_pos[2], 1.15)
 
 
 if __name__ == "__main__":
