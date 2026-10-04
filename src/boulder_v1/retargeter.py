@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from .contact_geometry import canonical_geometry
 from .mjcf_builder import END_EFFECTOR_SITES
 from .runtime import _import_mujoco
 from .schema import BoulderScene, ClimberProfile, Limb, Vec3
@@ -100,7 +101,7 @@ def solve_retargeted_stance(
             limb_targets[limb] = np.array(s.custom_limb_targets[limb])
         else:
             region = scene.region(hold_id)
-            limb_targets[limb] = np.array(region.position)
+            limb_targets[limb] = np.array(canonical_geometry(region).hand_frame.position)
 
     for limb, hold_id in s.foot_holds.items():
         if limb in s.free_limbs and limb not in s.custom_limb_targets:
@@ -109,11 +110,7 @@ def solve_retargeted_stance(
             limb_targets[limb] = np.array(s.custom_limb_targets[limb])
         else:
             region = scene.region(hold_id)
-            # Foothold shoe sole rests wedged against hold top hemisphere:
-            fx = region.position[0]
-            fy = -0.060
-            fz = region.position[2] + 0.098
-            limb_targets[limb] = np.array([fx, fy, fz])
+            limb_targets[limb] = np.array(canonical_geometry(region).foot_frame.position)
 
     for limb, tgt in s.custom_limb_targets.items():
         if limb not in limb_targets:

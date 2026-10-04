@@ -1,32 +1,43 @@
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "src"))
+sys.path.insert(0, str(HERE))
 
 from boulder_v1 import (
-    STATIC_STANCE_TARGETS,
     ClimberProfile,
+    ContactMode,
     GripController,
+    InitialContactError,
     build_mjcf,
     can_attach,
     compile_model,
-    compute_pose_control,
+    execute_transition_sequence,
+    get_state_summary,
     initialize_episode,
     make_synthetic_scene,
-    setup_static_stance,
-    simulate_static_stance,
 )
-from boulder_v1.grasp import GraspManager
 from boulder_v1.runtime import _import_mujoco, mujoco_available, run_pose_control, smoke_step
-from boulder_v1.schema import Affordance, Limb
+from boulder_v1.schema import Limb
 from boulder_v1.visualize import render_profile_comparison
+from scripts.render_demo import _json_value
+from scripts.view_scene import _contact_lines, _initialization_state, _transition_requests, contact_mode_label
 
 
-def main() -> None:
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Software demo, not a physics feasibility certificate")
+    parser.add_argument("--contact-mode", choices=[mode.value for mode in ContactMode], default="physical",
+                        help="idealized_debug is explicitly NONPHYSICAL, not scientific validation")
+    parser.add_argument("--output", type=Path, default=HERE / "outputs")
+    parser.add_argument("--steps", type=int, default=210)
+    args = parser.parse_args()
+    contact_mode = ContactMode(args.contact_mode)
+    print(contact_mode_label(contact_mode))
     scene = make_synthetic_scene()
     long_reach = ClimberProfile(
         name="long_reach_lower_grip",
@@ -49,12 +60,14 @@ def main() -> None:
         grip_capacity=1000.0,
     )
 
-    outputs = HERE / "outputs"
-    outputs.mkdir(exist_ok=True)
-    (outputs / "scene.json").write_text(json.dumps(scene.to_dict(), indent=2), encoding="utf-8")
+    outputs = args.output.resolve()
+    outputs.mkdir(parents=True, exist_ok=True)
+    scene_artifact = {**scene.to_dict(), "contact_mode": contact_mode.value,
+                      "contact_mode_label": contact_mode_label(contact_mode)}
+    (outputs / "scene.json").write_text(json.dumps(scene_artifact, indent=2), encoding="utf-8")
 
     for profile in (long_reach, compact_strong):
-        xml = build_mjcf(scene, profile)
+        xml = build_mjcf(scene, profile, contact_mode=contact_mode)
         (outputs / f"model_{profile.name}.xml").write_text(xml, encoding="utf-8")
 
     render_profile_comparison(scene, [long_reach, compact_strong], outputs / "profile_binding.png")
@@ -67,6 +80,8 @@ def main() -> None:
             profile, grip_region, (0.0, 1.0, 0.0), required_load=500.0
         )
         grip_results[profile.name] = {
+            "contact_mode": contact_mode.value, "contact_mode_label": contact_mode_label(contact_mode),
+            "scope": "offline capacity calculation; not an actual grasp",
             "required_load": decision.required_load,
             "effective_capacity": decision.effective_capacity,
             "maintain": decision.maintain,
@@ -75,10 +90,12 @@ def main() -> None:
     (outputs / "grip_demo.json").write_text(json.dumps(grip_results, indent=2), encoding="utf-8")
 
     print("Generated canonical scene, two profile-conditioned MJCF models, and schematic image.")
+    failed = False
+    observations = {}
     if mujoco_available():
         mujoco = _import_mujoco()
         for profile in (long_reach, compact_strong):
-            xml = build_mjcf(scene, profile)
+            xml = build_mjcf(scene, profile, contact_mode=contact_mode)
             result = smoke_step(xml, steps=200)
             print(profile.name, result)
             ctrl_result = run_pose_control(xml, steps=300)
@@ -89,97 +106,57 @@ def main() -> None:
                 f"sites={list(ctrl_result.end_effector_positions.keys())}"
             )
 
-        print("\n--- Prototype v1.3: Contact & Grasp Foundation Demo ---")
-        # Demonstrate contact eligibility
+        print("\n--- Geometric Eligibility Only (No Capture Certificate) ---")
         h3 = scene.region("H3")
         eligible = can_attach(Limb.LEFT_HAND, h3, h3.position, (0.0, 1.0, 0.0))
         ineligible_limb = can_attach(Limb.LEFT_FOOT, h3, h3.position, (0.0, 1.0, 0.0))
         print(f"Contact eligibility check (H3): Hand={eligible}, Foot={ineligible_limb}")
 
         for profile in (long_reach, compact_strong):
-            xml = build_mjcf(scene, profile)
+            xml = build_mjcf(scene, profile, contact_mode=contact_mode)
             model = compile_model(xml)
             data = mujoco.MjData(model)
-            stance_res = simulate_static_stance(model, data, scene, profile, steps=400, check_grip=False)
-            print(
-                f"{profile.name} static stance: steps={stance_res.steps} "
-                f"finite={stance_res.finite} supported={stance_res.supported} "
-                f"root_z={stance_res.final_root_z:+.3f}m "
-                f"LH_load={stance_res.left_hand_load:.1f}N RH_load={stance_res.right_hand_load:.1f}N "
-                f"LH_attached={stance_res.left_hand_attached} RH_attached={stance_res.right_hand_attached}"
-            )
-
-        # Demonstrate real-physics breakable grip: actual MuJoCo constraint load drives detach
-        xml = build_mjcf(scene, long_reach)
-        model = compile_model(xml)
-        data = mujoco.MjData(model)
-        gm = setup_static_stance(model, data, scene, profile=long_reach)
-        for _ in range(30):
-            compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
-            mujoco.mj_step(model, data)
-
-        real_load = gm.get_grasp_load(Limb.LEFT_HAND)
-        weak_prof = ClimberProfile(name="weak", grip_capacity=50.0)
-        dec_weak = gm.evaluate_and_update(weak_prof)
-        weak_detached = not gm.is_attached(Limb.LEFT_HAND)
-
-        gm.attach(Limb.LEFT_HAND, h3, force=True)
-        dec_strong = gm.evaluate_and_update(compact_strong)
-        strong_held = gm.is_attached(Limb.LEFT_HAND)
-
-        print(
-            f"Real physics breakable grip test (actual MuJoCo LH load = {real_load:.1f} N):\n"
-            f"  weak profile (cap={dec_weak[Limb.LEFT_HAND].effective_capacity:.1f} N): "
-            f"maintain={dec_weak[Limb.LEFT_HAND].maintain} -> physically detached={weak_detached}\n"
-            f"  compact_strong (cap={dec_strong[Limb.LEFT_HAND].effective_capacity:.1f} N): "
-            f"maintain={dec_strong[Limb.LEFT_HAND].maintain} -> physically held={strong_held}"
-        )
-
-        print("\n--- Prototype v1.5: Retargeting, 3-Point Support & Reach Transition ---")
-        from boulder_v1 import (
-            simulate_single_limb_reach,
-            simulate_three_point_support,
-            solve_retargeted_stance,
-        )
-
-        retarget_res = solve_retargeted_stance(model, scene, long_reach)
-        print(
-            f"Stance Retargeter ({long_reach.name}): converged={retarget_res.converged} "
-            f"iters={retarget_res.iterations} "
-            f"max_err={max(retarget_res.errors.values()) * 1000.0:.2f}mm"
-        )
-
-        support_manager = initialize_episode(model, data, scene, profile=long_reach)
-        three_pt_res = simulate_three_point_support(
-            model, data, scene, long_reach, released_limb=Limb.RIGHT_HAND, steps=200,
-            manager=support_manager,
-        )
-        print(
-            f"3-Point Support ({long_reach.name}, RH released): "
-            f"finite={three_pt_res.finite} supported={three_pt_res.supported} "
-            f"min_z={three_pt_res.min_root_z:.3f}m "
-            f"LH_load={three_pt_res.supporting_loads[Limb.LEFT_HAND]:.1f}N"
-        )
-
-        reach_data = mujoco.MjData(model)
-        reach_manager = initialize_episode(model, reach_data, scene, profile=long_reach, attach_feet=True)
-        reach_res = simulate_single_limb_reach(
-            model, reach_data, scene, long_reach, limb=Limb.RIGHT_HAND, steps=200,
-            manager=reach_manager,
-        )
-        print(
-            f"Single-Limb Reach ({long_reach.name}, RH): "
-            f"success={reach_res.success} status={reach_res.status.value} "
-            f"steps={reach_res.steps} duration={reach_res.duration:.3f}s "
-            f"finite={reach_res.finite} supported={reach_res.supported} "
-            f"eligibility={reach_res.eligibility_detected} reattached={reach_res.reattached} "
-            f"final_z={reach_res.final_root_z:.3f}m\n"
-            f"Phases traversed: {' -> '.join(reach_res.phase_history)}"
-        )
+            result = None
+            initialization_error = None
+            try:
+                manager = initialize_episode(model, data, scene, profile=profile,
+                                             attach_feet=contact_mode == ContactMode.IDEALIZED_DEBUG)
+            except InitialContactError as exc:
+                initialization_error = str(exc)
+                state = _initialization_state(model, data, scene, profile)
+                status = "INITIALIZATION_FAILURE"
+                print(f"[FAILURE/{status}] {profile.name}: {exc}; no contact execution or reset.")
+            else:
+                requests = _transition_requests("sequence", args.steps, contact_mode)
+                result = execute_transition_sequence(model, data, scene, profile, requests, manager=manager)
+                state = _json_value(get_state_summary(model, data, manager))
+                status = result.transition_results[-1].status.value
+                print(f"[{'SUCCESS' if result.success else 'FAILURE/' + status}] {profile.name}: "
+                      f"{result.transition_results[-1].reason}")
+            success = result.success if result is not None else False
+            failed |= not success
+            for line in _contact_lines(state):
+                print(f"  {line}")
+            observations[profile.name] = {
+                "contact_mode": contact_mode, "contact_mode_label": contact_mode_label(contact_mode),
+                "nonphysical": contact_mode == ContactMode.IDEALIZED_DEBUG,
+                "scientific_contacts": contact_mode == ContactMode.PHYSICAL,
+                "success": success, "physical_success": success and contact_mode == ContactMode.PHYSICAL,
+                "physics_certified": False, "status": status,
+                "initialization_error": initialization_error, "actual_state": state, "physics_result": result,
+            }
     else:
         print("MuJoCo package is not installed in this environment; runtime compile/step smoke test skipped.")
         print("Install with: pip install 'mujoco>=3.2,<4'")
+        failed = True
+    (outputs / "demo_results.json").write_text(
+        json.dumps(_json_value({"contact_mode": contact_mode, "contact_mode_label": contact_mode_label(contact_mode),
+                                "nonphysical": contact_mode == ContactMode.IDEALIZED_DEBUG,
+                                "scientific_contacts": contact_mode == ContactMode.PHYSICAL,
+                                "physics_certified": False, "profiles": observations}),
+                   indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

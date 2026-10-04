@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from dataclasses import asdict
 import math
 import os
 from pathlib import Path
@@ -14,8 +15,10 @@ sys.path.insert(0, str(HERE / "src"))
 
 from boulder_v1 import (
     ClimberProfile,
+    ContactMode,
     END_EFFECTOR_SITE_NAMES,
     GraspManager,
+    InitialContactError,
     Limb,
     STATIC_STANCE_TARGETS,
     build_mjcf,
@@ -23,11 +26,11 @@ from boulder_v1 import (
     compute_pose_control,
     execute_transition_sequence,
     get_end_effector_positions,
+    get_state_summary,
     initialize_episode,
     make_synthetic_scene,
     mujoco_available,
     run_pose_control,
-    setup_static_stance,
     simulate_static_stance,
     TransitionObservation,
     TransitionRequest,
@@ -88,24 +91,82 @@ def configure_camera(cam: Any, model: Any) -> None:
     cam.azimuth = 105.0
 
 
-def print_mode_banner(mode: str) -> None:
+def contact_mode_label(contact_mode: ContactMode | str) -> str:
+    return ("IDEALIZED_DEBUG: NONPHYSICAL! NOT SCIENTIFIC"
+            if ContactMode(contact_mode) == ContactMode.IDEALIZED_DEBUG else
+            "PHYSICAL_DEFAULT: scientific contacts; CONTROLLER_NOT_VALIDATED")
+
+
+def _initialization_state(model: Any, data: Any, scene: Any, profile: ClimberProfile) -> dict[str, Any]:
+    """Observe a rejected episode without adopting it as an initialized session."""
+    manager = GraspManager(model, data, scene, profile=profile)
+    snapshot = manager.contact_snapshot()
+    return {
+        "time": float(data.time), "root_pos": tuple(float(v) for v in data.qpos[:3]),
+        "root_vel": tuple(float(v) for v in data.qvel[:3]),
+        "qvel_norm": math.sqrt(sum(float(v) ** 2 for v in data.qvel)),
+        "finite": all(math.isfinite(float(v)) for values in
+                      (data.qpos, data.qvel, data.ctrl, data.qacc, data.qacc_warmstart)
+                      for v in values) and math.isfinite(float(data.time)),
+        "qpos": tuple(float(v) for v in data.qpos),
+        "qvel": tuple(float(v) for v in data.qvel),
+        "ctrl": tuple(float(v) for v in data.ctrl),
+        "eq_active": tuple(bool(v) for v in data.eq_active),
+        "qacc_warmstart": tuple(float(v) for v in data.qacc_warmstart),
+        "contact_configuration": snapshot.configuration,
+        "attachment_constraints": {}, "attachment_loads": {},
+        "hand_states": {limb: asdict(state) for limb, state in snapshot.hands.items()},
+        "foot_states": {limb: asdict(state) for limb, state in snapshot.feet.items()},
+        "contact_mode": snapshot.mode, "capture_events": (), "release_events": (),
+    }
+
+
+def _contact_lines(state: dict[str, Any]) -> list[str]:
+    def number(value: Any, unit: str, precision: int = 2) -> str:
+        return f"{value:.{precision}f}{unit}" if value is not None and math.isfinite(value) else "n/a"
+
+    lines = []
+    for limb, label in ((Limb.LEFT_HAND, "LH"), (Limb.RIGHT_HAND, "RH")):
+        hand = state["hand_states"][limb]
+        lines.append(f"HAND_GRASP {label}: target={hand['region_id'] or 'none'} active={hand['active']} "
+                     f"load={number(hand['load'], 'N')} cap={number(hand['capacity'], 'N')} "
+                     f"margin={number(hand['margin'], 'N')} valid={hand['valid']}")
+    for limb, label in ((Limb.LEFT_FOOT, "LF"), (Limb.RIGHT_FOOT, "RF")):
+        foot = state["foot_states"][limb]
+        status = foot["status"]
+        status = status.value if hasattr(status, "value") else status
+        surfaces = ','.join(foot['support_regions']) or 'none'
+        debug = (f" NONPHYSICAL eq={foot['idealized_attachment']}"
+                 if foot['idealized_attachment'] else "")
+        lines.append(f"FOOT_SUPPORT {label}: {status} contact={foot['contacting']} "
+                     f"support={foot['supporting']} slip={foot['slipping']} "
+                     f"Fn={number(foot['normal_force'], 'N')} Ft={number(foot['tangential_force'], 'N')} "
+                     f"v={number(foot['tangential_speed'], 'm/s', 3)} surfaces={surfaces} "
+                     f"n={len(foot['contacts'])} measured={foot['measurement_valid']}{debug}")
+    return lines
+
+
+def print_mode_banner(mode: str, contact_mode: ContactMode = ContactMode.PHYSICAL) -> None:
     print("=" * 60)
+    print(f"Contact mode:   {contact_mode_label(contact_mode)}")
+    if contact_mode == ContactMode.PHYSICAL:
+        print("HAND_GRASP:     Capture <=1mm, speed <=0.05m/s, cos(30deg), penetration <1mm.")
+        print("FOOT_SUPPORT:   STEP collision support, NO foot EQUALITY; Fn/Ft and slip measured.")
+    else:
+        print("Debug:          Hand/foot equalities and expanded capture gate; NONPHYSICAL!")
     if mode == "stance":
         print("[Viewer Mode: STANCE (Deterministic Static 4-Point Climbing Stance)]")
         print("Selection Note: Selected via CLI flag '--mode stance'.")
         print("                (This cannot be toggled from within the MuJoCo GUI window)")
         print("Physics:        REAL free-root physics under full gravity (NO root weld).")
-        print("Grasp:          Left hand attached to H3, right hand attached to H4")
-        print("                via MuJoCo connect equality constraints.")
-        print("Feet:           Left foot resting on H1, right foot resting on H2")
-        print("                via passive contact.")
+        print("Requested:      LH H3, RH H4, LF H1, RF H2; actual contacts are sensor-derived.")
         print("Actuation:      Deterministic joint hold controller maintaining climbing pose.")
     elif mode == "sequence":
         print("[Viewer Mode: SEQUENCE (Deterministic Multi-Limb Sequence Without Reset)]")
         print("Selection Note: Selected via CLI flag '--mode sequence'.")
         print("Physics:        REAL continuous physical simulation without resets between moves.")
         print("Sequence:       Move 1: RH H4 -> H5 | Move 2: LF H1 -> H6 | Move 3: LH H3 -> H7")
-        print("Grasp:          Dynamic multi-limb equality attachments on hands and feet.")
+        print("Contact roles:  Hand grasps and foot support reported separately.")
     elif mode == "transition":
         print("[Viewer Mode: TRANSITION (Deterministic Single-Limb Reach Transition)]")
         print("Selection Note: Selected via CLI flag '--mode transition'.")
@@ -136,12 +197,16 @@ def print_mode_banner(mode: str) -> None:
     print("=" * 60)
 
 
-def _transition_requests(mode: str, steps: int) -> list[TransitionRequest]:
-    moves = [TransitionRequest(Limb.RIGHT_HAND, "H4", "H5", steps=steps)]
+def _transition_requests(mode: str, steps: int,
+                         contact_mode: ContactMode = ContactMode.PHYSICAL) -> list[TransitionRequest]:
+    options = {"steps": steps}
+    if contact_mode == ContactMode.IDEALIZED_DEBUG:
+        options["max_attach_distance"] = .15
+    moves = [TransitionRequest(Limb.RIGHT_HAND, "H4", "H5", **options)]
     if mode == "sequence":
         moves.extend([
-            TransitionRequest(Limb.LEFT_FOOT, "H1", "H6", steps=steps),
-            TransitionRequest(Limb.LEFT_HAND, "H3", "H7", steps=steps),
+            TransitionRequest(Limb.LEFT_FOOT, "H1", "H6", **options),
+            TransitionRequest(Limb.LEFT_HAND, "H3", "H7", **options),
         ])
     return moves
 
@@ -155,6 +220,7 @@ def _report_sequence_result(
     total_moves: int,
     log: Callable[[str], None] = print,
 ) -> bool:
+    log(f"  Contact mode: {contact_mode_label(result.final_state_summary.contact_mode)}")
     for index, move in enumerate(result.transition_results):
         phase = move.phases_traversed[-1] if move.phases_traversed else "none"
         log(
@@ -165,14 +231,16 @@ def _report_sequence_result(
         log(f"    Phases: {' -> '.join(move.phases_traversed)}")
         log(f"    Steps: {move.steps}; duration: {move.duration:.3f} s; time: {move.time:.3f} s")
         log(f"    Finite: {move.final_state.finite}; root z: {move.final_state.root_pos[2]:+.3f} m")
-        log(f"    Attachments: {_format_contacts(move.final_contact_configuration)}")
+        log(f"    Contacts: {_format_contacts(move.final_contact_configuration)}")
+        for line in _contact_lines(asdict(move.final_state)):
+            log(f"    {line}")
         log(f"    Reason: {move.reason}")
     log(f"  Completed moves: {result.completed_moves}/{total_moves}")
     if result.failed_move_index is not None:
         log(f"  Failed move: {result.failed_move_index + 1}")
     log(f"  Total steps: {result.total_steps}; duration: {result.total_time:.3f} s")
     log(f"  Final time: {result.final_state_summary.time:.3f} s; finite: {result.final_state_summary.finite}")
-    log(f"  Final attachments: {_format_contacts(result.final_contact_configuration)}")
+    log(f"  Final contacts: {_format_contacts(result.final_contact_configuration)}")
     if result.success:
         log("[SUCCESS] Requested movement completed and settled.")
     else:
@@ -189,22 +257,25 @@ def validate_scene_headlessly(
     mode: str = "stance",
     steps: int = 210,
     verbose: bool = True,
+    contact_mode: ContactMode | str = ContactMode.PHYSICAL,
+    initial_qpos: Any = None,
 ) -> bool:
     def _log(msg: str = "") -> None:
         if verbose:
             print(msg)
 
     profile = PROFILES.get(profile_name, PROFILES["base"])
+    contact_mode = ContactMode(contact_mode)
     scene = make_synthetic_scene()
-    xml = build_mjcf(scene, profile)
+    xml = build_mjcf(scene, profile, contact_mode=contact_mode)
     model = compile_model(xml)
     mujoco = _import_mujoco()
     data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
 
     _log("=" * 60)
     _log(f"=== Boulder Prototype Scene & Model Validation ({profile.name}) ===")
     _log(f"Mode: {mode.upper()}")
+    _log(f"Contact mode: {contact_mode_label(contact_mode)}")
     _log("=" * 60)
     _log(f"Scene: {scene.metadata.get('name', 'boulder_scene')}")
     _log(f"  Walls: {len(scene.walls)} ({', '.join(w.id for w in scene.walls)})")
@@ -215,7 +286,10 @@ def validate_scene_headlessly(
     _log(f"  Actuated Joints: nu={model.nu}, nq={model.nq}, nv={model.nv}")
 
     _log("\n--- End-Effector Sites Inspection ---")
-    ee_positions = get_end_effector_positions(model, data)
+    inspection = mujoco.MjData(model)
+    mujoco.mj_copyData(inspection, model, data)
+    mujoco.mj_forward(model, inspection)
+    ee_positions = get_end_effector_positions(model, inspection)
     for site_name in END_EFFECTOR_SITE_NAMES:
         site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, site_name)
         if site_id < 0:
@@ -226,20 +300,36 @@ def validate_scene_headlessly(
             f"world pos = ({pos[0]:+.3f}, {pos[1]:+.3f}, {pos[2]:+.3f}) m"
         )
 
+    if mode in ("transition", "sequence", "stance"):
+        try:
+            gm = initialize_episode(model, data, scene, profile=profile,
+                                    attach_feet=contact_mode == ContactMode.IDEALIZED_DEBUG,
+                                    initial_qpos=initial_qpos)
+        except InitialContactError as exc:
+            state = _initialization_state(model, data, scene, profile)
+            _log(f"[FAILURE/INITIALIZATION_FAILURE] {exc}")
+            if mode in ("transition", "sequence"):
+                request = _transition_requests(mode, steps, contact_mode)[0]
+                _log(f"  Requested: {request.limb.value} {request.source_hold} -> {request.target_hold}")
+            _log(f"  Actual time={state['time']:.3f}s root={state['root_pos']}; no execution or reset.")
+            for line in _contact_lines(state):
+                _log(f"  {line}")
+            return False
     if mode in ("transition", "sequence"):
         _log(f"\n--- Authoritative {mode.title()} Execution (No Reset) ---")
-        gm = initialize_episode(model, data, scene, profile=profile, attach_feet=True)
-        moves = _transition_requests(mode, steps)
+        moves = _transition_requests(mode, steps, contact_mode)
         result = execute_transition_sequence(model, data, scene, profile, moves, manager=gm)
         return _report_sequence_result(result, len(moves), _log)
     elif mode == "stance":
         _log("\n--- Deterministic Static Four-Point Stance Verification ---")
-        result = simulate_static_stance(model, data, scene, profile, steps=steps)
+        result = simulate_static_stance(model, data, scene, profile, steps=steps, manager=gm)
         _log(f"  Steps simulated:     {result.steps} ({result.time:.3f} s)")
         _log(f"  Numerically finite:  {result.finite}")
         _log(f"  Supported on wall:   {result.supported} (final root z = {result.final_root_z:+.3f} m)")
         _log(f"  Left hand attached:  {result.left_hand_attached} (load = {result.left_hand_load:.1f} N)")
         _log(f"  Right hand attached: {result.right_hand_attached} (load = {result.right_hand_load:.1f} N)")
+        for line in _contact_lines(asdict(get_state_summary(model, data, gm))):
+            _log(f"  {line}")
 
         if not result.finite:
             raise RuntimeError("Static stance simulation resulted in non-finite values!")
@@ -273,17 +363,20 @@ def launch_visual_viewer(
     mode: str = "stance",
     duration: float | None = None,
     steps: int = 210,
+    contact_mode: ContactMode | str = ContactMode.PHYSICAL,
+    initial_qpos: Any = None,
 ) -> int:
     profile = PROFILES.get(profile_name, PROFILES["base"])
+    contact_mode = ContactMode(contact_mode)
     scene = make_synthetic_scene()
-    xml = build_mjcf(scene, profile)
+    xml = build_mjcf(scene, profile, contact_mode=contact_mode)
     model = compile_model(xml)
     mujoco = _import_mujoco()
     data = mujoco.MjData(model)
 
     import mujoco.viewer
 
-    print_mode_banner(mode)
+    print_mode_banner(mode, contact_mode)
     print("Elements displayed:")
     print(f"  - Wall ({scene.walls[0].id})")
     print(f"  - Holds / Contact Regions: {len(scene.contact_regions)} holds with visual markers")
@@ -297,16 +390,29 @@ def launch_visual_viewer(
     print("  - Close window or Ctrl+C to exit")
     print("=" * 60)
 
-    if mode in ("transition", "sequence"):
-        gm = initialize_episode(model, data, scene, profile=profile, attach_feet=True)
-    elif mode == "stance":
-        setup_static_stance(model, data, scene, profile=profile)
+    initialization_error = None
+    if mode in ("transition", "sequence", "stance"):
+        try:
+            gm = initialize_episode(model, data, scene, profile=profile,
+                                    attach_feet=contact_mode == ContactMode.IDEALIZED_DEBUG,
+                                    initial_qpos=initial_qpos)
+        except InitialContactError as exc:
+            initialization_error = str(exc)
+            state = _initialization_state(model, data, scene, profile)
+            failure_text = (f"FAILURE/INITIALIZATION_FAILURE: {exc}\n"
+                            f"{contact_mode_label(contact_mode)}\n"
+                            f"Actual time={state['time']:.3f}s root={state['root_pos']}\n"
+                            + '\n'.join(_contact_lines(state)))
+            if mode in ("transition", "sequence"):
+                request = _transition_requests(mode, steps, contact_mode)[0]
+                failure_text += f"\nRequested: {request.limb.value} {request.source_hold} -> {request.target_hold}"
+            print(failure_text)
     if mode == "pose":
         init_root_qpos = data.qpos[0:7].copy()
 
-    exit_code = 0
+    exit_code = 1 if initialization_error else 0
     display_model, display_data = model, data
-    if mode in ("transition", "sequence"):
+    if mode in ("transition", "sequence", "stance"):
         # Passive launch/GUI sync can forward, reset, perturb, and edit both inputs.
         display_model = copy.copy(model)
         display_data = mujoco.MjData(display_model)
@@ -324,8 +430,17 @@ def launch_visual_viewer(
         sync_display()
 
         start_time = time.monotonic()
-        if mode in ("transition", "sequence"):
-            moves = _transition_requests(mode, steps)
+        if initialization_error:
+            if hasattr(viewer, "set_texts"):
+                viewer.set_texts([(None, None, failure_text, "")])
+            print("[Viewer] Initialization failure frozen; no physics steps or automatic replay.")
+            while viewer.is_running():
+                if duration is not None and time.monotonic() - start_time >= duration:
+                    break
+                sync_display()
+                time.sleep(model.opt.timestep)
+        elif mode in ("transition", "sequence"):
+            moves = _transition_requests(mode, steps, contact_mode)
             last_progress = None
             next_frame_at = start_time
             last_sim_time = float(data.time)
@@ -350,7 +465,8 @@ def launch_visual_viewer(
                 )
                 state_text = (
                     f"steps={observation.steps} time={state.time:.3f} s finite={state.finite}\n"
-                    f"Attachments: {_format_contacts(state.contact_configuration)}"
+                    f"{contact_mode_label(state.contact_mode)}\n"
+                    + '\n'.join(_contact_lines(asdict(state)))
                 )
                 if observation.result is not None:
                     state_text += f"\nReason: {observation.result.reason}"
@@ -394,6 +510,7 @@ def launch_visual_viewer(
                     break
                 if mode == "stance":
                     compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
+                    gm.evaluate_and_update(profile)
                 elif mode == "pose":
                     compute_pose_control(model, data)
                     # Temporary root support is confined to pose debug visualization.
@@ -401,12 +518,14 @@ def launch_visual_viewer(
                     data.qvel[0:6] = 0.0
 
                 mujoco.mj_step(model, data)
+                if mode == "stance":
+                    gm.evaluate_and_update(profile, applied_data=data)
 
                 if mode == "pose":
                     data.qpos[0:7] = init_root_qpos
                     data.qvel[0:6] = 0.0
 
-                viewer.sync()
+                sync_display()
                 wait = model.opt.timestep - (time.monotonic() - step_start)
                 if wait > 0:
                     time.sleep(wait)
@@ -437,6 +556,10 @@ def main() -> int:
             "'pose' (actuator/morphology visualization with temporary root support), or "
             "'free' (unconstrained free-root physics under gravity; falling expected)"
         ),
+    )
+    parser.add_argument(
+        "--contact-mode", choices=[mode.value for mode in ContactMode], default="physical",
+        help="Physical contacts by default; idealized_debug is NONPHYSICAL, not scientific validation",
     )
     parser.add_argument(
         "--steps",
@@ -480,19 +603,21 @@ def main() -> int:
 
     if args.headless:
         return 0 if validate_scene_headlessly(
-            profile_name=args.profile, mode=normalized_mode, steps=args.steps
+            profile_name=args.profile, mode=normalized_mode, steps=args.steps, contact_mode=args.contact_mode
         ) else 1
 
     if is_ssh_session() and not args.gui:
         print("[Notice] SSH remote session detected.")
         print("A graphical desktop is not assumed over SSH; use --gui only when a display is available.")
         print(f"Performing headless {normalized_mode} checks...\n")
-        success = validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode, steps=args.steps)
+        success = validate_scene_headlessly(profile_name=args.profile, mode=normalized_mode, steps=args.steps,
+                                            contact_mode=args.contact_mode)
         print("=" * 60)
         print("To launch the viewer, run from a graphical desktop terminal:")
         print(
             f"   {sys.executable!r} {str(HERE / 'scripts' / 'view_scene.py')!r} "
-            f"--gui --profile {args.profile} --mode {normalized_mode} --steps {args.steps}"
+            f"--gui --profile {args.profile} --mode {normalized_mode} --steps {args.steps} "
+            f"--contact-mode {args.contact_mode}"
         )
         print("=" * 60)
         return 0 if success else 1
@@ -503,6 +628,7 @@ def main() -> int:
             mode=normalized_mode,
             duration=args.duration,
             steps=args.steps,
+            contact_mode=args.contact_mode,
         )
     except Exception as exc:
         print(f"\n[ERROR] Viewer unavailable or execution failed: {exc}")

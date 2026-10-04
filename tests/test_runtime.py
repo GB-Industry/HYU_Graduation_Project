@@ -29,6 +29,11 @@ class RuntimeTests(unittest.TestCase):
         import mujoco
         from unittest import mock
 
+        model = compile_model(xml)
+        self.assertEqual(model.numeric("contact_mode").data[0], 0.)
+        self.assertEqual((model.neq, model.nexclude, model.npair), (16, 15, 20))
+        self.assertTrue(all("hand" in model.equality(i).name for i in range(model.neq)))
+
         malformed = xml.replace('gear="90.0"', 'gear="1e154"', 1)
         self.assertNotEqual(malformed, xml)
         with mock.patch.object(mujoco, "mj_forward", side_effect=AssertionError("bad model must not be forwarded")), \

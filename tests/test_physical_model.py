@@ -14,6 +14,7 @@ import mujoco
 import numpy as np
 
 from boulder_v1.mjcf_builder import build_mjcf
+from boulder_v1.contact_geometry import ContactMode
 from boulder_v1.model_validation import (
     JOINT_SPECS,
     actuator_diagnostic,
@@ -68,6 +69,7 @@ class PhysicalModelTests(unittest.TestCase):
         self.assert_diagnostic(self.summary)
         self.assertEqual((self.model.nq, self.model.nv, self.model.nu, self.model.njnt), (32, 31, 25, 26))
         self.assertEqual(self.model.ngeom, 74)
+        self.assertEqual((self.model.nsite, self.model.neq, self.model.nexclude, self.model.npair), (21, 16, 15, 20))
         self.assertEqual(self.summary["climber"]["mass"], 78.3)
         self.assertAlmostEqual(self.summary["climber"]["com_world_neutral"][0], 0, places=14)
         bounds = self.summary["climber"]["primary_proxy_bounds_world_neutral"]
@@ -241,7 +243,7 @@ class PhysicalModelTests(unittest.TestCase):
                 site = self.model.site(f"{side}_{limb}_site").id
                 self.assertEqual(self.model.site_bodyid[site], self.model.body(f"{side}_{limb}").id)
                 np.testing.assert_allclose(self.model.site_pos[site], position, atol=1e-14)
-        self.assertEqual(len(self.summary["exclusions"]), 65)
+        self.assertEqual(len(self.summary["exclusions"]), 15)
         for pair in self.summary["exclusions"]:
             first, second = pair["body_ids"]
             self.assertLess(first, second)
@@ -249,7 +251,32 @@ class PhysicalModelTests(unittest.TestCase):
             self.assertEqual(pair["body_names"], [self.model.body(first).name, self.model.body(second).name])
         policy = self.summary["collision_policy"]
         self.assertEqual(policy["adjacent_overlap_exclusions"], 15)
-        self.assertEqual(policy["temporary_environment_exclusions"], 50)
+        self.assertEqual(policy["temporary_environment_exclusions"], 0)
+        self.assertEqual(policy["humanoid_enabled_geometries"], 21)
+        self.assertEqual(policy["contact_mode"], ContactMode.PHYSICAL.value)
+        self.assertTrue(all(e["classification"] == "adjacent_overlap_policy" for e in self.summary["exclusions"]))
+        self.assertTrue(all("hand" in e["name"] for e in self.summary["equalities"]))
+
+    def test_idealized_debug_report_classifies_legacy_debt_without_changing_human(self):
+        debug = mujoco.MjModel.from_xml_string(build_mjcf(self.scene, self.profile,
+                                                       contact_mode=ContactMode.IDEALIZED_DEBUG))
+        report = summarize_model(debug)
+        self.assert_diagnostic(report)
+        self.assertEqual(report["collision_policy"]["contact_mode"], ContactMode.IDEALIZED_DEBUG.value)
+        self.assertEqual(report["collision_policy"]["temporary_environment_exclusions"], 50)
+        self.assertEqual(report["collision_policy"]["adjacent_overlap_exclusions"], 15)
+        self.assertEqual((debug.neq, debug.nexclude), (30, 65))
+        self.assertIn("not physical support", report["collision_policy"]["note"])
+        for field in ("body_mass", "body_inertia", "body_ipos", "body_iquat", "body_pos", "body_quat",
+                      "body_parentid", "jnt_range", "jnt_axis", "dof_damping", "dof_armature",
+                      "actuator_gear", "site_pos", "site_bodyid"):
+            np.testing.assert_array_equal(getattr(debug, field), getattr(self.model, field), err_msg=field)
+        # Classifying legacy debt is not enough to pass a model labelled physical.
+        debug.numeric("contact_mode").data[0] = 0.
+        mislabeled = summarize_model(debug)
+        self.assertTrue(mislabeled["checks"]["classified_exclusions"])
+        self.assertFalse(mislabeled["checks"]["physical_contact_policy"])
+        self.assertFalse(mislabeled["passed"])
 
     def test_profile_scaling_morphology_rom_and_label_only_arrays(self):
         evidence = profile_diagnostics(self.scene, self.profile)

@@ -14,6 +14,7 @@ from itertools import product
 import mujoco
 import numpy as np
 
+from .contact_geometry import ContactMode
 from .mjcf_builder import build_mjcf
 from .runtime import compile_model, compiled_numerical_issues
 from .scene_factory import make_synthetic_scene
@@ -315,6 +316,7 @@ def summarize_model(model, *, mass_scale=1.0) -> dict:
               "body_id": int(model.site_bodyid[site]), "position_local": model.site_pos[site].tolist(),
               "position_world_neutral": data.site_xpos[site].tolist()}
              for site in range(model.nsite)]
+    foot_sites = {site["id"] for site in sites if bodies[site["body_id"]]["name"] in ("left_foot", "right_foot")}
     geoms = [{"id": geom, "name": _name(model, mujoco.mjtObj.mjOBJ_GEOM, geom),
               "body_id": int(model.geom_bodyid[geom]), "type": int(model.geom_type[geom]),
               "size": model.geom_size[geom].tolist(), "position_local": model.geom_pos[geom].tolist(),
@@ -323,6 +325,11 @@ def summarize_model(model, *, mass_scale=1.0) -> dict:
               "friction": model.geom_friction[geom].tolist(),
               "invisible": bool(model.geom_rgba[geom, 3] == 0)} for geom in range(model.ngeom)]
     exclusions = []
+    contact_mode_flag = float(model.numeric("contact_mode").data[0])
+    if contact_mode_flag not in (0., 1.):
+        raise ValueError("Invalid compiled contact mode")
+    contact_mode = (ContactMode.PHYSICAL if contact_mode_flag == 0
+                    else ContactMode.IDEALIZED_DEBUG)
     for signature in model.exclude_signature:
         signature = int(signature)
         first, second = signature >> 16, signature & 0xffff
@@ -396,6 +403,10 @@ def summarize_model(model, *, mass_scale=1.0) -> dict:
         "neutral_no_contacts": data.ncon == 0,
         "default_equalities_inactive": not bool(np.any(model.eq_active0)),
         "classified_exclusions": all(e["classification"] != "unclassified_self_exclusion" for e in exclusions),
+        "physical_contact_policy": (contact_mode != ContactMode.PHYSICAL
+            or (all(e["classification"] == "adjacent_overlap_policy" for e in exclusions)
+                and all(e["object_type"] != int(mujoco.mjtObj.mjOBJ_SITE)
+                        or foot_sites.isdisjoint(e["object_ids"]) for e in equalities))),
     }
     return {
         "topology": {key: int(getattr(model, key)) for key in
@@ -418,14 +429,16 @@ def summarize_model(model, *, mass_scale=1.0) -> dict:
         "bodies": bodies, "joints": joints, "coordinate_charts": charts, "actuators": actuators,
         "equalities": equalities, "sites": sites,
         "geometries": geoms, "exclusions": exclusions,
-        "collision_policy": {"humanoid_enabled_geometries": collision_count,
+        "collision_policy": {"contact_mode": contact_mode.value, "humanoid_enabled_geometries": collision_count,
             "neutral_contacts": [{"geom_ids": [int(c.geom1), int(c.geom2)], "distance": float(c.dist)}
                                  for c in data.contact],
             "adjacent_overlap_exclusions": sum(e["classification"] == "adjacent_overlap_policy" for e in exclusions),
             "temporary_environment_exclusions": sum(e["classification"].startswith("temporary_") for e in exclusions),
             "note": "Primary visual capsules define inertia; invisible forearm/shin envelopes only define collision. "
                     "Adjacent overlap exclusions are redundant with default parent/weld filters. "
-                    "Environment exclusions are unchanged Stage 2 debt."},
+                    + ("Physical mode requires no environment exclusions or foot equalities."
+                        if contact_mode == ContactMode.PHYSICAL else
+                        "Idealized debug retains legacy environment exclusion debt and foot equalities; not physical support.")},
         "inertia_proxies": proxy, "checks": checks, "passed": all(checks.values()),
     }
 

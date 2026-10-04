@@ -8,11 +8,13 @@ from typing import Any
 
 import numpy as np
 
-from .contact import Affordance
+from .contact import Affordance, CAPTURE_DISTANCE
+from .contact_geometry import ContactMode
 from .grasp import AttachmentStateError, GraspManager
 from .retargeter import StanceSpecification, solve_retargeted_stance
 from .runtime import _import_mujoco, compute_pose_control
 from .schema import BoulderScene, ClimberProfile, Limb
+from .support import MIN_FOOT_LOAD, MAX_SLIP_SPEED
 
 
 class TransitionPhase(str, Enum):
@@ -56,6 +58,11 @@ class StateSummary:
     ctrl: tuple[float, ...]
     qacc_warmstart: tuple[float, ...]
     attachment_constraints: dict[Limb, str]
+    hand_states: dict
+    foot_states: dict
+    contact_mode: ContactMode
+    capture_events: tuple[dict, ...]
+    release_events: tuple[dict, ...]
 
 
 @dataclass(frozen=True)
@@ -70,8 +77,8 @@ class TransitionRequest:
     steps: int = 210
     kp: float = 30.0
     kd: float = 3.0
-    max_attach_distance: float = 0.15
-    check_grip: bool = False
+    max_attach_distance: float = CAPTURE_DISTANCE
+    check_grip: bool = True
     settle_steps_after: int = 40
 
 
@@ -166,6 +173,15 @@ class SingleLimbTransitionResult:
     duration: float
 
 
+def _supported_hold_geometry(foot, hold_id):
+    """Scene labels cannot turn the native floor geom into a named hold."""
+    surface = f"geom_{hold_id}"
+    matching = [c for c in foot.contacts if c.surface_geom == surface and c.admissible]
+    return (hold_id is not None and surface in foot.support_surfaces
+            and sum(c.normal_force for c in matching) > MIN_FOOT_LOAD
+            and all(c.tangential_speed <= MAX_SLIP_SPEED for c in matching))
+
+
 def get_state_summary(
     model: Any,
     data: Any,
@@ -174,13 +190,14 @@ def get_state_summary(
     """Extract a physical state and load summary snapshot from current MjData."""
     manager.require_session(model, data, manager.scene)
     attachments = manager.active_attachments()
-    contacts = {limb: att.region.id for limb, att in attachments.items()}
+    contact_state = manager.contact_snapshot()
+    contacts = contact_state.configuration
     root_pos = (float(data.qpos[0]), float(data.qpos[1]), float(data.qpos[2]))
     root_vel = (float(data.qvel[0]), float(data.qvel[1]), float(data.qvel[2]))
     qvel_norm = float(np.linalg.norm(data.qvel))
     values = [data.time, *data.qpos, *data.qvel, *data.ctrl, *data.qacc, *data.qacc_warmstart]
     finite = all(math.isfinite(float(v)) for v in values)
-    loads = {limb: manager.get_grasp_load(limb) for limb in contacts}
+    loads = {limb: state.load for limb, state in contact_state.hands.items() if state.active}
     return StateSummary(
         time=float(data.time),
         root_pos=root_pos,
@@ -195,6 +212,11 @@ def get_state_summary(
         ctrl=tuple(float(v) for v in data.ctrl),
         qacc_warmstart=tuple(float(v) for v in data.qacc_warmstart),
         attachment_constraints={limb: att.eq_name for limb, att in attachments.items()},
+        hand_states=contact_state.hands,
+        foot_states=contact_state.feet,
+        contact_mode=contact_state.mode,
+        capture_events=tuple(copy.deepcopy(manager.capture_events)),
+        release_events=tuple(copy.deepcopy(manager.releases)),
     )
 
 
@@ -218,7 +240,7 @@ def check_stabilization_readiness(
     if curr_z < min_root_z:
         return False, f"Root height {curr_z:.3f}m dropped below minimum threshold {min_root_z:.3f}m"
 
-    active_supports = len(manager.active_attachments())
+    active_supports = len(manager.contact_snapshot().supporting_limbs)
     if active_supports < min_supports:
         return False, f"Active support count {active_supports} is less than minimum {min_supports}"
 
@@ -246,7 +268,7 @@ def simulate_three_point_support(
     released_limb: Limb = Limb.RIGHT_HAND,
     steps: int = 300,
     settle_steps: int = 40,
-    check_grip: bool = False,
+    check_grip: bool = True,
     kp: float = 30.0,
     kd: float = 3.0,
     manager: GraspManager | None = None,
@@ -257,9 +279,22 @@ def simulate_three_point_support(
         raise AttachmentStateError("Support execution requires an explicitly initialized manager")
     gm = manager
     gm.require_session(model, data, scene)
+    if gm.mode == ContactMode.PHYSICAL and profile != gm.profile:
+        raise AttachmentStateError("Execution profile differs from the bound contact profile")
 
-    # Solve base 4-point stance
-    retarget_4pt = solve_retargeted_stance(model, scene, profile)
+    contacts = gm.contact_configuration()
+    measured = gm.contact_snapshot()
+    if gm.mode == ContactMode.PHYSICAL and any(limb in contacts and not _supported_hold_geometry(measured.feet[limb], contacts[limb])
+                                              for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)):
+        raise AttachmentStateError("Support references require native HOLD surfaces, not floor/wall contacts")
+    hands = {limb: hold for limb, hold in contacts.items() if limb.is_hand}
+    feet = {limb: contacts.get(limb, scene.start_configuration.get(limb))
+            for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
+    if any(hold is None for hold in feet.values()):
+        raise AttachmentStateError("Support reference requires explicit foot-surface intent")
+    # References use declared intent; only the native sensor establishes support.
+    retarget_4pt = solve_retargeted_stance(model, scene, profile,
+                                          spec=StanceSpecification(hand_holds=hands, foot_holds=feet))
 
     # Solve 3-point supporting posture with lateral shift over supporting limbs
     lateral_shift = -0.16 if released_limb == Limb.RIGHT_HAND else 0.16
@@ -268,10 +303,13 @@ def simulate_three_point_support(
         pelvis_lateral_bias=lateral_shift,
         torso_orientation=(torso_yaw, -0.10, -0.05 if released_limb == Limb.RIGHT_HAND else 0.05),
         free_limbs=(released_limb,),
+        hand_holds=hands,
+        foot_holds=feet,
     )
     retarget_3pt = solve_retargeted_stance(model, scene, profile, spec=spec_3pt)
 
     min_root_z = float(data.qpos[2])
+    actual_steps = 0
     supporting_limbs = [Limb.LEFT_HAND] if released_limb == Limb.RIGHT_HAND else [Limb.RIGHT_HAND]
 
     shift_steps = 40
@@ -293,24 +331,33 @@ def simulate_three_point_support(
             current_targets = retarget_3pt.target_pose
 
         compute_pose_control(model, data, target_pose=current_targets, kp=kp, kd=kd)
+        if gm.mode == ContactMode.PHYSICAL:
+            decisions = gm.evaluate_and_update(profile)
+            if any(not decision.maintain for decision in decisions.values()):
+                break
         mujoco.mj_step(model, data)
+        actual_steps += 1
 
         curr_z = float(data.qpos[2])
         if curr_z < min_root_z:
             min_root_z = curr_z
 
-        if check_grip and step_idx >= release_step:
-            gm.evaluate_and_update(profile)
+        if gm.mode == ContactMode.PHYSICAL or check_grip:
+            decisions = gm.evaluate_and_update(profile, applied_data=data)
+            if any(not decision.maintain for decision in decisions.values()):
+                break
 
     values = list(data.qpos) + list(data.qvel)
     finite = all(math.isfinite(float(v)) for v in values)
     supported = float(data.qpos[2]) > 0.8
+    if gm.mode == ContactMode.PHYSICAL:
+        supported = supported and len(gm.contact_snapshot().supporting_limbs) >= 3
 
     supporting_attached = {limb: gm.is_attached(limb) for limb in supporting_limbs}
     supporting_loads = {limb: gm.get_grasp_load(limb) for limb in supporting_limbs}
 
     return ThreePointSupportResult(
-        steps=steps,
+        steps=actual_steps,
         time=float(data.time),
         finite=finite,
         supported=supported,
@@ -369,8 +416,11 @@ def execute_transition(
             observed_model = copy.copy(model)
             observed_data = mujoco.MjData(observed_model)
             mujoco.mj_copyData(observed_data, observed_model, data)
-            observed_manager = GraspManager(observed_model, observed_data, copy.deepcopy(scene))
+            observed_manager = GraspManager(observed_model, observed_data, copy.deepcopy(scene), profile=copy.deepcopy(gm.profile))
             observed_manager.synchronize_from_live()
+            observed_manager.capture_events = copy.deepcopy(gm.capture_events)
+            observed_manager.releases = copy.deepcopy(gm.releases)
+            observed_manager.last_capture_failure = copy.deepcopy(gm.last_capture_failure)
             frame_callback(TransitionObservation(copy.deepcopy(request), phase, actual_steps,
                                                   get_state_summary(model, data, gm), copy.deepcopy(result)),
                            observed_data, observed_manager)
@@ -402,6 +452,7 @@ def execute_transition(
             or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
                    for v in (request.kp, request.kd, request.max_attach_distance))
             or request.max_attach_distance == 0
+            or gm.mode == ContactMode.PHYSICAL and (request.max_attach_distance > CAPTURE_DISTANCE or not request.check_grip)
             or request.source_hold == request.target_hold):
         return finish(TransitionStatus.INVALID_REQUEST, "Invalid limb, holds, budgets, gains, or capture distance")
     known_hold_ids = {r.id for r in scene.contact_regions}
@@ -411,6 +462,9 @@ def execute_transition(
         return finish(TransitionStatus.INELIGIBLE_TARGET, f"Unknown target hold {request.target_hold!r}")
     if contacts.get(request.limb) != request.source_hold:
         return finish(TransitionStatus.SOURCE_NOT_ATTACHED, "Requested source is not the actual active attachment")
+    if (request.limb.is_foot and gm.mode == ContactMode.PHYSICAL
+            and not _supported_hold_geometry(gm.contact_snapshot().feet[request.limb], request.source_hold)):
+        return finish(TransitionStatus.SOURCE_NOT_ATTACHED, "Native source shoe/hold geometry does not match the requested hold")
     expected_contacts = dict(contacts)
     expected_contacts[request.limb] = request.target_hold
     if (current_contacts is not None and current_contacts != contacts
@@ -421,14 +475,28 @@ def execute_transition(
     expected_affordance = Affordance.GRASP if request.limb.is_hand else Affordance.STEP
     if expected_affordance not in target_region.affordances:
         return finish(TransitionStatus.INELIGIBLE_TARGET, "Target lacks the required limb affordance")
-    target_eq = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY,
-                                 f"grasp_{request.limb.value.lower()}_{request.target_hold}")
-    if target_eq < 0:
-        return finish(TransitionStatus.INELIGIBLE_TARGET, "Target attachment is not registered in the compiled model")
-    gm.registered_attachment(request.limb, target_region)
-    source_eq = gm.active_attachments()[request.limb].eq_id
+    if profile != gm.profile:
+        return finish(TransitionStatus.INVALID_REQUEST, "Execution profile differs from the bound contact profile")
+    equality_move = request.limb.is_hand or gm.mode == ContactMode.IDEALIZED_DEBUG
+    target_eq, source_eq = None, None
+    if equality_move:
+        target_eq = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY,
+                                     f"grasp_{request.limb.value.lower()}_{request.target_hold}")
+        if target_eq < 0:
+            return finish(TransitionStatus.INELIGIBLE_TARGET, "Target attachment is not registered in the compiled model")
+        gm.registered_attachment(request.limb, target_region)
+        source_eq = gm.active_attachments()[request.limb].eq_id
+    else:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_{target_region.id}") < 0:
+            return finish(TransitionStatus.INELIGIBLE_TARGET, "Target has no physical support geometry")
     if set(contacts) != set(Limb):
-        return finish(TransitionStatus.SUPPORT_FAILURE, "Current scripted executor requires four actual starting attachments")
+        return finish(TransitionStatus.SUPPORT_FAILURE, "Current scripted references require two valid hands and two measured feet")
+    if any(contacts[limb] not in known_hold_ids for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)):
+        return finish(TransitionStatus.SUPPORT_FAILURE, "Scripted references do not support floor/wall starting surfaces")
+    if (gm.mode == ContactMode.PHYSICAL
+            and any(not _supported_hold_geometry(gm.contact_snapshot().feet[limb], contacts[limb])
+                    for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT))):
+        return finish(TransitionStatus.SUPPORT_FAILURE, "Scripted references require the native named-hold geom")
     if not init_state.finite:
         return finish(TransitionStatus.NONFINITE_STATE, "Initial simulation state is non-finite")
     observe()
@@ -531,6 +599,12 @@ def execute_transition(
         nonlocal actual_steps, elapsed_duration, clock_discontinuity, status, reason
         before = float(data.time)
         timestep = float(model.opt.timestep)
+        if gm.mode == ContactMode.PHYSICAL:
+            decisions = gm.evaluate_and_update(profile)
+            if any(not decision.maintain for decision in decisions.values()):
+                status = TransitionStatus.GRIP_FAILURE
+                reason = "Hand grasp capacity/geometry failed before integration"
+                return False
         mujoco.mj_step(model, data)
         actual_steps += 1
         delta = float(data.time) - before
@@ -551,6 +625,12 @@ def execute_transition(
             status = TransitionStatus.NONFINITE_STATE
             reason = "Non-finite simulation state after integration"
             return False
+        if gm.mode == ContactMode.PHYSICAL:
+            decisions = gm.evaluate_and_update(profile, applied_data=data)
+            if any(not decision.maintain for decision in decisions.values()):
+                status = TransitionStatus.GRIP_FAILURE
+                reason = "Hand grasp capacity/geometry failed after integration"
+                return False
         if data.qpos[2] < 0.70:
             status = TransitionStatus.SUPPORT_FAILURE
             reason = "Root collapsed below the existing 0.70m threshold"
@@ -572,9 +652,10 @@ def execute_transition(
             targets = {k: (1 - alpha) * ret_init.target_pose[k] + alpha * ret_preshift.target_pose[k] for k in ret_init.target_pose}
         elif step_idx == s_release:
             phase = TransitionPhase.RELEASE_LIMB
-            released = gm.detach(request.limb)
-            if not released or data.eq_active[source_eq]:
-                raise AttachmentStateError("Requested source attachment was not released")
+            if equality_move:
+                released = gm.detach(request.limb)
+                if not released or data.eq_active[source_eq]:
+                    raise AttachmentStateError("Requested source attachment was not released")
             targets = ret_support.target_pose
         elif step_idx < s_support_end:
             phase = TransitionPhase.SUPPORT_PHASE
@@ -591,15 +672,16 @@ def execute_transition(
             targets = {k: (1 - alpha) * reach_target_pose[k] + alpha * ret_final.target_pose[k] for k in reach_target_pose}
             ctrl_kp, ctrl_kd = (45.0 if request.limb.is_hand else 35.0), (2.0 if request.limb.is_hand else 3.0)
 
-            can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
-            eligibility_detected = eligibility_detected or can_att
-            if can_att and not reattached:
-                reattached = gm.attach(request.limb, target_region)
-                target_captured = target_captured or reattached
+            if equality_move:
+                can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
+                eligibility_detected = eligibility_detected or can_att
+                if can_att and not reattached:
+                    reattached = gm.attach(request.limb, target_region)
+                    target_captured = target_captured or reattached
         else:
             phase = TransitionPhase.STABILIZED_STANCE
             targets = ret_final.target_pose
-            if not reattached:
+            if equality_move and not reattached:
                 can_att = gm.can_attach(request.limb, target_region, max_distance=request.max_attach_distance)
                 eligibility_detected = eligibility_detected or can_att
                 if can_att:
@@ -624,9 +706,15 @@ def execute_transition(
 
         if not integrate():
             break
+        if not equality_move and step_idx >= s_release:
+            foot = gm.contact_snapshot().feet[request.limb]
+            released = released or not any(contact.surface_geom == f"geom_{request.source_hold}" for contact in foot.contacts)
+            acquired = released and _supported_hold_geometry(foot, request.target_hold) and foot.supporting and not foot.slipping
+            eligibility_detected = eligibility_detected or acquired
+            target_captured = target_captured or acquired
 
         # Failure check: Breakable grip
-        if request.check_grip and step_idx >= s_release:
+        if gm.mode == ContactMode.IDEALIZED_DEBUG and request.check_grip and step_idx >= s_release:
             decisions = gm.evaluate_and_update(profile)
             if any(not d.maintain for d in decisions.values()):
                 status = TransitionStatus.GRIP_FAILURE
@@ -642,7 +730,7 @@ def execute_transition(
             reason = "Execution budget ended before the full phase progression completed"
         elif (not released or not target_captured
               or gm.contact_configuration().get(request.limb) != request.target_hold
-              or not data.eq_active[target_eq] or data.eq_active[source_eq]):
+              or equality_move and (not data.eq_active[target_eq] or data.eq_active[source_eq])):
             status = TransitionStatus.ATTACH_FAILURE
             reason = f"Requested target {request.target_hold!r} was not acquired after releasing the source"
         else:
@@ -659,7 +747,14 @@ def execute_transition(
 
             # Check stabilization criterion
             if status == TransitionStatus.RUNNING:
-                if gm.contact_configuration() != expected_contacts or not data.eq_active[target_eq] or data.eq_active[source_eq]:
+                foot_source_contact = (not equality_move and any(c.surface_geom == f"geom_{request.source_hold}"
+                                      for c in gm.contact_snapshot().feet[request.limb].contacts))
+                feet_valid = (gm.mode == ContactMode.IDEALIZED_DEBUG
+                              or all(_supported_hold_geometry(gm.contact_snapshot().feet[limb], expected_contacts[limb])
+                                     for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)))
+                if (gm.contact_configuration() != expected_contacts or foot_source_contact
+                        or not feet_valid
+                        or equality_move and (not data.eq_active[target_eq] or data.eq_active[source_eq])):
                     status = TransitionStatus.ATTACH_FAILURE
                     reason = "Actual final attachments differ from the requested transition"
                 else:
@@ -753,7 +848,7 @@ def simulate_single_limb_reach(
     steps: int = 210,
     kp: float = 30.0,
     kd: float = 3.0,
-    max_attach_distance: float = 0.15,
+    max_attach_distance: float = CAPTURE_DISTANCE,
     manager: GraspManager | None = None,
 ) -> SingleLimbTransitionResult:
     """Existing reach-result adapter; requires the same explicit episode lifecycle."""
@@ -785,7 +880,9 @@ def simulate_single_limb_reach(
         steps=res.steps,
         time=res.time,
         finite=res.final_state.finite,
-        supported=(res.final_state.root_pos[2] > 0.8),
+        supported=(res.final_state.root_pos[2] > 0.8
+                   and (gm.mode == ContactMode.IDEALIZED_DEBUG
+                        or len(gm.contact_snapshot().supporting_limbs) >= 3)),
         limb=limb,
         from_region_id=from_region_id,
         to_region_id=to_region_id,

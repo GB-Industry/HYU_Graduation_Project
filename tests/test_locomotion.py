@@ -1,10 +1,13 @@
 import unittest
 from dataclasses import replace
+from functools import partial
 from unittest import mock
 
 import numpy as np
 
-from boulder_v1.grasp import AttachmentStateError, GraspManager, initialize_episode, setup_static_stance
+from boulder_v1.grasp import AttachmentStateError, GraspManager, InitialContactError, initialize_episode, setup_static_stance
+from boulder_v1.contact_benchmarks import make_mixed_fixture, verify_fixed_allocation
+from boulder_v1.contact_geometry import ContactMode
 from boulder_v1.locomotion import (
     SingleLimbTransitionResult,
     StateSummary,
@@ -17,6 +20,7 @@ from boulder_v1.locomotion import (
     check_stabilization_readiness,
     execute_transition,
     execute_transition_sequence,
+    get_state_summary,
     simulate_single_limb_reach,
     simulate_three_point_support,
 )
@@ -24,9 +28,15 @@ from boulder_v1.mjcf_builder import build_mjcf
 from boulder_v1.runtime import compile_model, compute_pose_control, mujoco_available
 from boulder_v1.scene_factory import make_synthetic_scene
 from boulder_v1.schema import Affordance, ClimberProfile, Limb
+from boulder_v1.support import FootStatus
 
 
-class LocomotionTests(unittest.TestCase):
+debug_request = partial(TransitionRequest, max_attach_distance=.15)
+
+
+class IdealizedDebugLocomotionTests(unittest.TestCase):
+    """Stage 0 software contracts, never physical acquisition/support evidence."""
+
     def setUp(self):
         if not mujoco_available():
             self.skipTest("MuJoCo is not available")
@@ -34,7 +44,7 @@ class LocomotionTests(unittest.TestCase):
 
         self.scene = make_synthetic_scene()
         self.base_profile = ClimberProfile(name="base")
-        self.xml = build_mjcf(self.scene, self.base_profile)
+        self.xml = build_mjcf(self.scene, self.base_profile, contact_mode=ContactMode.IDEALIZED_DEBUG)
         self.model = compile_model(self.xml)
         self.data = mujoco.MjData(self.model)
 
@@ -66,6 +76,15 @@ class LocomotionTests(unittest.TestCase):
         self.assertEqual(actual, {limb: att.region.id for limb, att in manager._attachments.items()})
         self.assertEqual(actual, result.final_contact_configuration)
         self.assertEqual(actual, result.final_state.contact_configuration)
+        self.assertEqual(result.initial_state.contact_mode, ContactMode.IDEALIZED_DEBUG)
+        self.assertEqual(result.final_state.contact_mode, ContactMode.IDEALIZED_DEBUG)
+        self.assertTrue(set(result.final_state.attachment_loads).issubset({Limb.LEFT_HAND, Limb.RIGHT_HAND}))
+        for limb, state in result.final_state.foot_states.items():
+            if limb in actual:
+                self.assertEqual(state.status, FootStatus.IDEALIZED)
+                self.assertEqual(state.idealized_attachment, actual[limb])
+                self.assertFalse(state.supporting)
+                self.assertEqual(state.normal_force, 0.)
         for field in ("qpos", "qvel", "eq_active", "ctrl", "qacc_warmstart"):
             np.testing.assert_array_equal(getattr(result.final_state, field), getattr(data, field))
         if result.success:
@@ -117,12 +136,12 @@ class LocomotionTests(unittest.TestCase):
         self.assertTrue(result.supporting_attached[Limb.RIGHT_HAND])
         self.assertGreater(result.supporting_loads[Limb.RIGHT_HAND], 100.0)
 
-    def test_three_point_support_breakable_grip(self):
+    def test_three_point_support_idealized_debug_is_not_a_capacity_certificate(self):
         import mujoco
 
-        # A weak profile with insufficient grip capacity should break and fall
+        # Debug constraints deliberately bypass physical capacity enforcement.
         weak_profile = ClimberProfile(name="weak", grip_capacity=200.0)
-        xml = build_mjcf(self.scene, weak_profile)
+        xml = build_mjcf(self.scene, weak_profile, contact_mode=ContactMode.IDEALIZED_DEBUG)
         model = compile_model(xml)
         data = mujoco.MjData(model)
         gm = initialize_episode(model, data, self.scene, profile=weak_profile)
@@ -138,8 +157,9 @@ class LocomotionTests(unittest.TestCase):
             manager=gm,
         )
         self.assertTrue(result.finite)
-        # Left hand should have detached because load exceeds weak grip capacity
-        self.assertFalse(result.supporting_attached[Limb.LEFT_HAND])
+        self.assertTrue(result.supporting_attached[Limb.LEFT_HAND])
+        self.assertEqual(gm.mode, ContactMode.IDEALIZED_DEBUG)
+        self.assertFalse(gm.releases)
 
     def test_single_limb_reach_rh_transition(self):
         import numpy as np
@@ -156,6 +176,7 @@ class LocomotionTests(unittest.TestCase):
             from_region_id="H4",
             to_region_id="H5",
             steps=210,
+            max_attach_distance=.15,
             manager=gm,
         )
         self.assertTrue(result.finite, "Simulation diverged")
@@ -190,6 +211,11 @@ class LocomotionTests(unittest.TestCase):
 
         data = mujoco.MjData(self.model)
         gm = initialize_episode(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
+        prerequisites = execute_transition_sequence(self.model, data, self.scene, self.base_profile, [
+            debug_request(Limb.RIGHT_HAND, "H4", "H5"),
+            debug_request(Limb.LEFT_FOOT, "H1", "H6"),
+        ], manager=gm)
+        self.assertTrue(prerequisites.success)
         result = simulate_single_limb_reach(
             self.model,
             data,
@@ -199,6 +225,7 @@ class LocomotionTests(unittest.TestCase):
             from_region_id="H3",
             to_region_id="H7",
             steps=210,
+            max_attach_distance=.15,
             manager=gm,
         )
         self.assertTrue(result.finite)
@@ -280,33 +307,75 @@ class LocomotionTests(unittest.TestCase):
         self.assertGreater(load_reduction, 0.20, f"RH load reduction {load_reduction*100:.1f}% must be > 20%")
 
     def test_single_limb_reach_profile_variations(self):
-        """Verify reach transition to H5 succeeds across all defined climber profiles."""
+        """Historical idealized fixture outcomes, not guaranteed all-profile success."""
         import mujoco
 
         from scripts.render_demo import PROFILES
 
         for profile in PROFILES.values():
-            xml = build_mjcf(self.scene, profile)
+            xml = build_mjcf(self.scene, profile, contact_mode=ContactMode.IDEALIZED_DEBUG)
             model = compile_model(xml)
             data = mujoco.MjData(model)
             gm = initialize_episode(model, data, self.scene, profile=profile, attach_feet=True)
-            res = simulate_single_limb_reach(
-                model,
-                data,
-                self.scene,
-                profile,
-                limb=Limb.RIGHT_HAND,
-                from_region_id="H4",
-                to_region_id="H5",
-                steps=210,
-                manager=gm,
-            )
+            source = model.equality("grasp_right_hand_H4").id
+            target = model.equality("grasp_right_hand_H5").id
+            self.assertTrue(data.eq_active[source])
+            self.assertFalse(data.eq_active[target])
+            with mock.patch.object(mujoco, "mj_resetData", side_effect=AssertionError("Unexpected episode reset")), \
+                 mock.patch.object(mujoco, "mj_step", wraps=mujoco.mj_step) as integration:
+                res = simulate_single_limb_reach(
+                    model,
+                    data,
+                    self.scene,
+                    profile,
+                    limb=Limb.RIGHT_HAND,
+                    from_region_id="H4",
+                    to_region_id="H5",
+                    steps=210,
+                    max_attach_distance=.15,
+                    manager=gm,
+                )
             self.assertTrue(res.finite, f"Profile {profile.name} diverged")
             self.assertTrue(res.supported, f"Profile {profile.name} dropped")
-            self.assertTrue(res.eligibility_detected, f"Profile {profile.name} eligibility failed")
-            self.assertTrue(res.reattached, f"Profile {profile.name} reattachment failed")
+            self.assertEqual(gm.mode, ContactMode.IDEALIZED_DEBUG)
+            self.assertEqual((res.limb, res.from_region_id, res.to_region_id), (Limb.RIGHT_HAND, "H4", "H5"))
+            self.assertEqual(res.steps, 210)
+            self.assertEqual(res.steps, integration.call_count)
+            self.assertAlmostEqual(res.duration, res.steps * model.opt.timestep)
+            self.assertEqual(res.time, data.time)
+            self.assertAlmostEqual(res.duration, data.time)
+            self.assertEqual(res.final_root_z, data.qpos[2])
+            self.assertEqual(res.phase_history, tuple(p.value for p in TransitionPhase))
+            self.assertFalse(data.eq_active[source])
+            self.assertEqual(res.reattached, gm.contact_configuration().get(Limb.RIGHT_HAND) == "H5")
             self.assertGreater(res.attachment_loads[Limb.LEFT_HAND], 50.0)
-            self.assertGreater(res.attachment_loads[Limb.RIGHT_HAND], 50.0)
+            if profile.name == "long_reach_lower_grip":
+                self.assertFalse(res.success)
+                self.assertEqual(res.status, TransitionStatus.ATTACH_FAILURE)
+                self.assertFalse(res.eligibility_detected)
+                self.assertFalse(res.reattached)
+                self.assertFalse(data.eq_active[target])
+                expected = {Limb.LEFT_HAND: "H3", Limb.LEFT_FOOT: "H1", Limb.RIGHT_FOOT: "H2"}
+                self.assertEqual(gm.contact_configuration(), expected)
+                self.assertEqual({model.equality(i).name for i in range(model.neq) if data.eq_active[i]},
+                                 {"grasp_left_hand_H3", "grasp_left_foot_H1", "grasp_right_foot_H2"})
+                self.assertFalse(gm.is_attached(Limb.RIGHT_HAND))
+                self.assertIsNone(gm.active_attachment(Limb.RIGHT_HAND))
+                self.assertNotIn(Limb.RIGHT_HAND, res.attachment_loads)
+                self.assertEqual(gm.get_grasp_load(Limb.RIGHT_HAND), 0.)
+                snapshot = gm.contact_snapshot()
+                self.assertEqual(set(snapshot.supporting_limbs), set(expected))
+                self.assertFalse(snapshot.hands[Limb.RIGHT_HAND].active)
+                for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
+                    self.assertEqual(snapshot.feet[limb].status, FootStatus.IDEALIZED)
+                    self.assertEqual(snapshot.feet[limb].idealized_attachment, expected[limb])
+                    self.assertFalse(snapshot.feet[limb].supporting)
+                self.assertGreater(res.final_root_z, .85)
+            else:
+                self.assertTrue(res.eligibility_detected, f"Profile {profile.name} eligibility failed")
+                self.assertTrue(res.reattached, f"Profile {profile.name} reattachment failed")
+                self.assertTrue(data.eq_active[target])
+                self.assertGreater(res.attachment_loads[Limb.RIGHT_HAND], 50.0)
 
     def test_motion_state_changes_only_inside_live_integration(self):
         """All live qpos/qvel changes come from mj_step, not waypoint reconstruction."""
@@ -327,7 +396,7 @@ class LocomotionTests(unittest.TestCase):
 
         with mock.patch.object(mujoco, "mj_step", side_effect=step) as integration:
             result = execute_transition(self.model, self.data, self.scene, self.base_profile,
-                                        TransitionRequest(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
+                                        debug_request(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
         self.assertTrue(result.success)
         self.assertEqual(integration.call_count, result.steps)
         np.testing.assert_array_equal(result.final_state.qpos, last[0])
@@ -342,25 +411,25 @@ class LocomotionTests(unittest.TestCase):
         contacts = dict(self.scene.start_configuration)
 
         # 1. Source equals target
-        req_same = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H4")
+        req_same = debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H4")
         res_same = execute_transition(self.model, data, self.scene, self.base_profile, req_same, manager=gm, current_contacts=contacts)
         self.assertFalse(res_same.success)
         self.assertEqual(res_same.status, TransitionStatus.INVALID_REQUEST)
 
         # 2. Non-positive steps
-        req_steps = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=0)
+        req_steps = debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=0)
         res_steps = execute_transition(self.model, data, self.scene, self.base_profile, req_steps, manager=gm, current_contacts=contacts)
         self.assertFalse(res_steps.success)
         self.assertEqual(res_steps.status, TransitionStatus.INVALID_REQUEST)
 
         # 3. Source hold not currently attached
-        req_not_att = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H5", target_hold="H4")
+        req_not_att = debug_request(limb=Limb.RIGHT_HAND, source_hold="H5", target_hold="H4")
         res_not_att = execute_transition(self.model, data, self.scene, self.base_profile, req_not_att, manager=gm, current_contacts=contacts)
         self.assertFalse(res_not_att.success)
         self.assertEqual(res_not_att.status, TransitionStatus.SOURCE_NOT_ATTACHED)
 
         # 4. Ineligible target: unknown hold
-        req_unknown = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H_NONEXISTENT")
+        req_unknown = debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H_NONEXISTENT")
         res_unknown = execute_transition(self.model, data, self.scene, self.base_profile, req_unknown, manager=gm, current_contacts=contacts)
         self.assertFalse(res_unknown.success)
         self.assertEqual(res_unknown.status, TransitionStatus.INELIGIBLE_TARGET)
@@ -373,7 +442,7 @@ class LocomotionTests(unittest.TestCase):
         # Test RH transition H4 -> H5
         data_rh = mujoco.MjData(self.model)
         gm_rh = setup_static_stance(self.model, data_rh, self.scene, profile=self.base_profile, attach_feet=True)
-        req_rh = TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210)
+        req_rh = debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210)
         res_rh = execute_transition(
             self.model, data_rh, self.scene, self.base_profile, req_rh, manager=gm_rh, current_contacts=dict(self.scene.start_configuration)
         )
@@ -387,9 +456,14 @@ class LocomotionTests(unittest.TestCase):
         # Test LH transition H3 -> H7 (using the exact same generalized execute_transition)
         data_lh = mujoco.MjData(self.model)
         gm_lh = setup_static_stance(self.model, data_lh, self.scene, profile=self.base_profile, attach_feet=True)
-        req_lh = TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210)
+        prerequisites = execute_transition_sequence(self.model, data_lh, self.scene, self.base_profile, [
+            debug_request(Limb.RIGHT_HAND, "H4", "H5"),
+            debug_request(Limb.LEFT_FOOT, "H1", "H6"),
+        ], manager=gm_lh)
+        self.assertTrue(prerequisites.success)
+        req_lh = debug_request(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210)
         res_lh = execute_transition(
-            self.model, data_lh, self.scene, self.base_profile, req_lh, manager=gm_lh, current_contacts=dict(self.scene.start_configuration)
+            self.model, data_lh, self.scene, self.base_profile, req_lh, manager=gm_lh, current_contacts=gm_lh.contact_configuration()
         )
         self.assertTrue(res_lh.success, f"LH transition failed: {res_lh.reason}")
         self.assertEqual(res_lh.status, TransitionStatus.SUCCESS)
@@ -404,7 +478,7 @@ class LocomotionTests(unittest.TestCase):
 
         data = mujoco.MjData(self.model)
         gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
-        req = TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210)
+        req = debug_request(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210)
         res = execute_transition(
             self.model, data, self.scene, self.base_profile, req, manager=gm, current_contacts=dict(self.scene.start_configuration)
         )
@@ -419,14 +493,12 @@ class LocomotionTests(unittest.TestCase):
     def test_stabilization_readiness_criterion(self):
         """Verify stabilization readiness checking root/joint velocities and support count."""
         import mujoco
-        from boulder_v1.grasp import STATIC_STANCE_TARGETS
 
         data = mujoco.MjData(self.model)
         gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
-        # Settle in static stance
-        for _ in range(40):
-            compute_pose_control(self.model, data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
-            mujoco.mj_step(self.model, data)
+        settled = execute_transition(self.model, data, self.scene, self.base_profile,
+                                     debug_request(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
+        self.assertTrue(settled.success, settled.reason)
 
         is_stable, reason = check_stabilization_readiness(self.model, data, gm)
         self.assertTrue(is_stable, f"Settled stance should be stable: {reason}")
@@ -438,6 +510,11 @@ class LocomotionTests(unittest.TestCase):
         self.assertIn("Root linear velocity", reason_vel)
 
         data.qvel[:] = 0
+        gm.detach(Limb.LEFT_FOOT)
+        gm.detach(Limb.RIGHT_FOOT)
+        is_stable_support, reason_support = check_stabilization_readiness(self.model, data, gm)
+        self.assertFalse(is_stable_support)
+        self.assertIn("Active support count", reason_support)
         data.eq_active[:] = False
         with self.assertRaisesRegex(AttachmentStateError, "registry disagrees"):
             check_stabilization_readiness(self.model, data, gm)
@@ -451,9 +528,9 @@ class LocomotionTests(unittest.TestCase):
         gm = setup_static_stance(self.model, data, self.scene, profile=self.base_profile, attach_feet=True)
 
         moves = [
-            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
-            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210),
-            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
+            debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
+            debug_request(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210),
+            debug_request(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
         ]
 
         boundaries = {}
@@ -486,6 +563,8 @@ class LocomotionTests(unittest.TestCase):
                 np.testing.assert_array_equal(getattr(previous.final_state, field), getattr(following.initial_state, field))
             self.assertEqual(previous.final_state.attachment_constraints, following.initial_state.attachment_constraints)
             self.assertEqual(previous.final_state.contact_configuration, following.initial_state.contact_configuration)
+            for field in ("contact_mode", "hand_states", "foot_states", "capture_events", "release_events"):
+                self.assertEqual(getattr(previous.final_state, field), getattr(following.initial_state, field))
             self.assert_snapshot_equal(boundaries[index, True], boundaries[index + 1, False])
 
         # Final contact configuration verification
@@ -518,9 +597,9 @@ class LocomotionTests(unittest.TestCase):
 
         # Move 2 targets a non-existent hold
         moves = [
-            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
-            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H_INVALID", steps=210),
-            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
+            debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
+            debug_request(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H_INVALID", steps=210),
+            debug_request(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
         ]
 
         seq_res = execute_transition_sequence(
@@ -540,33 +619,69 @@ class LocomotionTests(unittest.TestCase):
         self.assertEqual(seq_res.transition_results[0].status, TransitionStatus.SUCCESS)
         self.assertEqual(seq_res.transition_results[1].status, TransitionStatus.INELIGIBLE_TARGET)
 
-    def test_production_profile_sequence_outcomes(self):
-        """Record Stage 1 model outcomes without changing the controller contract."""
+    def test_idealized_debug_profile_sequence_outcomes(self):
+        """Historical idealized fixture outcomes, not guaranteed all-profile success."""
         import mujoco
         from scripts.render_demo import PROFILES
 
         moves = [
-            TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
-            TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210),
-            TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
+            debug_request(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=210),
+            debug_request(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=210),
+            debug_request(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=210),
         ]
 
         for profile in PROFILES.values():
-            xml = build_mjcf(self.scene, profile)
+            xml = build_mjcf(self.scene, profile, contact_mode=ContactMode.IDEALIZED_DEBUG)
             model = compile_model(xml)
             data = mujoco.MjData(model)
             gm = setup_static_stance(model, data, self.scene, profile=profile, attach_feet=True)
 
-            seq_res = execute_transition_sequence(model, data, self.scene, profile, moves, manager=gm)
-            # Geometry-consistent inertia invalidated the old long-profile failure.
-            # This is scripted completion, not climbing-feasibility evidence.
-            self.assertTrue(seq_res.success)
-            self.assertEqual(seq_res.completed_moves, 3)
+            with mock.patch.object(mujoco, "mj_resetData", side_effect=AssertionError("Unexpected episode reset")), \
+                 mock.patch.object(mujoco, "mj_step", wraps=mujoco.mj_step) as integration:
+                seq_res = execute_transition_sequence(model, data, self.scene, profile, moves, manager=gm)
             self.assert_actual_result(seq_res.transition_results[-1], model, data, gm)
             self.assertEqual(seq_res.final_contact_configuration, gm.contact_configuration())
-            self.assertEqual(seq_res.total_steps, 750)
+            self.assertEqual(seq_res.total_steps, integration.call_count)
+            self.assertAlmostEqual(seq_res.total_time, seq_res.total_steps * model.opt.timestep)
             self.assertTrue(seq_res.final_state_summary.finite)
-            self.assertGreater(seq_res.final_state_summary.root_pos[2], 1.15)
+            if profile.name == "long_reach_lower_grip":
+                self.assertFalse(seq_res.success)
+                self.assertEqual(seq_res.completed_moves, 0)
+                self.assertEqual(seq_res.failed_move_index, 0)
+                self.assertEqual(len(seq_res.transition_results), 1)
+                result = seq_res.transition_results[0]
+                self.assertEqual(result.status, TransitionStatus.ATTACH_FAILURE)
+                self.assertTrue(result.released)
+                self.assertFalse(result.eligibility_detected)
+                self.assertFalse(result.target_captured)
+                self.assertEqual(result.phases_traversed, tuple(p.value for p in TransitionPhase))
+                source = model.equality("grasp_right_hand_H4").id
+                target = model.equality("grasp_right_hand_H5").id
+                self.assertTrue(result.initial_state.eq_active[source])
+                self.assertFalse(result.initial_state.eq_active[target])
+                self.assertFalse(data.eq_active[source])
+                self.assertFalse(data.eq_active[target])
+                self.assertEqual(seq_res.final_contact_configuration,
+                                 {Limb.LEFT_HAND: "H3", Limb.LEFT_FOOT: "H1", Limb.RIGHT_FOOT: "H2"})
+                self.assertEqual(set(result.final_state.attachment_constraints),
+                                 {Limb.LEFT_HAND, Limb.LEFT_FOOT, Limb.RIGHT_FOOT})
+                self.assertNotIn(Limb.RIGHT_HAND, result.final_state.attachment_loads)
+                self.assertEqual(result.steps, 210)
+                self.assertEqual(seq_res.total_steps, result.steps)
+                self.assertEqual(seq_res.total_time, result.duration)
+                self.assertAlmostEqual(seq_res.total_time, .42)
+                self.assertEqual(seq_res.final_state_summary, result.final_state)
+                self.assertGreater(result.final_state.root_pos[2], .85)
+                self.assertFalse(result.clock_discontinuity)
+            else:
+                self.assertTrue(seq_res.success, f"{profile.name}: {seq_res.transition_results[-1].reason}")
+                self.assertEqual(seq_res.completed_moves, 3)
+                self.assertEqual(seq_res.total_steps, 750)
+                self.assertGreater(seq_res.final_state_summary.root_pos[2], 1.15)
+                self.assertIsNone(seq_res.failed_move_index)
+                self.assertEqual([r.steps for r in seq_res.transition_results], [250, 250, 250])
+                for previous, following in zip(seq_res.transition_results, seq_res.transition_results[1:]):
+                    self.assertEqual(previous.final_state, following.initial_state)
 
     def test_invalid_requests_leave_complete_live_state_unchanged(self):
         gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
@@ -575,7 +690,7 @@ class LocomotionTests(unittest.TestCase):
         self.data.qvel[:] = np.linspace(-0.1, 0.1, self.model.nv)
         self.data.ctrl[:] = np.linspace(-0.5, 0.5, self.model.nu)
         self.data.qacc_warmstart[:] = np.arange(self.model.nv)
-        request = TransitionRequest(Limb.RIGHT_HAND, "H4", "H5")
+        request = debug_request(Limb.RIGHT_HAND, "H4", "H5")
         cases = [
             replace(request, steps=0), replace(request, steps=1.5),
             replace(request, target_hold="H4"), replace(request, kp=float("nan")),
@@ -599,7 +714,7 @@ class LocomotionTests(unittest.TestCase):
     def test_missing_uninitialized_or_wrong_session_never_resets(self):
         import mujoco
 
-        request = TransitionRequest(Limb.RIGHT_HAND, "H4", "H5")
+        request = debug_request(Limb.RIGHT_HAND, "H4", "H5")
         wrong_data = mujoco.MjData(self.model)
         for manager in (None, GraspManager(self.model, self.data, self.scene),
                         initialize_episode(self.model, wrong_data, self.scene, profile=self.base_profile, attach_feet=True)):
@@ -623,7 +738,7 @@ class LocomotionTests(unittest.TestCase):
 
     def test_source_and_configuration_assertions_use_live_attachments(self):
         gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
-        request = TransitionRequest(Limb.RIGHT_HAND, "H4", "H5")
+        request = debug_request(Limb.RIGHT_HAND, "H4", "H5")
         before = self.snapshot(self.data, gm)
         stale = dict(gm.contact_configuration())
         stale[Limb.LEFT_FOOT] = "H6"
@@ -646,11 +761,11 @@ class LocomotionTests(unittest.TestCase):
         before = self.snapshot(self.data, gm)
         with self.assertRaisesRegex(AttachmentStateError, "incorrect type or sites"):
             execute_transition(self.model, self.data, self.scene, self.base_profile,
-                               TransitionRequest(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
+                               debug_request(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
         self.assert_snapshot_equal(before, self.snapshot(self.data, gm))
 
     def test_observer_model_data_and_results_are_detached_from_execution(self):
-        request = TransitionRequest(Limb.RIGHT_HAND, "H4", "H5")
+        request = debug_request(Limb.RIGHT_HAND, "H4", "H5")
         gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
         baseline = execute_transition(self.model, self.data, self.scene, self.base_profile, request, manager=gm)
         gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
@@ -659,6 +774,9 @@ class LocomotionTests(unittest.TestCase):
             self.assertIsNot(observed_data, self.data)
             self.assertIsNot(observed_manager.model, self.model)
             self.assertIsNot(observed_manager.scene, self.scene)
+            self.assertEqual(observed_manager.profile, gm.profile)
+            self.assertIsNot(observed_manager.profile, gm.profile)
+            self.assertEqual(event.state.contact_mode, ContactMode.IDEALIZED_DEBUG)
             observed_data.qacc[:] = float("nan")
             observed_data.qpos[:] = float("nan")
             observed_manager.model.opt.gravity[:] = 0
@@ -666,6 +784,10 @@ class LocomotionTests(unittest.TestCase):
                 observed_manager.scene.start_configuration[Limb.LEFT_HAND] = "H7"
             observed_manager.detach_all()
             event.state.contact_configuration.clear()
+            event.state.hand_states.clear()
+            event.state.foot_states.clear()
+            for capture in event.state.capture_events:
+                capture["mode"] = "observer corruption"
             if event.result is not None:
                 event.result.final_contact_configuration[Limb.RIGHT_HAND] = "H4"
                 event.result.final_state.contact_configuration[Limb.RIGHT_HAND] = "H4"
@@ -683,7 +805,7 @@ class LocomotionTests(unittest.TestCase):
             with self.subTest(steps=steps):
                 gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
                 result = execute_transition(self.model, self.data, self.scene, self.base_profile,
-                                            TransitionRequest(Limb.RIGHT_HAND, "H4", "H5", steps=steps), manager=gm)
+                                            debug_request(Limb.RIGHT_HAND, "H4", "H5", steps=steps), manager=gm)
                 self.assertFalse(result.success)
                 self.assertEqual(result.status, TransitionStatus.INCOMPLETE)
                 self.assertEqual(result.steps, steps)
@@ -707,7 +829,7 @@ class LocomotionTests(unittest.TestCase):
         gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
         self.data.time = 7.0
         result = execute_transition(self.model, self.data, self.scene, self.base_profile,
-                                    TransitionRequest(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
+                                    debug_request(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
         self.assertTrue(result.success)
         self.assertEqual(result.steps, 250)
         self.assertAlmostEqual(result.duration, 0.5)
@@ -719,9 +841,9 @@ class LocomotionTests(unittest.TestCase):
     def test_physics_failure_stops_sequence_and_preserves_actual_endpoint(self):
         import boulder_v1.locomotion as locomotion
 
-        moves = [TransitionRequest(Limb.RIGHT_HAND, "H4", "H5"),
-                 TransitionRequest(Limb.LEFT_FOOT, "H1", "H6"),
-                 TransitionRequest(Limb.LEFT_HAND, "H3", "H7")]
+        moves = [debug_request(Limb.RIGHT_HAND, "H4", "H5"),
+                 debug_request(Limb.LEFT_FOOT, "H1", "H6"),
+                 debug_request(Limb.LEFT_HAND, "H3", "H7")]
         gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
         with mock.patch.object(locomotion, "check_stabilization_readiness", return_value=(False, "forced endpoint rejection")):
             sequence = execute_transition_sequence(self.model, self.data, self.scene, self.base_profile, moves, manager=gm)
@@ -735,17 +857,6 @@ class LocomotionTests(unittest.TestCase):
         self.assertEqual(sequence.final_contact_configuration, result.final_state.contact_configuration)
         self.assertEqual(sequence.total_steps, 250)
         self.assert_actual_result(result, self.model, self.data, gm)
-
-        gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
-        checked_moves = [replace(moves[0], check_grip=True), *moves[1:]]
-        sequence = execute_transition_sequence(self.model, self.data, self.scene, self.base_profile, checked_moves, manager=gm)
-        self.assertEqual(len(sequence.transition_results), 1)
-        self.assertEqual(sequence.transition_results[0].status, TransitionStatus.GRIP_FAILURE)
-        self.assertEqual(sequence.total_steps, 57)
-        self.assertAlmostEqual(sequence.total_time, 0.114)
-        self.assertNotIn(Limb.RIGHT_HAND, sequence.final_contact_configuration)
-        self.assertNotIn(Limb.RIGHT_FOOT, sequence.final_contact_configuration)
-        self.assertEqual(sequence.final_contact_configuration, gm.contact_configuration())
 
     def test_nonfinite_main_or_settling_state_never_succeeds(self):
         import mujoco
@@ -765,7 +876,7 @@ class LocomotionTests(unittest.TestCase):
 
                 with mock.patch.object(mujoco, "mj_step", side_effect=corrupt):
                     result = execute_transition(self.model, self.data, self.scene, self.base_profile,
-                                                TransitionRequest(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
+                                                debug_request(Limb.RIGHT_HAND, "H4", "H5"), manager=gm)
                 self.assertEqual(result.status, TransitionStatus.NONFINITE_STATE)
                 self.assertFalse(result.success)
                 self.assertFalse(result.final_state.finite)
@@ -788,8 +899,8 @@ class LocomotionTests(unittest.TestCase):
                         data.qfrc_applied[0] = 1e30
                     original_step(model, data)
 
-                moves = [TransitionRequest(Limb.RIGHT_HAND, "H4", "H5"),
-                         TransitionRequest(Limb.LEFT_FOOT, "H1", "H6")]
+                moves = [debug_request(Limb.RIGHT_HAND, "H4", "H5"),
+                         debug_request(Limb.LEFT_FOOT, "H1", "H6")]
                 with mock.patch.object(mujoco, "mj_step", side_effect=recover):
                     sequence = execute_transition_sequence(
                         self.model, self.data, self.scene, self.base_profile, moves,
@@ -805,6 +916,159 @@ class LocomotionTests(unittest.TestCase):
                 self.assertEqual(events[-1].result, result)
                 self.assertEqual(result.final_contact_configuration, {})
                 self.assert_actual_result(result, self.model, self.data, gm)
+
+
+class PhysicalLocomotionTests(unittest.TestCase):
+    def settle_fixture(self, fixture):
+        """Benchmark-only native steps, not a production stance initializer."""
+        import mujoco
+
+        model, data, manager = fixture.model, fixture.data, fixture.manager
+        allocation = verify_fixed_allocation(fixture)
+        self.assertTrue(allocation["valid"])
+        joints = model.actuator_trnid[:, 0]
+        qids, dofs = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+        tau = np.array(allocation["tau_ff_Nm"])
+        for _ in range(round(1. / model.opt.timestep)):
+            data.ctrl[:] = np.clip((tau + 80. * (fixture.reference[qids] - data.qpos[qids])
+                                    - data.qvel[dofs]) / model.actuator_gear[:, 0], -1., 1.)
+            self.assertTrue(all(d.maintain for d in manager.evaluate_and_update().values()))
+            mujoco.mj_step(model, data)
+            self.assertTrue(all(d.maintain for d in manager.evaluate_and_update(applied_data=data).values()))
+
+    def test_legacy_profile_sequence_rejects_initial_contact_before_any_live_loop(self):
+        import mujoco
+        from scripts.render_demo import PROFILES
+
+        scene = make_synthetic_scene()
+        for profile in PROFILES.values():
+            with self.subTest(profile=profile.name):
+                model = compile_model(build_mjcf(scene, profile))
+                data = mujoco.MjData(model)
+                manager = GraspManager(model, data, scene, profile=profile)
+                data.time = 7.
+                data.qvel[:] = .1
+                data.ctrl[:] = .2
+                data.qacc_warmstart[:] = .3
+                spec = mujoco.mjtState.mjSTATE_INTEGRATION
+                before = np.empty(mujoco.mj_stateSize(model, spec))
+                after = np.empty_like(before)
+                mujoco.mj_getState(model, data, before, spec)
+                with mock.patch.object(mujoco, "mj_resetData", side_effect=AssertionError("premature live reset")), \
+                     mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("invalid initial contacts entered loop")):
+                    with self.assertRaises(InitialContactError):
+                        initialize_episode(model, data, scene, profile=profile, manager=manager)
+                mujoco.mj_getState(model, data, after, spec)
+                np.testing.assert_array_equal(before, after)
+                self.assertFalse(manager.initialized)
+                self.assertEqual(manager.active_attachments(), {})
+
+    def test_mixed_snapshot_and_executor_use_native_feet_not_attachment_registry(self):
+        import mujoco
+
+        fixture = make_mixed_fixture()
+        model, data, manager = fixture.model, fixture.data, fixture.manager
+        initial = get_state_summary(model, data, manager)
+        self.assertEqual(initial.contact_mode, ContactMode.PHYSICAL)
+        self.assertEqual(set(initial.attachment_constraints), {Limb.LEFT_HAND, Limb.RIGHT_HAND})
+        self.assertEqual(len(initial.capture_events), 2)
+        self.assertEqual(initial.release_events, ())
+        self.assertEqual(set(initial.contact_configuration), {Limb.LEFT_HAND, Limb.RIGHT_HAND})
+        self.assertTrue(all(not foot.supporting and foot.normal_force == 0. for foot in initial.foot_states.values()))
+        self.assertFalse(check_stabilization_readiness(model, data, manager)[0])
+
+        self.settle_fixture(fixture)
+        settled = get_state_summary(model, data, manager)
+        self.assertEqual(set(settled.contact_configuration), set(Limb))
+        self.assertEqual(set(manager.active_attachments()), {Limb.LEFT_HAND, Limb.RIGHT_HAND})
+        self.assertEqual(set(settled.attachment_loads), {Limb.LEFT_HAND, Limb.RIGHT_HAND})
+        for limb, state in settled.foot_states.items():
+            self.assertEqual(state.status, FootStatus.SUPPORTING)
+            self.assertGreater(state.normal_force, 5.)
+            self.assertLessEqual(state.tangential_speed, .01)
+            self.assertEqual(settled.contact_configuration[limb], state.primary_region)
+            self.assertIsNone(state.idealized_attachment)
+            self.assertFalse(manager.is_attached(limb))
+        for limb, state in settled.hand_states.items():
+            self.assertTrue(state.active and state.valid)
+            self.assertAlmostEqual(state.load, np.linalg.norm(state.force_world))
+            self.assertEqual(state.capacity, fixture.profile.grip_capacity)
+            self.assertAlmostEqual(state.margin, state.capacity - state.load)
+
+        request = TransitionRequest(Limb.RIGHT_HAND, "right_hand", "left_hand", steps=1)
+        self.assertTrue(request.check_grip)
+        self.assertEqual(request.max_attach_distance, .001)
+        with mock.patch.object(manager, "evaluate_and_update", wraps=manager.evaluate_and_update) as capacity, \
+             mock.patch.object(mujoco, "mj_step", wraps=mujoco.mj_step) as integration:
+            result = execute_transition(model, data, fixture.scene, fixture.profile, request, manager=manager)
+        self.assertEqual(result.status, TransitionStatus.INCOMPLETE)
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(integration.call_count, 1)
+        self.assertEqual(capacity.call_count, 2)
+        self.assertNotIn("applied_data", capacity.call_args_list[0].kwargs)
+        self.assertIs(capacity.call_args_list[1].kwargs["applied_data"], data)
+        self.assertEqual(result.initial_state, settled)
+        self.assertEqual(result.final_state.contact_mode, ContactMode.PHYSICAL)
+        for field in ("qpos", "qvel", "eq_active", "ctrl", "qacc_warmstart"):
+            np.testing.assert_array_equal(getattr(result.final_state, field), getattr(data, field))
+
+        for invalid in (replace(request, check_grip=False), replace(request, max_attach_distance=.15),
+                        replace(request, check_grip=1), replace(request, kp=float("nan")),
+                        replace(request, settle_steps_after=-1)):
+            with self.subTest(invalid=invalid):
+                before = get_state_summary(model, data, manager)
+                with mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("invalid request integrated")):
+                    rejected = execute_transition(model, data, fixture.scene, fixture.profile, invalid, manager=manager)
+                self.assertEqual(rejected.status, TransitionStatus.INVALID_REQUEST)
+                self.assertEqual(rejected.steps, 0)
+                self.assertEqual(rejected.initial_state, before)
+                self.assertEqual(rejected.final_state, before)
+
+        before = get_state_summary(model, data, manager)
+        with mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("mismatched profile integrated")):
+            rejected = execute_transition(model, data, fixture.scene, replace(fixture.profile, grip_capacity=70.),
+                                          request, manager=manager)
+        self.assertEqual(rejected.status, TransitionStatus.INVALID_REQUEST)
+        self.assertEqual(rejected.final_state, before)
+        self.assertEqual(manager.profile, fixture.profile)
+
+    def test_physical_grip_failure_stops_sequence_at_actual_endpoint(self):
+        import mujoco
+
+        fixture = make_mixed_fixture()
+        self.settle_fixture(fixture)
+        model, data, manager = fixture.model, fixture.data, fixture.manager
+        initial = get_state_summary(model, data, manager)
+        self.assertEqual(set(initial.contact_configuration), set(Limb))
+        moves = [TransitionRequest(Limb.RIGHT_HAND, "right_hand", "left_hand"),
+                 TransitionRequest(Limb.LEFT_FOOT, "left_foot", "right_foot")]
+        with mock.patch.object(mujoco, "mj_resetData", side_effect=AssertionError("unexpected live reset")), \
+             mock.patch.object(mujoco, "mj_step", wraps=mujoco.mj_step) as integration:
+            sequence = execute_transition_sequence(model, data, fixture.scene, fixture.profile, moves, manager=manager)
+        self.assertFalse(sequence.success)
+        self.assertEqual((sequence.completed_moves, sequence.failed_move_index), (0, 0))
+        self.assertEqual(len(sequence.transition_results), 1)
+        result = sequence.transition_results[0]
+        self.assertEqual(result.status, TransitionStatus.GRIP_FAILURE)
+        self.assertEqual(result.initial_state, initial)
+        self.assertEqual(sequence.total_steps, integration.call_count)
+        self.assertEqual(sequence.total_steps, result.steps)
+        self.assertAlmostEqual(sequence.total_time, result.steps * model.opt.timestep)
+        self.assertEqual(sequence.final_state_summary, get_state_summary(model, data, manager))
+        self.assertEqual(sequence.final_contact_configuration, manager.contact_configuration())
+        self.assertEqual(sequence.final_state_summary.contact_mode, ContactMode.PHYSICAL)
+        self.assertTrue(manager.releases)
+        for event in manager.releases:
+            limb = Limb(event["limb"])
+            self.assertTrue(limb.is_hand)
+            self.assertGreater(event["required_load_N"], event["capacity_N"])
+            self.assertAlmostEqual(event["required_load_N"], np.linalg.norm(event["force_world_N"]))
+            self.assertEqual(event["capacity_N"], fixture.profile.grip_capacity * fixture.scene.region(event["region_id"]).grip_quality)
+            self.assertFalse(manager.is_attached(limb))
+            self.assertFalse(data.eq_active[model.equality(f"grasp_{limb.value.lower()}_{event['region_id']}").id])
+        for limb, state in result.final_state.foot_states.items():
+            self.assertNotIn(limb, manager.active_attachments())
+            self.assertNotEqual(state.status, FootStatus.IDEALIZED)
 
 
 if __name__ == "__main__":

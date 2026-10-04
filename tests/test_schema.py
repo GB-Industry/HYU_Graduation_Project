@@ -78,9 +78,11 @@ class SchemaTests(unittest.TestCase):
         invalid = (None, "123", {"x": 1, "y": 2, "z": 3}, {1, 2, 3},
                    (), (1, 2), (1, 2, 3, 4))
         for owner, names in ((self.wall, ("center", "size", "normal")),
-                             (self.region, ("position", "normal"))):
+                             (self.region, ("position", "normal", "half_size"))):
             for name in names:
                 for value in invalid:
+                    if name == "half_size" and value is None:
+                        continue
                     with self.subTest(owner=type(owner).__name__, field=name, value=value):
                         with self.assertRaises(ValueError):
                             replace(owner, **{name: value})
@@ -103,6 +105,22 @@ class SchemaTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "wall size"):
                         replace(self.wall, size=size)
         self.assertEqual(replace(self.wall, size=[1e-300, 2, 3]).size, (1e-300, 2, 3))
+
+    def test_optional_box_half_size_is_positive_defensive_and_serializable(self):
+        self.assertIsNone(self.region.half_size)
+        self.assertIsNone(self.region.to_dict()["half_size"])
+        values = [.06, .05, .03]
+        box = replace(self.region, half_size=values)
+        values.clear()
+        self.assertEqual(box.half_size, (.06, .05, .03))
+        self.assertEqual(box.to_dict()["half_size"], (.06, .05, .03))
+        self.assertEqual(json.loads(json.dumps(box.to_dict(), allow_nan=False))["half_size"], [.06, .05, .03])
+        for index in range(3):
+            for value in (0., -1.):
+                size = [1., 2., 3.]
+                size[index] = value
+                with self.subTest(index=index, value=value), self.assertRaisesRegex(ValueError, "half_size"):
+                    replace(self.region, half_size=size)
 
     def test_wall_contact_and_scene_scalars_require_finite_positive_reals(self):
         for owner, names in ((self.wall, ("friction",)),
@@ -325,7 +343,7 @@ class SchemaTests(unittest.TestCase):
             "contact_regions": [{"id": "hold", "source_type": "HOLD", "position": (1.0, 0.0, 2.0),
                                  "normal": (0.0, -1.0, 0.0), "friction": 0.8,
                                  "affordances": ["GRASP", "STEP"], "radius": 1e-5,
-                                 "grip_quality": 1.1}],
+                                 "grip_quality": 1.1, "half_size": None}],
             "start_configuration": {"LEFT_HAND": "hold"},
             "goal_regions": ["hold"],
             "metadata": {"note": ""},

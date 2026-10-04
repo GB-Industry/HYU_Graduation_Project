@@ -199,6 +199,7 @@ class ContactRegion:
     affordances: frozenset[Affordance]
     radius: float = 0.06
     grip_quality: float = 1.0
+    half_size: Vec3 | None = None
 
     def __post_init__(self) -> None:
         _nonempty_string(self.id, "contact region id")
@@ -208,6 +209,11 @@ class ContactRegion:
         object.__setattr__(self, "normal", _unit_normal(self.normal, "contact normal"))
         for name in ("friction", "radius", "grip_quality"):
             object.__setattr__(self, name, _positive_real(getattr(self, name), f"contact {name}"))
+        if self.half_size is not None:
+            half_size = _vec3(self.half_size, "contact half_size")
+            if any(v <= 0 for v in half_size):
+                raise ValueError("contact half_size values must be positive")
+            object.__setattr__(self, "half_size", half_size)
         affordances = _tuple(self.affordances, "contact affordances")
         if not affordances:
             raise ValueError("at least one affordance is required")

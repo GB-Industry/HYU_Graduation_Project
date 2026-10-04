@@ -14,14 +14,17 @@ import sys
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "src"))
+sys.path.insert(0, str(HERE))
 
 from boulder_v1 import (
     ClimberProfile,
+    ContactMode,
     GraspManager,
+    InitialContactError,
     Limb,
     TransitionObservation,
     TransitionPhase,
@@ -29,11 +32,13 @@ from boulder_v1 import (
     build_mjcf,
     compile_model,
     execute_transition_sequence,
+    get_state_summary,
     initialize_episode,
     make_synthetic_scene,
     simulate_static_stance,
 )
 from boulder_v1.runtime import _import_mujoco
+from scripts.view_scene import _contact_lines, _initialization_state, _transition_requests, contact_mode_label
 
 PROFILES: dict[str, ClimberProfile] = {
     "base": ClimberProfile(name="base"),
@@ -91,32 +96,71 @@ def _render_frame(mujoco: Any, model: Any, data: Any, scratch: Any,
 
 def _draw_hud(img: Image.Image, title: str, profile_name: str, metadata: dict[str, Any]) -> Image.Image:
     draw = ImageDraw.Draw(img, "RGBA")
-    draw.rectangle([(18, 18), (min(img.width - 18, 798), min(img.height - 10, 172))], fill=(12, 18, 28, 220),
-                   outline=(50, 90, 140, 240), width=2)
+    font = ImageFont.load_default()
+    compact = img.width < 800 or img.height < 240
+    x, y = (12, 8) if compact else (32, 26)
+    text_width = img.width - 2 * x
     status = metadata["status_label"]
     color = (255, 140, 100) if status.startswith("FAILURE/") else (240, 245, 255)
-    draw.text((32, 26), f"{title} | {profile_name}", fill=(240, 245, 255))
-    draw.text((32, 46), status, fill=color)
     if "limb" in metadata:
-        move = (f"Move {metadata['move_index'] + 1}/{metadata['total_moves']}: "
+        move = (f"Requested move {metadata['move_index'] + 1}/{metadata['total_moves']}: "
                 f"{metadata['limb']} {metadata['source_hold']} -> {metadata['target_hold']}")
     else:
         move = "Observation only; no stability certificate"
-    draw.text((32, 66), move, fill=(190, 225, 255))
-    draw.text((32, 86), f"Phase: {metadata['phase'] or 'not_started'}", fill=(190, 225, 255))
-    contacts = metadata["contact_configuration"]
-    c_str = " ".join(f"{label}:{contacts.get(limb.value, '-')}" for label, limb in
-                     (("LH", Limb.LEFT_HAND), ("RH", Limb.RIGHT_HAND),
-                      ("LF", Limb.LEFT_FOOT), ("RF", Limb.RIGHT_FOOT)))
-    draw.text((32, 106), f"Attachments: {c_str}", fill=(210, 230, 245))
     sim_time, root_z = metadata["time"], metadata["root_pos"][2]
     time_text = f"{sim_time:.3f}s" if sim_time is not None and math.isfinite(sim_time) else "nonfinite"
     root_text = f"{root_z:+.3f}m" if root_z is not None and math.isfinite(root_z) else "nonfinite"
-    draw.text((32, 126), f"Step {metadata['steps']} | t={time_text} | z={root_text}", fill=(210, 230, 245))
+    lines = [f"{title} | {profile_name}", status, metadata["contact_mode_label"], move,
+             f"Phase: {metadata['phase'] or 'not_started'}", *_contact_lines(metadata),
+             f"Step {metadata['steps']} | t={time_text} | z={root_text}"]
+    if compact:
+        # Keep all contact fields at the normal font size, rather than shrinking the HUD.
+        mode = ("DEBUG: NONPHYSICAL / NOT SCIENTIFIC" if metadata["nonphysical"] else
+                "PHYSICAL | CONTROLLER NOT VALIDATED")
+        progress = f"Phase: {metadata['phase'] or 'not_started'}"
+        if "limb" in metadata:
+            limb_label = {"LEFT_HAND": "LH", "RIGHT_HAND": "RH", "LEFT_FOOT": "LF", "RIGHT_FOOT": "RF"}.get(
+                metadata["limb"], metadata["limb"])
+            progress = (f"{metadata['move_index'] + 1}/{metadata['total_moves']} "
+                        f"{limb_label} {metadata['source_hold']} -> {metadata['target_hold']} | "
+                        f"{metadata['phase'] or 'not_started'}")
+        lines = [lines[0], status, mode, progress]
+
+        def number(value: Any, unit: str, precision: int = 2) -> str:
+            return f"{value:.{precision}f}{unit}" if value is not None and math.isfinite(value) else "n/a"
+
+        for limb, label in ((Limb.LEFT_HAND, "LH"), (Limb.RIGHT_HAND, "RH")):
+            hand = metadata["hand_states"][limb]
+            lines.extend([
+                f"HAND {label}: target={hand['region_id'] or 'none'} "
+                f"active={'Y' if hand['active'] else 'N'} valid={'Y' if hand['valid'] else 'N'}",
+                f"load={number(hand['load'], 'N')} cap={number(hand['capacity'], 'N')} "
+                f"margin={number(hand['margin'], 'N')}",
+            ])
+        for limb, label in ((Limb.LEFT_FOOT, "LF"), (Limb.RIGHT_FOOT, "RF")):
+            foot = metadata["foot_states"][limb]
+            state = foot["status"].removeprefix("FOOT_").replace("IDEALIZED_DEBUG_ATTACHMENT", "IDEALIZED_DEBUG")
+            lines.extend([
+                f"FOOT {label}: {state} contact={'Y' if foot['contacting'] else 'N'} "
+                f"support={'Y' if foot['supporting'] else 'N'} slip={'Y' if foot['slipping'] else 'N'}",
+                f"Fn={number(foot['normal_force'], 'N')} Ft={number(foot['tangential_force'], 'N')} "
+                f"speed={number(foot['tangential_speed'], 'm/s', 3)}",
+            ])
+        lines.append(f"Step {metadata['steps']} | t={time_text} | z={root_text}")
     if metadata.get("pose_available") is False:
-        draw.text((32, 146), "POSE UNAVAILABLE: nonfinite state", fill=(255, 140, 100))
+        lines.append("POSE UNAVAILABLE: nonfinite state")
     elif metadata.get("reason"):
-        draw.text((32, 146), metadata["reason"], fill=color)
+        reason = metadata["reason"]
+        if draw.textbbox((0, 0), reason, font=font)[2] > text_width:
+            reason = "Reason: see manifest for full details"
+        lines.append(reason)
+    spacing = 12 if compact else 16
+    inset = 6 if compact else 18
+    draw.rectangle([(inset, inset), (img.width - inset, min(img.height - inset, y + spacing * len(lines)))],
+                   fill=(12, 18, 28, 220), outline=(50, 90, 140, 240), width=2)
+    for index, line in enumerate(lines):
+        line_color = (255, 220, 80) if index == 2 else color if index == 1 or index >= 10 else (210, 230, 245)
+        draw.text((x, y + index * spacing), line, fill=line_color, font=font)
     return img
 
 
@@ -141,48 +185,82 @@ def _json_value(value: Any) -> Any:
     return value
 
 
+def _state_metadata(state: Any, model: Any, scene: Any) -> dict[str, Any]:
+    metadata = _json_value(state)
+    mode = ContactMode(metadata["contact_mode"])
+    metadata.update({
+        "pose_available": metadata["finite"], "contact_mode_label": contact_mode_label(mode),
+        "contact_mode_numeric": 0 if mode == ContactMode.PHYSICAL else 1,
+        "scientific_contacts": mode == ContactMode.PHYSICAL,
+        "nonphysical": mode == ContactMode.IDEALIZED_DEBUG,
+        "physics_certified": False,
+        "active_attachments": {
+            limb: {"limb": limb, "region": _json_value(scene.region(metadata["contact_configuration"][limb])),
+                   "eq_name": name, "eq_id": model.equality(name).id}
+            for limb, name in metadata["attachment_constraints"].items()
+        },
+    })
+    return metadata
+
+
 def render_static_stance(
     profile_name: str = "compact_strong",
     output_dir: Path | None = None,
     width: int = 1280,
     height: int = 720,
+    contact_mode: ContactMode | str = ContactMode.PHYSICAL,
+    initial_qpos: Any = None,
 ) -> Path:
     """Observe the authoritative static simulator without certifying stability."""
     mujoco = _import_mujoco()
     profile = PROFILES.get(profile_name, PROFILES["base"])
+    contact_mode = ContactMode(contact_mode)
     out_dir = output_dir or (HERE / "outputs" / "visual")
     out_dir.mkdir(parents=True, exist_ok=True)
     scene = make_synthetic_scene()
-    model = compile_model(_ensure_offscreen_framebuffer(build_mjcf(scene, profile)))
+    model = compile_model(_ensure_offscreen_framebuffer(build_mjcf(scene, profile, contact_mode=contact_mode)))
     data = mujoco.MjData(model)
-    manager = initialize_episode(model, data, scene, profile=profile)
-    result = simulate_static_stance(model, data, scene, profile, steps=40, manager=manager)
-    metadata = _json_value({
-        "status_label": "STATIC OBSERVATION",
-        "phase": None,
-        "steps": result.steps,
-        "time": float(data.time),
-        "root_pos": tuple(data.qpos[:3]),
-        "finite": result.finite,
-        "pose_available": result.finite,
-        "contact_configuration": manager.contact_configuration(),
-        "active_attachments": manager.active_attachments(),
+    result = None
+    initialization_error = None
+    try:
+        manager = initialize_episode(model, data, scene, profile=profile,
+                                     attach_feet=contact_mode == ContactMode.IDEALIZED_DEBUG,
+                                     initial_qpos=initial_qpos)
+    except InitialContactError as exc:
+        initialization_error = str(exc)
+        state = _initialization_state(model, data, scene, profile)
+    else:
+        result = simulate_static_stance(model, data, scene, profile, steps=40, manager=manager)
+        state = get_state_summary(model, data, manager)
+    metadata = _state_metadata(state, model, scene)
+    metadata.update({
+        "status_label": "FAILURE/INITIALIZATION_FAILURE" if initialization_error else "STATIC OBSERVATION",
+        "status": "INITIALIZATION_FAILURE" if initialization_error else "STATIC_OBSERVATION",
+        "phase": None, "steps": result.steps if result is not None else 0,
+        "reason": initialization_error or "Static image only; NO PHYSICS CERTIFICATION",
+        "initialization_error": initialization_error,
     })
     camera = mujoco.MjvCamera()
     _configure_camera(camera, model)
     renderer = mujoco.Renderer(model, height=height, width=width)
     try:
         img = (_render_frame(mujoco, model, data, mujoco.MjData(model), renderer, camera)
-               if result.finite else Image.new("RGB", (width, height), color=(10, 14, 22)))
+               if metadata["finite"] else Image.new("RGB", (width, height), color=(10, 14, 22)))
         _draw_hud(img, "Static Stance", profile.name, metadata)
         out_file = out_dir / f"stance_{profile.name}.png"
         img.save(out_file)
     finally:
         renderer.close()
     manifest = {"profile": profile.name, "resolution": (width, height),
+                "rendering_mode": "static", "contact_mode": contact_mode,
+                "contact_mode_label": contact_mode_label(contact_mode), "physics_certified": False,
+                "scientific_contacts": contact_mode == ContactMode.PHYSICAL,
+                "nonphysical": contact_mode == ContactMode.IDEALIZED_DEBUG,
+                "initialization_error": initialization_error, "physical_success": False,
                 "endpoint": out_file, "observation": metadata, "physics_result": result}
     (out_dir / f"stance_{profile.name}.json").write_text(
         json.dumps(_json_value(manifest), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(f"[{metadata['status_label']}] {metadata['reason']} | {metadata['contact_mode_label']}")
     print(f"[ARTIFACT] Static observation: {out_file} ({width}x{height})")
     return out_file
 
@@ -233,16 +311,27 @@ def _render_transitions(
     save_keyframes: bool,
     *,
     sequence: bool,
+    contact_mode: ContactMode | str = ContactMode.PHYSICAL,
+    initial_qpos: Any = None,
 ) -> dict[str, Any]:
     """Run one authoritative sequence; the callback only observes its state and events."""
     mujoco = _import_mujoco()
     profile = PROFILES.get(profile_name, PROFILES["base"])
+    contact_mode = ContactMode(contact_mode)
     out_dir = output_dir or (HERE / "outputs" / "visual")
     out_dir.mkdir(parents=True, exist_ok=True)
     scene = make_synthetic_scene()
-    model = compile_model(_ensure_offscreen_framebuffer(build_mjcf(scene, profile)))
+    model = compile_model(_ensure_offscreen_framebuffer(build_mjcf(scene, profile, contact_mode=contact_mode)))
     data = mujoco.MjData(model)
-    manager = initialize_episode(model, data, scene, profile=profile, attach_feet=True)
+    initialization_error = None
+    physics_result = None
+    try:
+        manager = initialize_episode(model, data, scene, profile=profile,
+                                     attach_feet=contact_mode == ContactMode.IDEALIZED_DEBUG,
+                                     initial_qpos=initial_qpos)
+    except InitialContactError as exc:
+        initialization_error = str(exc)
+        initial_state = _initialization_state(model, data, scene, profile)
     scratch = mujoco.MjData(model)
     camera = mujoco.MjvCamera()
     _configure_camera(camera, model)
@@ -276,7 +365,8 @@ def _render_transitions(
         label = observation.status.value
         if terminal and not observation.result.success:
             label = f"FAILURE/{label}"
-        metadata = _json_value({
+        metadata = _state_metadata(observation.state, model, scene)
+        metadata.update(_json_value({
             "move_index": observation.move_index,
             "total_moves": observation.total_moves,
             "limb": observation.request.limb,
@@ -292,10 +382,7 @@ def _render_transitions(
             "status_label": label,
             "terminal": terminal,
             "reason": observation.result.reason if terminal else "",
-            "contact_configuration": gm.contact_configuration(),
-            "active_attachments": gm.active_attachments(),
-            "attachment_loads": observation.state.attachment_loads,
-        })
+        }))
         # Never forward invalid geometry into a recovered or fabricated pose.
         img = (_render_frame(mujoco, model, observed_data, scratch, renderer, camera)
                if observation.state.finite else Image.new("RGB", (width, height), color=(10, 14, 22)))
@@ -327,10 +414,27 @@ def _render_transitions(
                                 f"{metadata['target_hold']} | {metadata['phase'] or 'not_started'}")
 
     try:
-        physics_result = execute_transition_sequence(
-            model=model, data=data, scene=scene, profile=profile, requests=requests,
-            manager=manager, frame_callback=on_frame,
-        )
+        if initialization_error:
+            request = requests[0]
+            metadata = _state_metadata(initial_state, model, scene)
+            metadata.update(_json_value({
+                "move_index": 0, "total_moves": len(requests), "limb": request.limb,
+                "source_hold": request.source_hold, "target_hold": request.target_hold,
+                "phase": None, "steps": 0, "status": "INITIALIZATION_FAILURE",
+                "status_label": "FAILURE/INITIALIZATION_FAILURE", "terminal": True,
+                "reason": initialization_error, "initialization_error": initialization_error,
+            }))
+            img = (_render_frame(mujoco, model, data, scratch, renderer, camera)
+                   if metadata["finite"] else Image.new("RGB", (width, height), color=(10, 14, 22)))
+            _draw_hud(img, title, profile.name, metadata)
+            img.save(endpoint_path)
+            pil_frames.append(img)
+            frame_metadata.append(metadata)
+        else:
+            physics_result = execute_transition_sequence(
+                model=model, data=data, scene=scene, profile=profile, requests=requests,
+                manager=manager, frame_callback=on_frame,
+            )
     finally:
         renderer.close()
 
@@ -356,15 +460,23 @@ def _render_transitions(
                     f"transition_montage_{profile.name}.png")
     montage_path = generate_transition_montage(
         saved_keyframes, out_dir / montage_name, annotations, columns=2 if sequence else 4)
-    last_result = physics_result.transition_results[-1]
+    last_result = physics_result.transition_results[-1] if physics_result is not None else None
+    success = physics_result.success if physics_result is not None else False
+    status = last_result.status if last_result is not None else "INITIALIZATION_FAILURE"
+    physical_success = success and contact_mode == ContactMode.PHYSICAL
     metadata = _json_value({
         "profile": profile.name,
+        "rendering_mode": prefix, "contact_mode": contact_mode,
+        "contact_mode_label": contact_mode_label(contact_mode), "physics_certified": False,
+        "scientific_contacts": contact_mode == ContactMode.PHYSICAL,
+        "nonphysical": contact_mode == ContactMode.IDEALIZED_DEBUG,
+        "physical_success": physical_success, "initialization_error": initialization_error,
         "resolution": (width, height),
         "fps": fps,
-        "requests": requests,
+        "requests": [{**_json_value(request), "contact_mode": contact_mode} for request in requests],
         "physics_result": physics_result,
-        "success": physics_result.success,
-        "status": last_result.status,
+        "success": success,
+        "status": status,
         "frame_count": len(pil_frames),
         "frames": frame_metadata,
         "keyframes": keyframe_metadata,
@@ -375,7 +487,7 @@ def _render_transitions(
     })
     manifest_path = out_dir / f"{prefix}_{profile.name}.json"
     manifest_path.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"[{frame_metadata[-1]['status_label']}] {last_result.reason}")
+    print(f"[{frame_metadata[-1]['status_label']}] {frame_metadata[-1]['reason']} | {contact_mode_label(contact_mode)}")
     print(f"[ARTIFACT] Endpoint: {endpoint_path}; manifest: {manifest_path}")
     return {
         "mp4": mp4_path,
@@ -386,13 +498,14 @@ def _render_transitions(
         "manifest": manifest_path,
         "metadata": metadata,
         "physics_result": physics_result,
-        "success": physics_result.success,
-        "status": last_result.status,
+        "success": success, "physical_success": physical_success,
+        "status": status, "contact_mode": contact_mode,
+        "initialization_error": initialization_error,
         "frame_count": len(pil_frames),
         "resolution": (width, height),
-        "reattached": (last_result.target_captured
+        "reattached": (last_result is not None and last_result.target_captured
                        and physics_result.final_contact_configuration.get(last_result.limb) == last_result.target_hold),
-        "eligibility_detected": last_result.eligibility_detected,
+        "eligibility_detected": last_result.eligibility_detected if last_result is not None else False,
     }
 
 
@@ -407,11 +520,15 @@ def render_single_limb_reach_transition(
     width: int = 1280,
     height: int = 720,
     save_keyframes: bool = True,
+    contact_mode: ContactMode | str = ContactMode.PHYSICAL,
+    initial_qpos: Any = None,
 ) -> dict[str, Any]:
+    contact_mode = ContactMode(contact_mode)
+    options = {"max_attach_distance": .15} if contact_mode == ContactMode.IDEALIZED_DEBUG else {}
     request = TransitionRequest(limb=limb, source_hold=from_region_id,
-                                target_hold=to_region_id, steps=steps)
+                                 target_hold=to_region_id, steps=steps, **options)
     return _render_transitions(profile_name, output_dir, [request], fps, width, height,
-                               save_keyframes, sequence=False)
+                               save_keyframes, sequence=False, contact_mode=contact_mode, initial_qpos=initial_qpos)
 
 
 def render_transition_sequence(
@@ -422,20 +539,21 @@ def render_transition_sequence(
     width: int = 1280,
     height: int = 720,
     save_keyframes: bool = True,
+    contact_mode: ContactMode | str = ContactMode.PHYSICAL,
+    initial_qpos: Any = None,
 ) -> dict[str, Any]:
-    moves = [
-        TransitionRequest(limb=Limb.RIGHT_HAND, source_hold="H4", target_hold="H5", steps=steps_per_move),
-        TransitionRequest(limb=Limb.LEFT_FOOT, source_hold="H1", target_hold="H6", steps=steps_per_move),
-        TransitionRequest(limb=Limb.LEFT_HAND, source_hold="H3", target_hold="H7", steps=steps_per_move),
-    ]
+    contact_mode = ContactMode(contact_mode)
+    moves = _transition_requests("sequence", steps_per_move, contact_mode)
     return _render_transitions(profile_name, output_dir, moves, fps, width, height,
-                               save_keyframes, sequence=True)
+                               save_keyframes, sequence=True, contact_mode=contact_mode, initial_qpos=initial_qpos)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Headless observation of Boulder Prototype physics")
     parser.add_argument("--profile", choices=list(PROFILES), default="base")
     parser.add_argument("--mode", choices=["all", "stance", "transition", "sequence"], default="all")
+    parser.add_argument("--contact-mode", choices=[mode.value for mode in ContactMode], default="physical",
+                        help="idealized_debug is explicitly NONPHYSICAL, not scientific validation")
     parser.add_argument("--output", default=str(HERE / "outputs" / "visual"))
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--width", type=int, default=1280)
@@ -447,9 +565,11 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     failed = False
     if args.mode in ("all", "stance"):
-        render_static_stance("compact_strong", output_dir=out_dir, width=args.width, height=args.height)
-        if args.profile != "compact_strong":
-            render_static_stance(args.profile, output_dir=out_dir, width=args.width, height=args.height)
+        profiles = ["compact_strong"] + ([args.profile] if args.profile != "compact_strong" else [])
+        for profile in profiles:
+            path = render_static_stance(profile, output_dir=out_dir, width=args.width, height=args.height,
+                                        contact_mode=args.contact_mode)
+            failed |= json.loads(path.with_suffix(".json").read_text())["initialization_error"] is not None
     for mode, render in (("transition", render_single_limb_reach_transition),
                          ("sequence", render_transition_sequence)):
         if args.mode not in ("all", mode):
@@ -457,8 +577,9 @@ def main() -> int:
         options = {"steps" if mode == "transition" else "steps_per_move": args.steps}
         result = render(profile_name=args.profile, output_dir=out_dir, fps=args.fps,
                         width=args.width, height=args.height, save_keyframes=not args.no_keyframes,
+                        contact_mode=args.contact_mode,
                         **options)
-        failed |= not result["physics_result"].success
+        failed |= not result["success"]
     print("[ARTIFACTS] Rendering complete; physics outcomes are recorded in the manifests.")
     return 1 if failed else 0
 

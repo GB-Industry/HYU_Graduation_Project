@@ -1,22 +1,27 @@
 import unittest
+from dataclasses import replace
+from unittest import mock
 
+import numpy as np
+
+from boulder_v1.contact_benchmarks import make_hand_fixture, make_mixed_fixture
+from boulder_v1.contact_geometry import ContactMode
 from boulder_v1.grasp import (
-    STATIC_STANCE_QPOS,
-    STATIC_STANCE_TARGETS,
     AttachmentStateError,
-    GraspAttachment,
     GraspManager,
+    InitialContactError,
     initialize_episode,
-    setup_static_stance,
     simulate_static_stance,
 )
 from boulder_v1.mjcf_builder import build_mjcf
-from boulder_v1.runtime import compile_model, compute_pose_control, mujoco_available
+from boulder_v1.runtime import compile_model, mujoco_available
 from boulder_v1.scene_factory import make_synthetic_scene
-from boulder_v1.schema import Affordance, ClimberProfile, ContactRegion, Limb
+from boulder_v1.schema import ClimberProfile, ContactRegion, Limb
 
 
 class GraspTests(unittest.TestCase):
+    """Legacy registry fixtures are debug; physical checks own canonical fixtures."""
+
     def setUp(self):
         if not mujoco_available():
             self.skipTest("MuJoCo is not available")
@@ -24,7 +29,7 @@ class GraspTests(unittest.TestCase):
 
         self.scene = make_synthetic_scene()
         self.base_profile = ClimberProfile(name="base")
-        self.xml = build_mjcf(self.scene, self.base_profile)
+        self.xml = build_mjcf(self.scene, self.base_profile, contact_mode=ContactMode.IDEALIZED_DEBUG)
         self.model = compile_model(self.xml)
         self.data = mujoco.MjData(self.model)
         self.h3 = self.scene.region("H3")
@@ -84,69 +89,67 @@ class GraspTests(unittest.TestCase):
     def test_get_grasp_load_measurement(self):
         import mujoco
 
-        gm = setup_static_stance(self.model, self.data, self.scene)
-        self.assertTrue(gm.is_attached(Limb.LEFT_HAND))
-        self.assertTrue(gm.is_attached(Limb.RIGHT_HAND))
-
-        # Unattached limb returns 0.0 load
-        self.assertEqual(gm.get_grasp_load(Limb.LEFT_FOOT), 0.0)
-
-        # Step a few frames under gravity so constraint forces develop
+        fixture = make_hand_fixture(capacity=150., gap=0., speed=0.)
+        model, data, gm = fixture.model, fixture.data, fixture.manager
+        self.assertEqual(gm.mode, ContactMode.PHYSICAL)
+        self.assertEqual(gm.profile, fixture.profile)
+        self.assertEqual(gm.get_grasp_load(Limb.LEFT_HAND), 0.)
+        self.assertTrue(gm.attach(Limb.LEFT_HAND, fixture.scene.region("left_hand")))
+        gm.synchronize_from_live()
+        data.xfrc_applied[model.body("left_hand").id, :3] = [-60., -80., 0.]
         for _ in range(50):
-            mujoco.mj_step(self.model, self.data)
-
-        lh_load = gm.get_grasp_load(Limb.LEFT_HAND)
-        rh_load = gm.get_grasp_load(Limb.RIGHT_HAND)
-
-        # Physical reaction forces must be positive and non-zero, within realistic physical range
-        self.assertGreater(lh_load, 10.0)
-        self.assertGreater(rh_load, 10.0)
-        self.assertLess(lh_load, 500.0)
-        self.assertLess(rh_load, 500.0)
+            gm.evaluate_and_update()
+            mujoco.mj_step(model, data)
+            gm.evaluate_and_update(applied_data=data)
+        scratch = mujoco.MjData(model)
+        mujoco.mj_copyData(scratch, model, data)
+        mujoco.mj_forward(model, scratch)
+        eq = model.equality("grasp_left_hand_left_hand").id
+        rows = np.flatnonzero((scratch.efc_type == mujoco.mjtConstraint.mjCNSTR_EQUALITY)
+                              & (scratch.efc_id == eq))
+        self.assertEqual(len(rows), 3)
+        jacobian = np.zeros((3, model.nv))
+        mujoco.mj_jacSite(model, scratch, jacobian, None, model.site("left_hand_site").id)
+        np.testing.assert_allclose(scratch.efc_J.reshape(scratch.nefc, model.nv)[rows], jacobian, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(gm.get_grasp_force(Limb.LEFT_HAND), scratch.efc_force[rows], rtol=0, atol=1e-10)
+        self.assertAlmostEqual(gm.get_grasp_load(Limb.LEFT_HAND), np.linalg.norm(scratch.efc_force[rows]), places=10)
+        self.assertGreaterEqual(np.count_nonzero(np.abs(scratch.efc_force[rows]) > 1.), 2)
+        self.assertLessEqual(gm.get_grasp_load(Limb.LEFT_HAND), fixture.profile.grip_capacity)
+        for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
+            with self.assertRaisesRegex(ValueError, "Foot collision loads"):
+                gm.get_grasp_load(limb)
+            with self.assertRaises(ValueError):
+                gm.get_grasp_force(limb)
 
     def test_profile_conditioned_breakable_grip(self):
         """Verify identical real physical load causes weak grip to break and strong grip to hold."""
         import mujoco
 
-        # Settle the static stance under gravity to generate realistic physical holding load
-        gm = setup_static_stance(self.model, self.data, self.scene, profile=self.base_profile)
-        for _ in range(30):
-            compute_pose_control(self.model, self.data, target_pose=STATIC_STANCE_TARGETS, kp=5.0, kd=0.5)
-            mujoco.mj_step(self.model, self.data)
-
-        # Measure actual physical constraint load directly from MuJoCo
-        actual_lh_load = gm.get_grasp_load(Limb.LEFT_HAND)
-        self.assertGreater(actual_lh_load, 15.0, "Expected non-trivial physical grasp load")
-        self.assertLess(actual_lh_load, 300.0, "Expected realistic physical grasp load without collision fight")
-
-        from boulder_v1.mjcf_builder import get_grasp_equality_name
-
-        lh_eq_name = get_grasp_equality_name(Limb.LEFT_HAND, "H3")
-        lh_eq_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_EQUALITY, lh_eq_name)
-
-        # 1. Weak profile: base capacity below actual physical load (effective capacity ~25 N < actual load)
-        weak_profile = ClimberProfile(name="weak", grip_capacity=30.0)
-        decisions_weak = gm.evaluate_and_update(weak_profile)
-        self.assertIn(Limb.LEFT_HAND, decisions_weak)
-        self.assertFalse(decisions_weak[Limb.LEFT_HAND].maintain)
-        # Weak profile must physically detach in GraspManager and in MuJoCo equality state
-        self.assertFalse(gm.is_attached(Limb.LEFT_HAND))
-        self.assertEqual(self.data.eq_active[lh_eq_id], 0)
-
-        # 2. Strong profile: canonical capacity well above actual physical load (effective capacity ~377 N > actual load)
-        gm.attach(Limb.LEFT_HAND, self.h3, force=True)
-        self.assertEqual(self.data.eq_active[lh_eq_id], 1)
-
-        strong_profile = ClimberProfile(name="strong", grip_capacity=450.0)
-        decisions_strong = gm.evaluate_and_update(strong_profile)
-        self.assertIn(Limb.LEFT_HAND, decisions_strong)
-        self.assertTrue(decisions_strong[Limb.LEFT_HAND].maintain)
-        # Strong profile must remain physically attached
-        self.assertTrue(gm.is_attached(Limb.LEFT_HAND))
-        self.assertEqual(self.data.eq_active[lh_eq_id], 1)
+        weak = make_hand_fixture(capacity=70., gap=0., speed=0.)
+        strong = make_hand_fixture(capacity=150., gap=0., speed=0.)
+        for field in ("body_mass", "body_inertia", "body_pos", "geom_size", "geom_friction", "eq_solref"):
+            np.testing.assert_array_equal(getattr(weak.model, field), getattr(strong.model, field))
+        for fixture in (weak, strong):
+            model, data, gm = fixture.model, fixture.data, fixture.manager
+            self.assertTrue(gm.attach(Limb.LEFT_HAND, fixture.scene.region("left_hand")))
+            gm.synchronize_from_live()
+            data.xfrc_applied[model.body("left_hand").id, :3] = [0., -100., 0.]
+            for _ in range(50):
+                gm.evaluate_and_update()
+                mujoco.mj_step(model, data)
+                gm.evaluate_and_update(applied_data=data)
+            eq = model.equality("grasp_left_hand_left_hand").id
+            expected = fixture.profile.grip_capacity == 150.
+            self.assertEqual(gm.is_attached(Limb.LEFT_HAND), expected)
+            self.assertEqual(bool(data.eq_active[eq]), expected)
+            self.assertEqual(gm.profile, fixture.profile)
+        self.assertGreater(weak.manager.releases[0]["required_load_N"], 70.)
+        self.assertEqual(weak.manager.releases[0]["capacity_N"], 70.)
+        self.assertFalse(strong.manager.releases)
+        self.assertAlmostEqual(strong.manager.get_grasp_load(Limb.LEFT_HAND), 100., delta=.1)
 
     def test_simulate_static_stance(self):
-        """Deterministic static four-point climbing stance remains suspended with check_grip=True."""
+        """Historical debug stance remains suspended, not a physical grip certificate."""
         res = simulate_static_stance(
             self.model,
             self.data,
@@ -263,13 +266,62 @@ class GraspTests(unittest.TestCase):
                 before = np.empty(mujoco.mj_stateSize(model, spec))
                 after = np.empty_like(before)
                 mujoco.mj_getState(model, data, before, spec)
-                manager = GraspManager(model, data, self.scene)
+                manager = GraspManager(model, data, self.scene, profile=profile)
                 with self.assertRaisesRegex(ValueError, "violates compiled ROM"):
-                    initialize_episode(model, data, self.scene, profile=profile, manager=manager, attach_feet=True)
+                    initialize_episode(model, data, self.scene, profile=profile, manager=manager)
                 mujoco.mj_getState(model, data, after, spec)
                 np.testing.assert_array_equal(before, after)
                 self.assertFalse(manager.initialized)
                 self.assertEqual(manager.active_attachments(), {})
+
+    def test_physical_legacy_seed_and_foot_attachment_reject_before_live_reset(self):
+        import mujoco
+
+        model = compile_model(build_mjcf(self.scene, self.base_profile))
+        data = mujoco.MjData(model)
+        gm = GraspManager(model, data, self.scene, profile=self.base_profile)
+        data.time, data.ctrl[:], data.qvel[:], data.qacc_warmstart[:] = 4., .1, .2, .3
+        spec = mujoco.mjtState.mjSTATE_INTEGRATION
+        before = np.empty(mujoco.mj_stateSize(model, spec))
+        after = np.empty_like(before)
+        mujoco.mj_getState(model, data, before, spec)
+        for kwargs, error in (({}, InitialContactError), ({"attach_feet": True}, ValueError)):
+            with self.subTest(kwargs=kwargs), mock.patch.object(mujoco, "mj_resetData") as reset:
+                with self.assertRaises(error):
+                    initialize_episode(model, data, self.scene, profile=self.base_profile, manager=gm, **kwargs)
+                reset.assert_not_called()
+                mujoco.mj_getState(model, data, after, spec)
+                np.testing.assert_array_equal(before, after)
+                self.assertFalse(gm.initialized)
+                self.assertEqual(gm.active_attachments(), {})
+        with self.assertRaises(ValueError):
+            gm.attach(Limb.LEFT_HAND, self.h3, force=True)
+        with self.assertRaises(ValueError):
+            gm.attach(Limb.LEFT_FOOT, self.scene.region("H1"))
+
+    def test_physical_explicit_initial_pose_acquires_hands_without_hidden_offsets(self):
+        fixture = make_mixed_fixture()
+        scene = replace(fixture.scene, start_configuration={Limb.LEFT_HAND: "left_hand", Limb.RIGHT_HAND: "right_hand"})
+        gm = initialize_episode(fixture.model, fixture.data, scene, profile=fixture.profile,
+                                initial_qpos=fixture.reference)
+        self.assertEqual(gm.mode, ContactMode.PHYSICAL)
+        self.assertEqual(gm.profile, fixture.profile)
+        np.testing.assert_array_equal(fixture.data.qpos, fixture.reference)
+        np.testing.assert_array_equal(fixture.data.qvel, 0.)
+        self.assertEqual(fixture.data.time, 0.)
+        self.assertEqual(set(gm.active_attachments()), {Limb.LEFT_HAND, Limb.RIGHT_HAND})
+        self.assertEqual(sum(fixture.data.eq_active), 2)
+        self.assertEqual(len(gm.capture_events), 2)
+        self.assertTrue(all(e["gap_m"] <= .001 and e["penetration_m"] < .001 for e in gm.capture_events))
+        snapshot = gm.contact_snapshot()
+        self.assertTrue(all(state.normal_force == 0. and not state.supporting for state in snapshot.feet.values()))
+
+    def test_idealized_debug_never_evaluates_physical_grip_capacity(self):
+        gm = initialize_episode(self.model, self.data, self.scene, profile=self.base_profile, attach_feet=True)
+        with mock.patch.object(gm.grip_controller, "evaluate", side_effect=AssertionError("debug is not physical")):
+            self.assertEqual(gm.evaluate_and_update(), {})
+        self.assertEqual(gm.mode, ContactMode.IDEALIZED_DEBUG)
+        self.assertEqual(gm.contact_configuration(), self.scene.start_configuration)
 
 
 if __name__ == "__main__":

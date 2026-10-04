@@ -1,5 +1,8 @@
 import unittest
 
+import numpy as np
+
+from boulder_v1.contact_geometry import canonical_geometry
 from boulder_v1.mjcf_builder import build_mjcf
 from boulder_v1.retargeter import (
     ACTUATED_JOINT_NAMES,
@@ -33,6 +36,9 @@ class RetargeterTests(unittest.TestCase):
         self.assertEqual(spec.pelvis_lateral_bias, 0.0)
 
     def test_solve_retargeted_stance_converges_submillimeter(self):
+        """Position-only IK evidence at canonical anchors, not physical acquisition."""
+        import mujoco
+
         result = solve_retargeted_stance(self.model, self.scene, self.base_profile)
         self.assertTrue(result.converged)
         self.assertLessEqual(result.iterations, 30)
@@ -40,6 +46,17 @@ class RetargeterTests(unittest.TestCase):
         # Check end-effector errors are all below 1.5mm
         for limb, err in result.errors.items():
             self.assertLess(err, 0.0015, f"{limb} error {err} exceeds tolerance")
+
+        data = mujoco.MjData(self.model)
+        data.qpos[:] = result.qpos
+        mujoco.mj_forward(self.model, data)
+        for limb, hold in self.scene.start_configuration.items():
+            geometry = canonical_geometry(self.scene.region(hold))
+            target = geometry.hand_frame if limb.is_hand else geometry.foot_frame
+            measured = np.linalg.norm(data.site(f"{limb.value.lower()}_site").xpos - target.position)
+            self.assertAlmostEqual(result.errors[limb], measured, places=14)
+        self.assertFalse(np.any(data.eq_active))
+        self.assertEqual(data.time, 0.)
 
         # Verify all 25 actuated joint angles are present in target_pose
         self.assertEqual(len(result.target_pose), len(ACTUATED_JOINT_NAMES))

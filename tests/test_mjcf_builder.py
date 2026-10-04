@@ -4,6 +4,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from boulder_v1.mjcf_builder import build_mjcf
+from boulder_v1.contact_geometry import ContactMode
 from boulder_v1.scene_factory import make_synthetic_scene
 from boulder_v1.schema import ClimberProfile
 
@@ -143,6 +144,9 @@ class MJCFBuilderTests(unittest.TestCase):
 
         eq_section = root.find("./equality")
         self.assertIsNotNone(eq_section, "Missing <equality> element in MJCF")
+        self.assertEqual(root.find("./custom/numeric[@name='contact_mode']").attrib["data"], "0")
+        self.assertEqual(len(eq_section.findall("connect")), 16)
+        self.assertFalse(any("foot" in conn.attrib["name"] for conn in eq_section))
 
         grasp_regions = [r for r in self.scene.contact_regions if Affordance.GRASP in r.affordances]
         self.assertEqual(len(grasp_regions), 8)  # H1 through H7 and TOP
@@ -167,6 +171,36 @@ class MJCFBuilderTests(unittest.TestCase):
 
         contact_section = root.find("./contact")
         self.assertIsNotNone(contact_section, "Missing <contact> element in MJCF")
+
+        climber_bodies = {body.attrib["name"] for body in root.findall(".//body[@name='climber_root']//body")}
+        exclusions = contact_section.findall("exclude")
+        self.assertEqual(len(exclusions), 15)
+        for exclusion in exclusions:
+            self.assertIn(exclusion.attrib["body1"], climber_bodies)
+            self.assertIn(exclusion.attrib["body2"], climber_bodies)
+        pairs = contact_section.findall("pair")
+        self.assertEqual(len(pairs), 20)
+        frictions = {f"geom_{r.id}": r.friction for r in self.scene.contact_regions if r.source_type == SourceType.HOLD}
+        frictions.update({f"{w.id}_geom": w.friction for w in self.scene.walls})
+        frictions["floor"] = 1.
+        self.assertEqual({(p.attrib["geom1"], p.attrib["geom2"]) for p in pairs},
+                         {(shoe, surface) for shoe in ("left_foot_geom", "right_foot_geom") for surface in frictions})
+        for pair in pairs:
+            mu = min(1.8, frictions[pair.attrib["geom2"]])
+            self.assertEqual([float(v) for v in pair.attrib["friction"].split()], [mu, mu, 0., 0., 0.])
+            self.assertEqual(pair.attrib["condim"], "3")
+
+    def test_idealized_debug_has_explicit_legacy_foot_equalities_and_environment_debt(self):
+        from boulder_v1.schema import SourceType
+
+        root = ET.fromstring(build_mjcf(self.scene, ClimberProfile(name="base"),
+                                      contact_mode=ContactMode.IDEALIZED_DEBUG))
+        self.assertEqual(root.find("./custom/numeric[@name='contact_mode']").attrib["data"], "1")
+        equalities = root.findall("./equality/connect")
+        self.assertEqual(sum("hand" in e.attrib["name"] for e in equalities), 16)
+        self.assertEqual(sum("foot" in e.attrib["name"] for e in equalities), 14)
+        self.assertEqual(len(root.findall("./contact/exclude")), 65)
+        contact_section = root.find("./contact")
 
         hold_regions = [r for r in self.scene.contact_regions if r.source_type != SourceType.WALL]
         for region in hold_regions:

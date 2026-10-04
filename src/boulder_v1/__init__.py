@@ -1,6 +1,10 @@
 from .contact import GripController, can_attach, contact_allowed, effective_grip_capacity
+from .contact_geometry import ContactMode, Frame, ContactGeometry, canonical_geometry
 from .grasp import (
     AttachmentStateError,
+    InitialContactError,
+    HandGraspState,
+    ContactSnapshot,
     STATIC_STANCE_QPOS,
     STATIC_STANCE_TARGETS,
     GraspAttachment,
@@ -42,9 +46,21 @@ from .runtime import (
 )
 from .scene_factory import make_synthetic_scene
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, SourceType, WallSurface
+from .support import FootContact, FootSupportSensor, FootSupportState, FootStatus
 
 __all__ = [
     "AttachmentStateError",
+    "InitialContactError",
+    "HandGraspState",
+    "ContactSnapshot",
+    "ContactMode",
+    "Frame",
+    "ContactGeometry",
+    "canonical_geometry",
+    "FootContact",
+    "FootSupportSensor",
+    "FootSupportState",
+    "FootStatus",
     "Affordance",
     "BoulderScene",
     "ClimberProfile",

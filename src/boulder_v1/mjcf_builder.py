@@ -3,6 +3,7 @@ from __future__ import annotations
 from html import escape
 import math
 
+from .contact_geometry import ContactMode, Frame, SHOE_FRICTION, canonical_geometry
 from .schema import Affordance, BoulderScene, ClimberProfile, Limb, SourceType
 
 END_EFFECTOR_SITES: dict[Limb, str] = {
@@ -22,6 +23,17 @@ def _f(v: float) -> str:
     if not math.isfinite(v):
         raise ValueError("Nonfinite derived MJCF parameter")
     return repr(float(v)) if v else "0"
+
+
+def _frame_attributes(frame: Frame, parent: Frame | None = None) -> str:
+    position, rotation = frame.position, frame.rotation
+    if parent is not None:
+        delta = tuple(position[i] - parent.position[i] for i in range(3))
+        position = tuple(sum(parent.rotation[j][i] * delta[j] for j in range(3)) for i in range(3))
+        rotation = tuple(tuple(sum(parent.rotation[k][i] * rotation[k][j] for k in range(3))
+                               for j in range(3)) for i in range(3))
+    xyaxes = tuple(rotation[i][j] for j in (0, 1) for i in range(3))
+    return f'pos="{" ".join(_f(v) for v in position)}" xyaxes="{" ".join(_f(v) for v in xyaxes)}"'
 
 
 def _range(lo: float, hi: float, scale: float = 1.0, cap: float | None = None) -> str:
@@ -46,7 +58,11 @@ def _ellipsoid_inertial(mass: float, a: float, b: float, c: float) -> str:
     return f'<inertial pos="0 0 0" mass="{_f(mass)}" diaginertia="{" ".join(_f(v) for v in inertia)}"/>'
 
 
-def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
+def build_mjcf(
+    scene: BoulderScene,
+    profile: ClimberProfile,
+    contact_mode: ContactMode = ContactMode.PHYSICAL,
+) -> str:
     """Generate the simplified free-root, 25-hinge physical-model proxy.
 
     Technical coordinate ranges are not clinical anatomical envelopes:
@@ -54,6 +70,9 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
       - Arms: 5 DoF x 2 (shoulder pitch, roll, yaw; elbow pitch; wrist pitch)
       - Legs: 6 DoF x 2 (hip pitch, roll, yaw; knee pitch; ankle pitch, roll)
     """
+    if not isinstance(contact_mode, ContactMode):
+        raise ValueError("contact_mode must be a ContactMode")
+    debug = contact_mode == ContactMode.IDEALIZED_DEBUG
     p = profile
     if scene.scale != 1.0:
         raise ValueError("This MJCF backend supports scene.scale == 1 only (coordinates are metres)")
@@ -79,8 +98,12 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             raise ValueError(f"Region {region.id!r}: VOLUME/EDGE geometry is not implemented")
         if region.source_type == SourceType.WALL and not region.affordances <= {Affordance.PRESS, Affordance.SMEAR}:
             raise ValueError(f"Wall region {region.id!r}: GRASP/STEP attachment geometry is not implemented")
+        if region.source_type == SourceType.WALL and region.half_size is not None:
+            raise ValueError(f"Wall region {region.id!r}: box geometry is not implemented for metadata-only patches")
         if max(abs(v) for v in region.position) > 1e3 or not 1e-6 <= region.radius <= 100:
             raise ValueError(f"Region {region.id!r}: coordinates/radius exceed the supported numerical domain")
+        if region.half_size is not None and any(not 1e-6 <= v <= 100 for v in region.half_size):
+            raise ValueError(f"Region {region.id!r}: box half_size exceeds the supported numerical domain")
         if not 1e-6 <= region.friction <= 10:
             raise ValueError(f"Region {region.id!r}: supported friction is [1e-6, 10]")
     for limb, hold_id in scene.start_configuration.items():
@@ -104,15 +127,20 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     for region in scene.contact_regions:
         if region.source_type == SourceType.WALL:
             continue
-        x, y, z = region.position
+        geometry = canonical_geometry(region)
         step_site_xml = ""
         if Affordance.STEP in region.affordances:
-            step_site_xml = f'<site name="site_step_{escape(region.id)}" pos="0 -0.04 0.098" size="0.016" rgba="0.2 0.8 0.4 0.9"/>'
+            step_site_xml = (
+                f'<site name="site_step_{escape(region.id)}" '
+                f'{_frame_attributes(geometry.foot_frame, geometry.body_frame)} '
+                f'size="0.016" rgba="0.2 0.8 0.4 0.9"/>'
+            )
         contact_xml.append(
-            f'<body name="contact_{escape(region.id)}" pos="{_f(x)} {_f(y)} {_f(z)}">'
-            f'<geom name="geom_{escape(region.id)}" type="sphere" size="{_f(region.radius)}" '
+            f'<body name="contact_{escape(region.id)}" {_frame_attributes(geometry.body_frame)}>'
+            f'<geom name="geom_{escape(region.id)}" type="{geometry.shape}" size="{" ".join(_f(v) for v in geometry.size)}" '
             f'friction="{_f(region.friction)} 0.05 0.005" rgba="0.25 0.45 0.8 1"/>'
-            f'<site name="site_{escape(region.id)}" size="0.016" rgba="1.0 0.82 0.1 0.9"/>'
+            f'<site name="site_{escape(region.id)}" {_frame_attributes(geometry.hand_frame, geometry.body_frame)} '
+            f'size="0.016" rgba="1.0 0.82 0.1 0.9"/>'
             f'{step_site_xml}'
             f'</body>'
         )
@@ -381,9 +409,10 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
                 site_name = END_EFFECTOR_SITES[limb]
                 eq_name = get_grasp_equality_name(limb, region.id)
                 equality_xml.append(
-                    f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_{escape(region.id)}" active="false"/>'
+                    f'<connect name="{escape(eq_name)}" site1="{site_name}" site2="site_{escape(region.id)}" '
+                    f'active="false" solref="{_f(.02 if debug else .004)} 1" solimp="0.99 0.99 0.001"/>'
                 )
-        if Affordance.STEP in region.affordances:
+        if debug and Affordance.STEP in region.affordances:
             for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
                 site_name = END_EFFECTOR_SITES[limb]
                 eq_name = get_grasp_equality_name(limb, region.id)
@@ -392,19 +421,18 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
                 )
 
     contact_excludes_xml = []
-    # Stage 2 debt: unconditional exclusions retained for the current attachment scaffold.
-    # They are not a validated environment-contact policy.
-    for region in scene.contact_regions:
-        if region.source_type == SourceType.WALL:
-            continue
-        for b in ("left_hand", "left_forearm", "right_hand", "right_forearm", "left_shin", "right_shin"):
-            contact_excludes_xml.append(
-                f'<exclude body1="{b}" body2="contact_{escape(region.id)}"/>'
-            )
-    # Wall exclusions with hands
-    for wall in scene.walls:
-        for b in ("left_hand", "right_hand"):
-            contact_excludes_xml.append(f'<exclude body1="{b}" body2="{escape(wall.id)}"/>')
+    # The legacy attachment scaffold is explicit debug behavior, not physical support.
+    if debug:
+        for region in scene.contact_regions:
+            if region.source_type == SourceType.WALL:
+                continue
+            for b in ("left_hand", "left_forearm", "right_hand", "right_forearm", "left_shin", "right_shin"):
+                contact_excludes_xml.append(
+                    f'<exclude body1="{b}" body2="contact_{escape(region.id)}"/>'
+                )
+        for wall in scene.walls:
+            for b in ("left_hand", "right_hand"):
+                contact_excludes_xml.append(f'<exclude body1="{b}" body2="{escape(wall.id)}"/>')
     # Self-collision exclusions for adjacent torso/head/limb segments
     self_excludes = [
         ("pelvis", "abdomen"),
@@ -426,9 +454,25 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     for b1, b2 in self_excludes:
         contact_excludes_xml.append(f'<exclude body1="{b1}" body2="{b2}"/>')
 
+    contact_pairs_xml = []
+    surfaces = [(f"geom_{region.id}", region.friction) for region in scene.contact_regions
+                if region.source_type == SourceType.HOLD]
+    surfaces += [(f"{wall.id}_geom", wall.friction) for wall in scene.walls]
+    surfaces.append(("floor", 1.0))
+    for shoe in ("left_foot_geom", "right_foot_geom"):
+        for surface, friction in surfaces:
+            mu = _f(min(SHOE_FRICTION, friction))
+            contact_pairs_xml.append(
+                f'<pair geom1="{shoe}" geom2="{escape(surface)}" condim="3" '
+                f'friction="{mu} {mu} 0 0 0" solref="0.01 1"/>'
+            )
+
     xml = f'''<mujoco model="boulder_prototype_v1_{escape(profile.name)}">
   <compiler angle="degree" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+  <custom>
+    <numeric name="contact_mode" data="{1 if debug else 0}"/>
+  </custom>
   <visual>
     <global offwidth="1920" offheight="1080"/>
   </visual>
@@ -449,6 +493,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     {''.join(equality_xml)}
   </equality>
   <contact>
+    {''.join(contact_pairs_xml)}
     {''.join(contact_excludes_xml)}
   </contact>
 </mujoco>
