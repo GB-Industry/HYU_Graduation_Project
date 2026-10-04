@@ -4,12 +4,13 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
+import numpy as np
 from .mjcf_builder import END_EFFECTOR_SITE_NAMES
 
 DEFAULT_TARGET_POSE: dict[str, float] = {
     # Torso / Waist
     "waist_yaw": 0.0,
-    "waist_pitch": 0.087266,   # ~5 deg forward lean
+    "waist_pitch": 0.087266,   # ~5 deg backward lean (upright torso moves toward -Y)
     "waist_roll": 0.0,
     # Arms
     "left_shoulder_pitch": 0.785398,   # +45 deg forward reach
@@ -18,7 +19,7 @@ DEFAULT_TARGET_POSE: dict[str, float] = {
     "left_elbow": 1.047198,            # +60 deg flexion
     "left_wrist": 0.0,
     "right_shoulder_pitch": 0.785398,  # +45 deg forward reach
-    "right_shoulder_roll": -0.261799,  # -15 deg abduction
+    "right_shoulder_roll": -0.261799,  # Negative angle abducts the right arm toward +X
     "right_shoulder_yaw": 0.0,
     "right_elbow": 1.047198,           # +60 deg flexion
     "right_wrist": 0.0,
@@ -27,13 +28,13 @@ DEFAULT_TARGET_POSE: dict[str, float] = {
     "left_hip_roll": 0.174533,         # +10 deg abduction
     "left_hip_yaw": 0.0,
     "left_knee": 0.785398,             # +45 deg flexion
-    "left_ankle_pitch": -0.261799,     # -15 deg dorsiflexion
+    "left_ankle_pitch": -0.261799,     # -15 deg plantarflexion (positive raises toe)
     "left_ankle_roll": 0.0,
     "right_hip_pitch": 0.523599,       # +30 deg flexion
     "right_hip_roll": -0.174533,       # -10 deg abduction
     "right_hip_yaw": 0.0,
     "right_knee": 0.785398,            # +45 deg flexion
-    "right_ankle_pitch": -0.261799,    # -15 deg dorsiflexion
+    "right_ankle_pitch": -0.261799,    # -15 deg plantarflexion (positive raises toe)
     "right_ankle_roll": 0.0,
 }
 
@@ -59,7 +60,51 @@ def _import_mujoco():
 
 def compile_model(xml: str):
     mujoco = _import_mujoco()
-    return mujoco.MjModel.from_xml_string(xml)
+    model = mujoco.MjModel.from_xml_string(xml)
+    issues = compiled_numerical_issues(model)
+    if issues:
+        raise ValueError(f"Invalid compiled model numerics: {', '.join(issues)}")
+    return model
+
+
+def compiled_numerical_issues(model: Any) -> list[str]:
+    """Check engine-derived arrays too, before forwarding or integrating data."""
+    issues = []
+    for owner_name, owner in (("model", model), ("option", model.opt), ("stat", model.stat)):
+        for name in dir(owner):
+            if name.startswith("_"):
+                continue
+            value = getattr(owner, name)
+            if isinstance(value, np.ndarray) and value.dtype.kind in "fci":
+                if not np.isfinite(value).all():
+                    issues.append(f"{owner_name}.{name}")
+            elif isinstance(value, float) and not math.isfinite(value):
+                issues.append(f"{owner_name}.{name}")
+    if not model.opt.timestep > 0:
+        issues.append("option.timestep must be positive")
+    return issues
+
+
+def validate_reference_pose(model: Any, qpos: Any) -> None:
+    """Validate a complete reference against this prototype's scalar joint ROM."""
+    if len(qpos) != model.nq or not all(math.isfinite(float(v)) for v in qpos):
+        raise ValueError("Reference qpos must have model.nq finite values")
+    violations = []
+    mujoco = _import_mujoco()
+    for jid in range(model.njnt):
+        if int(model.jnt_type[jid]) == mujoco.mjtJoint.mjJNT_FREE:
+            start = int(model.jnt_qposadr[jid]) + 3
+            if not math.isclose(math.hypot(*qpos[start:start + 4]), 1.0, rel_tol=0, abs_tol=1e-8):
+                raise ValueError(f"Reference quaternion for {model.joint(jid).name!r} must be unit length")
+        if model.jnt_limited[jid]:
+            if int(model.jnt_type[jid]) != mujoco.mjtJoint.mjJNT_HINGE:
+                raise ValueError("Prototype reference ROM validation supports scalar hinges only")
+            value = float(qpos[int(model.jnt_qposadr[jid])])
+            lo, hi = model.jnt_range[jid]
+            if not lo <= value <= hi:
+                violations.append(model.joint(jid).name)
+    if violations:
+        raise ValueError(f"Reference pose violates compiled ROM: {', '.join(violations)}")
 
 
 @dataclass(frozen=True)
@@ -76,7 +121,7 @@ def smoke_step(xml: str, steps: int = 200) -> SmokeResult:
     if steps <= 0:
         raise ValueError("steps must be positive")
     mujoco = _import_mujoco()
-    model = mujoco.MjModel.from_xml_string(xml)
+    model = compile_model(xml)
     data = mujoco.MjData(model)
     for _ in range(steps):
         mujoco.mj_step(model, data)
@@ -140,9 +185,17 @@ def run_pose_control(
     if steps <= 0:
         raise ValueError("steps must be positive")
     mujoco = _import_mujoco()
-    model = mujoco.MjModel.from_xml_string(xml)
+    model = compile_model(xml)
     data = mujoco.MjData(model)
     targets = target_pose if target_pose is not None else DEFAULT_TARGET_POSE
+    reference = model.qpos0.copy()
+    for name, value in targets.items():
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if (jid < 0 or model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_HINGE
+                or not np.any(model.actuator_trnid[:, 0] == jid)):
+            raise ValueError(f"Reference target {name!r} must identify an actuated hinge")
+        reference[int(model.jnt_qposadr[jid])] = value
+    validate_reference_pose(model, reference)
 
     mujoco.mj_forward(model, data)
     init_root_qpos = data.qpos[0:7].copy() if stabilize_root else None
@@ -190,4 +243,3 @@ def run_pose_control(
         finite=finite,
         end_effector_positions=ee_positions,
     )
-

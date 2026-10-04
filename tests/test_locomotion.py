@@ -541,7 +541,7 @@ class LocomotionTests(unittest.TestCase):
         self.assertEqual(seq_res.transition_results[1].status, TransitionStatus.INELIGIBLE_TARGET)
 
     def test_production_profile_sequence_outcomes(self):
-        """Production preset failure is preserved, not tuned into success."""
+        """Record Stage 1 model outcomes without changing the controller contract."""
         import mujoco
         from scripts.render_demo import PROFILES
 
@@ -558,15 +558,13 @@ class LocomotionTests(unittest.TestCase):
             gm = setup_static_stance(model, data, self.scene, profile=profile, attach_feet=True)
 
             seq_res = execute_transition_sequence(model, data, self.scene, profile, moves, manager=gm)
-            expected_success = profile.name != "long_reach_lower_grip"
-            self.assertEqual(seq_res.success, expected_success)
-            self.assertEqual(seq_res.completed_moves, 3 if expected_success else 2)
+            # Geometry-consistent inertia invalidated the old long-profile failure.
+            # This is scripted completion, not climbing-feasibility evidence.
+            self.assertTrue(seq_res.success)
+            self.assertEqual(seq_res.completed_moves, 3)
             self.assert_actual_result(seq_res.transition_results[-1], model, data, gm)
             self.assertEqual(seq_res.final_contact_configuration, gm.contact_configuration())
-            if not expected_success:
-                self.assertEqual(seq_res.transition_results[-1].status, TransitionStatus.ATTACH_FAILURE)
-                self.assertNotIn(Limb.LEFT_HAND, seq_res.final_contact_configuration)
-                self.assertEqual(seq_res.total_steps, 710)
+            self.assertEqual(seq_res.total_steps, 750)
             self.assertTrue(seq_res.final_state_summary.finite)
             self.assertGreater(seq_res.final_state_summary.root_pos[2], 1.15)
 
@@ -664,7 +662,8 @@ class LocomotionTests(unittest.TestCase):
             observed_data.qacc[:] = float("nan")
             observed_data.qpos[:] = float("nan")
             observed_manager.model.opt.gravity[:] = 0
-            observed_manager.scene.start_configuration.clear()
+            with self.assertRaises(TypeError):
+                observed_manager.scene.start_configuration[Limb.LEFT_HAND] = "H7"
             observed_manager.detach_all()
             event.state.contact_configuration.clear()
             if event.result is not None:

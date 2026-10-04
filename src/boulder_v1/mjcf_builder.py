@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+import math
 
 from .schema import Affordance, BoulderScene, ClimberProfile, Limb, SourceType
 
@@ -18,24 +19,75 @@ def get_grasp_equality_name(limb: Limb, region_id: str) -> str:
 
 
 def _f(v: float) -> str:
-    return f"{v:.4f}".rstrip("0").rstrip(".")
+    if not math.isfinite(v):
+        raise ValueError("Nonfinite derived MJCF parameter")
+    return repr(float(v)) if v else "0"
 
 
-def _range(lo: float, hi: float, scale: float = 1.0) -> str:
-    r_lo = lo * scale if lo < 0 else lo / scale
-    r_hi = hi * scale if hi > 0 else hi / scale
+def _range(lo: float, hi: float, scale: float = 1.0, cap: float | None = None) -> str:
+    r_lo, r_hi = lo * scale, hi * scale
+    if cap is not None:
+        r_lo, r_hi = max(-cap, r_lo), min(cap, r_hi)
+    if not math.isfinite(r_lo) or not math.isfinite(r_hi) or not r_lo < r_hi:
+        raise ValueError("ROM scaling produces invalid joint limits")
     return f"{_f(r_lo)} {_f(r_hi)}"
 
 
-def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
-    """Generate an anthropomorphic 25-DoF humanoid MJCF for Prototype v1.4.
+def _validate_inertia(mass: float, inertia: tuple[float, float, float]) -> None:
+    if any(not math.isfinite(v) or v <= 1e-15 for v in (mass, *inertia)):
+        raise ValueError("Segment mass/inertia is nonfinite or below MuJoCo's numerical minimum")
 
-    Features 25 actuated degrees of freedom across physiological joint groups:
+
+def _ellipsoid_inertial(mass: float, a: float, b: float, c: float) -> str:
+    inertia = (mass * (b * b + c * c) / 5,
+               mass * (a * a + c * c) / 5,
+               mass * (a * a + b * b) / 5)
+    _validate_inertia(mass, inertia)
+    return f'<inertial pos="0 0 0" mass="{_f(mass)}" diaginertia="{" ".join(_f(v) for v in inertia)}"/>'
+
+
+def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
+    """Generate the simplified free-root, 25-hinge physical-model proxy.
+
+    Technical coordinate ranges are not clinical anatomical envelopes:
       - Torso / Spine: 3 DoF (waist yaw, pitch, roll)
       - Arms: 5 DoF x 2 (shoulder pitch, roll, yaw; elbow pitch; wrist pitch)
       - Legs: 6 DoF x 2 (hip pitch, roll, yaw; knee pitch; ankle pitch, roll)
     """
     p = profile
+    if scene.scale != 1.0:
+        raise ValueError("This MJCF backend supports scene.scale == 1 only (coordinates are metres)")
+    if not 1e-6 <= p.rom_scale <= 1.2:
+        raise ValueError("Supported prototype rom_scale is [1e-6, 1.2], not a validated human ROM envelope")
+    # Conservative numerical support domain, not a human-population model.
+    if any(not .05 <= v <= 2.0 for v in (p.torso_length, p.shoulder_width, p.hip_width,
+                                        p.upper_arm_length, p.forearm_length, p.thigh_length, p.shin_length)):
+        raise ValueError("Supported humanoid dimensions are [0.05, 2.0] metres")
+    if not .1 <= p.mass_scale <= 10:
+        raise ValueError("Supported mass_scale is [0.1, 10]")
+    if not 1e-6 <= p.strength_scale <= 10:
+        raise ValueError("Supported strength_scale is [1e-6, 10]")
+    for wall in scene.walls:
+        if wall.normal != (0.0, -1.0, 0.0):
+            raise ValueError(f"Wall {wall.id!r}: only axis-aligned normal (0, -1, 0) is supported")
+        if max(abs(v) for v in wall.center) > 1e3 or any(not 1e-6 <= v <= 100 for v in wall.size):
+            raise ValueError(f"Wall {wall.id!r}: coordinates/sizes exceed the supported numerical domain")
+        if not 1e-6 <= wall.friction <= 10:
+            raise ValueError(f"Wall {wall.id!r}: supported friction is [1e-6, 10]")
+    for region in scene.contact_regions:
+        if region.source_type not in (SourceType.HOLD, SourceType.WALL):
+            raise ValueError(f"Region {region.id!r}: VOLUME/EDGE geometry is not implemented")
+        if region.source_type == SourceType.WALL and not region.affordances <= {Affordance.PRESS, Affordance.SMEAR}:
+            raise ValueError(f"Wall region {region.id!r}: GRASP/STEP attachment geometry is not implemented")
+        if max(abs(v) for v in region.position) > 1e3 or not 1e-6 <= region.radius <= 100:
+            raise ValueError(f"Region {region.id!r}: coordinates/radius exceed the supported numerical domain")
+        if not 1e-6 <= region.friction <= 10:
+            raise ValueError(f"Region {region.id!r}: supported friction is [1e-6, 10]")
+    for limb, hold_id in scene.start_configuration.items():
+        region = scene.region(hold_id)
+        mode = Affordance.GRASP if limb.is_hand else Affordance.STEP
+        if region.source_type != SourceType.HOLD or mode not in region.affordances:
+            raise ValueError(f"Start {limb.value}:{hold_id} cannot be represented as an attachment by this backend")
 
     wall_xml = []
     for wall in scene.walls:
@@ -73,15 +125,36 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     m_scale = p.mass_scale
     s_scale = p.strength_scale
     rom = p.rom_scale
+    if not math.isfinite(78.3 * m_scale * 9.81):
+        raise ValueError("Climber mass produces a nonfinite gravitational force")
+    # Check inferred limb proxies too; finite inputs can overflow or underflow
+    # primitive inertia calculations before MuJoCo sees their XML.
+    for length, radius, mass in ((ua, .038, 2.4 * m_scale), (fa, .031, 1.5 * m_scale),
+                                 (th, .052, 7.5 * m_scale), (sh, .038, 3.5 * m_scale),
+                                 (.055, .036, 1.5 * m_scale)):
+        cylinder_mass = mass * length / (length + 4 * radius / 3)
+        sphere_mass = mass - cylinder_mass
+        axial = cylinder_mass * radius * radius / 2 + sphere_mass * 2 * radius * radius / 5
+        transverse = (cylinder_mass * (3 * radius * radius + length * length) / 12
+                      + sphere_mass * (2 * radius * radius / 5 + length * length / 4 + 3 * length * radius / 8))
+        _validate_inertia(mass, (transverse, transverse, axial))
+    for mass, a, b, c in ((.55 * m_scale, .026, .038, .016), (1.2 * m_scale, .040, .095, .018)):
+        _validate_inertia(mass, (mass * (b*b + c*c) / 3,
+                                mass * (a*a + c*c) / 3, mass * (a*a + b*b) / 3))
 
     # Torso split: pelvis, abdomen, chest based on p.torso_length (default 0.55)
     torso_scale = p.torso_length / 0.55
     pelvis_h = 0.14 * torso_scale
     abdomen_h = 0.16 * torso_scale
     chest_h = 0.25 * torso_scale
+    # Fixed segment mass fractions; morphology deforms the inertia proxy, not mass.
+    # The former 1 kg root contribution is explicitly folded into the rigid pelvis.
+    pelvis_inertial = _ellipsoid_inertial(10.0 * m_scale, hip_x * .90, .095, pelvis_h * .48)
+    abdomen_inertial = _ellipsoid_inertial(12.0 * m_scale, hip_x * .82, .088, abdomen_h * .48)
+    chest_inertial = _ellipsoid_inertial(18.0 * m_scale, shoulder_x * .88, .115, chest_h * .48)
 
     # 25-DoF Humanoid Character XML
-    # Anthropomorphic styling colors (v1.5.3 human climber identity)
+    # Existing visual styling is unchanged; collision envelopes below are separate.
     c_pants = "0.20 0.24 0.34 1"        # Dark slate athletic climbing pants
     c_pants_accent = "0.25 0.30 0.42 1" # Contour shading on quadriceps/calves
     c_shirt = "0.85 0.36 0.20 1"        # Vibrant rust/coral athletic climbing shirt
@@ -94,13 +167,12 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
     character_xml = f'''
     <body name="climber_root" pos="0 -0.46 1.25">
       <freejoint name="root"/>
-      <inertial pos="0 0 0" mass="{_f(1.0 * m_scale)}" diaginertia="{_f(0.01 * m_scale)} {_f(0.01 * m_scale)} {_f(0.01 * m_scale)}"/>
       <body name="pelvis" pos="0 0 0">
-        <inertial pos="0 0 0" mass="{_f(9.0 * m_scale)}" diaginertia="{_f(0.051 * m_scale)} {_f(0.076 * m_scale)} {_f(0.097 * m_scale)}"/>
+        {pelvis_inertial}
         <!-- Anatomical athletic pelvis in climbing pants -->
-        <geom name="pelvis_geom" type="ellipsoid" size="{_f(hip_x * 0.90)} 0.095 {_f(pelvis_h * 0.48)}" pos="0 0 0" mass="{_f(9.0 * m_scale)}" rgba="{c_pants}"/>
-        <geom name="pelvis_hip_l" type="sphere" size="0.054" pos="{_f(-hip_x * 0.85)} 0 -0.02" rgba="{c_pants}"/>
-        <geom name="pelvis_hip_r" type="sphere" size="0.054" pos="{_f(hip_x * 0.85)} 0 -0.02" rgba="{c_pants}"/>
+        <geom name="pelvis_geom" type="ellipsoid" size="{_f(hip_x * 0.90)} 0.095 {_f(pelvis_h * 0.48)}" pos="0 0 0" mass="{_f(10.0 * m_scale)}" rgba="{c_pants}"/>
+        <geom name="pelvis_hip_l" type="sphere" size="0.054" pos="{_f(-hip_x * 0.85)} 0 -0.02" mass="0" rgba="{c_pants}"/>
+        <geom name="pelvis_hip_r" type="sphere" size="0.054" pos="{_f(hip_x * 0.85)} 0 -0.02" mass="0" rgba="{c_pants}"/>
         <!-- Gluteal / seat anatomical contours -->
         <geom name="glute_l" type="ellipsoid" size="{_f(hip_x * 0.40)} 0.065 0.055" pos="{_f(-hip_x * 0.45)} -0.04 -0.015" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
         <geom name="glute_r" type="ellipsoid" size="{_f(hip_x * 0.40)} 0.065 0.055" pos="{_f(hip_x * 0.45)} -0.04 -0.015" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
@@ -109,7 +181,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
 
         <!-- Spine / Torso chain -->
         <body name="abdomen" pos="0 0 {_f(pelvis_h * 0.5 + abdomen_h * 0.45)}">
-          <inertial pos="0 0 0" mass="{_f(12.0 * m_scale)}" diaginertia="{_f(0.10 * m_scale)} {_f(0.10 * m_scale)} {_f(0.06 * m_scale)}"/>
+          {abdomen_inertial}
           <joint name="waist_yaw" type="hinge" axis="0 0 1" range="{_range(-35, 35, rom)}" damping="4"/>
           <joint name="waist_pitch" type="hinge" axis="1 0 0" range="{_range(-25, 45, rom)}" damping="4"/>
           <joint name="waist_roll" type="hinge" axis="0 1 0" range="{_range(-25, 25, rom)}" damping="4"/>
@@ -118,7 +190,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
           <geom name="abdomen_bridge" type="capsule" fromto="0 -0.005 {_f(-abdomen_h * 0.48)} 0 -0.005 {_f(abdomen_h * 0.48)}" size="{_f(hip_x * 0.76)}" contype="0" conaffinity="0" mass="0" rgba="{c_shirt}"/>
 
           <body name="chest" pos="0 0 {_f(abdomen_h * 0.5 + chest_h * 0.45)}">
-            <inertial pos="0 0 0" mass="{_f(18.0 * m_scale)}" diaginertia="{_f(0.355 * m_scale)} {_f(0.355 * m_scale)} {_f(0.140 * m_scale)}"/>
+            {chest_inertial}
             <!-- Broad athletic V-tapered ribcage -->
             <geom name="chest_geom" type="ellipsoid" size="{_f(shoulder_x * 0.88)} 0.115 {_f(chest_h * 0.48)}" pos="0 0 0" mass="{_f(18.0 * m_scale)}" rgba="{c_shirt}"/>
             <geom name="chest_bridge" type="capsule" fromto="0 -0.005 {_f(-chest_h * 0.45)} 0 -0.005 {_f(chest_h * 0.28)}" size="{_f(shoulder_x * 0.76)}" contype="0" conaffinity="0" mass="0" rgba="{c_shirt}"/>
@@ -127,8 +199,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             <geom name="lat_r" type="capsule" fromto="{_f(shoulder_x * 0.82)} -0.02 {_f(chest_h * 0.20)} {_f(hip_x * 0.72)} -0.015 {_f(-chest_h * 0.40)}" size="0.040" contype="0" conaffinity="0" mass="0" rgba="{c_shirt_accent}"/>
             <!-- Continuous shoulder girdle / clavicle spanning across upper chest -->
             <geom name="shoulder_girdle" type="capsule" fromto="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)} {_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="{c_shirt}"/>
-            <geom name="deltoid_l" type="sphere" size="0.054" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="{c_shirt}"/>
-            <geom name="deltoid_r" type="sphere" size="0.054" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" rgba="{c_shirt}"/>
+            <geom name="deltoid_l" type="sphere" size="0.054" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}" mass="0" rgba="{c_shirt}"/>
+            <geom name="deltoid_r" type="sphere" size="0.054" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}" mass="0" rgba="{c_shirt}"/>
 
             <!-- Neck and Head with Hair & Facial Contour -->
             <body name="head" pos="0 0 {_f(chest_h * 0.52)}">
@@ -145,7 +217,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             <!-- Left Arm -->
             <body name="left_upper_arm" pos="{_f(-shoulder_x)} 0 {_f(chest_h * 0.32)}">
               <joint name="left_shoulder_pitch" type="hinge" axis="1 0 0" range="{_range(-120, 160, rom)}" damping="2"/>
-              <joint name="left_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-95, 120, rom)}" damping="2"/>
+              <joint name="left_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-80, 80, rom, cap=85)}" damping="2"/>
               <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
               <!-- Shoulder joint cap overlapping into torso -->
               <geom name="left_shoulder_cap" type="sphere" size="0.046" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
@@ -157,7 +229,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
                 <joint name="left_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
                 <!-- Elbow joint cap -->
                 <geom name="left_elbow_cap" type="sphere" size="0.035" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
-                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="{c_skin}"/>
+                <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" contype="0" conaffinity="0" rgba="{c_skin}"/>
+                <geom name="left_forearm_collider" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.028" mass="0" rgba="0 0 0 0"/>
                 <!-- Climber forearm muscle belly (flexor/extensor mass tapering to wrist) -->
                 <geom name="left_forearm_muscle" type="capsule" fromto="0 0.006 0 0 0.006 {_f(-fa * 0.65)}" size="0.037" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
 
@@ -178,7 +251,7 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             <!-- Right Arm -->
             <body name="right_upper_arm" pos="{_f(shoulder_x)} 0 {_f(chest_h * 0.32)}">
               <joint name="right_shoulder_pitch" type="hinge" axis="1 0 0" range="{_range(-120, 160, rom)}" damping="2"/>
-              <joint name="right_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-120, 95, rom)}" damping="2"/>
+              <joint name="right_shoulder_roll" type="hinge" axis="0 1 0" range="{_range(-80, 80, rom, cap=85)}" damping="2"/>
               <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" range="{_range(-80, 80, rom)}" damping="2"/>
               <!-- Shoulder joint cap overlapping into torso -->
               <geom name="right_shoulder_cap" type="sphere" size="0.046" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
@@ -189,7 +262,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
                 <joint name="right_elbow" type="hinge" axis="1 0 0" range="{_range(0, 145, rom)}" damping="1.5"/>
                 <!-- Elbow joint cap -->
                 <geom name="right_elbow_cap" type="sphere" size="0.035" pos="0 0 0" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
-                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" rgba="{c_skin}"/>
+                <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.031" mass="{_f(1.5 * m_scale)}" contype="0" conaffinity="0" rgba="{c_skin}"/>
+                <geom name="right_forearm_collider" type="capsule" fromto="0 0 0 0 0 {_f(-fa)}" size="0.028" mass="0" rgba="0 0 0 0"/>
                 <geom name="right_forearm_muscle" type="capsule" fromto="0 0.006 0 0 0.006 {_f(-fa * 0.65)}" size="0.037" contype="0" conaffinity="0" mass="0" rgba="{c_skin}"/>
 
                 <body name="right_hand" pos="0 0 {_f(-fa)}">
@@ -222,7 +296,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             <joint name="left_knee" type="hinge" axis="-1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
             <!-- Knee joint cap in matching pants -->
             <geom name="left_knee_cap" type="sphere" size="0.046" pos="0 0.008 0" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
-            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="{c_pants}"/>
+            <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" contype="0" conaffinity="0" rgba="{c_pants}"/>
+            <geom name="left_shin_collider" type="capsule" fromto="0 0 0 0 0 {_f(-sh + min(0.003, sh * 0.1))}" size="0.038" mass="0" rgba="0 0 0 0"/>
             <!-- Gastrocnemius calf muscle tapering to ankle -->
             <geom name="left_calf" type="capsule" fromto="0 -0.012 {_f(-sh * 0.15)} 0 -0.012 {_f(-sh * 0.65)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="{c_pants_accent}"/>
 
@@ -255,7 +330,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
             <joint name="right_knee" type="hinge" axis="-1 0 0" range="{_range(0, 150, rom)}" damping="2.5"/>
             <!-- Knee joint cap in matching pants -->
             <geom name="right_knee_cap" type="sphere" size="0.046" pos="0 0.008 0" contype="0" conaffinity="0" mass="0" rgba="{c_pants}"/>
-            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" rgba="{c_pants}"/>
+            <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 {_f(-sh)}" size="0.038" mass="{_f(3.5 * m_scale)}" contype="0" conaffinity="0" rgba="{c_pants}"/>
+            <geom name="right_shin_collider" type="capsule" fromto="0 0 0 0 0 {_f(-sh + min(0.003, sh * 0.1))}" size="0.038" mass="0" rgba="0 0 0 0"/>
             <geom name="right_calf" type="capsule" fromto="0 -0.012 {_f(-sh * 0.15)} 0 -0.012 {_f(-sh * 0.65)}" size="0.046" contype="0" conaffinity="0" mass="0" rgba="{c_pants_accent}"/>
 
             <body name="right_foot" pos="0 0.02 {_f(-sh)}">
@@ -291,6 +367,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
         ("right_knee", 130.0), ("right_ankle_pitch", 55.0), ("right_ankle_roll", 40.0),
     ]
 
+    if any(not math.isfinite(g * s_scale) or g * s_scale <= 0 for _, g in actuator_specs):
+        raise ValueError("Strength scaling produces nonfinite or zero motor gear")
     actuators = "\n".join(
         f'<motor name="act_{name}" joint="{name}" ctrllimited="true" ctrlrange="-1 1" gear="{_f(g * s_scale)}"/>'
         for name, g in actuator_specs
@@ -314,7 +392,8 @@ def build_mjcf(scene: BoulderScene, profile: ClimberProfile) -> str:
                 )
 
     contact_excludes_xml = []
-    # Hold exclusions with hands, forearms, and shins
+    # Stage 2 debt: unconditional exclusions retained for the current attachment scaffold.
+    # They are not a validated environment-contact policy.
     for region in scene.contact_regions:
         if region.source_type == SourceType.WALL:
             continue

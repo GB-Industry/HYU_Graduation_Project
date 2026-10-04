@@ -227,6 +227,7 @@ class GraspTests(unittest.TestCase):
         self.assertEqual(self.data.time, 0)
         np.testing.assert_array_equal(self.data.qvel, 0)
         np.testing.assert_array_equal(self.data.ctrl, 0)
+        self.assertAlmostEqual(np.linalg.norm(self.data.qpos[3:7]), 1.0, places=14)
         with self.assertRaises(AttachmentStateError):
             owner.contact_configuration()
 
@@ -242,6 +243,33 @@ class GraspTests(unittest.TestCase):
             gm.attach(Limb.LEFT_HAND, missing, force=True)
         np.testing.assert_array_equal(self.data.eq_active, before)
         self.assertEqual(gm.active_attachments(), registry)
+
+    def test_narrow_rom_initialization_rejects_without_mutating_live_episode(self):
+        import mujoco
+        import numpy as np
+        from boulder_v1.runtime import validate_reference_pose
+
+        for scale in (.5, .8):
+            with self.subTest(scale=scale):
+                profile = ClimberProfile(name="narrow", rom_scale=scale)
+                model = compile_model(build_mjcf(self.scene, profile))
+                data = mujoco.MjData(model)
+                validate_reference_pose(model, model.qpos0)  # Neutral remains legal.
+                data.time = 4
+                data.ctrl[:] = .1
+                data.qvel[:] = .2
+                data.qacc_warmstart[:] = .3
+                spec = mujoco.mjtState.mjSTATE_INTEGRATION
+                before = np.empty(mujoco.mj_stateSize(model, spec))
+                after = np.empty_like(before)
+                mujoco.mj_getState(model, data, before, spec)
+                manager = GraspManager(model, data, self.scene)
+                with self.assertRaisesRegex(ValueError, "violates compiled ROM"):
+                    initialize_episode(model, data, self.scene, profile=profile, manager=manager, attach_feet=True)
+                mujoco.mj_getState(model, data, after, spec)
+                np.testing.assert_array_equal(before, after)
+                self.assertFalse(manager.initialized)
+                self.assertEqual(manager.active_attachments(), {})
 
 
 if __name__ == "__main__":

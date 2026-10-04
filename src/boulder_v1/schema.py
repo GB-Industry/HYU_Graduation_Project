@@ -1,10 +1,98 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Iterable
+import math
+from numbers import Real
 
 Vec3 = tuple[float, float, float]
+
+
+def _finite_real(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite real number")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite real number") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite real number")
+    return number
+
+
+def _positive_real(value: object, name: str) -> float:
+    number = _finite_real(value, name)
+    if number <= 0:
+        raise ValueError(f"{name} must be positive")
+    return number
+
+
+def _nonempty_string(value: object, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+
+
+def _tuple(value: object, name: str) -> tuple:
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        raise ValueError(f"{name} must be a collection")
+    return tuple(value)
+
+
+def _vec3(value: object, name: str) -> Vec3:
+    if isinstance(value, (set, frozenset)):
+        raise ValueError(f"{name} must be an ordered vector")
+    components = _tuple(value, name)
+    if len(components) != 3:
+        raise ValueError(f"{name} must have exactly three components")
+    x, y, z = (_finite_real(v, name) for v in components)
+    return x, y, z
+
+
+def _unit_normal(value: object, name: str) -> Vec3:
+    normal = _vec3(value, name)
+    norm = math.hypot(*normal)
+    if not math.isfinite(norm) or norm == 0:
+        raise ValueError(f"{name} must have a finite nonzero norm")
+    # Scaling keeps even subnormal directions accurate during normalization.
+    scale = max(abs(v) for v in normal)
+    x, y, z = (v / scale for v in normal)
+    norm = math.hypot(x, y, z)
+    return x / norm, y / norm, z / norm
+
+
+class _ImmutableMapping(Mapping):
+    __slots__ = ("_items",)
+
+    def __init__(self, values: Mapping):
+        if hasattr(self, "_items"):
+            raise TypeError("mapping is immutable")
+        object.__setattr__(self, "_items", tuple(values.items()))
+
+    def __setattr__(self, name, value):
+        raise TypeError("mapping is immutable")
+
+    def __delattr__(self, name):
+        raise TypeError("mapping is immutable")
+
+    def __getitem__(self, key):
+        for existing_key, value in self._items:
+            if existing_key == key:
+                return value
+        raise KeyError(key)
+
+    def __iter__(self):
+        return (key for key, value in self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        # Scene validation limits contents to immutable strings and Limb keys.
+        return self
 
 
 class SourceType(str, Enum):
@@ -49,10 +137,11 @@ class ClimberProfile:
     mass_scale: float = 1.0
     rom_scale: float = 1.0
     strength_scale: float = 1.0
-    power_scale: float = 1.0
+    power_scale: float = 1.0  # Reserved metadata; unused by the current dynamics.
     grip_capacity: float = 850.0
 
     def __post_init__(self) -> None:
+        _nonempty_string(self.name, "profile name")
         positive = {
             "torso_length": self.torso_length,
             "shoulder_width": self.shoulder_width,
@@ -67,9 +156,8 @@ class ClimberProfile:
             "power_scale": self.power_scale,
             "grip_capacity": self.grip_capacity,
         }
-        invalid = [k for k, v in positive.items() if v <= 0]
-        if invalid:
-            raise ValueError(f"profile values must be positive: {', '.join(invalid)}")
+        for name, value in positive.items():
+            object.__setattr__(self, name, _positive_real(value, f"profile {name}"))
 
     @property
     def arm_reach(self) -> float:
@@ -92,10 +180,13 @@ class WallSurface:
     friction: float = 0.9
 
     def __post_init__(self) -> None:
+        _nonempty_string(self.id, "wall id")
+        object.__setattr__(self, "center", _vec3(self.center, "wall center"))
+        object.__setattr__(self, "size", _vec3(self.size, "wall size"))
+        object.__setattr__(self, "normal", _unit_normal(self.normal, "wall normal"))
         if any(v <= 0 for v in self.size):
             raise ValueError("wall size values must be positive")
-        if self.friction <= 0:
-            raise ValueError("wall friction must be positive")
+        object.__setattr__(self, "friction", _positive_real(self.friction, "wall friction"))
 
 
 @dataclass(frozen=True)
@@ -110,14 +201,19 @@ class ContactRegion:
     grip_quality: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.friction <= 0:
-            raise ValueError("contact friction must be positive")
-        if self.radius <= 0:
-            raise ValueError("contact radius must be positive")
-        if self.grip_quality <= 0:
-            raise ValueError("grip quality must be positive")
-        if not self.affordances:
+        _nonempty_string(self.id, "contact region id")
+        if not isinstance(self.source_type, SourceType):
+            raise ValueError("contact source_type must be a SourceType")
+        object.__setattr__(self, "position", _vec3(self.position, "contact position"))
+        object.__setattr__(self, "normal", _unit_normal(self.normal, "contact normal"))
+        for name in ("friction", "radius", "grip_quality"):
+            object.__setattr__(self, name, _positive_real(getattr(self, name), f"contact {name}"))
+        affordances = _tuple(self.affordances, "contact affordances")
+        if not affordances:
             raise ValueError("at least one affordance is required")
+        if any(not isinstance(value, Affordance) for value in affordances):
+            raise ValueError("contact affordances must contain Affordance values")
+        object.__setattr__(self, "affordances", frozenset(affordances))
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -132,21 +228,51 @@ class BoulderScene:
     scale: float
     walls: tuple[WallSurface, ...]
     contact_regions: tuple[ContactRegion, ...]
-    start_configuration: dict[Limb, str] = field(default_factory=dict)
+    start_configuration: Mapping[Limb, str] = field(default_factory=dict)
     goal_regions: tuple[str, ...] = field(default_factory=tuple)
-    metadata: dict[str, str] = field(default_factory=dict)
+    metadata: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.scale <= 0:
-            raise ValueError("scene scale must be positive")
-        ids = [r.id for r in self.contact_regions]
+        _nonempty_string(self.coordinate_system, "coordinate_system")
+        object.__setattr__(self, "scale", _positive_real(self.scale, "scene scale"))
+        walls = _tuple(self.walls, "scene walls")
+        regions = _tuple(self.contact_regions, "scene contact_regions")
+        goals = _tuple(self.goal_regions, "scene goal_regions")
+        if any(not isinstance(wall, WallSurface) for wall in walls):
+            raise ValueError("scene walls must contain WallSurface values")
+        if any(not isinstance(region, ContactRegion) for region in regions):
+            raise ValueError("scene contact_regions must contain ContactRegion values")
+        wall_ids = [wall.id for wall in walls]
+        if len(wall_ids) != len(set(wall_ids)):
+            raise ValueError("wall ids must be unique")
+        ids = [region.id for region in regions]
         if len(ids) != len(set(ids)):
             raise ValueError("contact region ids must be unique")
+        if not isinstance(self.start_configuration, Mapping):
+            raise ValueError("start_configuration must be a mapping")
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError("metadata must be a mapping")
+        starts = dict(self.start_configuration)
+        metadata = dict(self.metadata)
+        for limb, region_id in starts.items():
+            if not isinstance(limb, Limb):
+                raise ValueError("start_configuration keys must be Limb values")
+            _nonempty_string(region_id, "start_configuration region id")
+        for region_id in goals:
+            _nonempty_string(region_id, "goal region id")
+        if any(not isinstance(key, str) or not isinstance(value, str)
+               for key, value in metadata.items()):
+            raise ValueError("metadata keys and values must be strings")
         known = set(ids)
-        unknown = [rid for rid in self.start_configuration.values() if rid not in known]
-        unknown += [rid for rid in self.goal_regions if rid not in known]
+        unknown = [rid for rid in starts.values() if rid not in known]
+        unknown += [rid for rid in goals if rid not in known]
         if unknown:
             raise ValueError(f"unknown contact region ids: {unknown}")
+        object.__setattr__(self, "walls", walls)
+        object.__setattr__(self, "contact_regions", regions)
+        object.__setattr__(self, "goal_regions", goals)
+        object.__setattr__(self, "start_configuration", _ImmutableMapping(starts))
+        object.__setattr__(self, "metadata", _ImmutableMapping(metadata))
 
     def region(self, region_id: str) -> ContactRegion:
         for region in self.contact_regions:

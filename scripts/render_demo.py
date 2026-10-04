@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 import json
@@ -127,7 +128,7 @@ def _json_value(value: Any) -> Any:
         return value.value
     if isinstance(value, Path):
         return str(value)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {_json_value(k): _json_value(v) for k, v in value.items()}
     if isinstance(value, (set, frozenset)):
         return sorted(_json_value(v) for v in value)

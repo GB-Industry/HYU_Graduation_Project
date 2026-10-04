@@ -8,7 +8,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from boulder_v1 import ClimberProfile, build_mjcf, compile_model, make_synthetic_scene
+from boulder_v1 import (
+    ClimberProfile, GraspManager, Limb, TransitionStatus,
+    build_mjcf, compile_model, make_synthetic_scene,
+)
 from boulder_v1.runtime import mujoco_available
 from scripts import view_scene
 from scripts.view_scene import PROFILES, configure_camera, validate_scene_headlessly
@@ -105,6 +108,7 @@ class ViewSceneTests(unittest.TestCase):
                 self.assertTrue(validate_scene_headlessly(profile_name, mode="stance", steps=50, verbose=False))
                 self.assertFalse(validate_scene_headlessly(profile_name, mode="transition", steps=50, verbose=False))
                 self.assertTrue(validate_scene_headlessly(profile_name, mode="transition", steps=210, verbose=False))
+                self.assertTrue(validate_scene_headlessly(profile_name, mode="sequence", verbose=False))
                 self.assertTrue(validate_scene_headlessly(profile_name, mode="pose", steps=50, verbose=False))
                 self.assertTrue(validate_scene_headlessly(profile_name, mode="free", steps=50, verbose=False))
 
@@ -128,10 +132,34 @@ class ViewSceneTests(unittest.TestCase):
         self.assertIn("duration:", text)
         self.assertIn("[SUCCESS] Requested movement completed", text)
 
-    def test_headless_production_long_sequence_failure(self):
+    def test_headless_controlled_capture_refusal(self):
+        original_can_attach = GraspManager.can_attach
+
+        def refuse_capture(manager, limb, region, *args, **kwargs):
+            if limb == Limb.LEFT_HAND and region.id == "H7":
+                return False
+            return original_can_attach(manager, limb, region, *args, **kwargs)
+
         output = StringIO()
-        with redirect_stdout(output):
-            self.assertFalse(validate_scene_headlessly("long_reach_lower_grip", mode="sequence", steps=210))
+        # The corrected model normally succeeds; exercise a real trajectory with
+        # only LH/H7 eligibility refused, leaving native stepping/results intact.
+        with redirect_stdout(output), patch.object(
+            GraspManager, "can_attach", autospec=True, side_effect=refuse_capture
+        ), patch.object(view_scene, "_report_sequence_result", wraps=view_scene._report_sequence_result) as report:
+            self.assertFalse(validate_scene_headlessly("long_reach_lower_grip", mode="sequence"))
+        report.assert_called_once()
+        result = report.call_args.args[0]
+        self.assertFalse(result.success)
+        self.assertEqual(result.completed_moves, 2)
+        self.assertEqual(result.failed_move_index, 2)
+        self.assertEqual(result.total_steps, 710)
+        self.assertEqual([move.status for move in result.transition_results],
+                         [TransitionStatus.SUCCESS, TransitionStatus.SUCCESS, TransitionStatus.ATTACH_FAILURE])
+        self.assertEqual([move.steps for move in result.transition_results], [250, 250, 210])
+        self.assertEqual(result.final_contact_configuration,
+                         {Limb.RIGHT_HAND: "H5", Limb.LEFT_FOOT: "H6", Limb.RIGHT_FOOT: "H2"})
+        self.assertFalse(result.transition_results[-1].target_captured)
+        self.assertFalse(result.transition_results[-1].eligibility_detected)
         text = output.getvalue()
         self.assertIn("Completed moves: 2/3", text)
         self.assertIn("Failed move: 3", text)
@@ -141,6 +169,7 @@ class ViewSceneTests(unittest.TestCase):
         self.assertNotIn("LEFT_HAND:", final_contacts)
         self.assertIn("RIGHT_HAND:H5", final_contacts)
         self.assertIn("LEFT_FOOT:H6", final_contacts)
+        self.assertIn("RIGHT_FOOT:H2", final_contacts)
         self.assertIn("[FAILURE]", text)
         self.assertNotIn("[SUCCESS]", text)
 
@@ -208,7 +237,7 @@ class ViewSceneTests(unittest.TestCase):
         for profile, mode, steps, status in (
             ("base", "transition", 50, "INCOMPLETE"),
             ("base", "sequence", 50, "INCOMPLETE"),
-            ("long_reach_lower_grip", "sequence", 210, "ATTACH_FAILURE"),
+            ("long_reach_lower_grip", "sequence", 50, "INCOMPLETE"),
         ):
             with self.subTest(profile=profile, mode=mode, steps=steps):
                 proc = subprocess.run(
@@ -253,13 +282,25 @@ class ViewSceneTests(unittest.TestCase):
     def test_interactive_executor_matches_headless_and_freezes_endpoint(self):
         import mujoco.viewer
 
-        for profile, mode, steps, success, overlay in (
-            ("base", "transition", 210, True, True),
-            ("base", "sequence", 210, True, True),
-            ("long_reach_lower_grip", "sequence", 210, False, True),
-            ("base", "transition", 50, False, False),
+        original_can_attach = GraspManager.can_attach
+
+        def refuse_capture(manager, limb, region, *args, **kwargs):
+            if limb == Limb.LEFT_HAND and region.id == "H7":
+                return False
+            return original_can_attach(manager, limb, region, *args, **kwargs)
+
+        for profile, mode, steps, success, overlay, injected in (
+            ("base", "transition", 210, True, True, False),
+            ("base", "sequence", 210, True, True, False),
+            ("long_reach_lower_grip", "sequence", 210, True, True, False),
+            ("long_reach_lower_grip", "sequence", 210, False, True, True),
+            ("base", "transition", 50, False, False, False),
         ):
-            with self.subTest(profile=profile, mode=mode, steps=steps):
+            # Apply the same capture-only fault to baseline and GUI execution.
+            with self.subTest(profile=profile, mode=mode, steps=steps, injected=injected), (
+                patch.object(GraspManager, "can_attach", autospec=True, side_effect=refuse_capture)
+                if injected else nullcontext()
+            ):
                 viewer = _FakeViewer(overlay=overlay)
                 output = StringIO()
                 executor = view_scene.execute_transition_sequence
@@ -317,10 +358,25 @@ class ViewSceneTests(unittest.TestCase):
                 self.assertFalse(np.shares_memory(viewer.data.qacc_warmstart, viewer.live_data.qacc_warmstart))
                 self.assertEqual(viewer.result, baseline)
                 self.assertEqual(viewer.result.success, success)
+                if injected:
+                    self.assertEqual(viewer.result.failed_move_index, 2)
+                    self.assertEqual(viewer.result.completed_moves, 2)
+                    self.assertEqual(viewer.result.total_steps, 710)
+                    self.assertEqual([move.status for move in viewer.result.transition_results],
+                                     [TransitionStatus.SUCCESS, TransitionStatus.SUCCESS, TransitionStatus.ATTACH_FAILURE])
+                    self.assertEqual([move.steps for move in viewer.result.transition_results], [250, 250, 210])
+                    self.assertNotIn(Limb.LEFT_HAND, viewer.result.final_contact_configuration)
+                    self.assertFalse(viewer.result.transition_results[-1].target_captured)
+                    self.assertFalse(viewer.result.transition_results[-1].eligibility_detected)
+                    for hold in ("H3", "H7"):
+                        self.assertFalse(viewer.live_data.eq_active[
+                            viewer.live_model.equality(f"grasp_left_hand_{hold}").id])
                 self.assertEqual(viewer.frozen_frames, 3)
                 self.assertEqual(viewer.snapshots[-4:], [viewer.snapshots[-1]] * 4)
                 self.assertEqual(viewer.live_snapshots[-4:], [viewer.live_snapshots[-1]] * 4)
                 self.assertEqual(_integration_state(viewer.live_model, viewer.live_data), viewer.live_snapshots[-1])
+                self.assertEqual(_integration_state(viewer.live_model, viewer.live_data),
+                                 _integration_state(baseline_model, baseline_data))
                 self.assertEqual(viewer.live_data.time, viewer.result.final_state_summary.time)
                 self.assertEqual(viewer.snapshots[-1][0], viewer.result.final_state_summary.time)
                 self.assertEqual(viewer.snapshots[-1][1], viewer.result.final_state_summary.qpos)
@@ -348,6 +404,13 @@ class ViewSceneTests(unittest.TestCase):
                     self.assertIn(f"Reason: {terminals[-1].result.reason}", final_text)
                     if not success:
                         self.assertIn(f"FAILURE/{terminals[-1].result.status.value}", final_text)
+                    if injected:
+                        self.assertIn("Move 3/3: LEFT_HAND H3 -> H7", final_text)
+                        self.assertIn("phase=stabilized_stance", final_text)
+                        attachments = next(line for line in final_text.splitlines() if "Attachments:" in line)
+                        self.assertNotIn("LEFT_HAND:", attachments)
+                        for contact in ("RIGHT_HAND:H5", "LEFT_FOOT:H6", "RIGHT_FOOT:H2"):
+                            self.assertIn(contact, attachments)
                 else:
                     self.assertFalse(viewer.text_frames)
                     self.assertIn("FAILURE/INCOMPLETE", output.getvalue())

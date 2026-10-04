@@ -191,11 +191,22 @@ class RenderDemoTests(unittest.TestCase):
             self.assertNotIn(Limb.RIGHT_HAND.value, manifest["endpoint"]["active_attachments"])
             self.assertTrue(res["endpoint"].exists())
 
-    def test_production_sequence_failure_and_observer_physics_equality(self):
+    def test_controlled_capture_refusal_and_observer_physics_equality(self):
         import mujoco
-        from boulder_v1 import TransitionRequest, TransitionStatus
+        from boulder_v1 import GraspManager, TransitionRequest, TransitionStatus
         from scripts import render_demo
 
+        original_can_attach = GraspManager.can_attach
+
+        def refuse_capture(manager, limb, region, *args, **kwargs):
+            if limb == Limb.LEFT_HAND and region.id == "H7":
+                return False
+            return original_can_attach(manager, limb, region, *args, **kwargs)
+
+        # Corrected mass/inertia, shoulder ROM and collision proxies allow normal
+        # long-profile success. Inject only a capture gate, not a fake result/pose.
+        self.enterContext(mock.patch.object(
+            GraspManager, "can_attach", autospec=True, side_effect=refuse_capture))
         profile = render_demo.PROFILES["long_reach_lower_grip"]
         scene = render_demo.make_synthetic_scene()
         model = render_demo.compile_model(render_demo.build_mjcf(scene, profile))
@@ -231,11 +242,16 @@ class RenderDemoTests(unittest.TestCase):
             physics = res["physics_result"]
             self.assertEqual(render_demo._json_value(physics), render_demo._json_value(baseline))
             self.assertEqual(observer.call_count, res["frame_count"])
+            self.assertFalse(physics.success)
             self.assertEqual(physics.completed_moves, 2)
             self.assertEqual(physics.failed_move_index, 2)
             self.assertEqual([result.status for result in physics.transition_results],
                              [TransitionStatus.SUCCESS, TransitionStatus.SUCCESS, TransitionStatus.ATTACH_FAILURE])
             self.assertEqual(physics.total_steps, 710)
+            self.assertEqual([result.steps for result in physics.transition_results], [250, 250, 210])
+            self.assertFalse(physics.transition_results[-1].target_captured)
+            self.assertFalse(physics.transition_results[-1].eligibility_detected)
+            self.assertNotIn(Limb.LEFT_HAND, physics.final_contact_configuration)
             np.testing.assert_array_equal(physics.final_state_summary.qpos, data.qpos)
             np.testing.assert_array_equal(physics.final_state_summary.qvel, data.qvel)
             np.testing.assert_array_equal(physics.final_state_summary.ctrl, data.ctrl)
@@ -252,6 +268,13 @@ class RenderDemoTests(unittest.TestCase):
                                  Limb.RIGHT_FOOT.value: "H2"}
             self.assertEqual(endpoint["contact_configuration"], expected_contacts)
             self.assertEqual(set(endpoint["active_attachments"]), set(expected_contacts))
+            self.assertEqual(physics.final_contact_configuration, manager.contact_configuration())
+            for limb, attachment in manager.active_attachments().items():
+                self.assertTrue(data.eq_active[attachment.eq_id])
+                self.assertEqual(endpoint["active_attachments"][limb.value]["eq_name"], attachment.eq_name)
+                self.assertEqual(endpoint["active_attachments"][limb.value]["region"]["id"], attachment.region.id)
+            for hold in ("H3", "H7"):
+                self.assertFalse(data.eq_active[model.equality(f"grasp_left_hand_{hold}").id])
             self.assertEqual(hud.call_args.args[3], endpoint)
             self.assertIn("FAILURE/ATTACH_FAILURE", montage.call_args.args[2]["03_move3_lh"])
             manifest = json.loads(res["manifest"].read_text())
@@ -260,6 +283,7 @@ class RenderDemoTests(unittest.TestCase):
             self.assertTrue(res["keyframes"]["03_move3_lh"].exists())
             frames = manifest["frames"]
             self.assertEqual(len(frames), res["frame_count"])
+            self.assertEqual({frame["move_index"] for frame in frames}, {0, 1, 2})
             self.assertEqual([frame["steps"] for frame in frames if frame["terminal"]], [250, 250, 210])
             for index in (1, 2):
                 previous = next(frame for frame in frames if frame["move_index"] == index - 1 and frame["terminal"])
@@ -411,7 +435,9 @@ class RenderDemoTests(unittest.TestCase):
                     self.assertTrue(Path(manifest["artifacts"]["endpoint"]).exists())
                     self.assertEqual(manifest["artifacts"]["keyframes"], {})
 
-    def test_cli_production_sequence_failure_preserves_endpoint_and_manifest(self):
+    def test_cli_production_sequence_success_preserves_live_endpoint_and_manifest(self):
+        from scripts import render_demo
+
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         with tempfile.TemporaryDirectory() as tmpdir:
             proc = subprocess.run(
@@ -419,33 +445,58 @@ class RenderDemoTests(unittest.TestCase):
                  "--profile", "long_reach_lower_grip", "--width", "320", "--height", "180",
                  "--no-keyframes", "--output", tmpdir],
                 cwd=ROOT, env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(proc.returncode, 1, f"stdout: {proc.stdout}\nstderr: {proc.stderr}")
-            self.assertIn("FAILURE/ATTACH_FAILURE", proc.stdout)
-            self.assertNotIn("[SUCCESS]", proc.stdout)
+            self.assertEqual(proc.returncode, 0, f"stdout: {proc.stdout}\nstderr: {proc.stderr}")
+            self.assertIn("[SUCCESS]", proc.stdout)
+            self.assertNotIn("FAILURE/", proc.stdout)
             manifest = json.loads((Path(tmpdir) / "sequence_long_reach_lower_grip.json").read_text())
-            self.assertFalse(manifest["success"])
-            self.assertEqual(manifest["status"], "ATTACH_FAILURE")
+            # Model corrections invalidate the old physical-failure expectation;
+            # SUCCESS records scripted completion, not a feasibility certificate.
+            self.assertTrue(manifest["success"])
+            self.assertEqual(manifest["status"], "SUCCESS")
             self.assertEqual(manifest["resolution"], [320, 180])
             self.assertEqual([(request["steps"], request["settle_steps_after"])
                               for request in manifest["requests"]], [(210, 40)] * 3)
             physics = manifest["physics_result"]
-            self.assertEqual(physics["completed_moves"], 2)
-            self.assertEqual(physics["failed_move_index"], 2)
-            self.assertEqual(physics["total_steps"], 710)
+            self.assertTrue(physics["success"])
+            self.assertEqual(physics["completed_moves"], 3)
+            self.assertIsNone(physics["failed_move_index"])
+            self.assertEqual(physics["total_steps"], 750)
+            self.assertAlmostEqual(physics["total_time"], 1.5)
             self.assertEqual([result["status"] for result in physics["transition_results"]],
-                             ["SUCCESS", "SUCCESS", "ATTACH_FAILURE"])
+                             ["SUCCESS"] * 3)
+            self.assertEqual([result["steps"] for result in physics["transition_results"]], [250] * 3)
+            self.assertTrue(physics["transition_results"][-1]["target_captured"])
+            self.assertTrue(physics["transition_results"][-1]["eligibility_detected"])
             endpoint = manifest["endpoint"]
-            self.assertEqual(endpoint["status_label"], "FAILURE/ATTACH_FAILURE")
+            self.assertEqual(endpoint["status_label"], "SUCCESS")
             self.assertTrue(endpoint["terminal"])
             self.assertEqual(endpoint["move_index"], 2)
             self.assertEqual(endpoint["limb"], Limb.LEFT_HAND.value)
             self.assertEqual((endpoint["source_hold"], endpoint["target_hold"]), ("H3", "H7"))
             self.assertEqual(endpoint["phase"], physics["transition_results"][-1]["phases_traversed"][-1])
-            contacts = {Limb.RIGHT_HAND.value: "H5", Limb.LEFT_FOOT.value: "H6", Limb.RIGHT_FOOT.value: "H2"}
+            self.assertEqual(endpoint["phase"], "stabilized_stance")
+            contacts = {Limb.RIGHT_HAND.value: "H5", Limb.LEFT_FOOT.value: "H6",
+                        Limb.RIGHT_FOOT.value: "H2", Limb.LEFT_HAND.value: "H7"}
             self.assertEqual(endpoint["contact_configuration"], contacts)
             self.assertEqual(physics["final_contact_configuration"], contacts)
             self.assertEqual(set(endpoint["active_attachments"]), set(contacts))
-            self.assertEqual(endpoint["steps"], 210)
+            model = render_demo.compile_model(render_demo.build_mjcf(
+                render_demo.make_synthetic_scene(), render_demo.PROFILES["long_reach_lower_grip"]))
+            constraints = {limb: f"grasp_{limb.lower()}_{hold}" for limb, hold in contacts.items()}
+            self.assertEqual(physics["final_state_summary"]["attachment_constraints"], constraints)
+            self.assertEqual({index for index, active in enumerate(physics["final_state_summary"]["eq_active"])
+                              if active}, {model.equality(name).id for name in constraints.values()})
+            for limb, hold in contacts.items():
+                attachment = endpoint["active_attachments"][limb]
+                self.assertEqual(attachment["limb"], limb)
+                self.assertEqual(attachment["region"]["id"], hold)
+                self.assertEqual(attachment["eq_name"], constraints[limb])
+                self.assertEqual(attachment["eq_id"], model.equality(constraints[limb]).id)
+            self.assertEqual(endpoint["steps"], 250)
+            self.assertAlmostEqual(endpoint["time"], 1.5)
+            self.assertTrue(endpoint["finite"])
+            self.assertTrue(endpoint["pose_available"])
+            self.assertEqual([frame["steps"] for frame in manifest["frames"] if frame["terminal"]], [250] * 3)
             self.assertEqual(manifest["frames"][-1], endpoint)
             self.assertEqual(manifest["artifacts"]["keyframes"], {})
             endpoint_path = Path(manifest["artifacts"]["endpoint"])

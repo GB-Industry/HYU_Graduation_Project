@@ -1,4 +1,5 @@
 import re
+from dataclasses import replace
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -34,12 +35,13 @@ class MJCFBuilderTests(unittest.TestCase):
         self.assertEqual(root.tag, "mujoco")
         self.assertIsNotNone(root.find("./worldbody/body[@name='climber_root']/body[@name='pelvis']"))
 
-    def test_free_root_has_positive_inertial(self):
+    def test_free_root_uses_rigid_pelvis_mass_budget(self):
         xml = build_mjcf(self.scene, ClimberProfile(name="base"))
         root = ET.fromstring(xml)
         inertial = root.find("./worldbody/body[@name='climber_root']/inertial")
-        self.assertIsNotNone(inertial)
-        self.assertGreater(float(inertial.attrib["mass"]), 0.0)
+        self.assertIsNone(inertial)  # Massless frame; welded pelvis carries the budget.
+        inertial = root.find("./worldbody/body[@name='climber_root']/body[@name='pelvis']/inertial")
+        self.assertEqual(float(inertial.attrib["mass"]), 10.0)
         self.assertTrue(all(float(v) > 0.0 for v in inertial.attrib["diaginertia"].split()))
 
     def test_morphology_changes_segment_length(self):
@@ -66,8 +68,8 @@ class MJCFBuilderTests(unittest.TestCase):
         pelvis_light = float(root_light.find(".//geom[@name='pelvis_geom']").attrib["mass"])
         pelvis_heavy = float(root_heavy.find(".//geom[@name='pelvis_geom']").attrib["mass"])
         self.assertLess(pelvis_light, pelvis_heavy)
-        self.assertAlmostEqual(pelvis_light, 9.0 * 0.8, places=2)
-        self.assertAlmostEqual(pelvis_heavy, 9.0 * 1.2, places=2)
+        self.assertAlmostEqual(pelvis_light, 10.0 * 0.8, places=2)
+        self.assertAlmostEqual(pelvis_heavy, 10.0 * 1.2, places=2)
 
     def test_humanoid_topology_and_dof(self):
         """Verify 25 actuated DoF (in target range 23-27) and anthropomorphic body segments."""
@@ -178,7 +180,7 @@ class MJCFBuilderTests(unittest.TestCase):
                 self.assertIsNotNone(ex, f"Missing contact exclusion for {b} and {wall.id}")
 
     def test_refined_morphology_ellipsoids_and_inertias(self):
-        """Verify v1.4.1 anatomical ellipsoids and explicit segmental inertias on torso."""
+        """Structural regression; compiled analytical tensors are tested separately."""
         xml = build_mjcf(self.scene, ClimberProfile(name="base"))
         root = ET.fromstring(xml)
 
@@ -192,7 +194,7 @@ class MJCFBuilderTests(unittest.TestCase):
             self.assertIsNotNone(geom, f"Missing {geom_name} on {body_name}")
             self.assertEqual(geom.attrib.get("type"), "ellipsoid", f"{geom_name} must be an ellipsoid")
 
-        # Explicit physiological inertias on torso bodies
+        # Explicit simplified ellipsoid inertias, not physiological calibration.
         for body_name in ("pelvis", "abdomen", "chest"):
             inertial = root.find(f".//body[@name='{body_name}']/inertial")
             self.assertIsNotNone(inertial, f"Missing explicit <inertial> on {body_name}")
@@ -228,6 +230,53 @@ class MJCFBuilderTests(unittest.TestCase):
 
             frictions = [float(f) for f in shoe.attrib.get("friction").split()]
             self.assertGreaterEqual(frictions[0], 1.5, "Shoe sliding friction must be >= 1.5 for bouldering rubber")
+
+    def test_backend_rejects_unsupported_scene_features_before_compile(self):
+        from boulder_v1.schema import Affordance, Limb, SourceType
+
+        cases = [replace(self.scene, scale=2),
+                 replace(self.scene, walls=(replace(self.scene.walls[0], normal=(1, 0, 0)),))]
+        for source in (SourceType.VOLUME, SourceType.EDGE):
+            cases.append(replace(self.scene, contact_regions=(replace(self.scene.contact_regions[0], source_type=source),
+                                                               *self.scene.contact_regions[1:])))
+        for mode in (Affordance.GRASP, Affordance.STEP):
+            patch = replace(self.scene.region("WALL_PATCH"), affordances=frozenset([mode, Affordance.PRESS]))
+            cases.append(replace(self.scene, contact_regions=(*self.scene.contact_regions[:-1], patch)))
+        starts = dict(self.scene.start_configuration)
+        starts[Limb.LEFT_HAND] = "WALL_PATCH"
+        cases.append(replace(self.scene, start_configuration=starts))
+        for scene in cases:
+            with self.subTest(scene=scene), self.assertRaises(ValueError):
+                build_mjcf(scene, ClimberProfile(name="base"))
+        xml = build_mjcf(self.scene, ClimberProfile(name="base"))
+        self.assertNotIn('site_WALL_PATCH', xml)  # PRESS/SMEAR patch is metadata only.
+
+    def test_tiny_values_are_preserved_and_derived_failures_rejected(self):
+        from boulder_v1.mjcf_builder import _f
+        from boulder_v1.runtime import compile_model
+
+        for value in (1e-5, -1e-5, 1e-8, 6e-5):
+            self.assertEqual(float(_f(value)), value)
+            self.assertNotEqual(float(_f(value)), 0)
+        tiny = replace(self.scene.contact_regions[0], radius=1e-5)
+        scene = replace(self.scene, contact_regions=(tiny, *self.scene.contact_regions[1:]))
+        model = compile_model(build_mjcf(scene, ClimberProfile(name="tiny", strength_scale=1e-6)))
+        self.assertEqual(model.geom("geom_H1").size[0], 1e-5)
+        self.assertGreater(model.actuator_gear[0, 0], 0)
+        for updates in ({"strength_scale": 1e308}, {"strength_scale": 1e152}, {"strength_scale": 1e-310},
+                        {"mass_scale": 1e308}, {"mass_scale": 1e-300},
+                        {"forearm_length": 1e308}, {"torso_length": 1e308}, {"upper_arm_length": 1e-300},
+                        {"upper_arm_length": 1e8},
+                        {"rom_scale": 1e-300}, {"rom_scale": 2}):
+            with self.subTest(updates=updates), self.assertRaises(ValueError):
+                build_mjcf(self.scene, ClimberProfile(name="unsupported", **updates))
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.assertRaises(ValueError):
+                _f(value)
+        for updates in ({"friction": 1e308}, {"friction": 1e-310}):
+            wall = replace(self.scene.walls[0], **updates)
+            with self.assertRaises(ValueError):
+                build_mjcf(replace(self.scene, walls=(wall,)), ClimberProfile(name="base"))
 
 
 if __name__ == "__main__":

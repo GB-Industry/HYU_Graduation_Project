@@ -26,6 +26,16 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(result.finite)
         self.assertEqual(result.steps, 50)
         self.assertGreater(result.nu, 0)
+        import mujoco
+        from unittest import mock
+
+        malformed = xml.replace('gear="90.0"', 'gear="1e154"', 1)
+        self.assertNotEqual(malformed, xml)
+        with mock.patch.object(mujoco, "mj_forward", side_effect=AssertionError("bad model must not be forwarded")), \
+                mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("bad model must not be integrated")):
+            for execute in (compile_model, smoke_step, run_pose_control):
+                with self.subTest(execute=execute.__name__), self.assertRaisesRegex(ValueError, "compiled model numerics"):
+                    execute(malformed)
 
     @unittest.skipUnless(mujoco_available(), "MuJoCo package unavailable")
     def test_end_effector_sites_queryable(self):
@@ -86,6 +96,22 @@ class RuntimeTests(unittest.TestCase):
             res_long.end_effector_positions["left_hand_site"],
             res_compact.end_effector_positions["left_hand_site"],
         )
+
+    def test_debug_reference_pose_is_rejected_when_outside_profile_rom(self):
+        from unittest import mock
+        import mujoco
+        from boulder_v1.runtime import validate_reference_pose
+
+        xml = build_mjcf(make_synthetic_scene(), ClimberProfile(name="narrow", rom_scale=.1))
+        with mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("invalid reference must not be integrated")):
+            with self.assertRaisesRegex(ValueError, "violates compiled ROM"):
+                run_pose_control(xml)
+        model = compile_model(xml)
+        for quaternion in ([0, 0, 0, 0], [2, 0, 0, 0]):
+            reference = model.qpos0.copy()
+            reference[3:7] = quaternion
+            with self.assertRaisesRegex(ValueError, "must be unit length"):
+                validate_reference_pose(model, reference)
 
 
 

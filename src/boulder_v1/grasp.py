@@ -6,15 +6,13 @@ from typing import Any
 
 from .contact import GripController, GripDecision, can_attach as pure_can_attach
 from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
-from .runtime import _import_mujoco, compute_pose_control
+from .runtime import _import_mujoco, compute_pose_control, validate_reference_pose
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, Vec3
 
-# Verified deterministic static four-point climbing stance for 25-DoF humanoid (v1.5.1):
-# Root (pelvis): x=0.0000, y=-0.4609, z=1.2403, quat=[0.9832, 0.1822, -0.0105, 0.0066]
-# Left hand matches H3 (-0.38, -0.02, 1.48)
-# Right hand matches H4 (0.35, -0.02, 1.55)
-# Left foot rests on H1 (-0.33, -0.05, 0.775)
-# Right foot rests on H2 (0.33, -0.05, 0.775)
+# Existing synthetic demo reference, not a validated physical support stance.
+# Joint angles are radians. Root translation is (-0.0134, -0.6419, 1.2631)
+# before morphology offsets; initialization normalizes the rounded quaternion
+# and rejects joint angles outside the actual compiled ROM.
 STATIC_STANCE_QPOS: tuple[float, ...] = (
     -0.0134, -0.6419, 1.2631, 0.9973, -0.0729, -0.006, 0.0002,
     -0.0061, -0.2482, -0.0156,
@@ -304,21 +302,22 @@ def initialize_episode(
     initial = {limb: scene.region(hold) for limb, hold in scene.start_configuration.items()
                if limb.is_hand or attach_feet}
     for limb, region in initial.items():
-        name = get_grasp_equality_name(limb, region.id)
-        if not any(att.eq_name == name for att in gm._constraints.values()):
-            raise AttachmentStateError(f"Initial attachment {name!r} is not registered")
+        gm.registered_attachment(limb, region)
+
+    reference = list(STATIC_STANCE_QPOS)
+    if profile is not None:
+        reference[1] -= (profile.arm_reach - 0.58) * 0.70
+        reference[2] += (profile.leg_reach - 0.82) * 0.85
+    norm = math.hypot(*reference[3:7])
+    reference[3:7] = [value / norm for value in reference[3:7]]
+    # Reject rather than clip: clipping would silently change attachment geometry.
+    validate_reference_pose(model, reference)
 
     mujoco.mj_resetData(model, data)
     data.eq_active[:] = False
     gm._attachments.clear()
     gm.initialized = False
-    data.qpos[: len(STATIC_STANCE_QPOS)] = STATIC_STANCE_QPOS
-    if profile is not None:
-        # Adapt root based on reach deltas relative to base profile (arm=0.58m, leg=0.82m)
-        delta_arm = profile.arm_reach - 0.58
-        delta_leg = profile.leg_reach - 0.82
-        data.qpos[1] -= delta_arm * 0.70
-        data.qpos[2] += delta_leg * 0.85
+    data.qpos[:] = reference
     data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
 
