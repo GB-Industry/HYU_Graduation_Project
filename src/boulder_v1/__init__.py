@@ -51,6 +51,8 @@ from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Lim
 from .support import FootContact, FootSupportSensor, FootSupportState, FootStatus
 from .static_state import StaticReference, ReadinessTracker, ReadinessEvidence, initialize_static_reference
 from .static_control import StaticStatus, estimate_static_feedforward, execute_static_hold, run_static_benchmark
+from .contact_ik import ContactIKResult, HandReferenceResult, solve_contact_pose, generate_contact_reference, solve_hand_reference
+from .single_hand import SingleHandRequest, SingleHandStatus, execute_single_hand, run_single_hand_benchmark
 
 __all__ = [
     "AttachmentStateError",
@@ -80,6 +82,15 @@ __all__ = [
     "estimate_static_feedforward",
     "execute_static_hold",
     "run_static_benchmark",
+    "ContactIKResult",
+    "HandReferenceResult",
+    "solve_contact_pose",
+    "generate_contact_reference",
+    "solve_hand_reference",
+    "SingleHandRequest",
+    "SingleHandStatus",
+    "execute_single_hand",
+    "run_single_hand_benchmark",
     "END_EFFECTOR_SITES",
     "END_EFFECTOR_SITE_NAMES",
     "GraspAttachment",

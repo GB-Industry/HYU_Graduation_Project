@@ -13,6 +13,13 @@ window, not the historical instantaneous thresholds below.
 - Stage 1 model evidence: `docs/verification/validated-foundation-stage1.md`.
 - Stage 2 contact evidence: `docs/verification/validated-foundation-stage2.md`.
 - Stage 3 static-control evidence: `docs/verification/validated-foundation-stage3.md`.
+- Stage 4 single-hand transition evidence: `docs/verification/validated-foundation-stage4.md`.
+
+Stage 4 adds one measured release/reach/strict-capture/new-readiness transition
+at both 2 ms and 1 ms. It preserves all Stage 1-3 physical/controller bounds and
+does not certify the old synthetic multi-move route or generalized route planning.
+Same-run transition evidence is available with
+`MUJOCO_GL=egl python scripts/validate_transition.py --suite all --render --summary`.
 
 Run from the authorized worktree with the canonical project environment:
 
