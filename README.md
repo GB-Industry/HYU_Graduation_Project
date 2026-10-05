@@ -2,6 +2,33 @@
 
 `Prototype v0`의 2D route proof-of-concept 다음 단계로, 승인된 프로젝트 설계의 **M0 Physics Foundation** 일부를 코드 형태로 만든 프로토타입입니다.
 
+## Validated Foundation
+
+The current physical foundation validates model integrity, unilateral frictional
+foot support, bounded hand point grasps, and deterministic static torque control.
+Controller gains are physical `Nm/rad` and `Nm*s/rad`; motor strength changes torque
+ceilings, not impedance. Physical readiness requires a sustained contact/motion
+window, not the historical instantaneous thresholds below.
+
+- Stage 1 model evidence: `docs/verification/validated-foundation-stage1.md`.
+- Stage 2 contact evidence: `docs/verification/validated-foundation-stage2.md`.
+- Stage 3 static-control evidence: `docs/verification/validated-foundation-stage3.md`.
+
+Run from the authorized worktree with the canonical project environment:
+
+```bash
+source /home/yuchan/Desktop/project/boulder_prototype/.venv/bin/activate
+export PYTHONPATH="$PWD/src"
+export PYTHONDONTWRITEBYTECODE=1
+MUJOCO_GL=egl python scripts/validate_controller.py --render --summary
+```
+
+This validates static deterministic control, not generalized climbing movement or
+complete climbing feasibility. The old physical route initializer is still rejected
+by strict capture gates. Historical v1.6 claims below are archival, not current
+physical certification; `idealized_debug` and archived test-controller fixtures are
+explicitly NONPHYSICAL.
+
 ## 이번 버전 (v1.6: Generalized Multi-Limb Transition & Sequential Execution)이 검증하는 것
 
 - `BoulderScene`을 simulation/planning 공통 scene 형식으로 사용

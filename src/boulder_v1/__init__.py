@@ -35,6 +35,8 @@ from .mjcf_builder import END_EFFECTOR_SITE_NAMES, END_EFFECTOR_SITES, build_mjc
 from .retargeter import RetargetResult, StanceSpecification, solve_retargeted_stance
 from .runtime import (
     DEFAULT_TARGET_POSE,
+    IMPEDANCE_GAINS,
+    TorqueCommand,
     PoseControlResult,
     SmokeResult,
     compile_model,
@@ -47,6 +49,8 @@ from .runtime import (
 from .scene_factory import make_synthetic_scene
 from .schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, SourceType, WallSurface
 from .support import FootContact, FootSupportSensor, FootSupportState, FootStatus
+from .static_state import StaticReference, ReadinessTracker, ReadinessEvidence, initialize_static_reference
+from .static_control import StaticStatus, estimate_static_feedforward, execute_static_hold, run_static_benchmark
 
 __all__ = [
     "AttachmentStateError",
@@ -66,6 +70,16 @@ __all__ = [
     "ClimberProfile",
     "ContactRegion",
     "DEFAULT_TARGET_POSE",
+    "IMPEDANCE_GAINS",
+    "TorqueCommand",
+    "StaticReference",
+    "ReadinessTracker",
+    "ReadinessEvidence",
+    "StaticStatus",
+    "initialize_static_reference",
+    "estimate_static_feedforward",
+    "execute_static_hold",
+    "run_static_benchmark",
     "END_EFFECTOR_SITES",
     "END_EFFECTOR_SITE_NAMES",
     "GraspAttachment",

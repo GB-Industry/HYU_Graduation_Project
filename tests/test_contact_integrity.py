@@ -78,10 +78,13 @@ class ContactIntegrityTests(unittest.TestCase):
                                                                     Limb.LEFT_FOOT: "left_foot", Limb.RIGHT_FOOT: "right_foot"})
                 manager = GraspManager(fixture.model, fixture.data, scene, profile=profile)
                 manager.synchronize_from_live()
+                # Deliberate actual hand overload, independent of controller units/gains.
+                fixture.data.xfrc_applied[fixture.model.body("left_hand").id, :3] = [0., -10_000., 0.]
                 qpos, qvel, time = fixture.data.qpos.copy(), fixture.data.qvel.copy(), fixture.data.time
-                with mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("overload must be rejected first")):
+                with mock.patch.object(mujoco, "mj_step", side_effect=AssertionError("overload must be rejected first")) as native_step:
                     result = simulate(fixture.model, fixture.data, scene, profile,
                                       steps=1, manager=manager, check_grip=False)
+                native_step.assert_not_called()
                 self.assertEqual(result.steps, 0)
                 self.assertEqual(fixture.data.time, time)
                 np.testing.assert_array_equal(fixture.data.qpos, qpos)

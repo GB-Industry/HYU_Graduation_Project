@@ -29,13 +29,14 @@ from boulder_v1.runtime import compile_model, compute_pose_control, mujoco_avail
 from boulder_v1.scene_factory import make_synthetic_scene
 from boulder_v1.schema import Affordance, ClimberProfile, Limb
 from boulder_v1.support import FootStatus
+from foundation_fixture_control import archived_normalized_pose_control
 
 
 debug_request = partial(TransitionRequest, max_attach_distance=.15)
 
 
 class IdealizedDebugLocomotionTests(unittest.TestCase):
-    """Stage 0 software contracts, never physical acquisition/support evidence."""
+    """Stage0 contracts with archived NONPHYSICAL PD, no Stage3 controller claim."""
 
     def setUp(self):
         if not mujoco_available():
@@ -47,6 +48,9 @@ class IdealizedDebugLocomotionTests(unittest.TestCase):
         self.xml = build_mjcf(self.scene, self.base_profile, contact_mode=ContactMode.IDEALIZED_DEBUG)
         self.model = compile_model(self.xml)
         self.data = mujoco.MjData(self.model)
+        archived_control = partial(archived_normalized_pose_control, default_kp=30., default_kd=3.)
+        self.enterContext(mock.patch("boulder_v1.locomotion.compute_pose_control", archived_control))
+        self.enterContext(mock.patch(f"{__name__}.compute_pose_control", archived_control))
 
     def snapshot(self, data, manager):
         import mujoco
@@ -202,7 +206,7 @@ class IdealizedDebugLocomotionTests(unittest.TestCase):
         )
         self.assertEqual(result.phase_history, expected_phases)
 
-        # Both hands should have active physical loads after reattachment to H5
+        # Debug constraint reactions, not physical support evidence.
         self.assertGreater(result.attachment_loads[Limb.LEFT_HAND], 50.0)
         self.assertGreater(result.attachment_loads[Limb.RIGHT_HAND], 50.0)
 
@@ -919,6 +923,13 @@ class IdealizedDebugLocomotionTests(unittest.TestCase):
 
 
 class PhysicalLocomotionTests(unittest.TestCase):
+    def test_archived_controller_fixture_rejects_physical_models_without_writes(self):
+        fixture = make_mixed_fixture()
+        before = get_state_summary(fixture.model, fixture.data, fixture.manager)
+        with self.assertRaisesRegex(AssertionError, "IDEALIZED_DEBUG mode 1"):
+            archived_normalized_pose_control(fixture.model, fixture.data, {})
+        self.assertEqual(get_state_summary(fixture.model, fixture.data, fixture.manager), before)
+
     def settle_fixture(self, fixture):
         """Benchmark-only native steps, not a production stance initializer."""
         import mujoco
@@ -1034,6 +1045,7 @@ class PhysicalLocomotionTests(unittest.TestCase):
 
     def test_physical_grip_failure_stops_sequence_at_actual_endpoint(self):
         import mujoco
+        import boulder_v1.locomotion as locomotion
 
         fixture = make_mixed_fixture()
         self.settle_fixture(fixture)
@@ -1042,8 +1054,34 @@ class PhysicalLocomotionTests(unittest.TestCase):
         self.assertEqual(set(initial.contact_configuration), set(Limb))
         moves = [TransitionRequest(Limb.RIGHT_HAND, "right_hand", "left_hand"),
                  TransitionRequest(Limb.LEFT_FOOT, "left_foot", "right_foot")]
+        native_control, native_step = locomotion.compute_pose_control, mujoco.mj_step
+        control_calls = 0
+        overload_call = 5
+        endpoint = [data.qpos.copy(), data.qvel.copy(), float(data.time)]
+
+        def control_with_overload(live_model, live_data, **kwargs):
+            nonlocal control_calls
+            self.assertIs(live_model, model)
+            self.assertIs(live_data, data)
+            command = native_control(live_model, live_data, **kwargs)
+            control_calls += 1
+            if control_calls == overload_call:
+                # Actual external force on the owned hand, before the capacity guard.
+                data.xfrc_applied[model.body("left_hand").id, :3] = [0., -10_000., 0.]
+            return command
+
+        def step(live_model, live_data):
+            self.assertIs(live_model, model)
+            self.assertIs(live_data, data)
+            np.testing.assert_array_equal(data.qpos, endpoint[0])
+            np.testing.assert_array_equal(data.qvel, endpoint[1])
+            self.assertEqual(data.time, endpoint[2])
+            native_step(live_model, live_data)
+            endpoint[:] = [data.qpos.copy(), data.qvel.copy(), float(data.time)]
+
         with mock.patch.object(mujoco, "mj_resetData", side_effect=AssertionError("unexpected live reset")), \
-             mock.patch.object(mujoco, "mj_step", wraps=mujoco.mj_step) as integration:
+             mock.patch.object(locomotion, "compute_pose_control", side_effect=control_with_overload), \
+             mock.patch.object(mujoco, "mj_step", side_effect=step) as integration:
             sequence = execute_transition_sequence(model, data, fixture.scene, fixture.profile, moves, manager=manager)
         self.assertFalse(sequence.success)
         self.assertEqual((sequence.completed_moves, sequence.failed_move_index), (0, 0))
@@ -1051,13 +1089,23 @@ class PhysicalLocomotionTests(unittest.TestCase):
         result = sequence.transition_results[0]
         self.assertEqual(result.status, TransitionStatus.GRIP_FAILURE)
         self.assertEqual(result.initial_state, initial)
+        self.assertEqual(control_calls, overload_call)
+        self.assertEqual(result.steps, overload_call - 1)
+        np.testing.assert_array_equal(data.qpos, endpoint[0])
+        np.testing.assert_array_equal(data.qvel, endpoint[1])
+        self.assertEqual(data.time, endpoint[2])
+        self.assertFalse(result.clock_discontinuity)
         self.assertEqual(sequence.total_steps, integration.call_count)
         self.assertEqual(sequence.total_steps, result.steps)
         self.assertAlmostEqual(sequence.total_time, result.steps * model.opt.timestep)
+        self.assertEqual(result.duration, data.time - initial.time)
+        self.assertEqual(sequence.total_time, result.duration)
+        self.assertEqual(result.final_state, sequence.final_state_summary)
         self.assertEqual(sequence.final_state_summary, get_state_summary(model, data, manager))
         self.assertEqual(sequence.final_contact_configuration, manager.contact_configuration())
         self.assertEqual(sequence.final_state_summary.contact_mode, ContactMode.PHYSICAL)
         self.assertTrue(manager.releases)
+        self.assertTrue(any(e["limb"] == Limb.LEFT_HAND.value for e in manager.releases))
         for event in manager.releases:
             limb = Limb(event["limb"])
             self.assertTrue(limb.is_hand)

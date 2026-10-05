@@ -617,9 +617,11 @@ def simulate_static_stance(
     steps: int = 500,
     check_grip: bool = True,
     settle_steps: int = 30,
-    kp: float = 5.0,
-    kd: float = 0.5,
+    kp: float | None = None,
+    kd: float | None = None,
     manager: GraspManager | None = None,
+    target_pose=None,
+    feedforward=None,
 ) -> StanceResult:
     """Simulate the static four-point stance under full gravity with a free root (NO root stabilization)."""
     mujoco = _import_mujoco()
@@ -627,13 +629,18 @@ def simulate_static_stance(
     manager.require_session(model, data, scene)
     if manager.mode == ContactMode.PHYSICAL and profile != manager.profile:
         raise AttachmentStateError("Execution profile differs from the bound contact profile")
+    targets = target_pose
+    if targets is None:
+        targets = (STATIC_STANCE_TARGETS if manager.mode == ContactMode.IDEALIZED_DEBUG else
+                   {model.joint(int(jid)).name: float(data.qpos[model.jnt_qposadr[jid]])
+                    for jid in model.actuator_trnid[:, 0]})
 
     min_root_z = float(data.qpos[2])
     actual_steps = 0
 
     for step_idx in range(steps):
         # Joint hold controller holding the static stance angles against gravity
-        compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=kp, kd=kd)
+        compute_pose_control(model, data, target_pose=targets, kp=kp, kd=kd, feedforward=feedforward)
         if manager.mode == ContactMode.PHYSICAL:
             decisions = manager.evaluate_and_update(profile)
             if any(not decision.maintain for decision in decisions.values()):

@@ -15,6 +15,7 @@ from .retargeter import StanceSpecification, solve_retargeted_stance
 from .runtime import _import_mujoco, compute_pose_control
 from .schema import BoulderScene, ClimberProfile, Limb
 from .support import MIN_FOOT_LOAD, MAX_SLIP_SPEED
+from .static_state import ReadinessTracker
 
 
 class TransitionPhase(str, Enum):
@@ -75,8 +76,8 @@ class TransitionRequest:
     source_contact_configuration: dict[Limb, str] | None = None
     target_contact_configuration: dict[Limb, str] | None = None
     steps: int = 210
-    kp: float = 30.0
-    kd: float = 3.0
+    kp: float | None = None  # Nm/rad; None selects physical joint-class impedance.
+    kd: float | None = None  # Nm*s/rad, independent of motor gear/capability.
     max_attach_distance: float = CAPTURE_DISTANCE
     check_grip: bool = True
     settle_steps_after: int = 40
@@ -229,9 +230,21 @@ def check_stabilization_readiness(
     v_lin_thresh: float = 0.60,
     v_ang_thresh: float = 3.50,
     qvel_thresh: float = 4.00,
+    *,
+    tracker: ReadinessTracker | None = None,
 ) -> tuple[bool, str]:
-    """Pragmatic stabilization criterion verifying character has settled enough for subsequent moves."""
+    """Query owned sustained history; legacy thresholds are debug-mode only.
+
+    A physical query never records an endpoint or relaxes the Stage3 limits.
+    IDEALIZED_DEBUG retains NONPHYSICAL instantaneous software regression checks.
+    """
     manager.require_session(model, data, manager.scene)
+    if manager.mode == ContactMode.PHYSICAL:
+        if tracker is None:
+            return False, "Sustained physical readiness requires authoritative endpoint history"
+        if tracker.model is not model or tracker.data is not data or tracker.manager is not manager:
+            raise AttachmentStateError("Readiness tracker is bound to a different session")
+        return tracker.check()
     values = list(data.qpos) + list(data.qvel)
     if not all(math.isfinite(float(v)) for v in values):
         return False, "Non-finite values detected in simulation state"
@@ -257,7 +270,7 @@ def check_stabilization_readiness(
     if mean_joint_vel > qvel_thresh:
         return False, f"Mean joint velocity {mean_joint_vel:.3f} rad/s exceeds threshold {qvel_thresh:.3f} rad/s"
 
-    return True, "Stabilized"
+    return True, "NONPHYSICAL idealized_debug instantaneous readiness (software regression only)"
 
 
 def simulate_three_point_support(
@@ -269,8 +282,8 @@ def simulate_three_point_support(
     steps: int = 300,
     settle_steps: int = 40,
     check_grip: bool = True,
-    kp: float = 30.0,
-    kd: float = 3.0,
+    kp: float | None = None,
+    kd: float | None = None,
     manager: GraspManager | None = None,
 ) -> ThreePointSupportResult:
     """Simulate and validate deterministic 3-point support under free-root physics."""
@@ -397,6 +410,7 @@ def execute_transition(
         raise AttachmentStateError("Transition execution requires an explicitly initialized manager")
     gm = manager
     gm.require_session(model, data, scene)
+    readiness = ReadinessTracker(model, data, gm) if gm.mode == ContactMode.PHYSICAL else None
     contacts = gm.contact_configuration()
     init_state = get_state_summary(model, data, gm)
     phase_history: list[str] = []
@@ -449,8 +463,10 @@ def execute_transition(
             or type(request.steps) is not int or request.steps <= 0
             or type(request.settle_steps_after) is not int or request.settle_steps_after < 0
             or type(request.check_grip) is not bool
-            or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
-                   for v in (request.kp, request.kd, request.max_attach_distance))
+            or any(v is not None and (not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0)
+                   for v in (request.kp, request.kd))
+            or not isinstance(request.max_attach_distance, (int, float))
+            or not math.isfinite(request.max_attach_distance) or request.max_attach_distance < 0
             or request.max_attach_distance == 0
             or gm.mode == ContactMode.PHYSICAL and (request.max_attach_distance > CAPTURE_DISTANCE or not request.check_grip)
             or request.source_hold == request.target_hold):
@@ -602,6 +618,7 @@ def execute_transition(
         if gm.mode == ContactMode.PHYSICAL:
             decisions = gm.evaluate_and_update(profile)
             if any(not decision.maintain for decision in decisions.values()):
+                readiness.invalidate("Hand grasp failed before integration")
                 status = TransitionStatus.GRIP_FAILURE
                 reason = "Hand grasp capacity/geometry failed before integration"
                 return False
@@ -613,6 +630,8 @@ def execute_transition(
         # work duration while keeping the actual reset clock in the state snapshot.
         elapsed_duration += delta if continuous_clock else timestep
         clock_discontinuity = clock_discontinuity or not continuous_clock
+        if readiness is not None:
+            readiness.sample_after_step(before)
         if (tuple(int(data.warning[w].number) for w in numerical_warnings) != warning_counts
                 or not continuous_clock):
             # MuJoCo numerical recovery may reset eq_active. Adopt that actual state
@@ -758,10 +777,10 @@ def execute_transition(
                     status = TransitionStatus.ATTACH_FAILURE
                     reason = "Actual final attachments differ from the requested transition"
                 else:
-                    is_stable, stab_reason = check_stabilization_readiness(model, data, gm)
+                    is_stable, stab_reason = check_stabilization_readiness(model, data, gm, tracker=readiness)
                     status = TransitionStatus.SUCCESS if is_stable else TransitionStatus.UNSTABLE_FINAL_STATE
-                    reason = ("Source released, target captured, phase progression and existing readiness check completed"
-                              if is_stable else f"Existing readiness check rejected final state: {stab_reason}")
+                    reason = (f"Source released, target captured, phase progression completed: {stab_reason}"
+                              if is_stable else f"Readiness rejected final state: {stab_reason}")
 
     return finish(status, reason)
 
@@ -846,8 +865,8 @@ def simulate_single_limb_reach(
     from_region_id: str = "H4",
     to_region_id: str = "H5",
     steps: int = 210,
-    kp: float = 30.0,
-    kd: float = 3.0,
+    kp: float | None = None,
+    kd: float | None = None,
     max_attach_distance: float = CAPTURE_DISTANCE,
     manager: GraspManager | None = None,
 ) -> SingleLimbTransitionResult:

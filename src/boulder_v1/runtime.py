@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Mapping
+from types import MappingProxyType
 import math
 from typing import Any
 
@@ -139,28 +141,92 @@ def get_end_effector_positions(model: Any, data: Any) -> dict[str, tuple[float, 
     return positions
 
 
+# Physical impedance, independent of motor gear/profile strength. Nm/rad, Nm*s/rad.
+IMPEDANCE_GAINS = MappingProxyType({
+    "waist": (160., 25.), "shoulder": (80., 12.), "elbow": (60., 6.),
+    "wrist": (20., 1.), "hip": (160., 25.), "knee": (120., 12.), "ankle": (40., 2.),
+})
+
+
+@dataclass(frozen=True)
+class TorqueCommand:
+    joint_names: tuple[str, ...]
+    stiffness_Nm_rad: tuple[float, ...]
+    damping_Nms_rad: tuple[float, ...]
+    desired_Nm: tuple[float, ...]
+    commanded_Nm: tuple[float, ...]
+    limits_Nm: tuple[float, ...]
+    utilization: tuple[float, ...]
+    saturated: tuple[bool, ...]
+
+
 def compute_pose_control(
     model: Any,
     data: Any,
     target_pose: dict[str, float] | None = None,
-    kp: float = 5.0,
-    kd: float = 0.5,
-) -> None:
+    kp: float | Mapping[str, float] | None = None,
+    kd: float | Mapping[str, float] | None = None,
+    *,
+    target_velocity: Mapping[str, float] | None = None,
+    feedforward: Mapping[str, float] | None = None,
+) -> TorqueCommand:
+    """Torque impedance: tau=Kp*(q_ref-q)+Kd*(qd_ref-qd)+tau_ff, then capability clamp.
+
+    Kp is Nm/rad, Kd is Nm*s/rad, positions rad, velocities rad/s, torque Nm.
+    Feedforward is explicit joint torque, never a root wrench/contact force.
+    All admission precedes live control writes. Motor gear sets capability only.
+    """
     mujoco = _import_mujoco()
     targets = target_pose if target_pose is not None else DEFAULT_TARGET_POSE
+    velocities, ff = target_velocity or {}, feedforward or {}
+    if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
+        raise ValueError("Physical control requires finite generalized state")
+    names, stiffness, damping, desired, limits = [], [], [], [], []
     for i in range(model.nu):
         jid = int(model.actuator_trnid[i, 0])
         jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
-        if not jname:
-            continue
+        if (not jname or model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_HINGE
+                or model.actuator_trntype[i] != mujoco.mjtTrn.mjTRN_JOINT
+                or model.actuator_dyntype[i] != mujoco.mjtDyn.mjDYN_NONE
+                or model.actuator_gaintype[i] != mujoco.mjtGain.mjGAIN_FIXED
+                or model.actuator_biastype[i] != mujoco.mjtBias.mjBIAS_NONE
+                or model.actuator_gainprm[i, 0] != 1.):
+            raise ValueError("Torque control requires direct scalar hinge motors")
         qadr = int(model.jnt_qposadr[jid])
         vadr = int(model.jnt_dofadr[jid])
         target_val = targets.get(jname, 0.0)
         curr_pos = float(data.qpos[qadr])
         curr_vel = float(data.qvel[vadr])
-        u = kp * (target_val - curr_pos) - kd * curr_vel
-        ctrl_min, ctrl_max = float(model.actuator_ctrlrange[i, 0]), float(model.actuator_ctrlrange[i, 1])
-        data.ctrl[i] = max(ctrl_min, min(ctrl_max, u))
+        kind = jname.removeprefix("left_").removeprefix("right_").split("_")[0]
+        gains = IMPEDANCE_GAINS.get(kind)
+        if gains is None and (kp is None or kd is None):
+            raise ValueError(f"Supply physical gains for unclassified joint {jname!r}")
+        k = kp[jname] if isinstance(kp, Mapping) else kp if kp is not None else gains[0]
+        b = kd[jname] if isinstance(kd, Mapping) else kd if kd is not None else gains[1]
+        gear = float(model.actuator_gear[i, 0])
+        lo, hi = model.actuator_ctrlrange[i]
+        values = (k, b, target_val, curr_pos, curr_vel, velocities.get(jname, 0.), ff.get(jname, 0.), gear, lo, hi)
+        if (not all(math.isfinite(float(v)) for v in values) or k < 0 or b < 0 or gear <= 0
+                or not model.actuator_ctrllimited[i] or lo >= 0 or hi <= 0 or lo != -hi
+                or model.actuator_forcelimited[i] or np.any(model.actuator_gear[i, 1:])):
+            raise ValueError("Invalid physical gains, state, reference, or direct-motor capability")
+        if model.jnt_limited[jid] and not model.jnt_range[jid, 0] <= target_val <= model.jnt_range[jid, 1]:
+            raise ValueError(f"Reference target {jname!r} violates compiled ROM")
+        names.append(jname)
+        stiffness.append(float(k))
+        damping.append(float(b))
+        desired.append(float(k * (target_val - curr_pos) + b * (velocities.get(jname, 0.) - curr_vel) + ff.get(jname, 0.)))
+        limits.append(float(gear * min(-lo, hi)))
+    known = set(names)
+    if any(set(mapping) - known for mapping in (targets, velocities, ff)):
+        raise ValueError("Reference/velocity/feedforward must identify actuated hinges")
+    requested, ceiling = np.array(desired), np.array(limits)
+    if not np.isfinite(requested).all() or not np.isfinite(ceiling).all() or np.any(ceiling <= 0):
+        raise ValueError("Nonfinite requested torque")
+    commanded = np.clip(requested, -ceiling, ceiling)
+    data.ctrl[:] = commanded / model.actuator_gear[:, 0]
+    return TorqueCommand(tuple(names), tuple(stiffness), tuple(damping), tuple(desired), tuple(commanded),
+                         tuple(limits), tuple(np.abs(commanded) / ceiling), tuple(np.abs(requested) > ceiling))
 
 
 @dataclass(frozen=True)
@@ -178,8 +244,8 @@ def run_pose_control(
     xml: str,
     target_pose: dict[str, float] | None = None,
     steps: int = 400,
-    kp: float = 5.0,
-    kd: float = 0.5,
+    kp: float | None = None,
+    kd: float | None = None,
     stabilize_root: bool = False,
 ) -> PoseControlResult:
     if steps <= 0:

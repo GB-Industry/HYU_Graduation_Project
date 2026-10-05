@@ -17,6 +17,7 @@ from boulder_v1.mjcf_builder import build_mjcf
 from boulder_v1.runtime import compile_model, mujoco_available
 from boulder_v1.scene_factory import make_synthetic_scene
 from boulder_v1.schema import ClimberProfile, ContactRegion, Limb
+from foundation_fixture_control import archived_normalized_pose_control
 
 
 class GraspTests(unittest.TestCase):
@@ -148,8 +149,9 @@ class GraspTests(unittest.TestCase):
         self.assertFalse(strong.manager.releases)
         self.assertAlmostEqual(strong.manager.get_grasp_load(Limb.LEFT_HAND), 100., delta=.1)
 
+    @mock.patch("boulder_v1.grasp.compute_pose_control", archived_normalized_pose_control)
     def test_simulate_static_stance(self):
-        """Historical debug stance remains suspended, not a physical grip certificate."""
+        """Archived NONPHYSICAL PD suspension, no Stage3 controller/grip claim."""
         res = simulate_static_stance(
             self.model,
             self.data,

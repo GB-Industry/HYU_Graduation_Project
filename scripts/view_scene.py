@@ -409,6 +409,10 @@ def launch_visual_viewer(
             print(failure_text)
     if mode == "pose":
         init_root_qpos = data.qpos[0:7].copy()
+    if mode == "stance" and not initialization_error:
+        stance_targets = (STATIC_STANCE_TARGETS if contact_mode == ContactMode.IDEALIZED_DEBUG else
+                          {model.joint(int(jid)).name: float(data.qpos[model.jnt_qposadr[jid]])
+                           for jid in model.actuator_trnid[:, 0]})
 
     exit_code = 1 if initialization_error else 0
     display_model, display_data = model, data
@@ -509,8 +513,12 @@ def launch_visual_viewer(
                 if duration is not None and step_start - start_time >= duration:
                     break
                 if mode == "stance":
-                    compute_pose_control(model, data, target_pose=STATIC_STANCE_TARGETS, kp=20.0, kd=2.0)
-                    gm.evaluate_and_update(profile)
+                    compute_pose_control(model, data, target_pose=stance_targets)
+                    if any(not d.maintain for d in gm.evaluate_and_update(profile).values()):
+                        print("[FAILURE/GRASP_OVERLOAD] Static grasp guard rejected the next interval.")
+                        sync_display()
+                        exit_code = 1
+                        break
                 elif mode == "pose":
                     compute_pose_control(model, data)
                     # Temporary root support is confined to pose debug visualization.
@@ -519,7 +527,11 @@ def launch_visual_viewer(
 
                 mujoco.mj_step(model, data)
                 if mode == "stance":
-                    gm.evaluate_and_update(profile, applied_data=data)
+                    if any(not d.maintain for d in gm.evaluate_and_update(profile, applied_data=data).values()):
+                        print("[FAILURE/GRASP_OVERLOAD] Static grasp guard rejected the applied interval.")
+                        sync_display()
+                        exit_code = 1
+                        break
 
                 if mode == "pose":
                     data.qpos[0:7] = init_root_qpos
