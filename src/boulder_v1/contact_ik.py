@@ -248,6 +248,165 @@ def solve_hand_reference(
                                "Local failure is not a global infeasibility proof")
 
 
+def solve_foot_reference(
+    model: mujoco.MjModel,
+    measured_qpos: Sequence[float],
+    limb: Limb,
+    target: Frame,
+    *,
+    max_iterations: int = 80,
+    tolerance: float = 1e-7,
+) -> HandReferenceResult:
+    """Generate a six-hinge leg reference, never physical contact admission.
+
+    Only the selected foot's hip pitch/roll/yaw, knee and ankle pitch/roll may
+    change on disposable data. Target position is the world foot END site;
+    target rotation is the actual shoe geom's full SO(3), with +Z sole normal.
+    Tangential centering and twist are not discarded. A sole-plane endpoint
+    must already include FOOT_SITE_OFFSET (11mm); no contact compression or
+    additional offset is inferred here. Geometry comes from the compiled model,
+    including the knee's axis, rather than an anatomical sign convention.
+
+    Every other qpos coordinate remains bit-for-bit measured. Each trial leg
+    tangent step has Euclidean norm at most 0.1 radians. ANY measured hinge
+    outside compiled ROM, a nonunit root quaternion or malformed/nonfinite
+    input raises ValueError before forward kinematics, without clipping live
+    soft-limit deviations. The model is read-only and no live MjData is accepted.
+
+    The immutable HandReferenceResult layout is reused, but orientation_error
+    here is full SO(3) radians and qpos may change six leg hinges, not five arm
+    hinges. Alignment remains the world +Z normal dot product. Iterations count
+    accepted scratch tangent steps. Failed qpos is diagnostic only; even a
+    converged reference claims no collision, support, acquisition, readiness or
+    dynamically trackable trajectory. The executor owns those physical checks.
+    """
+    if not isinstance(limb, Limb) or not limb.is_foot:
+        raise ValueError("Select a foot Limb for a leg-only reference")
+    try:
+        valid_tolerance = math.isfinite(tolerance) and tolerance > 0
+    except (TypeError, ValueError, OverflowError):
+        valid_tolerance = False
+    if (isinstance(max_iterations, bool) or not isinstance(max_iterations, int)
+            or max_iterations < 0 or not valid_tolerance):
+        raise ValueError("Require nonnegative integer max_iterations and positive finite tolerance")
+    try:
+        seed = np.asarray(measured_qpos, dtype=float).copy()
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Supply a complete finite measured model.nq pose") from None
+    if seed.shape != (model.nq,) or not np.isfinite(seed).all():
+        raise ValueError("Supply a complete finite measured model.nq pose")
+    issues = compiled_numerical_issues(model)
+    if issues:
+        raise ValueError(f"Invalid compiled numerics: {', '.join(issues)}")
+    if (np.count_nonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_FREE) != 1
+            or any(int(kind) not in (mujoco.mjtJoint.mjJNT_FREE, mujoco.mjtJoint.mjJNT_HINGE)
+                   for kind in model.jnt_type)):
+        raise ValueError("Foot references require one free root and scalar hinges")
+    validate_reference_pose(model, seed)
+    if not isinstance(target, Frame):
+        raise ValueError("Supply a world target Frame")
+    try:
+        position = np.asarray(target.position, dtype=float).copy()
+        rotation = np.asarray(target.rotation, dtype=float).copy()
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Foot target must have a finite position and an SO(3) rotation") from None
+    if (position.shape != (3,) or rotation.shape != (3, 3)
+            or not np.isfinite(position).all() or not np.isfinite(rotation).all()
+            or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0, atol=1e-8)
+            or not math.isclose(float(np.linalg.det(rotation)), 1., rel_tol=0, abs_tol=1e-8)):
+        raise ValueError("Foot target must have a finite position and an SO(3) rotation")
+    side = limb.value.lower().removesuffix("_foot")
+    joints = np.array([mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{side}_{name}")
+                       for name in ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")])
+    site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, END_EFFECTOR_SITES[limb])
+    geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"{limb.value.lower()}_geom")
+    if (site < 0 or geom < 0 or np.any(joints < 0)
+            or np.any(model.jnt_type[joints] != mujoco.mjtJoint.mjJNT_HINGE)
+            or model.geom_type[geom] != mujoco.mjtGeom.mjGEOM_BOX
+            or model.site_bodyid[site] != model.geom_bodyid[geom]):
+        raise ValueError("Missing compiled six-hinge leg or rigid foot site/box shoe")
+    qadr, dofs = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+    limited = model.jnt_limited[joints].astype(bool)
+    lower = np.where(limited, model.jnt_range[joints, 0], -np.inf)
+    upper = np.where(limited, model.jnt_range[joints, 1], np.inf)
+    frozen = np.ones(model.nq, dtype=bool)
+    frozen[qadr] = False
+    scratch = mujoco.MjData(model)
+    scratch.qpos[:] = seed
+    scratch.eq_active[:] = False
+    mujoco.mj_forward(model, scratch)
+
+    def measure(with_jacobian=False):
+        current = scratch.geom_xmat[geom].reshape(3, 3)
+        ep = position - scratch.site_xpos[site]
+        er = _rotation_error(current, rotation, False)
+        jacobian = None
+        if with_jacobian:
+            jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+            # Site and shoe are rigid on the same body; their angular Jacobians
+            # coincide even if their compiled local rotations differ.
+            mujoco.mj_jacSite(model, scratch, jp, jr, site)
+            jacobian = np.vstack((jp[:, dofs], .12 * jr[:, dofs]))
+        return (np.r_[ep, .12 * er], jacobian, float(np.linalg.norm(ep)),
+                float(np.linalg.norm(er)), float(np.clip(current[:, 2] @ rotation[:, 2], -1., 1.)))
+
+    iterations, damping = 0, .001
+    reason = "Iteration budget exhausted"
+    for _ in range(max_iterations + 1):
+        error, jacobian, position_error, orientation_error, alignment = measure(True)
+        if position_error <= tolerance and orientation_error <= tolerance:
+            validate_reference_pose(model, scratch.qpos)
+            return HandReferenceResult(tuple(float(v) for v in scratch.qpos), True, iterations,
+                                       position_error, orientation_error, alignment,
+                                       "Leg-only geometric reference; no contact admission attempted")
+        if iterations >= max_iterations:
+            break
+        current = scratch.qpos.copy()
+        score = float(error @ error)
+        accepted = False
+        for _ in range(5):
+            active = np.ones(6, dtype=bool)
+            step = np.zeros(6)
+            for _ in range(7):
+                j = jacobian[:, active]
+                step[:] = 0.
+                step[active] = np.linalg.solve(j.T @ j + damping ** 2 * np.eye(j.shape[1]), j.T @ error)
+                outward = (((current[qadr] <= lower + 1e-10) & (step < 0))
+                           | ((current[qadr] >= upper - 1e-10) & (step > 0)))
+                if not np.any(outward & active):
+                    break
+                active[outward] = False
+            step *= min(1., .1 / max(float(np.linalg.norm(step)), 1e-12))
+            tangent = np.zeros(model.nv)
+            tangent[dofs] = step
+            for backtrack in range(12):
+                candidate = current.copy()
+                mujoco.mj_integratePos(model, candidate, tangent, .5 ** backtrack)
+                candidate[qadr] = np.clip(candidate[qadr], lower, upper)
+                candidate[frozen] = seed[frozen]
+                scratch.qpos[:] = candidate
+                mujoco.mj_forward(model, scratch)
+                trial, _, _, _, _ = measure()
+                if np.isfinite(trial).all() and float(trial @ trial) < score - 1e-24:
+                    accepted = True
+                    break
+            if accepted:
+                iterations += 1
+                damping = max(.00001, damping * .5)
+                break
+            damping *= 10.
+        if not accepted:
+            scratch.qpos[:] = current
+            mujoco.mj_forward(model, scratch)
+            reason = "Bounded leg-only local search stalled"
+            break
+    _, _, position_error, orientation_error, alignment = measure()
+    return HandReferenceResult(tuple(float(v) for v in scratch.qpos), False, iterations,
+                               position_error, orientation_error, alignment,
+                               f"{reason}; no contact admission attempted. "
+                               "Local failure is not a global infeasibility proof")
+
+
 def solve_contact_pose(
     model: mujoco.MjModel,
     scene: BoulderScene,

@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 
-from .contact import CAPTURE_ORIENTATION
+from .contact import CAPTURE_DISTANCE, CAPTURE_ORIENTATION, effective_grip_capacity
 from .contact_geometry import ContactMode, Frame, canonical_geometry
 from .contact_ik import solve_contact_pose, solve_hand_reference
 from .locomotion import get_state_summary, _supported_hold_geometry
@@ -21,7 +21,7 @@ from .motion_support import estimate_support_torques
 from .runtime import compute_pose_control, validate_reference_pose
 from .schema import Limb
 from .static_control import execute_static_hold
-from .static_state import ReadinessEvidence, ReadinessTracker, _finite_state, _unexpected_loaded_contacts, initialize_static_reference
+from .static_state import ReadinessEvidence, ReadinessTracker, _finite_state, _integration_state, _unexpected_loaded_contacts, initialize_static_reference
 from .support import fresh_data
 
 
@@ -56,6 +56,7 @@ class SingleHandRequest:
     settle_timeout_s: float = 5.
     clearance_m: float = .02
     approach_normal: tuple[float, float, float] | None = None
+    acquisition_policy: str = "first_eligible"
 
 
 def minimum_jerk(time, duration):
@@ -136,6 +137,9 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     sustained criterion. A declared fault is a negative-test force, not support.
     Motor references retain <=0.5rad/s speed and <=2rad/s^2 acceleration across
     phases. Observer exceptions propagate after only owned force cleanup.
+    The opt-in endpoint_settle acquisition preference waits for the complete
+    reference plus 0.1s and a nonincreasing measured gap/speed. It does not change
+    the physical gate or permit an unattached palm to carry support.
     """
     manager.require_session(model, data, scene)
     initial = get_state_summary(model, data, manager)
@@ -150,6 +154,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     last_qdref = np.zeros(model.nv)
     desired_frame = None
     preflight = None
+    support_admission = None
+    final_reference = None
     intent = {}
     request_summary = None
     source_admitted = False
@@ -168,11 +174,18 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             display_model = copy.copy(model)
             display_data = mujoco.MjData(display_model)
             mujoco.mj_copyData(display_data, display_model, data)
+            before = _integration_state(model, data)
             try:
                 observer(copy.deepcopy(row), display_model, display_data)
             except Exception as error:
                 observer_error = error
                 raise
+            if not np.array_equal(before, _integration_state(model, data), equal_nan=True):
+                if row["terminal"]:
+                    observer_error = RuntimeError("Observer changed the authoritative live integration state")
+                    raise observer_error
+                audit_forces()
+                raise RuntimeError("Live state changed outside the authoritative integration owner")
 
     def state_row(snapshot=None, terminal=False):
         snapshot = manager.contact_snapshot() if snapshot is None else snapshot
@@ -240,8 +253,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                   "new_contacts": manager.contact_configuration(), "steps": steps, "duration_s": steps * dt,
                   "dt_s": dt, "phases": phases, "events": events, "released": released,
                   "capture": captures, "first_eligible": eligible,
-                  "preflight": preflight,
-                  "capture_events": copy.deepcopy(manager.capture_events), "release_events": copy.deepcopy(manager.releases),
+                   "preflight": preflight, "support_admission": support_admission,
+                   "final_reference": final_reference,
+                   "capture_events": [{**copy.deepcopy(event), "capture_margin_m": CAPTURE_DISTANCE - event["gap_m"]}
+                                      for event in manager.capture_events],
+                   "release_events": copy.deepcopy(manager.releases),
                   "three_point": {"duration_s": len(support_rows) * dt,
                                   "root_linear_max_m_s": max((s["root_linear_m_s"] for s in support_rows), default=0.),
                                   "root_angular_max_rad_s": max((s["root_angular_rad_s"] for s in support_rows), default=0.),
@@ -333,6 +349,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         if (isinstance(request.clearance_m, bool) or not isinstance(request.clearance_m, Real)
                 or not math.isfinite(request.clearance_m) or request.clearance_m < 0):
             raise ValueError("Invalid clearance distance")
+        if request.acquisition_policy not in ("first_eligible", "endpoint_settle"):
+            raise ValueError("Unknown hand acquisition policy")
         target = scene.region(request.target)
         manager.registered_attachment(request.limb, target)
         other = Limb.LEFT_HAND if request.limb == Limb.RIGHT_HAND else Limb.RIGHT_HAND
@@ -366,6 +384,48 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         return finish()
 
     supports = {l: h for l, h in intent.items() if l != request.limb}
+    support_admission = {"admitted": False, "contacts": dict(supports),
+                         "scope": "reference estimate and current native support; not dynamic feasibility proof"}
+    try:
+        snapshot = manager.contact_snapshot()
+        allowed = {frozenset((f"{l.value.lower()}_geom", f"geom_{h}")) for l, h in intent.items()}
+        applied_other = _unexpected_loaded_contacts(model, data, allowed)
+        endpoint_other = _unexpected_loaded_contacts(model, fresh_data(model, data), allowed)
+        support_admission.update(native_hands={l.value: asdict(s) for l, s in snapshot.hands.items()},
+                                 native_feet={l.value: asdict(s) for l, s in snapshot.feet.items()},
+                                 finite=_finite_state(model, data), applied_unintended=applied_other,
+                                 endpoint_unintended=endpoint_other)
+        estimate = estimate_support_torques(model, scene, profile, data.qpos, supports)
+        ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
+        torque = np.array([estimate["torques_Nm"][n] for n in names])
+        estimated_hands, estimated_feet = {}, {}
+        for l, vector in zip((Limb.LEFT_FOOT, Limb.RIGHT_FOOT, other), estimate["forces_world_N"]):
+            region = scene.region(supports[l])
+            if l.is_hand:
+                load = float(np.linalg.norm(vector))
+                capacity = effective_grip_capacity(profile, region, region.normal)
+                estimated_hands[l.value] = {"load_N": load, "capacity_N": capacity, "margin_N": capacity - load}
+            else:
+                local = np.array(canonical_geometry(region).foot_surface_frame.rotation).T @ vector
+                friction = min(1.8, region.friction)
+                estimated_feet[l.value] = {"normal_N": float(local[2]), "minimum_load_margin_N": float(local[2] - 5.),
+                                           "friction": friction,
+                                           "friction_margin_N": float(friction * local[2] - np.abs(local[:2]).sum())}
+        support_admission.update(estimate=estimate, estimated_hands=estimated_hands, estimated_feet=estimated_feet,
+                                 root_balance_residual=estimate["root_balance_residual"],
+                                 motor_utilization_max=float(np.max(np.abs(torque) / ceiling)),
+                                 motor_margin_min_Nm=float(np.min(ceiling - np.abs(torque))))
+        if (not support_admission["finite"] or applied_other or endpoint_other
+                or any(not _supported_hold_geometry(snapshot.feet[l], intent[l]) or snapshot.feet[l].slipping
+                       for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT))
+                or any(not snapshot.hands[l].active or not snapshot.hands[l].valid
+                       or snapshot.hands[l].region_id != intent[l] for l in (Limb.LEFT_HAND, Limb.RIGHT_HAND))):
+            raise ValueError("Current native source support is invalid/nonfinite or has unintended loaded contacts")
+        support_admission["admitted"] = True
+    except Exception as error:
+        status, reason = SingleHandStatus.THREE_POINT_SUPPORT_FAILURE, str(error)
+        support_admission["reason"] = reason
+        return finish()
 
     def allocation(contacts):
         return estimate_support_torques(model, scene, profile, data.qpos, contacts)["torques_Nm"]
@@ -420,7 +480,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         return True
 
     def run():
-        nonlocal status, reason, released, captures, eligible, tracker, desired_frame, owned_force, status_failure
+        nonlocal status, reason, released, captures, eligible, tracker, desired_frame, owned_force, status_failure, final_reference
         if not tracker.check()[0]:
             # A fresh owner must sample sustained native history; queries cannot inherit it.
             enter("SOURCE_STABILIZE")
@@ -478,6 +538,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         site = scratch.site(f"{request.limb.value.lower()}_site")
         begin_frame = Frame(tuple(site.xpos), tuple(tuple(v for v in row) for row in site.xmat.reshape(3, 3)))
         enter("REACH")
+        reach_start = float(data.time)
+        preceding = manager._capture_measurement(request.limb, target)
         for i in range(round((request.reach_s + request.capture_timeout_s) / dt)):
             desired_frame = reach_frame(begin_frame, frame, i * dt, request.reach_s, request.clearance_m)
             solution = solve_hand_reference(model, data.qpos, request.limb, desired_frame)
@@ -492,12 +554,22 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             if not step(qref, allocation(supports)):
                 return
             measurement = manager._capture_measurement(request.limb, target)
+            measurement["capture_margin_m"] = CAPTURE_DISTANCE - measurement["gap_m"]
             if manager.can_attach(request.limb, target):
                 if eligible is None:
-                    eligible = {"time_s": float(data.time), **measurement}
-                if manager.attach(request.limb, target):
+                    eligible = {"time_s": float(data.time), **measurement, "reach_elapsed_s": float(data.time - reach_start),
+                                "reference_time_s": i * dt, "preceding_measurement": dict(preceding)}
+                preferred = (request.acquisition_policy == "first_eligible"
+                             or i * dt >= request.reach_s + .1 - 1e-12
+                             and measurement["relative_speed_m_s"] <= preceding["relative_speed_m_s"]
+                             and measurement["gap_m"] <= preceding["gap_m"])
+                if preferred and manager.attach(request.limb, target):
                     captures = {"time_s": float(data.time), "step": steps, **measurement,
-                                "initial_reaction_N": manager.capture_events[-1]["initial_reaction_N"]}
+                                 "preceding_measurement": dict(preceding), "first_eligible_time_s": eligible["time_s"],
+                                 "reach_elapsed_s": float(data.time - reach_start), "reference_time_s": i * dt,
+                                 "reference_endpoint_error_m": float(np.linalg.norm(np.array(desired_frame.position) - frame.position)),
+                                 "acquisition_policy": request.acquisition_policy,
+                                 "initial_reaction_N": manager.capture_events[-1]["initial_reaction_N"]}
                     events.append({"event": "CAPTURED", "time_s": float(data.time), "step": steps})
                     decisions = manager.evaluate_and_update()
                     captures["post_activation_decisions"] = {l.value: asdict(d) for l, d in decisions.items()}
@@ -507,6 +579,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                           "decisions": captures["post_activation_decisions"]}
                         return
                     break
+            preceding = measurement
         if captures is None:
             status, reason = SingleHandStatus.CAPTURE_FAILURE, "No physical acquisition before declared capture timeout"
             return
@@ -534,6 +607,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             if ((i + 1) * dt >= .5 and np.max(np.abs(last_qref[qi] - settle_goal_ref[qi])) <= 1e-10
                     and np.max(np.abs(last_qdref[vi])) <= 1e-8 and tracker.evidence.ready):
                 status, reason = SingleHandStatus.SUCCESS, "Released, physically captured new hold and sustained new Stage3 readiness"
+                final_reference = new_pose.reference
                 events.append({"event": "FINAL_READY", "time_s": float(data.time), "step": steps})
                 return
         status, reason = SingleHandStatus.TIMEOUT, "Post-capture sustained readiness timeout"
@@ -545,8 +619,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         status, reason = SingleHandStatus.CONTROL_FAILURE, str(error)
     finally:
         if owned_force is not None:
-            body, original, _ = owned_force
-            data.xfrc_applied[body, :3] = original
+            body, original, declared = owned_force
+            force = data.xfrc_applied[body, :3]
+            # Caller replacements are no longer owned by this executor.
+            unchanged = force == declared
+            force[unchanged] = original[unchanged]
             owned_force = None
     return finish()
 

@@ -53,6 +53,9 @@ from .static_state import StaticReference, ReadinessTracker, ReadinessEvidence, 
 from .static_control import StaticStatus, estimate_static_feedforward, execute_static_hold, run_static_benchmark
 from .contact_ik import ContactIKResult, HandReferenceResult, solve_contact_pose, generate_contact_reference, solve_hand_reference
 from .single_hand import SingleHandRequest, SingleHandStatus, execute_single_hand, run_single_hand_benchmark
+from .contact_ik import solve_foot_reference
+from .foot_transfer import FootRequest, FootTransferStatus, execute_foot_transfer
+from .transfers import TransferRequest, execute_transfer, execute_transfer_sequence, run_transfer_benchmark
 
 __all__ = [
     "AttachmentStateError",
@@ -91,6 +94,14 @@ __all__ = [
     "SingleHandStatus",
     "execute_single_hand",
     "run_single_hand_benchmark",
+    "solve_foot_reference",
+    "FootRequest",
+    "FootTransferStatus",
+    "execute_foot_transfer",
+    "TransferRequest",
+    "execute_transfer",
+    "execute_transfer_sequence",
+    "run_transfer_benchmark",
     "END_EFFECTOR_SITES",
     "END_EFFECTOR_SITE_NAMES",
     "GraspAttachment",

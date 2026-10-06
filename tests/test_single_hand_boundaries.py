@@ -91,7 +91,15 @@ class SingleHandBoundaryTests(unittest.TestCase):
     def test_optional_hand_position_solve_failure_preserves_terminal_result(self):
         before = self.data.time
         rows = []
-        with patch.object(single_hand, "fresh_data", side_effect=ValueError("Nonfinite contact solve")):
+        native_fresh = single_hand.fresh_data
+
+        def fail_after_integration(model, measured_data):
+            # Stage5 adds a mandatory preflight solve; this fault targets the native endpoint.
+            if measured_data is self.data and measured_data.time > before:
+                raise ValueError("Nonfinite contact solve")
+            return native_fresh(model, measured_data)
+
+        with patch.object(single_hand, "fresh_data", side_effect=fail_after_integration):
             result = single_hand.execute_single_hand(*self.args, self.request,
                                                      observer=lambda row, *_: rows.append(row))
         self.assertEqual(result["status"], "CONTROL_FAILURE")
@@ -243,12 +251,19 @@ class SingleHandBoundaryTests(unittest.TestCase):
         def clock_step(model, data):
             data.time += model.opt.timestep
 
+        supports = {limb: hold for limb, hold in self.reference.contact_intent.items() if limb != self.request.limb}
+        # Stage5 preflight consumes complete diagnostics, not just the torque map.
+        # Freeze a real source estimate, retaining zero FF for this clock-only protocol.
+        estimate = single_hand.estimate_support_torques(
+            self.model, self.args[2], self.args[3], self.data.qpos, supports)
+        estimate.update(torques_Nm={name: 0. for name in self.reference.target_pose},
+                        scope="TEST_ONLY frozen production diagnostics and zero FF; clock protocol, not physical acceptance")
+
         with ExitStack() as stack:
             stack.enter_context(patch.object(single_hand, "ReadinessTracker", ClockOnlyTracker))
             stack.enter_context(patch.object(single_hand, "solve_hand_reference", side_effect=lambda m, q, *_:
                                              SimpleNamespace(qpos=tuple(q), converged=True)))
-            stack.enter_context(patch.object(single_hand, "estimate_support_torques", return_value={
-                "torques_Nm": {name: 0. for name in self.reference.target_pose}}))
+            stack.enter_context(patch.object(single_hand, "estimate_support_torques", return_value=estimate))
             stack.enter_context(patch.object(single_hand, "_unexpected_loaded_contacts", return_value=()))
             stack.enter_context(patch.object(single_hand, "_supported_hold_geometry", return_value=True))
             stack.enter_context(patch("mujoco.mj_step", side_effect=clock_step))

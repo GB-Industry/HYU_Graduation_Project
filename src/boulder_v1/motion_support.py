@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mujoco
 import numpy as np
+from collections.abc import Mapping
 
 from .contact import effective_grip_capacity
 from .contact_geometry import canonical_geometry
@@ -11,17 +12,21 @@ from .schema import Limb
 from .static_state import _foot_residual
 
 
-def estimate_support_torques(model, scene, profile, qpos, contacts):
+def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None):
     """Project nominal gravity shares onto six free-root balance rows.
 
-    Both ordinary feet and one or two bounded hands are required. Real sole/face
+    One or two ordinary feet and bounded hands are required. Real sole/face
     overlap centers define foot force points. This estimate is not measured
     support, and its forces are never injected into native physics.
     """
-    feet = (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)
+    feet = tuple(limb for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT) if limb in contacts)
     hands = tuple(limb for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND) if limb in contacts)
-    if any(limb not in contacts for limb in feet) or not hands or set(contacts) != set((*feet, *hands)):
-        raise ValueError("Support allocation requires both feet and one or two hands")
+    if (not isinstance(contacts, Mapping) or any(not isinstance(l, Limb) for l in contacts)
+            or not feet or not hands or len(feet) + len(hands) < 3 or set(contacts) != set((*feet, *hands))):
+        raise ValueError("Support allocation requires at least three declared foot/hand contacts")
+    if foot_points is not None and (not isinstance(foot_points, Mapping)
+            or any(not isinstance(l, Limb) or l not in feet for l in foot_points)):
+        raise ValueError("Measured force points must identify declared supporting feet")
     validate_reference_pose(model, qpos)
     data = mujoco.MjData(model)
     data.qpos[:] = qpos
@@ -33,10 +38,24 @@ def estimate_support_torques(model, scene, profile, qpos, contacts):
         region = scene.region(contacts[limb])
         if limb.is_foot:
             geometry = canonical_geometry(region)
-            evidence = _foot_residual(model, data, limb, region, geometry)
-            point = np.array(evidence.support_point_world)
+            if foot_points is not None and limb in foot_points:
+                point = np.array(foot_points[limb], dtype=float)
+                if point.shape != (3,) or not np.isfinite(point).all():
+                    raise ValueError("Measured foot force point must be a finite world vector")
+                face = geometry.foot_surface_frame
+                local = np.array(face.rotation).T @ (point - face.position)
+                shoe = model.geom(f"{limb.value.lower()}_geom")
+                shoe_local = data.geom_xmat[shoe.id].reshape(3, 3).T @ (point - data.geom_xpos[shoe.id])
+                if (np.any(np.abs(shoe_local) > shoe.size + .001)
+                        or geometry.shape == "box" and (abs(local[2]) > .001
+                           or np.any(np.abs(local[:2]) > np.array(geometry.size[:2]) + .001))
+                        or geometry.shape == "sphere" and abs(np.linalg.norm(point - region.position) - region.radius) > .001):
+                    raise ValueError("Estimated native force point lies outside the real shoe/surface patch")
+            else:
+                evidence = _foot_residual(model, data, limb, region, geometry)
+                point = np.array(evidence.support_point_world)
             body = int(model.geom(f"{limb.value.lower()}_geom").bodyid[0])
-            share = .45
+            share = .9 / len(feet)
         else:
             site = data.site(f"{limb.value.lower()}_site")
             point, body, share = site.xpos.copy(), int(model.site_bodyid[site.id]), .1 / len(hands)

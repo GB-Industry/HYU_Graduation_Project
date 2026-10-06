@@ -14,12 +14,20 @@ window, not the historical instantaneous thresholds below.
 - Stage 2 contact evidence: `docs/verification/validated-foundation-stage2.md`.
 - Stage 3 static-control evidence: `docs/verification/validated-foundation-stage3.md`.
 - Stage 4 single-hand transition evidence: `docs/verification/validated-foundation-stage4.md`.
+- Stage 5 transfer-family evidence: `docs/verification/validated-foundation-stage5.md`.
 
 Stage 4 adds one measured release/reach/strict-capture/new-readiness transition
 at both 2 ms and 1 ms. It preserves all Stage 1-3 physical/controller bounds and
 does not certify the old synthetic multi-move route or generalized route planning.
 Same-run transition evidence is available with
 `MUJOCO_GL=egl python scripts/validate_transition.py --suite all --render --summary`.
+
+Stage 5 extends that explicit contract to both hands, a native-contact foot
+transfer, and a no-reset two-hand sequence. Endpoint-settled hand acquisition
+reports margin inside the unchanged 1 mm gate; foot touchdown is not counted as
+support until native compression/friction and persistence are verified.
+Run `MUJOCO_GL=egl python scripts/validate_transfers.py --suite all --render --summary`.
+These are bounded movement contracts, not generalized route planning or RL.
 
 Run from the authorized worktree with the canonical project environment:
 
