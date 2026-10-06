@@ -29,6 +29,34 @@ support until native compression/friction and persistence are verified.
 Run `MUJOCO_GL=egl python scripts/validate_transfers.py --suite all --render --summary`.
 These are bounded movement contracts, not generalized route planning or RL.
 
+Stage 5 visual inspection is separate from numerical acceptance. The legacy
+640x480 telemetry videos are not accepted as usable full-body visual evidence.
+`MUJOCO_GL=egl python scripts/render_clean_transfers.py` renders the saved native
+trajectories at 1920x1080 from three cameras with an off-body essentials panel.
+See `docs/verification/validated-foundation-stage5-visual.md`: layout passes, but
+the hand/sequence whole-body motion demonstration remains inadequate.
+
+Stage 5.1 adds explicitly declared whole-body fixtures without changing physical
+gains, grip/friction limits, strict capture or readiness gates. The native matrix
+accepts eight positive and eight negative cases at 2 ms and 1 ms. Independent
+inspection of all twelve native 1 ms decoded views, with representative 2 ms
+comparisons, shows pre-release knee/hip extension and torso reorientation, a real
+foot step, and cumulative no-reset sequence posture. The historical Stage 5
+visual failure above is preserved; its deficiency is resolved only for these new
+fixtures, not for generalized naturalism or pressure inferred from geometry.
+Full regression passes (445 passed, one skipped), as do all Stage 1-5 preservation
+checks and complete decoding of all 24 new MP4s. Stage 6 has not started.
+
+See [Stage 5.1 evidence and limits](docs/verification/validated-foundation-stage5.1.md)
+and [the native 16-case report](outputs/whole-body-stage5.1/report.json).
+From the authorized worktree, after activating the canonical environment below:
+
+```bash
+MUJOCO_GL=egl python scripts/validate_whole_body.py --suite all --summary --output outputs/whole-body-stage5.1
+MUJOCO_GL=egl python scripts/render_clean_transfers.py --fixture whole_body --input outputs/whole-body-stage5.1 --dt .002 --output outputs/whole-body-clean-2ms
+MUJOCO_GL=egl python scripts/render_clean_transfers.py --fixture whole_body --input outputs/whole-body-stage5.1 --dt .001 --output outputs/whole-body-clean-1ms
+```
+
 Run from the authorized worktree with the canonical project environment:
 
 ```bash

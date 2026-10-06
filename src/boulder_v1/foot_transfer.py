@@ -75,11 +75,12 @@ def make_foot_transfer_fixture(timestep=.002, *, profile=None, target_friction=.
 
 
 def execute_foot_transfer(model, data, scene, profile, reference, manager, request, *,
-                          observer=None, keep_samples=True, fault=None):
+                          observer=None, keep_samples=True, fault=None, whole_body=None):
     """Continue the bound episode with six-leg-hinge IK and default impedance.
 
     Source admission and candidate support allocation are scratch-only. Native
     contact, not an allocation/cache/equality, owns release and acquisition.
+    Optional whole-body preparation changes scratch hinge references only.
     A declared support_loss fault is the sole optional external-force channel.
     Observers receive independent full copies; their exceptions propagate.
     """
@@ -100,6 +101,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     landing_point = None
     cache_uses = 0
     hand_decisions = {}
+    body_path = None
     joints = model.actuator_trnid[:, 0]
     qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
     names = [model.joint(int(j)).name for j in joints]
@@ -221,6 +223,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                                                if s["tracking_error_m"] is not None), default=None)}
         if keep_samples:
             result["samples"] = samples
+        if whole_body is not None and body_path is not None:
+            result["whole_body"] = {"root_target": asdict(whole_body.root_target),
+                                    "waist_target": dict(whole_body.waist_target),
+                                    "prepare_s": whole_body.prepare_s,
+                                    "preparation_samples": len(body_path)}
         return result
 
     def enter(value):
@@ -299,7 +306,12 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             raise ValueError("Foot target must be an eligible STEP HOLD")
         geometry = _canonical_surface(model, fresh_data(model, data), target)
         frame = geometry.foot_frame
-        endpoint = solve_foot_reference(model, data.qpos, request.limb, frame)
+        if whole_body is None:
+            endpoint = solve_foot_reference(model, data.qpos, request.limb, frame)
+        else:
+            from .whole_body_motion import prepare_whole_body
+            _, body_path, _ = prepare_whole_body(model, scene, profile, reference, whole_body)
+            endpoint = solve_foot_reference(model, body_path[-1], request.limb, frame)
         preflight = asdict(endpoint)
         if not endpoint.converged:
             status, reason = FootTransferStatus.REACH_INFEASIBLE, endpoint.reason
@@ -399,12 +411,23 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         endpoint_estimate = estimate_support_torques(model, scene, profile, endpoint.qpos, supports, foot_points=remaining_point)
         landing_estimate = estimate_support_torques(model, scene, profile, endpoint.qpos, new_contacts,
                                                    foot_points=candidate_points)
+        if body_path is not None:
+            # Four-contact admission applies only to preparation, never the lifted leg.
+            preparation_estimates = []
+            for pose in body_path:
+                preparation_estimates.append(estimate_support_torques(
+                    model, scene, profile, pose, intent, foot_points=points))
+                preparation_estimates.append(estimate_support_torques(
+                    model, scene, profile, pose, supports, foot_points=remaining_point))
         support_admission.update(admitted=True, estimate=estimate, endpoint_estimate=endpoint_estimate,
                                  landing_estimate=landing_estimate,
                                  root_balance_residual=estimate["root_balance_residual"])
         ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
         support_admission["motor_utilization_max"] = max(float(np.max(np.abs(
             [e["torques_Nm"][n] for n in names]) / ceiling)) for e in (estimate, endpoint_estimate, landing_estimate))
+        if body_path is not None:
+            support_admission["preparation_motor_utilization_max"] = max(float(np.max(np.abs(
+                [e["torques_Nm"][n] for n in names]) / ceiling)) for e in preparation_estimates)
     except Exception as error:
         phase = "PREFLIGHT"
         status, reason = FootTransferStatus.SUPPORT_INFEASIBLE, str(error)
@@ -513,10 +536,15 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             raise ValueError("Source did not reach sustained Stage3 readiness")
         enter("UNLOAD")
         ff4 = allocation(intent)["torques_Nm"]
-        for i in range(round(request.unload_s / dt)):
-            b, _ = minimum_jerk((i + 1) * dt, request.unload_s)
+        preparation_s = request.unload_s if whole_body is None else whole_body.prepare_s
+        for i in range(round(preparation_s / dt)):
+            b, _ = minimum_jerk((i + 1) * dt, preparation_s)
             ff3 = allocation(supports)["torques_Nm"]
-            step(seed, {n: (1 - b) * ff4[n] + b * ff3[n] for n in names})
+            goal = seed
+            if whole_body is not None:
+                from .whole_body_motion import preparation_reference
+                goal = preparation_reference(model, body_path, (i + 1) * dt, preparation_s)
+            step(goal, {n: (1 - b) * ff4[n] + b * ff3[n] for n in names})
         scratch = fresh_data(model, data)
         site = scratch.site(f"{request.limb.value.lower()}_site")
         begin = Frame(tuple(site.xpos), tuple(map(tuple, scratch.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3))))

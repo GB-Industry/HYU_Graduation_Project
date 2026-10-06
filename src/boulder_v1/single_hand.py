@@ -128,7 +128,7 @@ def _shape_reference(model, goal, previous, previous_velocity, dt):
 
 
 def execute_single_hand(model, data, scene, profile, reference, manager, request, *, observer=None,
-                        fault=None, keep_samples=True):
+                        fault=None, keep_samples=True, whole_body=None):
     """Continue a ready physical episode using unchanged Stage3 torque impedance.
 
     Safety bounds during motion are 0.10m/s root translation, 0.50rad/s root
@@ -140,6 +140,9 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     The opt-in endpoint_settle acquisition preference waits for the complete
     reference plus 0.1s and a nonincreasing measured gap/speed. It does not change
     the physical gate or permit an unattached palm to carry support.
+    Opt-in whole-body preparation coordinates all motor hinge references using
+    scratch root/waist goals; root is never commanded. Reach IK compensates the
+    actual measured body pose. Dynamic support uses real native foot points.
     """
     manager.require_session(model, data, scene)
     initial = get_state_summary(model, data, manager)
@@ -167,6 +170,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     owned_force = None
     status_failure = None
     observer_error = None
+    body_frames, body_path = None, None
 
     def observe(row):
         nonlocal observer_error
@@ -279,6 +283,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                 for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
         if keep_samples:
             result["samples"] = samples
+        if whole_body is not None and body_path is not None:
+            result["whole_body"] = {"root_target": asdict(whole_body.root_target),
+                                    "waist_target": dict(whole_body.waist_target),
+                                    "prepare_s": whole_body.prepare_s,
+                                    "preparation_samples": len(body_path)}
         return result
 
     def enter(value):
@@ -367,7 +376,13 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             axis /= np.linalg.norm(axis)
             frame = Frame(frame.position, tuple(zip(axis, np.cross(n, axis), n)))
         request_summary = asdict(request)
-        endpoint = solve_hand_reference(model, data.qpos, request.limb, frame)
+        if whole_body is None:
+            endpoint = solve_hand_reference(model, data.qpos, request.limb, frame)
+        else:
+            from .whole_body_motion import prepare_whole_body
+            body_frames, body_path, endpoint = prepare_whole_body(
+                model, scene, profile, reference, whole_body, hand_target=frame,
+                limb=request.limb, target=request.target)
         if not endpoint.converged:
             status, reason = SingleHandStatus.REACH_INFEASIBLE, endpoint.reason
             return finish()
@@ -395,7 +410,18 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                  native_feet={l.value: asdict(s) for l, s in snapshot.feet.items()},
                                  finite=_finite_state(model, data), applied_unintended=applied_other,
                                  endpoint_unintended=endpoint_other)
-        estimate = estimate_support_torques(model, scene, profile, data.qpos, supports)
+        points = None
+        if whole_body is not None:
+            points = {}
+            for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
+                actual = [c.point for c in snapshot.feet[limb].contacts
+                          if c.surface_geom == "geom_" + intent[limb] and c.admissible]
+                if not actual:
+                    raise ValueError("Whole-body admission requires actual native foot contacts")
+                points[limb] = np.mean(actual, axis=0)
+        estimate = (estimate_support_torques(model, scene, profile, data.qpos, supports)
+                    if whole_body is None else estimate_support_torques(
+                        model, scene, profile, data.qpos, supports, foot_points=points))
         ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
         torque = np.array([estimate["torques_Nm"][n] for n in names])
         estimated_hands, estimated_feet = {}, {}
@@ -428,6 +454,18 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         return finish()
 
     def allocation(contacts):
+        if whole_body is not None:
+            snapshot = manager.contact_snapshot()
+            points = {}
+            for limb, hold in contacts.items():
+                if limb.is_foot:
+                    actual = [c.point for c in snapshot.feet[limb].contacts
+                              if c.surface_geom == "geom_" + hold and c.admissible]
+                    if not actual:
+                        raise ValueError("Whole-body allocation requires actual native foot contacts")
+                    points[limb] = np.mean(actual, axis=0)
+            return estimate_support_torques(model, scene, profile, data.qpos, contacts,
+                                            foot_points=points)["torques_Nm"]
         return estimate_support_torques(model, scene, profile, data.qpos, contacts)["torques_Nm"]
 
     def step(qref, ff):
@@ -495,10 +533,15 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             return
         enter("LOAD_TRANSFER")
         ff4 = allocation(intent)
-        for i in range(round(request.transfer_s / dt)):
-            b, _ = minimum_jerk((i + 1) * dt, request.transfer_s)
+        preparation_s = request.transfer_s if whole_body is None else whole_body.prepare_s
+        for i in range(round(preparation_s / dt)):
+            b, _ = minimum_jerk((i + 1) * dt, preparation_s)
             ff3 = allocation(supports)
-            if not step(np.array(reference.qpos), {n: (1 - b) * ff4[n] + b * ff3[n] for n in names}):
+            qref = np.array(reference.qpos)
+            if whole_body is not None:
+                from .whole_body_motion import preparation_reference
+                qref = preparation_reference(model, body_path, (i + 1) * dt, preparation_s)
+            if not step(qref, {n: (1 - b) * ff4[n] + b * ff3[n] for n in names}):
                 return
         # Unload physical palm collision before disabling its bounded point grasp.
         enter("RELEASE_CLEARANCE")

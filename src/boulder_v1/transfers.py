@@ -21,6 +21,7 @@ from .locomotion import get_state_summary
 from .schema import Affordance, Limb, SourceType
 from .static_control import execute_static_hold
 from .static_state import _finite_state, _integration_state, initialize_static_reference
+from .whole_body_motion import WholeBodyMotion
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class TransferRequest:
     joint_max_rad_s: float = 1.
     hand_acquisition_policy: str = "endpoint_settle"
     hand_reach_s: float = 4.
+    whole_body: WholeBodyMotion | None = None
 
     def __post_init__(self):
         # Leave malformed inputs for atomic execution-time rejection.
@@ -106,6 +108,7 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
     """
     manager.require_session(model, data, scene)
     initial = get_state_summary(model, data, manager)
+    initial_integration = tuple(float(v) for v in _integration_state(model, data))
     dt = float(model.opt.timestep)
     error = _request_error(scene, request, dt)
     limb = request.limb if isinstance(request, TransferRequest) else None
@@ -140,8 +143,9 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
         else:
             primitive_request = foot_transfer.FootRequest(limb, request.source, request.target)
             executor = foot_transfer.execute_foot_transfer
+        options = {"whole_body": request.whole_body} if request.whole_body is not None else {}
         underlying = executor(model, data, scene, profile, reference, manager, primitive_request,
-                              observer=observer, keep_samples=keep_samples)
+                               observer=observer, keep_samples=keep_samples, **options)
         # Shallow wrapping preserves the exact immutable final reference.
         result = dict(underlying)
         actual = get_state_summary(model, data, manager)
@@ -191,6 +195,8 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
     capture = result.get("capture")
     native_admission = result.get("support_admission") or {}
     result.update(
+        initial_integration_state=initial_integration,
+        final_integration_state=tuple(float(v) for v in _integration_state(model, data)),
         request=request if isinstance(request, TransferRequest) else None,
         primitive="hand" if isinstance(limb, Limb) and limb.is_hand else
                   "foot" if isinstance(limb, Limb) and limb.is_foot else None,
@@ -228,6 +234,7 @@ def execute_transfer_sequence(model, data, scene, profile, requests, reference, 
     """
     manager.require_session(model, data, scene)
     initial = get_state_summary(model, data, manager)
+    initial_integration = tuple(float(v) for v in _integration_state(model, data))
     moves, trace, completed, failed = [], [dict(initial.contact_configuration)], 0, None
     status, reason = "INVALID_REQUEST", "Sequence requires a nonempty sequence of TransferRequest values"
     valid = isinstance(requests, Sequence) and not isinstance(requests, (str, bytes)) and len(requests) > 0
@@ -266,6 +273,8 @@ def execute_transfer_sequence(model, data, scene, profile, requests, reference, 
             "failed_index": failed, "total_steps": steps, "steps": steps, "duration_s": duration,
             "total_time_s": duration, "initial_time_s": initial.time, "final_time_s": final.time,
             "dt_s": float(model.opt.timestep), "initial_state": initial, "final_state": final,
+            "initial_integration_state": initial_integration,
+            "final_integration_state": tuple(float(v) for v in _integration_state(model, data)),
             "current_contacts": dict(final.contact_configuration), "final_contacts": dict(final.contact_configuration),
             "contact_trace": trace, "moves": moves, "final_reference": reference if success else None}
 

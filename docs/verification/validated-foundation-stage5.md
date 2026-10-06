@@ -26,6 +26,12 @@ This establishes a small explicit family: either hand, one left-foot transfer,
 and a two-hand chain. It is not arbitrary route planning, an optimizer, RL,
 personalization, or validation of every limb order/contact layout.
 
+The numerical verdict does not certify visual motion quality. The original
+640x480 HUD videos were subsequently rejected as usable full-body evidence.
+The separate `validated-foundation-stage5-visual.md` audit records clean HD
+multi-camera exports and **PHYSICS SUCCESS / MOTION DEMONSTRATION INADEQUATE**
+for the small whole-body hand/sequence motion, without changing the physics.
+
 ## Baseline Preservation
 
 The pre-edit baseline and post-implementation preservation runs retain the same
