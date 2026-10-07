@@ -38,6 +38,7 @@ class TransferRequest:
     hand_acquisition_policy: str = "endpoint_settle"
     hand_reach_s: float = 4.
     whole_body: WholeBodyMotion | None = None
+    foot_request: foot_transfer.FootRequest | None = None
 
     def __post_init__(self):
         # Leave malformed inputs for atomic execution-time rejection.
@@ -69,6 +70,28 @@ def _request_error(scene, request, dt):
     if any(isinstance(v, bool) or not isinstance(v, Real) or v != limit or not math.isfinite(v)
            for v, limit in zip(bounds, (.10, .50, 1.))):
         return "INVALID_REQUEST", "Maintained primitive safety bounds are fixed at 0.10/0.50/1.0; no override"
+    foot = request.foot_request
+    if foot is not None:
+        foot_error = "INVALID_REQUEST", "Explicit foot request requires matching foot intent and valid native parameters"
+        if (not isinstance(foot, foot_transfer.FootRequest) or not request.limb.is_foot
+                or not isinstance(foot.limb, Limb)
+                or any(not isinstance(v, str) for v in (foot.source, foot.target))
+                or (foot.limb, foot.source, foot.target) != (request.limb, request.source, request.target)):
+            return foot_error
+        try:
+            durations = (foot.unload_s, foot.lift_s, foot.support_s, foot.reach_s,
+                         foot.contact_timeout_s, foot.load_s, foot.settle_timeout_s)
+            if (not math.isfinite(dt) or dt <= 0
+                    or any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v <= 0
+                           or not math.isfinite(intervals := v / dt)
+                           or round(intervals) < 1 or abs(intervals - round(intervals)) > 1e-8 for v in durations)
+                    or any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v < 0
+                            for v in (foot.lift_m, foot.clearance_m))
+                    or isinstance(foot.airborne_pitch_rad, bool) or not isinstance(foot.airborne_pitch_rad, Real)
+                    or not math.isfinite(foot.airborne_pitch_rad) or abs(foot.airborne_pitch_rad) > math.pi / 6):
+                return foot_error
+        except (OverflowError, TypeError, ValueError):
+            return foot_error
     primitive = "hand" if request.limb.is_hand else "foot"
     if request.primitive is not None:
         if not isinstance(request.primitive, str):
@@ -141,7 +164,8 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
                 acquisition_policy=request.hand_acquisition_policy)
             executor = single_hand.execute_single_hand
         else:
-            primitive_request = foot_transfer.FootRequest(limb, request.source, request.target)
+            primitive_request = (foot_transfer.FootRequest(limb, request.source, request.target)
+                                 if request.foot_request is None else request.foot_request)
             executor = foot_transfer.execute_foot_transfer
         options = {"whole_body": request.whole_body} if request.whole_body is not None else {}
         underlying = executor(model, data, scene, profile, reference, manager, primitive_request,

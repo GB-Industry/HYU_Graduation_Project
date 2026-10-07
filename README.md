@@ -65,6 +65,14 @@ passes with 488 passed and one skipped. Stage 6 has not started.
 See [Stage 5.2 evidence, measured responses, and limits](docs/verification/validated-foundation-stage5.2.md)
 and [the native 44-case report](outputs/morphology-envelope-stage5.2/report.json).
 
+Stage 5.3 adds one native RH-up / LF-up / LH-up climbing chain, with exact
+state/reference continuation and about 89 mm pelvis / 84 mm COM vertical gain.
+Baseline and longer-limb profiles pass at 2 ms and 1 ms; the shorter profile
+remains honestly unresolved under three fixed reference candidates. Clean
+scene-only videos are verified at 1.0x native time. Full regression passes
+(529 passed, one skipped), and Stage 1-5.2 preservation passes. RL has not started.
+See [Stage 5.3 evidence, timing, videos and limits](docs/verification/validated-foundation-stage5.3.md).
+
 Run from the authorized worktree with the canonical project environment:
 
 ```bash

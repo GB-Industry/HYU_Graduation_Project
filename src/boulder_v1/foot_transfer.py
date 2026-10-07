@@ -55,6 +55,7 @@ class FootRequest:
     settle_timeout_s: float = 5.
     lift_m: float = .03
     clearance_m: float = .02
+    airborne_pitch_rad: float = 0.
 
 
 def make_foot_transfer_fixture(timestep=.002, *, profile=None, target_friction=.9):
@@ -297,8 +298,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                or not math.isfinite(v / dt) or abs(v / dt - round(v / dt)) > 1e-8 for v in durations):
             raise ValueError("Durations must be positive integral native intervals")
         if any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v < 0
-               for v in (request.lift_m, request.clearance_m)):
+                for v in (request.lift_m, request.clearance_m)):
             raise ValueError("Invalid lift/clearance distance")
+        if (isinstance(request.airborne_pitch_rad, bool) or not isinstance(request.airborne_pitch_rad, Real)
+                or not math.isfinite(request.airborne_pitch_rad) or abs(request.airborne_pitch_rad) > math.pi / 6):
+            raise ValueError("Airborne shoe pitch must be finite and bounded by 30 degrees")
         request_summary = asdict(request)
         target = scene.region(request.target)
         if target.source_type != SourceType.HOLD or Affordance.STEP not in target.affordances:
@@ -549,6 +553,12 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         site = scratch.site(f"{request.limb.value.lower()}_site")
         begin = Frame(tuple(site.xpos), tuple(map(tuple, scratch.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3))))
         clear = Frame(tuple(np.array(begin.position) + request.lift_m * np.array(frame.normal)), begin.rotation)
+        if request.airborne_pitch_rad:
+            # A raised flight can need toe-down ankle room. The target landing
+            # frame and every native loaded-foot requirement remain unchanged.
+            c, s = math.cos(request.airborne_pitch_rad), math.sin(request.airborne_pitch_rad)
+            rotation = np.array(begin.rotation) @ np.array(((1., 0., 0.), (0., c, -s), (0., s, c)))
+            clear = Frame(clear.position, tuple(map(tuple, rotation)))
         enter("LIFT")
         for i in range(round(request.lift_s / dt)):
             desired_frame = reach_frame(begin, clear, (i + 1) * dt, request.lift_s, 0.)
