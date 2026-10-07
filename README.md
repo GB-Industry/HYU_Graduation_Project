@@ -57,6 +57,14 @@ MUJOCO_GL=egl python scripts/render_clean_transfers.py --fixture whole_body --in
 MUJOCO_GL=egl python scripts/render_clean_transfers.py --fixture whole_body --input outputs/whole-body-stage5.1 --dt .001 --output outputs/whole-body-clean-1ms
 ```
 
+Stage 5.2 completes a bounded fixed-scene morphology/target study: 44 accepted
+records at 2 ms and 1 ms, with 30 physical successes, ten locally ROM-limited
+searches, and four scoped geometric/path counterexamples. All 22 timestep pairs
+agree; local search failure is not global physical impossibility. Full regression
+passes with 488 passed and one skipped. Stage 6 has not started.
+See [Stage 5.2 evidence, measured responses, and limits](docs/verification/validated-foundation-stage5.2.md)
+and [the native 44-case report](outputs/morphology-envelope-stage5.2/report.json).
+
 Run from the authorized worktree with the canonical project environment:
 
 ```bash
