@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -10,6 +12,7 @@ from .contact import (CAPTURE_DISTANCE, CAPTURE_SPEED, CAPTURE_ORIENTATION,
                       GripController, GripDecision, can_attach as pure_can_attach,
                       effective_grip_capacity, orientation_compatibility)
 from .contact_geometry import ContactMode
+from .fatigue import HandFatigueState, advance_stamina
 from .support import FootSupportSensor, FootSupportState, FootStatus, fresh_data
 from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
 from .runtime import _import_mujoco, compute_pose_control, validate_reference_pose
@@ -108,7 +111,8 @@ class GraspManager:
     enter the hand capacity evaluator or become physical support measurements.
     """
 
-    def __init__(self, model: Any, data: Any, scene: BoulderScene, profile: ClimberProfile | None = None):
+    def __init__(self, model: Any, data: Any, scene: BoulderScene, profile: ClimberProfile | None = None,
+                 *, fatigue_enabled: bool = False):
         self.model = model
         self.data = data
         self.scene = scene
@@ -120,6 +124,13 @@ class GraspManager:
         if flag not in (0, 1):
             raise AttachmentStateError("Invalid compiled contact mode")
         self.mode = ContactMode.PHYSICAL if flag == 0 else ContactMode.IDEALIZED_DEBUG
+        if not isinstance(fatigue_enabled, bool) or fatigue_enabled and self.mode != ContactMode.PHYSICAL:
+            raise ValueError("Fatigue requires a boolean opt-in and physical contact mode")
+        self._fatigue_enabled = False
+        self._fatigue_requested = fatigue_enabled
+        self._fatigue = {limb: HandFatigueState() for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND)}
+        self._fatigue_last_time = None
+        self._fatigue_step_count = 0
         self.capture_events: list[dict] = []
         self.releases: list[dict] = []
         self.last_capture_failure: dict[Limb, str] = {}
@@ -143,6 +154,79 @@ class GraspManager:
                 att = GraspAttachment(limb, region, eq_id, name)
                 self._validate_constraint(att)
                 self._constraints[eq_id] = att
+
+    @property
+    def fatigue_enabled(self) -> bool:
+        return self._fatigue_enabled
+
+    @property
+    def stamina(self) -> Mapping[Limb, float]:
+        return MappingProxyType({limb: state.stamina for limb, state in self._fatigue.items()})
+
+    def enable_fatigue(self) -> None:
+        """Opt in after explicit source admission; repeated calls cannot erase exposure."""
+        self.require_session(self.model, self.data, self.scene)
+        if self.mode != ContactMode.PHYSICAL:
+            raise ValueError("Fatigue is physical only")
+        if self._fatigue_enabled:
+            return
+        dt, now = float(self.model.opt.timestep), float(self.data.time)
+        if not math.isfinite(dt) or dt <= 0 or not math.isfinite(now):
+            raise ValueError("Invalid native fatigue clock")
+        self._fatigue_timestep = dt
+        self._fatigue_last_time = now
+        self._fatigue_warnings = tuple(int(w.number) for w in self.data.warning)
+        self._fatigue_enabled = True
+
+    def grip_capacity(self, limb: Limb, region: ContactRegion) -> float:
+        if not isinstance(limb, Limb) or not limb.is_hand:
+            raise ValueError("Grip capacity requires a hand")
+        base = effective_grip_capacity(self.profile, region, (0., 0., 1.))
+        return base * self._fatigue[limb].stamina if self.fatigue_enabled else base
+
+    def _capacity_kwargs(self, contacts):
+        # Empty kwargs preserve the legacy call path, including estimator mocks.
+        return ({"grip_capacities": {l: self.grip_capacity(l, self.scene.region(h))
+                                     for l, h in contacts.items() if l.is_hand}}
+                if self.fatigue_enabled else {})
+
+    def fatigue_snapshot(self) -> Mapping[Limb, HandFatigueState]:
+        """Immutable last-interval evidence; queries never solve or advance physics."""
+        return MappingProxyType(dict(self._fatigue))
+
+    def completed_native_step(self, before_time, *, applied_data=None) -> None:
+        """Count exactly one owned native interval before any post-step release guard."""
+        if not self.fatigue_enabled:
+            return
+        if applied_data is not self.data:
+            raise ValueError("Fatigue must use the authoritative applied native data")
+        self.require_session(self.model, self.data, self.scene)
+        dt, now = float(self.model.opt.timestep), float(self.data.time)
+        if (isinstance(before_time, bool) or not isinstance(before_time, (int, float))
+                or not math.isfinite(before_time) or not math.isfinite(now)
+                or dt != self._fatigue_timestep
+                or before_time != self._fatigue_last_time
+                or now <= self._fatigue_last_time
+                or not math.isclose(now - before_time, dt, rel_tol=0, abs_tol=1e-12)
+                or tuple(int(w.number) for w in self.data.warning) != self._fatigue_warnings):
+            raise ValueError("Duplicate, gap, changed timestep or invalid native fatigue interval")
+        updated = {}
+        for limb, previous in self._fatigue.items():
+            att = self._attachments.get(limb)
+            load = math.hypot(*self._reaction(limb, applied_data)) if att else 0.
+            base = effective_grip_capacity(self.profile, att.region, (0., 0., 1.)) if att else None
+            stamina = advance_stamina(previous.stamina, attached=att is not None, load=load,
+                                      base_capacity=base, fatigue_rate=self.profile.grip_fatigue_rate,
+                                      recovery_rate=self.profile.grip_recovery_rate, dt=dt)
+            updated[limb] = HandFatigueState(stamina, att is not None, att.region.id if att else None,
+                                           base, load / base if att else 0., base * stamina if att else None,
+                                           load, self._fatigue_step_count + 1, now,
+                                           "applied_preintegration_solve" if att else "detached_recovery",
+                                           before_time, dt)
+        # Commit only after both hand measurements and integrations succeed.
+        self._fatigue = updated
+        self._fatigue_last_time = now
+        self._fatigue_step_count += 1
 
     def _validate_constraint(self, att: GraspAttachment) -> None:
         target = ("site_" if att.limb.is_hand else "site_step_") + att.region.id
@@ -280,7 +364,7 @@ class GraspManager:
                 continue
             force = self._reaction(limb, d) if measurement_valid else (0., 0., 0.)
             load = math.hypot(*force)
-            cap = effective_grip_capacity(self.profile, att.region, (0., 0., 1.))
+            cap = self.grip_capacity(limb, att.region)
             hand_measurement_valid = measurement_valid
             geometry = None
             if measurement_valid:
@@ -383,7 +467,7 @@ class GraspManager:
                     if candidate.efc_type[i] == self._mujoco.mjtConstraint.mjCNSTR_EQUALITY
                     and candidate.efc_id[i] == att.eq_id]
             force = candidate.efc_force[rows]
-            cap = effective_grip_capacity(self.profile, region, (0., 0., 1.))
+            cap = self.grip_capacity(limb, region)
             if len(rows) != 3 or not np.isfinite(force).all() or math.hypot(*force) > cap:
                 self.last_capture_failure[limb] = "capture reaction exceeds bounded hand capacity"
                 return False
@@ -473,12 +557,22 @@ class GraspManager:
                     epoch = "applied_preintegration_solve"
                     force_time = float(applied_data.time - self.model.opt.timestep)
             geometry = self._capture_measurement(limb, att.region, current)
-            decision = self.grip_controller.evaluate(
-                profile=profile,
-                region=att.region,
-                hand_normal=(0., 0., 1.),
-                required_load=load,
-            )
+            if self.fatigue_enabled:
+                cap = self.grip_capacity(limb, att.region)
+                if not math.isfinite(load):
+                    raise ValueError("Nonfinite grasp load")
+                # The reporting floor keeps zero-capacity utilization finite;
+                # admission and raw margin still use the true (possibly zero) cap.
+                decision = GripDecision(load <= cap, load, cap, min(load / max(cap, 1e-12),
+                                        float(np.finfo(float).max)),
+                                        "capacity exceeded" if load > cap else "within fatigue-bounded point-grasp capacity")
+            else:
+                decision = self.grip_controller.evaluate(
+                    profile=profile,
+                    region=att.region,
+                    hand_normal=(0., 0., 1.),
+                    required_load=load,
+                )
             decisions[limb] = decision
             if (geometry["penetration_m"] >= .001
                     or geometry["signed_geom_distance_m"] > MAX_HELD_SURFACE_DISTANCE):
@@ -569,6 +663,10 @@ def initialize_episode(
     gm.releases.clear()
     gm.last_capture_failure.clear()
     gm.initialized = False
+    if gm.fatigue_enabled or gm._fatigue_requested:
+        gm._fatigue = {limb: HandFatigueState() for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND)}
+        gm._fatigue_step_count = 0
+        gm._fatigue_enabled = False
     data.qpos[:] = reference
     data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
@@ -579,6 +677,8 @@ def initialize_episode(
     mujoco.mj_forward(model, data)
     gm.initialized = True
     gm.active_attachments()
+    if gm._fatigue_requested or gm._fatigue_last_time is not None:
+        gm.enable_fatigue()
     return gm
 
 
@@ -645,7 +745,9 @@ def simulate_static_stance(
             decisions = manager.evaluate_and_update(profile)
             if any(not decision.maintain for decision in decisions.values()):
                 break
+        before = float(data.time) if manager.fatigue_enabled else None
         mujoco.mj_step(model, data)
+        manager.completed_native_step(before, applied_data=data)
         actual_steps += 1
 
         curr_z = float(data.qpos[2])

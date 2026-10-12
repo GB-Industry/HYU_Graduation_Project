@@ -38,6 +38,13 @@ class SchemaTests(unittest.TestCase):
                 continue
             for value in invalid:
                 with self.subTest(field=field.name, value=value):
+                    if (field.name in ("grip_fatigue_rate", "grip_recovery_rate")
+                            and type(value) is int and value == 0):
+                        # Zero disables endurance/recovery; all historical physical
+                        # dimensions and capability scales still require >0.
+                        profile = ClimberProfile(name="zero_rate", **{field.name: value})
+                        self.assertEqual(getattr(profile, field.name), 0.)
+                        continue
                     with self.assertRaisesRegex(ValueError, field.name):
                         ClimberProfile(name="bad", **{field.name: value})
 

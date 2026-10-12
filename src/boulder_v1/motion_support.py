@@ -6,13 +6,14 @@ import numpy as np
 from collections.abc import Mapping
 
 from .contact import effective_grip_capacity
+from .fatigue import bounded_capacity
 from .contact_geometry import canonical_geometry
 from .runtime import validate_reference_pose
 from .schema import Limb
 from .static_state import _foot_residual
 
 
-def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None):
+def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None):
     """Project nominal gravity shares onto six free-root balance rows.
 
     One or two ordinary feet and bounded hands are required. Real sole/face
@@ -77,7 +78,8 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
             local = np.array(canonical_geometry(region).foot_surface_frame.rotation).T @ vector
             if local[2] <= 5. or np.abs(local[:2]).sum() > min(1.8, region.friction) * local[2] + 1e-8:
                 raise ValueError("Support reference violates unilateral compression/friction")
-        elif np.linalg.norm(vector) > effective_grip_capacity(profile, region, region.normal):
+        elif np.linalg.norm(vector) > bounded_capacity(
+                effective_grip_capacity(profile, region, region.normal), limb, grip_capacities):
             raise ValueError("Support reference exceeds remaining-hand capacity")
     joints = model.actuator_trnid[:, 0]
     dofs = model.jnt_dofadr[joints]

@@ -17,6 +17,7 @@ import mujoco
 import numpy as np
 
 from .contact import effective_grip_capacity
+from .fatigue import bounded_capacity
 from .contact_geometry import ContactMode, Frame, canonical_geometry
 from .contact_ik import solve_contact_pose
 from .grasp import AttachmentStateError
@@ -122,7 +123,7 @@ def _candidate_motion(model, qpos, scene, profile, request, policy):
     return WholeBodyMotion(goal, waist, policy.prepare_s), target, root, actual_frames
 
 
-def _support_evidence(model, scene, profile, qpos, contacts, *, foot_points=None):
+def _support_evidence(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None):
     """The maintained estimator decides acceptance; unconstrained math explains it.
 
     Repeat its gravity-share projection only for numeric rejected-candidate
@@ -132,7 +133,8 @@ def _support_evidence(model, scene, profile, qpos, contacts, *, foot_points=None
               "nominal_hand_share": .1, "scope": "estimated reactions, not measured physics"}
     try:
         result["estimate"] = estimate_support_torques(model, scene, profile, qpos, contacts,
-                                                     foot_points=foot_points)
+                                                     foot_points=foot_points,
+                                                     **({"grip_capacities": grip_capacities} if grip_capacities is not None else {}))
         result["admitted"] = True
     except ValueError as error:
         result["reason"] = str(error)
@@ -173,7 +175,8 @@ def _support_evidence(model, scene, profile, qpos, contacts, *, foot_points=None
                                  "friction_margin_N": float(min(1.8, region.friction) * local[2] - np.abs(local[:2]).sum())}
             else:
                 load = float(np.linalg.norm(vector))
-                capacity = effective_grip_capacity(profile, region, region.normal)
+                capacity = bounded_capacity(effective_grip_capacity(profile, region, region.normal),
+                                            limb, grip_capacities)
                 margins[limb] = {"load_N": load, "capacity_N": capacity, "margin_N": capacity - load}
         joints = model.actuator_trnid[:, 0]
         torque = scratch.qfrc_bias[model.jnt_dofadr[joints]] - (jacobian @ force)[model.jnt_dofadr[joints]]
@@ -356,7 +359,8 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
             if joint.limited[0] and not joint.range[0] <= angle <= joint.range[1]:
                 geometric = False
                 return finish("ROM_INFEASIBLE", f"Policy waist goal {name} is outside compiled ROM; no clipping")
-        source_result = solve_contact_pose(model, scene, profile, data.qpos.copy(), intent)
+        source_result = solve_contact_pose(model, scene, profile, data.qpos.copy(), intent,
+                                           **manager._capacity_kwargs(intent))
         diagnostics["source_result"] = source_result
         if not source_result.admitted:
             return finish("SOURCE_INFEASIBLE", "Measured source could not be scratch-admitted: " + source_result.reason)
@@ -398,7 +402,8 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
     native_points = {l: np.mean([c.point for c in snapshot.feet[l].contacts
                                 if c.surface_geom == "geom_" + intent[l] and c.admissible], axis=0)
                      for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
-    native_support = _support_evidence(model, scene, profile, data.qpos.copy(), supports, foot_points=native_points)
+    native_support = _support_evidence(model, scene, profile, data.qpos.copy(), supports, foot_points=native_points,
+                                       **manager._capacity_kwargs(supports))
     diagnostics["actual_candidate_support"] = native_support
     support_failures = []
     if not native_support["admitted"]:
@@ -409,7 +414,7 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
 
     def record_support(qpos, contacts, phase, index):
         nonlocal support
-        evidence = _support_evidence(model, scene, profile, qpos, contacts)
+        evidence = _support_evidence(model, scene, profile, qpos, contacts, **manager._capacity_kwargs(contacts))
         evidence["rom_margin_min_rad"] = min(
             min(qpos[int(model.jnt_qposadr[j])] - model.jnt_range[j, 0],
                 model.jnt_range[j, 1] - qpos[int(model.jnt_qposadr[j])])
@@ -448,7 +453,7 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
             four = record_support(seed, intent, "prepare_four", index)
             three = record_support(seed, supports, "prepare_three", index)
             initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=intent),
-                                        profile, solution.qpos, intent)
+                                        profile, solution.qpos, intent, **manager._capacity_kwargs(intent))
             path.append(solution.qpos)
             if initial_four is None:
                 initial_four = four
@@ -484,8 +489,9 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
         final_intent = {**intent, request.limb: request.target}
         record_support(endpoint.qpos, final_intent, "endpoint_four", 0)
         admitted, _ = initialize_static_reference(model, mujoco.MjData(model),
-                                                  replace(scene, start_configuration=final_intent),
-                                                  profile, endpoint.qpos, final_intent)
+                                                   replace(scene, start_configuration=final_intent),
+                                                   profile, endpoint.qpos, final_intent,
+                                                   **manager._capacity_kwargs(final_intent))
         diagnostics.update(endpoint_admitted=True, endpoint_reference=admitted)
     except ValueError as error:
         diagnostics.update(admission_error=str(error), failed_qpos=tuple(seed))

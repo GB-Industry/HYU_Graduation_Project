@@ -417,6 +417,7 @@ def solve_contact_pose(
     freeze_root: bool = False,
     max_iterations: int = 200,
     tolerance: float = 1e-6,
+    grip_capacities: Mapping[Limb, float] | None = None,
 ) -> ContactIKResult:
     """Retarget a complete four-HOLD intent, with exact scratch admission.
 
@@ -435,7 +436,7 @@ def solve_contact_pose(
     constraint only: an admitted episode retains its physical free root.
     """
     return _solve(model, scene, profile, initial_qpos, contact_intent,
-                  max_iterations, tolerance, None, freeze_root)
+                  max_iterations, tolerance, None, freeze_root, grip_capacities)
 
 
 def generate_contact_reference(
@@ -470,7 +471,7 @@ def generate_contact_reference(
 
 
 def _solve(model, scene, profile, initial_qpos, contact_intent,
-           max_iterations, tolerance, hand_targets, freeze_root=False):
+           max_iterations, tolerance, hand_targets, freeze_root=False, grip_capacities=None):
     if not isinstance(freeze_root, bool):
         raise ValueError("freeze_root must be a bool")
     if (isinstance(max_iterations, bool) or not isinstance(max_iterations, int)
@@ -554,7 +555,8 @@ def _solve(model, scene, profile, initial_qpos, contact_intent,
     def admit(qpos):
         try:
             reference, _ = initialize_static_reference(
-                model, mujoco.MjData(model), configured_scene, profile, qpos, intent)
+                model, mujoco.MjData(model), configured_scene, profile, qpos, intent,
+                **({"grip_capacities": grip_capacities} if grip_capacities is not None else {}))
             return reference, "Exact Stage3 scratch admission passed"
         except (ValueError, KeyError) as error:
             return None, f"{type(error).__name__}: {error}"

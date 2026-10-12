@@ -10,6 +10,7 @@ import mujoco
 import numpy as np
 
 from .contact import effective_grip_capacity
+from .fatigue import bounded_capacity
 from .contact_geometry import ContactMode, canonical_geometry
 from .grasp import AttachmentStateError
 from .locomotion import get_state_summary
@@ -28,7 +29,7 @@ class StaticStatus(str, Enum):
     NONFINITE_STATE = "NONFINITE_STATE"
 
 
-def estimate_static_feedforward(model, scene, profile, reference):
+def estimate_static_feedforward(model, scene, profile, reference, *, grip_capacities=None):
     """Minimum-change six-root-row balance at real overlap centers, checked not optimized.
 
     Nominal weight shares are 45% per foot and 5% per hand. An ordinary NumPy
@@ -74,7 +75,8 @@ def estimate_static_feedforward(model, scene, profile, reference):
             local = np.array(canonical_geometry(region).foot_surface_frame.rotation).T @ force
             if local[2] <= 5. or np.abs(local[:2]).sum() > min(1.8, region.friction) * local[2] + 1e-8:
                 raise ValueError("Static force estimate violates unilateral foot/friction bounds")
-        elif np.linalg.norm(force) > effective_grip_capacity(profile, region, region.normal):
+        elif np.linalg.norm(force) > bounded_capacity(
+                effective_grip_capacity(profile, region, region.normal), limb, grip_capacities):
             raise ValueError("Static force estimate exceeds hand capacity")
     joints = model.actuator_trnid[:, 0]
     dofs = model.jnt_dofadr[joints]
@@ -143,7 +145,8 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
     try:
         if dict(reference.contact_intent) != dict(scene.start_configuration):
             raise ValueError("Reference contact intent differs from initialized episode")
-        allocation = estimate_static_feedforward(model, scene, profile, reference)
+        allocation = estimate_static_feedforward(model, scene, profile, reference,
+                                                **manager._capacity_kwargs(reference.contact_intent))
         command = compute_pose_control(model, data, reference.target_pose, feedforward={})
     except ValueError as exc:
         return {"success": False, "status": StaticStatus.REFERENCE_INVALID.value, "reason": str(exc),
@@ -222,6 +225,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                     manager.synchronize_from_live()
                     status, reason = StaticStatus.NONFINITE_STATE, "Numerical recovery or discontinuous clock"
                     break
+                manager.completed_native_step(before, applied_data=data)
                 applied_loads = [math.hypot(*manager._reaction(limb, data)) for limb in HANDS]
                 max_applied = np.maximum(max_applied, applied_loads)
                 if _unexpected_loaded_contacts(model, data, allowed):

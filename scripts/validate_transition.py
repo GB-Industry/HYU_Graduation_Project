@@ -31,7 +31,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
-CANONICAL_PYTHON = "/home/yuchan/Desktop/project/boulder_prototype/.venv/bin/python"
+CANONICAL_PYTHON = (str(ROOT / ".venv" / "bin" / "python")
+                    if (ROOT / ".venv" / "bin" / "python").is_file()
+                    else "/home/yuchan/Desktop/project/boulder_prototype/.venv/bin/python")
 EXPECTED = {
     "success": "SUCCESS",
     "unreachable": "REACH_INFEASIBLE",

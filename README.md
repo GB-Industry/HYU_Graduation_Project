@@ -244,3 +244,21 @@ Prototype v1.6:
 1. Sequential hold-to-hold progression (multiple transitions along a route)
 2. Feasibility evaluation & motion envelope analysis
 3. Dynamic momentum transfer (deadpoint preparatory mechanics)
+
+## Stage 6A Foundation
+
+Stage 6A adds opt-in native-load per-hand fatigue and the profile-conditioned
+Gymnasium `BoulderEnv`; earlier Stage 5 statements above remain historical.
+The complete native bank passes two physical strategies at 2 ms and 1 ms, and
+full discovery passes **578 tests, one skipped (579 total, 8697.856 s, exit 0)**.
+Independent fatigue-disabled Stage 5.3 preservation passes all 14 native cases.
+**Native acceptance is complete; `training_ready=False`.** No PPO training or
+learned policy is included; WAIT is attached work, not detached rest.
+See [Stage 6A contracts, evidence, costs and limits](docs/verification/validated-foundation-stage6a.md).
+
+Use this Stage 6 worktree's local `.venv`, not the older sibling interpreter:
+
+```bash
+uv pip install --python .venv/bin/python -e '.[rl]'
+PYTHONPATH="$PWD/src" .venv/bin/python scripts/validate_stage6a.py --suite all --output outputs/stage6a-new
+```

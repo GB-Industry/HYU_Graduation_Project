@@ -11,6 +11,7 @@ import mujoco
 import numpy as np
 
 from .contact_geometry import FOOT_SITE_OFFSET, ContactMode, canonical_geometry
+from .fatigue import bounded_capacity
 from .grasp import AttachmentStateError, GraspManager, InitialContactError, initialize_episode
 from .runtime import compiled_numerical_issues, validate_reference_pose
 from .schema import Affordance, BoulderScene, ClimberProfile, Limb, SourceType
@@ -179,6 +180,8 @@ def initialize_static_reference(
     profile: ClimberProfile,
     initial_qpos: Sequence[float],
     contact_intent: Mapping[Limb, str],
+    *,
+    grip_capacities: Mapping[Limb, float] | None = None,
 ) -> tuple[StaticReference, GraspManager]:
     """Preflight a full explicit seed, then reset via initialize_episode.
 
@@ -227,9 +230,12 @@ def initialize_static_reference(
         hand = snapshot.hands[limb]
         if not hand.active or not hand.valid or not hand.measurement_valid or hand.load > hand.capacity:
             raise InitialContactError(f"{limb.value}: initial hand reaction/geometry is inadmissible")
+        capacity = bounded_capacity(hand.capacity, limb, grip_capacities)
+        if hand.load > capacity:
+            raise InitialContactError(f"{limb.value}: initial hand reaction exceeds remaining capacity")
         event = next(e for e in proposed.capture_events if e["limb"] == limb.value)
         residuals.append(StaticResidual(limb, intent[limb], event["signed_geom_distance_m"], event["gap_m"],
-                                        event["orientation"], (0., 0.), None, False, hand.load, hand.capacity))
+                                        event["orientation"], (0., 0.), None, False, hand.load, capacity))
     allowed = {frozenset((f"{limb.value.lower()}_geom", f"geom_{hold}")) for limb, hold in intent.items()}
     endpoint = fresh_data(model, scratch)
     if not _finite_state(model, scratch) or _unexpected_loaded_contacts(model, endpoint, allowed):

@@ -278,7 +278,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         if manager.contact_configuration() != dict(proposed):
             raise ValueError("Source reference intent differs from actual initialized contacts")
         initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=dict(proposed)),
-                                    profile, seed, proposed)
+                                    profile, seed, proposed, **manager._capacity_kwargs(proposed))
         tracker = ReadinessTracker(model, data, manager)
         intent, qref, source_admitted = dict(proposed), seed, True
     except Exception as error:
@@ -315,6 +315,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         else:
             from .whole_body_motion import prepare_whole_body
             _, body_path, _ = prepare_whole_body(model, scene, profile, reference, whole_body)
+            if manager.fatigue_enabled:
+                for pose in body_path:
+                    initialize_static_reference(model, mujoco.MjData(model),
+                                                replace(scene, start_configuration=intent), profile, pose, intent,
+                                                **manager._capacity_kwargs(intent))
             endpoint = solve_foot_reference(model, body_path[-1], request.limb, frame)
         preflight = asdict(endpoint)
         if not endpoint.converged:
@@ -355,7 +360,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 cache_uses += 1
             else:
                 raise ValueError(f"{limb.value}: no own admissible native force point for {hold}")
-        return estimate_support_torques(model, scene, profile, data.qpos, contacts, foot_points=points)
+        return estimate_support_torques(model, scene, profile, data.qpos, contacts, foot_points=points,
+                                       **manager._capacity_kwargs(contacts))
 
     def audit_support(epoch, measured, snapshot):
         nonlocal guard_failure
@@ -405,24 +411,26 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         audit_support("preflight_endpoint", fresh_data(model, data), snapshot)
         phase = "PREFLIGHT"
         remaining_point = {opposite: points[opposite]}
-        estimate = estimate_support_torques(model, scene, profile, data.qpos, supports, foot_points=remaining_point)
+        estimate = estimate_support_torques(model, scene, profile, data.qpos, supports, foot_points=remaining_point,
+                                           **manager._capacity_kwargs(supports))
         candidate = mujoco.MjData(model)
         candidate.qpos[:] = endpoint.qpos
         candidate.eq_active[:] = False
         mujoco.mj_forward(model, candidate)
         target_point = _foot_residual(model, candidate, request.limb, target, geometry).support_point_world
         candidate_points = {opposite: points[opposite], request.limb: target_point}
-        endpoint_estimate = estimate_support_torques(model, scene, profile, endpoint.qpos, supports, foot_points=remaining_point)
+        endpoint_estimate = estimate_support_torques(model, scene, profile, endpoint.qpos, supports, foot_points=remaining_point,
+                                                    **manager._capacity_kwargs(supports))
         landing_estimate = estimate_support_torques(model, scene, profile, endpoint.qpos, new_contacts,
-                                                   foot_points=candidate_points)
+                                                   foot_points=candidate_points, **manager._capacity_kwargs(new_contacts))
         if body_path is not None:
             # Four-contact admission applies only to preparation, never the lifted leg.
             preparation_estimates = []
             for pose in body_path:
                 preparation_estimates.append(estimate_support_torques(
-                    model, scene, profile, pose, intent, foot_points=points))
+                    model, scene, profile, pose, intent, foot_points=points, **manager._capacity_kwargs(intent)))
                 preparation_estimates.append(estimate_support_torques(
-                    model, scene, profile, pose, supports, foot_points=remaining_point))
+                    model, scene, profile, pose, supports, foot_points=remaining_point, **manager._capacity_kwargs(supports)))
         support_admission.update(admitted=True, estimate=estimate, endpoint_estimate=endpoint_estimate,
                                  landing_estimate=landing_estimate,
                                  root_balance_residual=estimate["root_balance_residual"])
@@ -469,6 +477,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         if abs(float(data.time) - before - dt) > 1e-12 or tuple(int(w.number) for w in data.warning) != warnings:
             manager.synchronize_from_live()
             raise ValueError("Numerical recovery or discontinuous clock")
+        manager.completed_native_step(before, applied_data=data)
         audit_forces()
         decisions = manager.evaluate_and_update(applied_data=data)
         hand_decisions = {l.value: asdict(d) for l, d in decisions.items()}
@@ -610,7 +619,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         if acquisition is None:
             status = FootTransferStatus.LANDING_FAILURE
             raise ValueError("Target did not sustain native support for 0.1s during full loading")
-        final_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts)
+        final_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts,
+                                        **manager._capacity_kwargs(new_contacts))
         if not final_pose.admitted:
             raise ValueError("Loaded state could not form an admitted final reference: " + final_pose.reason)
         enter("SETTLE")

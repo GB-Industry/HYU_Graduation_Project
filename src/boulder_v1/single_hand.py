@@ -334,7 +334,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         if manager.contact_configuration() != proposed_intent:
             raise ValueError("Source reference intent differs from actual initialized contacts")
         initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=proposed_intent),
-                                    profile, seed, proposed_intent)
+                                    profile, seed, proposed_intent, **manager._capacity_kwargs(proposed_intent))
         intent, last_qref, source_admitted = proposed_intent, seed, True
         tracker = ReadinessTracker(model, data, manager)
     except Exception as error:
@@ -383,6 +383,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             body_frames, body_path, endpoint = prepare_whole_body(
                 model, scene, profile, reference, whole_body, hand_target=frame,
                 limb=request.limb, target=request.target)
+            if manager.fatigue_enabled:
+                for pose in body_path:
+                    initialize_static_reference(model, mujoco.MjData(model),
+                                                replace(scene, start_configuration=intent), profile, pose, intent,
+                                                **manager._capacity_kwargs(intent))
         if not endpoint.converged:
             status, reason = SingleHandStatus.REACH_INFEASIBLE, endpoint.reason
             return finish()
@@ -419,9 +424,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 if not actual:
                     raise ValueError("Whole-body admission requires actual native foot contacts")
                 points[limb] = np.mean(actual, axis=0)
-        estimate = (estimate_support_torques(model, scene, profile, data.qpos, supports)
+        estimate = (estimate_support_torques(model, scene, profile, data.qpos, supports,
+                                            **manager._capacity_kwargs(supports))
                     if whole_body is None else estimate_support_torques(
-                        model, scene, profile, data.qpos, supports, foot_points=points))
+                        model, scene, profile, data.qpos, supports, foot_points=points,
+                        **manager._capacity_kwargs(supports)))
         ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
         torque = np.array([estimate["torques_Nm"][n] for n in names])
         estimated_hands, estimated_feet = {}, {}
@@ -429,7 +436,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             region = scene.region(supports[l])
             if l.is_hand:
                 load = float(np.linalg.norm(vector))
-                capacity = effective_grip_capacity(profile, region, region.normal)
+                capacity = manager.grip_capacity(l, region)
                 estimated_hands[l.value] = {"load_N": load, "capacity_N": capacity, "margin_N": capacity - load}
             else:
                 local = np.array(canonical_geometry(region).foot_surface_frame.rotation).T @ vector
@@ -465,8 +472,9 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                         raise ValueError("Whole-body allocation requires actual native foot contacts")
                     points[limb] = np.mean(actual, axis=0)
             return estimate_support_torques(model, scene, profile, data.qpos, contacts,
-                                            foot_points=points)["torques_Nm"]
-        return estimate_support_torques(model, scene, profile, data.qpos, contacts)["torques_Nm"]
+                                            foot_points=points, **manager._capacity_kwargs(contacts))["torques_Nm"]
+        return estimate_support_torques(model, scene, profile, data.qpos, contacts,
+                                       **manager._capacity_kwargs(contacts))["torques_Nm"]
 
     def step(qref, ff):
         nonlocal steps, status, reason, command, last_qref, last_qdref, status_failure
@@ -486,6 +494,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             manager.synchronize_from_live()
             status, reason = SingleHandStatus.CONTROL_FAILURE, "Numerical recovery or discontinuous clock"
             return False
+        manager.completed_native_step(before, applied_data=data)
         audit_forces()
         decisions = manager.evaluate_and_update(applied_data=data)
         if any(not d.maintain for d in decisions.values()):
@@ -630,7 +639,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         desired_frame = canonical_geometry(target).hand_frame
         tracker = ReadinessTracker(model, data, manager)
         new_contacts = {**intent, request.limb: request.target}
-        new_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts)
+        new_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts,
+                                      **manager._capacity_kwargs(new_contacts))
         if not new_pose.admitted:
             status, reason = SingleHandStatus.CONTROL_FAILURE, "Captured state could not form an admitted final static reference: " + new_pose.reason
             return

@@ -348,7 +348,9 @@ def simulate_three_point_support(
             decisions = gm.evaluate_and_update(profile)
             if any(not decision.maintain for decision in decisions.values()):
                 break
+        before = float(data.time) if gm.fatigue_enabled else None
         mujoco.mj_step(model, data)
+        gm.completed_native_step(before, applied_data=data)
         actual_steps += 1
 
         curr_z = float(data.qpos[2])
@@ -630,7 +632,7 @@ def execute_transition(
         # work duration while keeping the actual reset clock in the state snapshot.
         elapsed_duration += delta if continuous_clock else timestep
         clock_discontinuity = clock_discontinuity or not continuous_clock
-        if readiness is not None:
+        if readiness is not None and not gm.fatigue_enabled:
             readiness.sample_after_step(before)
         if (tuple(int(data.warning[w].number) for w in numerical_warnings) != warning_counts
                 or not continuous_clock):
@@ -640,6 +642,9 @@ def execute_transition(
             status = TransitionStatus.NONFINITE_STATE
             reason = "Non-finite state or numerical recovery detected during integration"
             return False
+        gm.completed_native_step(before, applied_data=data)
+        if readiness is not None and gm.fatigue_enabled:
+            readiness.sample_after_step(before)
         if not get_state_summary(model, data, gm).finite:
             status = TransitionStatus.NONFINITE_STATE
             reason = "Non-finite simulation state after integration"

@@ -139,6 +139,8 @@ class ClimberProfile:
     strength_scale: float = 1.0
     power_scale: float = 1.0  # Reserved metadata; unused by the current dynamics.
     grip_capacity: float = 850.0
+    grip_fatigue_rate: float = .01  # Phenomenological rates, in seconds^-1.
+    grip_recovery_rate: float = .05
 
     def __post_init__(self) -> None:
         _nonempty_string(self.name, "profile name")
@@ -158,6 +160,11 @@ class ClimberProfile:
         }
         for name, value in positive.items():
             object.__setattr__(self, name, _positive_real(value, f"profile {name}"))
+        for name in ("grip_fatigue_rate", "grip_recovery_rate"):
+            value = _finite_real(getattr(self, name), f"profile {name}")
+            if value < 0:
+                raise ValueError(f"profile {name} must be nonnegative")
+            object.__setattr__(self, name, value)
 
     @property
     def arm_reach(self) -> float:
