@@ -262,3 +262,35 @@ Use this Stage 6 worktree's local `.venv`, not the older sibling interpreter:
 uv pip install --python .venv/bin/python -e '.[rl]'
 PYTHONPATH="$PWD/src" .venv/bin/python scripts/validate_stage6a.py --suite all --output outputs/stage6a-new
 ```
+
+## Stage 6B0 Feasibility
+
+**Stage6B0 feasibility study COMPLETE; training is NOT authorized.** Opt-in
+`BoulderEnv(execution_mode="training")` reduces diagnostics and safely reuses
+private scratch allocations/immutable geometry; the default remains `"audited"`.
+Native stepping, controls, force provenance, fatigue, admission, capture and
+sustained readiness remain active. No PPO package, training or learned policy is
+included.
+
+Same-source three-action native episodes cost **324.770 s audited with ledger,
+319.864 s audited without ledger, and 188.660 s training without ledger**, with
+identical native trajectory hashes and all 14404 source/action intervals retained.
+The measured mode improvement is **1.721x**, not the desired 5-10x. Four spawned
+workers measure **209.893 high-level decisions/hour** at **91.65% scaling
+efficiency**; a conditional 1024-decision collection budget is about **4.9 h**, or
+**6.1 h with 25% reserve**, before learner optimization. These are single pilot
+measurements, not sustained or random-policy throughput guarantees.
+
+The frozen strategy bank has **28 valid records and 16 goals**: quality-side
+changes reverse useful native strategy preference for weak typical profiles,
+while longer contact loss and shorter local candidate exhaustion remain negative
+evidence. Capacity-related support-reference aborts are not actual grasp releases.
+The latest `outputs/stage6b0-readiness.json` has A-H true only in the declared
+limited scope, but **morphology goal coverage and the trainer duration-discount
+contract are incomplete; `training_ready=false`, `training_started=false`**.
+
+The main owner's full regression passes **612 tests, one skipped (613 total,
+9811.115 s)**. Two readiness unit checks added afterward passed separately, with
+no subsequent core changes; this is not a newly run 615-test full suite.
+Independent fatigue-disabled Stage 5.3 preservation accepts all 14 native cases.
+See [Stage 6B0 evidence, bottlenecks, native choices, budgets and blockers](docs/verification/validated-foundation-stage6b0.md).

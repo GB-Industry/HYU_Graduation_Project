@@ -27,7 +27,7 @@ import mujoco
 import numpy as np
 
 from .ascending_sequence import foot_motion
-from .contact_geometry import canonical_geometry
+from .execution import ExecutionContext, canonical_geometry, execution_boundary
 from .foot_transfer import FootRequest
 from .locomotion import get_state_summary
 from .motion_support import estimate_support_torques
@@ -50,13 +50,19 @@ class BoulderEnv(gym.Env):
     ``last_transfer`` retains native primitive evidence for external audits;
     optional samples are never used to drive the simulation. No renderer or Gym
     registration side effects are provided by this experimental module.
+
+    ``execution_mode='training'`` reuses private scratch allocations and omits
+    per-tick diagnostic rows unless ``record_samples`` is requested. All native
+    safety/admission/fatigue work remains enabled; the default is ``'audited'``.
     """
 
     metadata = {"render_modes": []}
 
     def __init__(self, profile=None, *, fatigue_enabled=True, timestep=.002,
-                 max_actions=12, max_time_s=120., record_samples=False):
+                  max_actions=12, max_time_s=120., record_samples=False, execution_mode="audited", task=None):
         super().__init__()
+        ExecutionContext(execution_mode)
+        self.execution_mode = execution_mode
         if profile is not None and not isinstance(profile, ClimberProfile):
             raise TypeError("profile must be a ClimberProfile")
         if not isinstance(fatigue_enabled, bool) or not isinstance(record_samples, bool):
@@ -72,7 +78,8 @@ class BoulderEnv(gym.Env):
             raise ValueError("timestep must divide maintained native phase durations")
         self.fatigue_enabled, self.record_samples = fatigue_enabled, record_samples
         self.max_actions, self.max_time_s, self.timestep = max_actions, float(max_time_s), float(timestep)
-        self.model, self.data, self.scene, self.profile, self._seed, self.fixture_inputs = make_rl_fixture(profile, timestep)
+        self.model, self.data, self.scene, self.profile, self._seed, self.fixture_inputs = make_rl_fixture(
+            profile, timestep, task=task)
         self.limbs = tuple(Limb)
         self.hold_ids = tuple(r.id for r in self.scene.contact_regions if r.source_type == SourceType.HOLD)
         self.wait_action = len(self.limbs) * len(self.hold_ids)
@@ -124,6 +131,7 @@ class BoulderEnv(gym.Env):
         mask[self.wait_action] = True
         return mask
 
+    @execution_boundary
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         if options:
@@ -217,6 +225,7 @@ class BoulderEnv(gym.Env):
         return (True, "SUCCESS", "Native attached WAIT with sustained readiness") if tracker.evidence.ready else (
             False, "STABILIZATION_TIMEOUT", tracker.evidence.reason)
 
+    @execution_boundary
     def step(self, action):
         if self.manager is None or self._done:
             raise ResetNeeded("Call reset before stepping a new or completed episode")

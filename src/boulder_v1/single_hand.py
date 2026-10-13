@@ -13,7 +13,8 @@ import mujoco
 import numpy as np
 
 from .contact import CAPTURE_DISTANCE, CAPTURE_ORIENTATION, effective_grip_capacity
-from .contact_geometry import ContactMode, Frame, canonical_geometry
+from .contact_geometry import ContactMode, Frame
+from .execution import NativeStats, canonical_geometry, execution_boundary, scratch_measurement, training
 from .contact_ik import solve_contact_pose, solve_hand_reference
 from .locomotion import get_state_summary, _supported_hold_geometry
 from .mjcf_builder import build_mjcf
@@ -127,8 +128,9 @@ def _shape_reference(model, goal, previous, previous_velocity, dt):
     return candidate, qd
 
 
+@execution_boundary
 def execute_single_hand(model, data, scene, profile, reference, manager, request, *, observer=None,
-                        fault=None, keep_samples=True, whole_body=None):
+                        fault=None, keep_samples=True, whole_body=None, execution_mode=None):
     """Continue a ready physical episode using unchanged Stage3 torque impedance.
 
     Safety bounds during motion are 0.10m/s root translation, 0.50rad/s root
@@ -150,6 +152,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     dt = float(model.opt.timestep)
     phase, status, reason, steps = "PREFLIGHT", SingleHandStatus.CONTROL_FAILURE, "Execution not complete", 0
     samples, phases, events = [], [], []
+    collect_rows = not training() or keep_samples
+    native_stats = NativeStats(model) if not collect_rows else None
     captures, released, eligible = None, False, None
     tracker = None
     command = None
@@ -281,6 +285,16 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                          "normal_mean_N": float(np.mean([s["feet"][l.value]["normal_force"] for s in samples])) if samples else None,
                                          "tangential_max_N": max((s["feet"][l.value]["tangential_force"] for s in samples), default=None)}
                                 for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
+        if native_stats is not None:
+            result.update(native_stats.transfer_fields(dt))
+            result["max_reach_error_m"] = None
+            result["remaining_hand_load_max_N"] = native_stats.hands[other.value] if other is not None else None
+            result["foot_support_fraction"] = {l: f["support"] / native_stats.count if native_stats.count else None
+                                               for l, f in native_stats.feet.items()}
+            result["foot_loads"] = {l: {"normal_min_N": f["normal_min"],
+                                        "normal_mean_N": f["normal_sum"] / native_stats.count if native_stats.count else None,
+                                        "tangential_max_N": f["tangential_max"]}
+                                   for l, f in native_stats.feet.items()}
         if keep_samples:
             result["samples"] = samples
         if whole_body is not None and body_path is not None:
@@ -476,6 +490,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         return estimate_support_torques(model, scene, profile, data.qpos, contacts,
                                        **manager._capacity_kwargs(contacts))["torques_Nm"]
 
+    @scratch_measurement
     def step(qref, ff):
         nonlocal steps, status, reason, command, last_qref, last_qdref, status_failure
         before = float(data.time)
@@ -520,10 +535,13 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             status, reason = SingleHandStatus.CONTROL_FAILURE, "Explicit transition motion safety bounds failed"
             return False
         tracker.sample_after_step(before)
-        row = state_row(snapshot)
-        samples.append(row)
-        if steps % max(1, round(.05 / dt)) == 0:
-            observe(row)
+        if collect_rows:
+            row = state_row(snapshot)
+            samples.append(row)
+            if steps % max(1, round(.05 / dt)) == 0:
+                observe(row)
+        else:
+            native_stats.sample(data, command, snapshot, phase)
         return True
 
     def run():

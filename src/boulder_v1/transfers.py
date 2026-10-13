@@ -16,6 +16,7 @@ from types import MappingProxyType
 from . import foot_transfer, single_hand
 from .contact import CAPTURE_DISTANCE, CAPTURE_ORIENTATION, CAPTURE_SPEED
 from .contact_geometry import ContactMode
+from .execution import execution_boundary
 from .contact_ik import solve_contact_pose
 from .locomotion import get_state_summary
 from .schema import Affordance, Limb, SourceType
@@ -121,8 +122,9 @@ def _request_error(scene, request, dt):
     return None
 
 
+@execution_boundary
 def execute_transfer(model, data, scene, profile, reference, manager, request, *, observer=None,
-                     keep_samples=True) -> dict:
+                     keep_samples=True, execution_mode=None) -> dict:
     """Execute one declared transfer without resetting or adopting live state.
 
     Bad generic requests are rejected without callbacks, commands or scratch
@@ -248,8 +250,9 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
     return result
 
 
+@execution_boundary
 def execute_transfer_sequence(model, data, scene, profile, requests, reference, manager, *, observer=None,
-                              keep_samples=True) -> dict:
+                              keep_samples=True, execution_mode=None) -> dict:
     """Execute a nonempty declared chain on one episode, stopping at first failure.
 
     Each next move uses precisely the previous success's final_reference. Contact

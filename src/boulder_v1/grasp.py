@@ -12,6 +12,7 @@ from .contact import (CAPTURE_DISTANCE, CAPTURE_SPEED, CAPTURE_ORIENTATION,
                       GripController, GripDecision, can_attach as pure_can_attach,
                       effective_grip_capacity, orientation_compatibility)
 from .contact_geometry import ContactMode
+from .execution import scratch_measurement, training
 from .fatigue import HandFatigueState, advance_stamina
 from .support import FootSupportSensor, FootSupportState, FootStatus, fresh_data
 from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
@@ -290,7 +291,8 @@ class GraspManager:
             raise AttachmentStateError("Episode is not initialized; call initialize_episode or synchronize_from_live")
         self.active_attachments()
 
-    def _capture_measurement(self, limb, region, data=None):
+    @scratch_measurement
+    def _capture_measurement(self, limb, region, data=None, *, kinetic=True):
         d = fresh_data(self.model, self.data) if data is None else data
         source = d.site(END_EFFECTOR_SITES[limb])
         target = d.site(("site_" if limb.is_hand else "site_step_") + region.id)
@@ -310,20 +312,22 @@ class GraspManager:
             if not math.isfinite(distance):
                 raise ValueError("Nonfinite signed hand/surface distance")
             penetration = max(0., -distance)
-        velocity = np.zeros(self.model.nv)
-        self._mujoco.mj_mulM(self.model, d, velocity, d.qvel)
-        kinetic = float(d.qvel @ velocity / 2)
-        body = int(self.model.site_bodyid[source.id])
-        cp, cr = np.zeros((3, self.model.nv)), np.zeros((3, self.model.nv))
-        self._mujoco.mj_jacBodyCom(self.model, d, cp, cr, body)
-        linear, angular = cp @ d.qvel, cr @ d.qvel
-        principal = d.ximat[body].reshape(3, 3)
-        tensor = principal @ np.diag(self.model.body_inertia[body]) @ principal.T
-        hand_kinetic = float(self.model.body_mass[body] * (linear @ linear) / 2 + angular @ tensor @ angular / 2)
+        system_kinetic = hand_kinetic = None
+        if kinetic:
+            velocity = np.zeros(self.model.nv)
+            self._mujoco.mj_mulM(self.model, d, velocity, d.qvel)
+            system_kinetic = float(d.qvel @ velocity / 2)
+            body = int(self.model.site_bodyid[source.id])
+            cp, cr = np.zeros((3, self.model.nv)), np.zeros((3, self.model.nv))
+            self._mujoco.mj_jacBodyCom(self.model, d, cp, cr, body)
+            linear, angular = cp @ d.qvel, cr @ d.qvel
+            principal = d.ximat[body].reshape(3, 3)
+            tensor = principal @ np.diag(self.model.body_inertia[body]) @ principal.T
+            hand_kinetic = float(self.model.body_mass[body] * (linear @ linear) / 2 + angular @ tensor @ angular / 2)
         return {"time_s": float(d.time), "gap_m": float(np.linalg.norm(source.xpos - target.xpos)),
                 "relative_velocity_world_m_s": tuple(float(v) for v in relative),
                 "relative_speed_m_s": float(np.linalg.norm(relative)), "orientation": float(orientation),
-                "penetration_m": penetration, "kinetic_energy_J": kinetic,
+                "penetration_m": penetration, "kinetic_energy_J": system_kinetic,
                 "hand_kinetic_energy_J": hand_kinetic,
                 "signed_geom_distance_m": distance,
                 "target_position_world_m": tuple(float(v) for v in target.xpos)}
@@ -341,11 +345,13 @@ class GraspManager:
             raise ValueError("Nonfinite grasp reaction")
         return tuple(float(v) for v in force)
 
+    @scratch_measurement
     def get_grasp_force(self, limb):
         if not limb.is_hand:
             raise ValueError("Foot collision loads are not hand grip forces")
         return self._reaction(limb, fresh_data(self.model, self.data))
 
+    @scratch_measurement
     def contact_snapshot(self):
         attachments = self.active_attachments()
         try:
@@ -369,7 +375,8 @@ class GraspManager:
             geometry = None
             if measurement_valid:
                 try:
-                    geometry = self._capture_measurement(limb, att.region, d)
+                    geometry = (self._capture_measurement(limb, att.region, d, kinetic=False) if training()
+                                else self._capture_measurement(limb, att.region, d))
                 except ValueError:
                     hand_measurement_valid = False
             valid = bool(hand_measurement_valid and (self.mode == ContactMode.IDEALIZED_DEBUG
@@ -425,7 +432,8 @@ class GraspManager:
         affordance = Affordance.GRASP if limb.is_hand else Affordance.STEP
         if affordance not in region.affordances:
             return False
-        info = self._capture_measurement(limb, region)
+        info = (self._capture_measurement(limb, region, kinetic=False) if training()
+                else self._capture_measurement(limb, region))
         if self.mode == ContactMode.IDEALIZED_DEBUG:
             allowed = info["gap_m"] <= max_distance and info["orientation"] >= .2
         else:
@@ -528,6 +536,7 @@ class GraspManager:
         """Current endpoint-solve hand equality reaction magnitude, in Newtons."""
         return math.hypot(*self.get_grasp_force(limb))
 
+    @scratch_measurement
     def evaluate_and_update(self, profile: ClimberProfile | None = None, applied_data=None) -> dict[Limb, GripDecision]:
         """Evaluate active grasp loads against profile grip capacity; break attachments if overloaded."""
         self.active_attachments()
@@ -556,7 +565,12 @@ class GraspManager:
                     load, force = applied_load, applied_force
                     epoch = "applied_preintegration_solve"
                     force_time = float(applied_data.time - self.model.opt.timestep)
-            geometry = self._capture_measurement(limb, att.region, current)
+            event = next((e for e in reversed(self.capture_events) if e["limb"] == limb.value), None)
+            in_window = (event is not None and event["region_id"] == att.region.id
+                         and not event["window_truncated"]
+                         and 0 <= self.data.time - event["time_s"] <= event["window_s"] + 1e-12)
+            geometry = (self._capture_measurement(limb, att.region, current, kinetic=False)
+                        if training() and not in_window else self._capture_measurement(limb, att.region, current))
             if self.fatigue_enabled:
                 cap = self.grip_capacity(limb, att.region)
                 if not math.isfinite(load):

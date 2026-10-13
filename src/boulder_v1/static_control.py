@@ -11,7 +11,8 @@ import numpy as np
 
 from .contact import effective_grip_capacity
 from .fatigue import bounded_capacity
-from .contact_geometry import ContactMode, canonical_geometry
+from .contact_geometry import ContactMode
+from .execution import NativeStats, canonical_geometry, execution_boundary, training
 from .grasp import AttachmentStateError
 from .locomotion import get_state_summary
 from .runtime import compute_pose_control, validate_reference_pose
@@ -90,8 +91,9 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
             "scope": "reference force estimate; only derived hinge torques applied, no root/contact injection"}
 
 
+@execution_boundary
 def execute_static_hold(model, data, scene, profile, reference, manager, *, duration=11., settle=1.,
-                        score_window=2., disturbance=None, observer=None, keep_samples=True):
+                        score_window=2., disturbance=None, observer=None, keep_samples=True, execution_mode=None):
     """Continue one explicit episode: native stepping, bounded grasps, isolated observers.
 
     Default protocol is 1s settling + 10s hold, final 2s scored. Feedforward ramps
@@ -116,6 +118,12 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
     allowed = {frozenset((f"{limb.value.lower()}_geom", f"geom_{hold}"))
                for limb, hold in reference.contact_intent.items()}
     samples = []
+    collect_rows = not training() or keep_samples
+    native_stats = NativeStats(model) if not collect_rows else None
+    scored_count, scored_ready, scored_rms_sum = 0, True, 0.
+    scored_max = {key: None for key in ("root_linear_m_s", "root_angular_rad_s", "joint_max_rad_s", "joint_error_max_rad")}
+    scored_foot_sum = {limb.value: 0. for limb in FEET}
+    recovery_ready = response_root = response_joint = None
     status, reason, steps = StaticStatus.STABILIZATION_TIMEOUT, "Sustained stabilization not attained", 0
     max_applied = np.zeros(2)
     saturation_duration = 0.
@@ -149,10 +157,14 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                                                 **manager._capacity_kwargs(reference.contact_intent))
         command = compute_pose_control(model, data, reference.target_pose, feedforward={})
     except ValueError as exc:
-        return {"success": False, "status": StaticStatus.REFERENCE_INVALID.value, "reason": str(exc),
-                "steps": 0, "duration_s": 0., "initial_state": initial, "final_state": initial,
-                "samples": [], "contact_acceptance": False, "controller_convergence": False,
-                "disturbance_realization": realization}
+        result = {"success": False, "status": StaticStatus.REFERENCE_INVALID.value, "reason": str(exc),
+                  "steps": 0, "duration_s": 0., "initial_state": initial, "final_state": initial,
+                  "samples": [], "contact_acceptance": False, "controller_convergence": False,
+                  "disturbance_realization": realization}
+        if not collect_rows:
+            result.pop("samples")
+            result["diagnostics"] = {"mode": "training", "per_tick_rows": False, "chatter_collected": False}
+        return result
 
     joints = model.actuator_trnid[:, 0]
     qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
@@ -244,12 +256,33 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                     break
                 evidence = tracker.sample_after_step(before)
                 saturation_duration = saturation_duration + dt if any(command.saturated) else 0.
-                row = measure_row(snapshot.hands, snapshot.feet, evidence, unintended)
-                samples.append(row)
+                if collect_rows:
+                    row = measure_row(snapshot.hands, snapshot.feet, evidence, unintended)
+                    samples.append(row)
+                else:
+                    native_stats.sample(data, command, snapshot, "HOLD")
+                    linear, angular = float(np.linalg.norm(data.qvel[:3])), float(np.linalg.norm(data.qvel[3:6]))
+                    maximum = float(np.max(np.abs(data.qvel[vi])))
+                    if data.time - start >= duration - score_window - 1e-9:
+                        scored_count += 1
+                        scored_ready = scored_ready and evidence.ready
+                        scored_rms_sum += float(np.sqrt(np.mean(data.qvel[vi] ** 2))) ** 2
+                        metrics = (linear, angular, maximum,
+                                   float(np.max(np.abs(np.array(reference.qpos)[qi] - data.qpos[qi]))))
+                        for key, value in zip(scored_max, metrics):
+                            scored_max[key] = value if scored_max[key] is None else max(scored_max[key], value)
+                        for limb, foot in snapshot.feet.items():
+                            scored_foot_sum[limb.value] += foot.normal_force
+                    if disturbance is not None:
+                        if recovery_ready is None and step >= pulse_end_step and not pulse_active and evidence.ready:
+                            recovery_ready = steps * dt
+                        if realization["applied_steps"] and pulse_start_step <= step < pulse_end_step + round(1. / dt):
+                            response_root = linear if response_root is None else max(response_root, linear)
+                            response_joint = maximum if response_joint is None else max(response_joint, maximum)
             except (ValueError, FloatingPointError) as exc:
                 status, reason = StaticStatus.NONFINITE_STATE, str(exc)
                 break
-            if step % max(1, round(.05 / model.opt.timestep)) == 0:
+            if collect_rows and step % max(1, round(.05 / model.opt.timestep)) == 0:
                 observe(row)
             if saturation_duration >= .5:
                 status, reason = StaticStatus.TORQUE_LIMITED, "Motor capability saturation persisted for 0.5s"
@@ -265,6 +298,10 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                        and max(s["root_linear_m_s"] for s in scored) <= .02
                        and max(s["root_angular_rad_s"] for s in scored) <= .05
                        and max(s["joint_max_rad_s"] for s in scored) <= .1)
+    if native_stats is not None:
+        convergence = bool(status == StaticStatus.STABILIZATION_TIMEOUT and complete and native_stats.count == steps
+                           and scored_count and scored_ready and scored_max["root_linear_m_s"] <= .02
+                           and scored_max["root_angular_rad_s"] <= .05 and scored_max["joint_max_rad_s"] <= .1)
     if convergence:
         status, reason = StaticStatus.SUCCESS, "Complete hold with sustained native-contact static convergence"
     try:
@@ -298,6 +335,22 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                                   "tangential_max_N": max(s["feet"][limb.value]["tangential_force"] for s in samples),
                                   "slip_max_m_s": max(s["feet"][limb.value]["tangential_speed"] for s in samples)}
                       for limb in FEET} if samples else {}
+    if native_stats is not None:
+        count = native_stats.count
+        result.update(contact_acceptance=bool(complete and count == steps and status not in (
+                          StaticStatus.CONTACT_LOSS, StaticStatus.GRASP_OVERLOAD, StaticStatus.NONFINITE_STATE)),
+                      scored=scored_max,
+                      joint_rms_rad_s=math.sqrt(scored_rms_sum / scored_count) if scored_count else None,
+                      actuator_utilization_max=native_stats.utilization_max,
+                      actuator_utilization_mean=native_stats.utilization_sum / native_stats.utilization_count
+                          if native_stats.utilization_count else 0.,
+                      saturation_fraction=native_stats.saturated / count if count else 0.,
+                      chatter=None, diagnostics={"mode": "training", "per_tick_rows": False, "chatter_collected": False})
+        result["feet"] = {limb: {"support_fraction": f["support"] / count, "slip_fraction": f["slip"] / count,
+                                  "normal_min_N": f["normal_min"],
+                                  "normal_mean_N": scored_foot_sum[limb] / scored_count if scored_count else None,
+                                  "tangential_max_N": f["tangential_max"], "slip_max_m_s": f["slip_max"]}
+                          for limb, f in native_stats.feet.items()} if count else {}
     if disturbance is not None:
         recovery = next((s["integrated_elapsed_s"] for s in samples if s["interval_index"] >= pulse_end_step
                          and not s["disturbance_active"] and s["readiness"]["ready"]), None)
@@ -308,6 +361,17 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                                                          if math.isfinite(s["root_linear_m_s"])), default=None),
                               "peak_joint_speed_rad_s": max((s["joint_max_rad_s"] for s in response
                                                              if math.isfinite(s["joint_max_rad_s"])), default=None)}
+        if native_stats is not None:
+            index = terminal_row["interval_index"]
+            if (realization["applied_steps"] and index is not None
+                    and pulse_start_step <= index < pulse_end_step + round(1. / dt)):
+                linear, maximum = terminal_row["root_linear_m_s"], terminal_row["joint_max_rad_s"]
+                if math.isfinite(linear):
+                    response_root = linear if response_root is None else max(response_root, linear)
+                if math.isfinite(maximum):
+                    response_joint = maximum if response_joint is None else max(response_joint, maximum)
+            result["recovery"] = {"ready_after_pulse_s": recovery_ready, "peak_root_speed_m_s": response_root,
+                                  "peak_joint_speed_rad_s": response_joint}
     if scored:
         from .controller_diagnostics import _signal_metrics, VELOCITY_NOISE_FLOOR, TORQUE_NOISE_FLOOR
         velocity = np.array([s["joint_velocity_rad_s"] for s in scored])

@@ -12,7 +12,8 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 
-from .contact_geometry import ContactMode, Frame, canonical_geometry
+from .contact_geometry import ContactMode, Frame
+from .execution import NativeStats, canonical_geometry, execution_boundary, scratch_measurement, training
 from .contact_ik import solve_contact_pose, solve_foot_reference
 from .hand_family import make_hand_family_fixture
 from .locomotion import get_state_summary, _supported_hold_geometry
@@ -75,8 +76,9 @@ def make_foot_transfer_fixture(timestep=.002, *, profile=None, target_friction=.
     return model, mujoco.MjData(model), scene, profile, seed
 
 
+@execution_boundary
 def execute_foot_transfer(model, data, scene, profile, reference, manager, request, *,
-                          observer=None, keep_samples=True, fault=None, whole_body=None):
+                          observer=None, keep_samples=True, fault=None, whole_body=None, execution_mode=None):
     """Continue the bound episode with six-leg-hinge IK and default impedance.
 
     Source admission and candidate support allocation are scratch-only. Native
@@ -90,6 +92,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     start, dt = float(data.time), float(model.opt.timestep)
     phase, status, reason = "PREFLIGHT", FootTransferStatus.INITIALIZATION_FAILURE, "Execution not complete"
     steps, samples, phases, events = 0, [], [], []
+    collect_rows = not training() or keep_samples
+    native_stats = NativeStats(model) if not collect_rows else None
     intent, supports, new_contacts = {}, {}, {}
     request_summary, preflight, support_admission, final_reference = None, None, None, None
     command, qref, desired_frame, tracker = None, None, None, None
@@ -102,6 +106,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     landing_point = None
     cache_uses = 0
     hand_decisions = {}
+    last_decisions = {}
     body_path = None
     joints = model.actuator_trnid[:, 0]
     qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
@@ -189,6 +194,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 "reason": reason if terminal else "Actual native foot execution"}
 
     def finish():
+        nonlocal hand_decisions
+        if native_stats is not None:
+            hand_decisions = {l.value: asdict(d) for l, d in last_decisions.items()}
         terminal = row(terminal=True)
         final = get_state_summary(model, data, manager)
         observe(terminal)
@@ -224,6 +232,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                                                if s["tracking_error_m"] is not None), default=None)}
         if keep_samples:
             result["samples"] = samples
+        if native_stats is not None:
+            result.update(native_stats.transfer_fields(dt))
+            result["hand_load_max_N"] = dict(native_stats.hands)
         if whole_body is not None and body_path is not None:
             result["whole_body"] = {"root_target": asdict(whole_body.root_target),
                                     "waist_target": dict(whole_body.waist_target),
@@ -449,9 +460,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     expected_state = _integration_state(model, data)
     session_token = tracker._session_token()
 
+    @scratch_measurement
     def step(goal, ff):
         nonlocal steps, command, qref, qdref, status, reason, released, release
-        nonlocal last_source_state, first_support, acquisition, support_since, expected_state, hand_decisions, guard_failure
+        nonlocal last_source_state, first_support, acquisition, support_since, expected_state
+        nonlocal hand_decisions, guard_failure, last_decisions
         before = float(data.time)
         manager.require_session(model, data, scene)
         audit_forces()
@@ -466,7 +479,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                                        target_velocity=dict(zip(names, velocity[vi])), feedforward=ff)
         qref, qdref = shaped.copy(), velocity.copy()
         decisions = manager.evaluate_and_update()
-        hand_decisions = {l.value: asdict(d) for l, d in decisions.items()}
+        last_decisions = decisions
+        if collect_rows or any(not d.maintain for d in decisions.values()):
+            hand_decisions = {l.value: asdict(d) for l, d in decisions.items()}
         if any(not d.maintain for d in decisions.values()):
             status = FootTransferStatus.GRIP_FAILURE
             guard_failure = {"force_epoch": "pre_command_solve", "decisions": copy.deepcopy(hand_decisions)}
@@ -480,7 +495,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         manager.completed_native_step(before, applied_data=data)
         audit_forces()
         decisions = manager.evaluate_and_update(applied_data=data)
-        hand_decisions = {l.value: asdict(d) for l, d in decisions.items()}
+        last_decisions = decisions
+        if collect_rows or any(not d.maintain for d in decisions.values()):
+            hand_decisions = {l.value: asdict(d) for l, d in decisions.items()}
         if any(not d.maintain for d in decisions.values()):
             status = FootTransferStatus.GRIP_FAILURE
             guard_failure = {"force_epoch": "applied_and_endpoint_solve", "decisions": copy.deepcopy(hand_decisions)}
@@ -519,10 +536,13 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         elif phase == "LOAD":
             support_since = None
         tracker.sample_after_step(before)
-        sample = row()
-        samples.append(sample)
+        if collect_rows:
+            sample = row()
+            samples.append(sample)
+        else:
+            native_stats.sample(data, command, snapshot, phase, decisions)
         expected_state = _integration_state(model, data)
-        if steps % max(1, round(.05 / dt)) == 0:
+        if collect_rows and steps % max(1, round(.05 / dt)) == 0:
             observe(sample)
         return moving
 

@@ -8,7 +8,7 @@ import math
 import mujoco
 import numpy as np
 
-from .contact_geometry import canonical_geometry
+from .execution import canonical_geometry, scratch_data, scratch_measurement
 from .schema import Affordance, BoulderScene, Limb, SourceType
 
 MIN_FOOT_LOAD = 5.0
@@ -26,7 +26,7 @@ def fresh_data(model, data):
         raise ValueError("Nonfinite compiled contact geometry or parameters")
     if not math.isfinite(data.time) or not all(np.isfinite(v).all() for v in (data.qpos, data.qvel, data.ctrl, data.qacc_warmstart)):
         raise ValueError("Nonfinite state cannot be sampled as a physical contact")
-    scratch = mujoco.MjData(model)
+    scratch = scratch_data(model)
     mujoco.mj_copyData(scratch, model, data)
     mujoco.mj_forward(model, scratch)
     if not all(np.isfinite(v).all() for v in (scratch.qacc, scratch.efc_force, scratch.site_xpos,
@@ -95,6 +95,7 @@ class FootSupportState:
 
 
 class FootSupportSensor:
+    @scratch_measurement
     def measure(self, model, data, scene: BoulderScene, *, fresh=True):
         feet = (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)
         try:
