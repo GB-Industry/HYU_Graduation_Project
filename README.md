@@ -294,3 +294,40 @@ The main owner's full regression passes **612 tests, one skipped (613 total,
 no subsequent core changes; this is not a newly run 615-test full suite.
 Independent fatigue-disabled Stage 5.3 preservation accepts all 14 native cases.
 See [Stage 6B0 evidence, bottlenecks, native choices, budgets and blockers](docs/verification/validated-foundation-stage6b0.md).
+
+## Stage 6B1 Bounded Foundation
+
+**Stage6B1 verification COMPLETE: Scope A ready, Scope B not ready;
+training remains NOT authorized or started.** Earlier README stage claims
+and cost measurements above remain historical, not silently revised results.
+Stage6B1 declares Scope A as exactly three named baseline-geometry grip/endurance
+profiles x three quality tasks (nine cells). Fresh coverage has **18 valid episodes /
+14 goals**, with a goal-reaching strategy in every cell. Scope B
+(baseline, +5%/-5% limbs, ROM 0.95) remains independently exploratory and unresolved.
+
+The frozen interface selects ordinary per-action gamma 0.99 / GAE 0.95, including
+zero-time decisions, with wrapper-only intrinsic 12-action / 120-second budget
+terminals and zero bootstrap; external nonterminal rollout cuts still bootstrap.
+Schema 2 exposes current `control_reference` (32) and `warmstart` (31), mitigating
+controller aliasing without a strict Markov claim. Rewards and native gates remain
+unchanged; WAIT is attached work, not REST. Scripted routes are external witnesses,
+not policies or success oracles, and negative morphology evidence remains negative.
+
+The final frozen-source full discovery passes **685 tests, one skipped (686 total,
+10096.906 s, exit 0)**, including strict native mode equivalence and corruption/
+provenance tests. Fresh fatigue-disabled Stage5.3 preservation accepts all 14 cases.
+The current `outputs/stage6b1-readiness-provenance-v2/report.json` has all eight
+gates true, no Scope A blockers, and authorization/start false. Older final-named
+reports predate provenance hardening and remain pre-final evidence.
+
+The sustained six-script benchmark accepts **60 episodes / 480 decisions**,
+including genuine failures, attached WAIT and zero-time invalid/local rejections.
+One/four-worker throughput is **308.275 / 1151.055 decisions/hour**, with **93.35%
+four-worker scaling efficiency** and about **796 MiB parent-plus-worker peak RSS**.
+Only after separate approval, start with **128-256 decisions**, then a conditional
+1024. Four-worker collection estimates with 25% reserve are **8.34 / 16.68 / 66.73
+minutes for the measured mix**, versus **45.30 / 90.60 minutes / 6.040 hours for the
+conservative goal-heavy envelope**. These exclude optimizer overhead and are not
+PPO/random-policy guarantees. No trainer installation or training run is authorized.
+
+See [Stage6B1 scopes, contracts, verified evidence, costs and reproduction](docs/verification/validated-foundation-stage6b1.md).

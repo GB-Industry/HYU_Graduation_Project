@@ -14,6 +14,11 @@ Fatigue is opt-in at manager level and enabled here by default. Source settling
 is included in fatigue evolution; episode time budgets start after that settling.
 Observations use float32, morphology/force-normalized physical measurements, and
 unbounded Boxes where failure can exceed nominal ranges. They are not clipped.
+Schema 2 also exposes the CURRENT admitted control reference and native solver
+warmstart. Reference root coordinates are virtual metadata, not root actuation;
+neither addition exposes a future goal reference, candidate outcome or success
+label. This reduces controller-state aliasing without claiming strict Markov
+completeness; existing structural hold geometry remains visible.
 Numerical corruption returns the last finite observation with observation_valid
 zero and an all-zero mask, explicitly NOT a current physical measurement.
 """
@@ -88,6 +93,7 @@ class BoulderEnv(gym.Env):
         self.observation_space = spaces.Dict({
             "profile": spaces.Box(0., np.inf, shape=(14,), dtype=np.float32),
             "qpos": box((self.model.nq,)), "qvel": box((self.model.nv,)),
+            "control_reference": box((self.model.nq,)), "warmstart": box((self.model.nv,)),
             "motor_limits": spaces.Box(0., np.inf, shape=(self.model.nu,), dtype=np.float32),
             "control": spaces.Box(-1., 1., shape=(self.model.nu,), dtype=np.float32),
             "contacts": spaces.MultiBinary((4, len(self.hold_ids) + 1)),
@@ -110,7 +116,7 @@ class BoulderEnv(gym.Env):
     def action_masks(self):
         """Fresh structural mask, without scratch reference generation."""
         mask = np.zeros(self.action_space.n, dtype=bool)
-        if self.manager is None or self._done:
+        if self.manager is None or self._done or not self._observation_source_valid():
             return mask
         contacts = self.manager.contact_configuration()
         intent = dict(self.reference.contact_intent)
@@ -235,9 +241,9 @@ class BoulderEnv(gym.Env):
         self._actions += 1
         self.last_transfer = self.last_selection = None
         success, failure, transfer = False, False, False
-        if (not _finite_state(self.model, self.data) or self.data.qfrc_applied.any()
+        if (not self._observation_source_valid() or self.data.qfrc_applied.any()
                 or self.data.xfrc_applied.any() or self.manager.contact_configuration() != dict(self.reference.contact_intent)):
-            status, reason, failure = "PHYSICAL_FAILURE", "Source lost native validity or contains undeclared forces", True
+            status, reason, failure = "PHYSICAL_FAILURE", "Source lost native/controller validity or contains undeclared forces", True
         elif isinstance(action, (bool, np.bool_)) or not self.action_space.contains(action) or not self.action_masks()[int(action)]:
             status, reason = "INVALID_ACTION", "Action violates structural contact/affordance/occupancy constraints"
         elif int(action) == self.wait_action:
@@ -281,7 +287,7 @@ class BoulderEnv(gym.Env):
                     # Only an atomic pre-integration rejection can be retried.
                     failure = (result["released"] or result["steps"] > 0
                                or not np.array_equal(before_state, _integration_state(self.model, self.data)))
-        finite = _finite_state(self.model, self.data)
+        finite = self._observation_source_valid()
         failure = failure or not finite
         elapsed = max(0., float(self.data.time) - before_time) if math.isfinite(self.data.time) else 0.
         if math.isfinite(self.data.time):
@@ -330,8 +336,25 @@ class BoulderEnv(gym.Env):
                     "TIME_BUDGET" if truncated else None)
         return observation, float(reward), terminated, truncated, info
 
+    def _observation_source_valid(self):
+        """Check current measurements and the admitted qpos/hinge-target contract."""
+        if not _finite_state(self.model, self.data) or self.reference is None:
+            return False
+        try:
+            qpos = np.asarray(self.reference.qpos, dtype=float)
+            intent = dict(self.reference.contact_intent)
+            joints = self.model.actuator_trnid[:, 0]
+            targets = np.array([self.reference.target_pose[self.model.joint(int(j)).name]
+                                for j in joints], dtype=float)
+            return bool(qpos.shape == (self.model.nq,) and np.isfinite(qpos).all()
+                        and set(intent) == set(Limb) and all(isinstance(limb, Limb) for limb in intent)
+                        and all(h in self.hold_ids for h in intent.values())
+                        and np.array_equal(qpos[self.model.jnt_qposadr[joints]], targets))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return False
+
     def _observation(self):
-        if not _finite_state(self.model, self.data):
+        if not self._observation_source_valid():
             if self._last_observation is None:
                 raise RuntimeError("No finite native source observation")
             observation = {k: v.copy() for k, v in self._last_observation.items()}
@@ -345,10 +368,15 @@ class BoulderEnv(gym.Env):
         joints = model.actuator_trnid[:, 0]
         qi = model.jnt_qposadr[joints]
         qpos, qvel = data.qpos.copy(), data.qvel.copy()
-        qpos[:3] = (qpos[:3] - self._initial_root) / p.leg_reach
+        control_reference = np.array(self.reference.qpos, dtype=float)
+        warmstart = data.qacc_warmstart.copy()
         ranges = model.jnt_range[joints]
-        qpos[qi] = (qpos[qi] - ranges.mean(axis=1)) / ((ranges[:, 1] - ranges[:, 0]) / 2.)
+        for pose in (qpos, control_reference):
+            pose[:3] = (pose[:3] - self._initial_root) / p.leg_reach
+            pose[qi] = (pose[qi] - ranges.mean(axis=1)) / ((ranges[:, 1] - ranges[:, 0]) / 2.)
         qvel[:3] /= p.leg_reach
+        # Root linear acceleration is reach/s^2; other entries remain rad/s^2.
+        warmstart[:3] /= p.leg_reach
         contacts = np.zeros((4, len(self.hold_ids) + 1), dtype=np.int8)
         for i, limb in enumerate(self.limbs):
             hold = snapshot.configuration.get(limb)
@@ -377,6 +405,7 @@ class BoulderEnv(gym.Env):
                                  p.strength_scale, p.power_scale, p.grip_capacity / 1000.,
                                  p.grip_fatigue_rate / .1, p.grip_recovery_rate / .1), dtype=np.float32),
             "qpos": qpos.astype(np.float32), "qvel": qvel.astype(np.float32),
+            "control_reference": control_reference.astype(np.float32), "warmstart": warmstart.astype(np.float32),
             "motor_limits": (model.actuator_gear[:, 0] / 100.).astype(np.float32),
             "control": data.ctrl.astype(np.float32), "contacts": contacts,
             "hands": np.array(hands, dtype=np.float32), "feet": np.array(feet, dtype=np.float32),
@@ -393,9 +422,10 @@ class BoulderEnv(gym.Env):
         return observation
 
     def _info(self, status, reason, action_elapsed):
-        return {"status": status, "reason": reason, "native_state": get_state_summary(self.model, self.data, self.manager),
+        return {"observation_schema_version": 2,
+                "status": status, "reason": reason, "native_state": get_state_summary(self.model, self.data, self.manager),
                 "native_time_s": float(self.data.time), "episode_time_s": self._elapsed,
                 "action_duration_s": action_elapsed, "actions_taken": self._actions,
                 "fatigue_enabled": self.manager.fatigue_enabled, "fatigue": dict(self.manager.fatigue_snapshot()),
                 "readiness": dict(self._readiness), "pelvis_highwater_gain_m": self._highwater_z - self._initial_z,
-                "observation_valid": bool(_finite_state(self.model, self.data))}
+                "observation_valid": self._observation_source_valid()}
