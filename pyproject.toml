@@ -16,6 +16,8 @@ dependencies = [
 
 [project.optional-dependencies]
 rl = ["gymnasium>=1.1,<2"]
+ppo = ["gymnasium==1.4.0", "stable-baselines3==2.9.0", "sb3-contrib==2.9.0",
+       "torch==2.10.0", "psutil==7.2.2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

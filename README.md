@@ -331,3 +331,29 @@ conservative goal-heavy envelope**. These exclude optimizer overhead and are not
 PPO/random-policy guarantees. No trainer installation or training run is authorized.
 
 See [Stage6B1 scopes, contracts, verified evidence, costs and reproduction](docs/verification/validated-foundation-stage6b1.md).
+
+## Stage 6B PPO Pilot
+
+The authorized Scope A pilot completed **1024 cumulative masked-PPO decisions**
+with four spawned environments, `n_steps=32`, batch 64, three epochs, gamma 0.99
+and GAE lambda 0.95. Native physics, fatigue, rewards, masks, schema 2, and the
+12-action/120-second contract remain unchanged. All `src` files match Stage6B-1.
+The mask audit found **11 structural choices at every reference decision**, with
+no forced route; structural validity is not predicted physical feasibility.
+
+Actual training cost was **3 h 5 min / 331.7 decisions per hour**, peak summed
+process RSS **1.88 GiB**. Held-out evaluation ran 72 episodes across all nine cells:
+trained **2/18 goals**, random **0/18**, untrained PPO **0/18**, fixed reference A
+**14/18**. Trained mean return/progress improved over the non-scripted baselines,
+but physical aborts increased and useful capability-conditioned adaptation was
+**not demonstrated**. Two action-seed draws per cell and one training seed do not
+establish convergence or generalization. Scope B remains unresolved.
+
+Entrypoints are `scripts/train_ppo_pilot.py` and `scripts/evaluate_ppo_pilot.py`;
+the CPU dependency hash lock is `requirements-ppo.lock`. Checkpoints, metrics,
+curves and full evaluation evidence are local under `outputs/stage6b-ppo-pilot`
+and `outputs/stage6b-ppo-evaluation`. Full regression passed **768 tests, one skipped
+(769 total, 9580.590 s)**. This pilot exhausts its training budget; it does not
+authorize extended runs, Scope B, pushing or merging.
+
+See [the concise pilot report, per-cell comparisons, limitations and exact commands](docs/verification/stage6b-ppo-pilot.md).
