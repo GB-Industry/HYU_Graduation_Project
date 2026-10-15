@@ -357,3 +357,25 @@ and `outputs/stage6b-ppo-evaluation`. Full regression passed **768 tests, one sk
 authorize extended runs, Scope B, pushing or merging.
 
 See [the concise pilot report, per-cell comparisons, limitations and exact commands](docs/verification/stage6b-ppo-pilot.md).
+
+## Milestone 2 Profile Learning
+
+**Decision B: imitation works; bounded PPO adds no meaningful measured value.**
+A masked BC actor learned from 42 exact pre-action observations on 14 validated
+successful Scope A trajectories. In a six-policy comparison with four action
+seeds per cell (216 episodes), **BC and BC+PPO each reached 36/36 goals with zero
+physical aborts**, versus reference A 28/36, per-cell expert 36/36, random 0/36 and
+the existing scratch checkpoint 1/36. BC/PPO paired physical performance and return
+are effectively identical; imitation success is not credited to PPO.
+
+Deterministic matched-state probes recover the useful weak left/right hand-quality
+preference switch for BC and BC+PPO (36/36 contrasts), absent in scratch PPO's fixed
+initial preference. This is demonstrated conditioning on the trained finite bank,
+not unseen morphology or convergence. All original observations/masks and physical
+foundations remain unchanged.
+
+Only **256 new PPO decisions** were used, costing **75.38 minutes**; the remaining
+allowance was not spent. Full regression ran once: **840 passed, one skipped**.
+Reproducible dataset, BC, continuation, evaluation and probe commands, artifact
+paths, costs and scientific limitations are in the
+[Milestone 2 report](docs/verification/milestone2-profile-learning.md).
