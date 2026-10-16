@@ -1,0 +1,12 @@
+{
+  "name": "climbing-skill-reference-diagnosis-v1",
+  "purpose": "Matched native C recipe, stock versus opt-in bounded references; no learned-policy queries or training",
+  "max_wall_s": 3600,
+  "max_episodes": 2,
+  "workers": 2,
+  "cost_estimate": "Approximately 5-15 minutes for two independent 2 ms three-transfer attempts including reference diagnostics; hard cap one hour. Later sequence work has a separate three-hour ceiling, at most 20 physical episodes total.",
+  "jobs": [
+    {"id":"C-stock-2ms","group":"reference-diagnosis","fixture":"short","foot_reference_mode":"stock","timestep":0.002,"profile":{"name":"nominal"},"record":true,"moves":[["RIGHT_HAND","reach_target"],["LEFT_HAND","left_reach_target"],["LEFT_FOOT","foot_target"]],"goal_contacts":{"RIGHT_HAND":"reach_target","LEFT_HAND":"left_reach_target","LEFT_FOOT":"foot_target","RIGHT_FOOT":"right_foot"},"min_pelvis_rise_m":0.07},
+    {"id":"C-bounded-2ms","group":"reference-diagnosis","fixture":"short","foot_reference_mode":"bounded","timestep":0.002,"profile":{"name":"nominal"},"record":true,"moves":[["RIGHT_HAND","reach_target"],["LEFT_HAND","left_reach_target"],["LEFT_FOOT","foot_target"]],"goal_contacts":{"RIGHT_HAND":"reach_target","LEFT_HAND":"left_reach_target","LEFT_FOOT":"foot_target","RIGHT_FOOT":"right_foot"},"min_pelvis_rise_m":0.07}
+  ]
+}

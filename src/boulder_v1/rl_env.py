@@ -59,13 +59,21 @@ class BoulderEnv(gym.Env):
     ``execution_mode='training'`` reuses private scratch allocations and omits
     per-tick diagnostic rows unless ``record_samples`` is requested. All native
     safety/admission/fatigue work remains enabled; the default is ``'audited'``.
+
+    ``foot_reference_mode='bounded'`` opts into local foot-reference selection
+    only. The default ``'stock'`` retains the original controller; neither mode
+    changes compiled physics, observations, masks, rewards or the short task goal.
     """
 
     metadata = {"render_modes": []}
 
     def __init__(self, profile=None, *, fatigue_enabled=True, timestep=.002,
-                  max_actions=12, max_time_s=120., record_samples=False, execution_mode="audited", task=None):
+                  max_actions=12, max_time_s=120., record_samples=False, execution_mode="audited", task=None,
+                  foot_reference_mode="stock"):
         super().__init__()
+        if not isinstance(foot_reference_mode, str) or foot_reference_mode not in ("stock", "bounded"):
+            raise ValueError("foot_reference_mode must be 'stock' or 'bounded'")
+        self.foot_reference_mode = foot_reference_mode
         ExecutionContext(execution_mode)
         self.execution_mode = execution_mode
         if profile is not None and not isinstance(profile, ClimberProfile):
@@ -104,6 +112,7 @@ class BoulderEnv(gym.Env):
         })
         self.manager = self.reference = None
         self.last_transfer = self.last_selection = None
+        self.last_foot_selection = None
         self._done = True
         self._last_observation = None
 
@@ -162,6 +171,7 @@ class BoulderEnv(gym.Env):
         self._elapsed = 0.
         self._done = False
         self.last_transfer = self.last_selection = None
+        self.last_foot_selection = None
         self._readiness = dict(self.initial_static["readiness"])
         observation = self._observation()
         return observation, self._info("RESET", "Native source settled; settling contributes to fatigue", 0.)
@@ -240,6 +250,7 @@ class BoulderEnv(gym.Env):
         before_fatigue = self.manager.fatigue_snapshot()
         self._actions += 1
         self.last_transfer = self.last_selection = None
+        self.last_foot_selection = None
         success, failure, transfer = False, False, False
         if (not self._observation_source_valid() or self.data.qfrc_applied.any()
                 or self.data.xfrc_applied.any() or self.manager.contact_configuration() != dict(self.reference.contact_intent)):
@@ -269,6 +280,12 @@ class BoulderEnv(gym.Env):
                     self.model, self.data, self.scene, self.profile, self.reference, self.manager, request, prepare_s=2.)
                 motion = self.last_selection.motion
                 status, reason = self.last_selection.classification, self.last_selection.reason
+            elif self.foot_reference_mode == "bounded":
+                from .foot_reference_candidates import choose_foot_reference
+                self.last_foot_selection = choose_foot_reference(
+                    self.model, self.data, self.scene, self.profile, self.reference, self.manager, request, prepare_s=4.)
+                motion = self.last_foot_selection.motion
+                status, reason = self.last_foot_selection.classification, self.last_foot_selection.reason
             else:
                 motion = foot_motion(self.model, self.data, self.scene, self.profile, request, 4.)
             if (not np.array_equal(before_state, _integration_state(self.model, self.data))
