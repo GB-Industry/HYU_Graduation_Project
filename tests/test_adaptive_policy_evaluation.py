@@ -427,10 +427,10 @@ class EpisodeTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
-    def study_fixture(self, root):
+    def study_fixture(self, root, study_name="adaptive-strategy-study"):
         """Persist a complete synthetic receipt tree; only measurement validation is mocked."""
         from scripts import validate_adaptive_strategies as study_driver
-        study = root / "outputs/adaptive-strategy-study"
+        study = root / "outputs" / study_name
         study.mkdir(parents=True)
         for name in ("scripts/evaluate_adaptive_policies.py", "tests/test_adaptive_policy_evaluation.py",
                      "scripts/strategy_support.py", "tests/test_strategy_support.py", "scripts/evaluation_support.py",
@@ -446,6 +446,7 @@ class RunnerTests(unittest.TestCase):
         config = root / "config.json"
         evaluation.atomic_write(config, {"cases": cases})
         discovery = {"config_path": str(config), "config": {"cases": cases}, "output_root": str(study), "seed": 9301,
+            "active_source_root": str(root), "reference_producer": study_driver.REFERENCE_PRODUCER, "reference_schema_version": 2,
             "config_sha256": evaluation.file_sha(config), "files_sha256": {str(config): evaluation.file_sha(config)},
             "recipe_order": list("ABCD"), "recipe_definitions": copy.deepcopy(support.ROUTES),
             "novelty": {"nominal_values": [[c["profile"]["grip_capacity"], .03, .055,
@@ -462,6 +463,7 @@ class RunnerTests(unittest.TestCase):
             records = []
             for job in jobs:
                 result = seal({"complete": True, "error": None, "case": job["case"], "source_valid": True,
+                    "producer": discovery["reference_producer"], "schema_version": discovery["reference_schema_version"],
                     "source": {"source_native_steps": round(2. / job["timestep"])},
                     "episode": {"evidence_valid": True, "goal_reached": False, "physical_failure": False},
                     "traces": [{"transfer_success": False, "preexecution_rejection": True,
@@ -494,6 +496,97 @@ class RunnerTests(unittest.TestCase):
                 or result["case"] != job["case"] or result.get("complete") is not True):
             raise ValueError("Synthetic source/result mismatch")
         return result
+
+    def test_versioned_study_root_accepts_exact_owner_without_relocation_or_fallback(self):
+        with TemporaryDirectory() as folder, patch("os.fsync", return_value=None):
+            root = Path(folder)
+            prior = root / "outputs/adaptive-strategy-study"
+            prior.mkdir(parents=True)
+            evaluation.atomic_write(prior / "invalid-attempt.json", {"valid": False, "wall_spent_s": 138.64656002493575})
+            with patch.object(evaluation, "ROOT", root), patch.object(evaluation.old, "runtime_guard", return_value={}), \
+                    patch.object(evaluation.old, "freeze_core", return_value={}), \
+                    patch.object(evaluation.old, "freeze_artifacts", return_value=({"bc": {}, "ppo": {}}, [])), \
+                    patch.object(evaluation.old, "validate_freeze"), \
+                    patch("scripts.validate_adaptive_strategies.validate_reference_result", side_effect=self.validate_synthetic_result), \
+                    patch.object(evaluation, "EvaluationPolicy", side_effect=AssertionError("No actor")), \
+                    patch.object(evaluation, "ProcessPoolExecutor", side_effect=AssertionError("No native")):
+                study, discovery = self.study_fixture(root, "adaptive-strategy-study-v2")
+                before = {str(p): evaluation.file_sha(p) for p in (root / "outputs").rglob("*.json")}
+                common = evaluation.build_manifest(study / "benchmark.json", evaluation.old.ARTIFACT_ROOT,
+                    root / "outputs/adaptive-strategy-policy-evaluation")
+                self.assertEqual(common["benchmark_path"], str(study / "benchmark.json"))
+                self.assertEqual(common["benchmark"], evaluation.read_json(study / "benchmark.json"))
+                self.assertEqual(common["benchmark"]["reference_producer"], "adaptive_strategy_v2")
+                self.assertEqual(common["config_sha256"], discovery["config_sha256"])
+                self.assertEqual(len(common["benchmark"]["selection"]["nominal_records"]), 48)
+                self.assertEqual(len(common["benchmark"]["validation_records"]), 20)
+                self.assertEqual(before, {str(p): evaluation.file_sha(p) for p in (root / "outputs").rglob("*.json")})
+                self.assertFalse((root / "outputs/adaptive-strategy-policy-evaluation").exists())
+                (study / "benchmark.json").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    evaluation.build_manifest(study / "benchmark.json", evaluation.old.ARTIFACT_ROOT,
+                        root / "outputs/adaptive-strategy-policy-evaluation")
+
+    def test_versioned_study_root_rejects_forged_owner_missing_prior_and_case_overrides(self):
+        with TemporaryDirectory() as folder, patch("os.fsync", return_value=None):
+            root = Path(folder)
+            with patch.object(evaluation, "ROOT", root), patch.object(evaluation.old, "runtime_guard", return_value={}), \
+                    patch.object(evaluation.old, "freeze_core", return_value={}), \
+                    patch.object(evaluation.old, "freeze_artifacts", return_value=({"bc": {}, "ppo": {}}, [])), \
+                    patch.object(evaluation.old, "validate_freeze"), \
+                    patch("scripts.validate_adaptive_strategies.validate_reference_result", side_effect=self.validate_synthetic_result), \
+                    patch.object(evaluation, "EvaluationPolicy", side_effect=AssertionError("No actor")):
+                study, discovery = self.study_fixture(root, "adaptive-strategy-study-v2")
+                original_config = evaluation.read_json(Path(discovery["config_path"]))
+                original_benchmark = evaluation.read_json(study / "benchmark.json")
+                for mode in ("relocated_owner", "foreign_project", "missing_prior", "embedded_case", "case_hash"):
+                    with self.subTest(mode=mode):
+                        forged = copy.deepcopy(discovery)
+                        ledger = evaluation.read_json(study / "execution.json")
+                        entry = next(iter(ledger["dispatched"].values()))
+                        receipt = study / "records" / f"{entry['job']['id']}.json"
+                        original_receipt = evaluation.read_json(receipt)
+                        if mode == "relocated_owner":
+                            forged["output_root"] = str(root / "outputs/adaptive-strategy-study")
+                        elif mode == "foreign_project":
+                            forged["active_source_root"] = str(root / "other-project")
+                        elif mode == "missing_prior":
+                            from scripts import validate_adaptive_strategies as study_driver
+                            forged["config"]["restart_of"] = {"manifest": str(root / "outputs/adaptive-strategy-study/manifest.json"),
+                                "execution": str(root / "outputs/adaptive-strategy-study/execution.json"),
+                                "producer_commit": study_driver.RESTART_PRODUCER_COMMIT, "reason": study_driver.RESTART_REASON}
+                            evaluation.atomic_write(Path(forged["config_path"]), forged["config"])
+                            forged["config_sha256"] = evaluation.file_sha(Path(forged["config_path"]))
+                            altered_benchmark = copy.deepcopy(original_benchmark)
+                            altered_benchmark.update(config_sha256=forged["config_sha256"], manifest_sha256=evaluation.value_sha(forged))
+                            evaluation.atomic_write(study / "benchmark.json", altered_benchmark)
+                        elif mode == "embedded_case":
+                            forged["config"]["cases"][0]["profile"]["grip_capacity"] += 1.
+                        else:
+                            changed = copy.deepcopy(original_receipt)
+                            changed["job"]["case_sha256"] = "0" * 64
+                            evaluation.atomic_write(receipt, seal(changed))
+                            entry["file_sha256"] = evaluation.file_sha(receipt)
+                            evaluation.atomic_write(study / "execution.json", seal(ledger))
+                        evaluation.atomic_write(study / "manifest.json", forged)
+                        expected = FileNotFoundError if mode == "missing_prior" else (ValueError, RuntimeError, OSError)
+                        with self.assertRaises(expected):
+                            evaluation.build_manifest(study / "benchmark.json", evaluation.old.ARTIFACT_ROOT,
+                                root / "outputs/adaptive-strategy-policy-evaluation")
+                        evaluation.atomic_write(study / "manifest.json", discovery)
+                        evaluation.atomic_write(study / "benchmark.json", original_benchmark)
+                        evaluation.atomic_write(Path(discovery["config_path"]), original_config)
+                        evaluation.atomic_write(receipt, original_receipt)
+                        entry["file_sha256"] = evaluation.file_sha(receipt)
+                        evaluation.atomic_write(study / "execution.json", seal(ledger))
+                for path in (root / "outputs/adaptive-strategy-study-v2/nested/benchmark.json",
+                             root / "outputs/adaptive-strategy-study-forged/nested/benchmark.json",
+                             root / "outputs/unrelated/benchmark.json", root / "outputs/adaptive-strategy-studyv2/benchmark.json",
+                             root / "other-root/outputs/adaptive-strategy-study-v2/benchmark.json"):
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, "direct active|escapes"):
+                        evaluation.build_manifest(path, evaluation.old.ARTIFACT_ROOT,
+                            root / "outputs/adaptive-strategy-policy-evaluation")
+                self.assertFalse((root / "outputs/adaptive-strategy-policy-evaluation").exists())
 
     def test_manifest_binds_discovery_config_support_sources_and_old_archives_before_actors(self):
         with TemporaryDirectory() as folder:

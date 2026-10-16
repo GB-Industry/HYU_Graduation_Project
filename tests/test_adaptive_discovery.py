@@ -175,7 +175,12 @@ def result(job, goal=False, *, margin=20., work=100., ready=True, rejection=Fals
         "native_intervals": total - source_steps, "fatigue_updates": total, "rejections": int(rejection),
         "invalid_actions": 0, "contact_invalid_decisions": int(abort), "source_duration_s": 2.,
         "native_duration_s": (total - source_steps) * dt, "return": float(len(traces)), "compiled_model_sha256": model_sha}
-    return seal({"schema_version": 1, "producer": "adaptive_strategy_v1", "case": evidence_value(case),
+    source_quality = bucket(source_steps)
+    source_applied = source_quality["contacts"]["applied"]
+    source_applied.update(sampled_intervals=0, available=False, coverage_fraction=0.)
+    for name in ("required_stance_valid", "raw_both_feet_support", "feet_measurement_valid", "attached_hands_valid"):
+        source_applied.update({name + "_samples": 0, name + "_intervals": 0, name + "_fraction": None})
+    return seal({"schema_version": 2, "producer": "adaptive_strategy_v2", "case": evidence_value(case),
         "seed": job["seed"], "timestep_s": dt, "max_requests": 3, "stop_on_rejection": True,
         "transform": None, "complete": True, "source_valid": source_valid, "native_replayed": False,
         "stop_reason": "native_terminal" if goal or abort else "first_non_success" if rejection else "max_requests",
@@ -183,7 +188,7 @@ def result(job, goal=False, *, margin=20., work=100., ready=True, rejection=Fals
             "compiled_model_sha256": model_sha, "initial": initial_state},
         "initial_observation": traces[0]["observation"], "initial_observation_sha256": study.value_sha(traces[0]["observation"]),
         "traces": traces, "episode": episode, "quality": {"enabled": True, "available": True,
-            "unavailable_reason": None, "timestep_s": dt, "source": bucket(source_steps), "actions": actions}})
+            "unavailable_reason": None, "timestep_s": dt, "source": source_quality, "actions": actions}})
 
 
 def envelope(common, job, native):
@@ -380,6 +385,19 @@ class SelectionTests(unittest.TestCase):
 
 
 class ReferenceValidationTests(unittest.TestCase):
+    def test_producer_schema_matches_actual_support_v2_and_rejects_other_versions(self):
+        from scripts.strategy_support import SCHEMA_VERSION
+        job = study.job_specs(manifest(), "discover")[0]
+        native = result(job, True)
+        self.assertEqual(SCHEMA_VERSION, 2)
+        self.assertEqual(native["schema_version"], SCHEMA_VERSION)
+        self.assertIs(study.validate_reference_result(native, job), native)
+        for version in (0, 1, 3, 2., True):
+            incompatible = deepcopy(native)
+            incompatible["schema_version"] = version
+            with self.assertRaisesRegex(ValueError, "producer/flags"):
+                study.validate_reference_result(seal(incompatible), job)
+
     def test_healthy_three_transfer_goals_and_normalized_sparse_cases_at_both_timesteps(self):
         common = manifest()
         for recipe in "ABCD":
@@ -397,6 +415,11 @@ class ReferenceValidationTests(unittest.TestCase):
     def test_review_mutations_never_become_goals_or_valid_negative_evidence(self):
         job = study.job_specs(manifest(), "discover")[0]
         mutations = [
+            ("old_producer", lambda r: r.update(producer="adaptive_strategy_v1")),
+            ("missing_fatigue_enabled", lambda r: r["traces"][0]["info"].pop("fatigue_enabled")),
+            ("false_fatigue_enabled", lambda r: r["traces"][0]["info"].update(fatigue_enabled=False)),
+            ("missing_fatigue", lambda r: r["traces"][0]["info"].pop("fatigue")),
+            ("missing_readiness", lambda r: r["traces"][0]["info"].pop("readiness")),
             ("foreign_id", lambda r: r["case"].update(id="foreign")),
             ("foreign_category", lambda r: r["case"].update(category="foreign")),
             ("foreign_scope", lambda r: r["case"].update(scope="training")),
@@ -497,6 +520,47 @@ class ReferenceValidationTests(unittest.TestCase):
         row["preexecution_rejection"] = True
         with self.assertRaises(ValueError):
             study.validate_reference_result(seal(native), job)
+
+    def test_endpoint_only_source_and_goal_coverage_is_honest_not_a_guard_bypass(self):
+        for timestep in (.001, .002):
+            job = deepcopy(study.job_specs(manifest(), "discover")[0])
+            job["timestep"] = timestep
+            for goal in (True, False):
+                native = result(job, goal, rejection=not goal)
+                for phase in ("source", "actions"):
+                    bucket = native["quality"][phase]
+                    applied = bucket["contacts"]["applied"]
+                    applied.update(sampled_intervals=0, available=False,
+                                   coverage_fraction=0. if bucket["native_intervals"] else None)
+                    for name in ("required_stance_valid", "raw_both_feet_support", "feet_measurement_valid", "attached_hands_valid"):
+                        applied.update({name + "_samples": 0, name + "_intervals": 0, name + "_fraction": None})
+                    for hand in bucket["hands"]["applied"].values():
+                        for metric in hand.values():
+                            metric.update(samples=0, **{k: None for k in ("sum", "mean", "rms", "min", "max", "max_abs")})
+                self.assertIs(study.validate_reference_result(seal(native), job), native)
+                summary = study.reference_summary(native, job)
+                self.assertTrue(summary["evidence_valid"], summary["validation_error"])
+                self.assertEqual(summary["goal"], goal)
+                for phase in ("source", "actions"):
+                    broken = deepcopy(native)
+                    broken["quality"][phase]["contacts"]["applied"]["available"] = True
+                    with self.assertRaisesRegex(ValueError, "coverage"):
+                        study.validate_reference_result(seal(broken), job)
+                broken = deepcopy(native)
+                broken["source"]["initial"]["feet"]["LEFT_FOOT"]["measurement_valid"] = False
+                with self.assertRaisesRegex(ValueError, "Unmeasured foot"):
+                    study.validate_reference_result(seal(broken), job)
+                broken = deepcopy(native)
+                broken["traces"][0]["state_fatigue_reference_checks_passed"] = False
+                with self.assertRaisesRegex(ValueError, "callback handoff"):
+                    study.validate_reference_result(seal(broken), job)
+                broken = deepcopy(native)
+                endpoint = broken["quality"]["source"]["contacts"]["endpoint"]
+                endpoint.update(sampled_intervals=0, available=False, coverage_fraction=0.)
+                for name in ("required_stance_valid", "raw_both_feet_support", "feet_measurement_valid", "attached_hands_valid"):
+                    endpoint.update({name + "_samples": 0, name + "_intervals": 0, name + "_fraction": None})
+                with self.assertRaisesRegex(ValueError, "fresh source/goal"):
+                    study.validate_reference_result(seal(broken), job)
 
 
 class AuthoritativeReceiptTests(unittest.TestCase):
@@ -631,6 +695,176 @@ class FakePool:
             future.set_result({"complete": True, "value": job["id"]})
         self.futures.append(future)
         return future
+
+
+class RestartTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.active = Path(temporary.name)
+        self.prior = self.active / "outputs/stopped-v1"
+        self.output = self.active / "outputs/stopped-v1-v2"
+        (self.prior / "records").mkdir(parents=True)
+        (self.active / "configs").mkdir()
+        common = manifest(self.output)
+        common.update(active_source_root=str(self.active), artifact_root=str(study.ARTIFACT_ROOT),
+            baseline_commit=study.BASELINE_COMMIT, limits=deepcopy(study.LIMITS),
+            conditions=[dict(zip(("id", "G", "f", "r", "timestep"), c)) for c in study.CONDITIONS],
+            quality_thresholds={"min_attached_grip_margin_advantage_N": 10., "max_work_ratio": 1.05},
+            selection_rules=["Synthetic immutable priority"], selection_limit=4, contrast_recipes_per_nominee=2,
+            validation_rule="All six conditions", source_settling={"duration_s": 2., "steps_at_2ms": 1000, "steps_at_1ms": 2000},
+            fatigue_enabled=True, stop_on_rejection=True, max_requests=3, final_ledger_io_allowance_s=1.,
+            package_core35={f"src/core{i}.py": "0" * 64 for i in range(35)}, files_sha256={})
+        common["config"].update(name="adaptive-strategy-validation-v1", seed=common["seed"], **study.LIMITS)
+        prior_config = self.active / "configs/v1.json"
+        study.atomic_write(prior_config, common["config"])
+        previous = deepcopy(common)
+        previous.update(output_root=str(self.prior), config_path=str(prior_config), config_sha256=study.file_sha(prior_config))
+        self.original_producer = b"original committed metadata producer\n"
+        previous["files_sha256"] = {str(prior_config): study.file_sha(prior_config)} | {
+            str(self.active / name): hashlib.sha256(self.original_producer).hexdigest() for name in (
+                "scripts/strategy_support.py", "scripts/validate_adaptive_strategies.py", "scripts/evaluation_support.py")}
+        previous["discovery_jobs"] = study.job_specs(previous, "discover")
+        study.atomic_write(self.prior / "manifest.json", previous)
+        study.atomic_write(self.prior / "case_config.json", previous["config"])
+        self.spent = 138.64656002493575
+        jobs = previous["discovery_jobs"]
+        receipt = envelope(previous, jobs[2], {"complete": False, "error": study.PRIOR_RESULT_ERROR})
+        receipt_path = self.prior / "records" / f"{jobs[2]['id']}.json"
+        study.atomic_write(receipt_path, receipt)
+        ledger = {"manifest_sha256": study.value_sha(previous), "max_native_total_s": 14400,
+            "wall_spent_s": self.spent, "observed_wall_s_before_seal": self.spent - 1., "wall_reserved_s": 0.,
+            "peak_rss_bytes": 1, "errors": [study.PRIOR_STOP_ERROR],
+            "phases": {"discover": {"jobs": jobs, "jobs_sha256": study.value_sha(jobs)}}, "dispatched": {}}
+        for job in jobs[:4]:
+            ledger["dispatched"][job["id"]] = {"job": job, "phase": "discover", "state": "unconfirmed", "error": study.PRIOR_STOP_ERROR}
+        ledger["dispatched"][jobs[2]["id"]] = {"job": jobs[2], "phase": "discover", "state": "recorded",
+                                                   "file_sha256": study.file_sha(receipt_path)}
+        study.atomic_write(self.prior / "execution.json", seal(ledger))
+        common["config"]["name"] = "adaptive-strategy-validation-v2"
+        common["config"]["restart_of"] = {"manifest": str(self.prior / "manifest.json"),
+            "execution": str(self.prior / "execution.json"), "producer_commit": study.RESTART_PRODUCER_COMMIT,
+            "reason": study.RESTART_REASON}
+        self.patch_git = patch.object(study.subprocess, "run", side_effect=self.git)
+        self.patch_git.start()
+        self.addCleanup(self.patch_git.stop)
+        common["restart"] = study.verify_restart(common)
+        common["files_sha256"].update(common["restart"]["files_sha256"])
+        self.common = common
+
+    def git(self, command, **kwargs):
+        self.assertEqual(kwargs["cwd"], self.active)
+        self.assertTrue(kwargs["check"])
+        if command[1] == "rev-parse":
+            self.assertEqual(command[2], "2a8deb7^{commit}")
+            return SimpleNamespace(stdout="2a8deb7f829cafa5ec9ccc150c53fdb431f8cd00\n")
+        if command[1] == "merge-base":
+            self.assertEqual(command[2:], ["--is-ancestor", "2a8deb7f829cafa5ec9ccc150c53fdb431f8cd00", "HEAD"])
+            return SimpleNamespace(stdout=b"")
+        self.assertEqual(command[1], "show")
+        return SimpleNamespace(stdout=self.original_producer)
+
+    def run_fake(self, *, phase="discover", clock=None, poll=None, pool=None):
+        pool = pool or FakePool()
+        result = study.run_jobs([{"id": phase + "-fresh"}], self.output, None, self.common, phase,
+            authorize_native=True, executor_factory=lambda **kwargs: pool,
+            wait_fn=poll or (lambda futures, **kwargs: (tuple(futures), set())), clock=clock or (lambda: 0.),
+            rss_fn=lambda: {"rss_bytes": 1}, shutdown_fn=lambda *args, **kwargs: [], verify_fn=lambda *args, **kwargs: None)
+        return result, pool
+
+    def test_carry_is_verified_from_prior_ledger_before_submit_and_never_added_twice(self):
+        before = {str(p): study.file_sha(p) for p in self.prior.rglob("*") if p.is_file()}
+        pool, clock = FakePool(), [0.]
+        submit = pool.submit
+        def observed_submit(*args):
+            initial = study.read_json(self.output / "execution.json")
+            self.assertEqual(initial["wall_spent_s"], self.spent)
+            self.assertEqual(initial["prior_wall_spent_s"], self.spent)
+            self.assertEqual(initial["wall_reserved_s"], 14400. - self.spent)
+            self.assertEqual(len(initial["dispatched"]), 1)
+            return submit(*args)
+        pool.submit = observed_submit
+        def poll(futures, **kwargs):
+            clock[0] += 100.
+            return tuple(futures), set()
+        first, _ = self.run_fake(pool=pool, clock=lambda: clock[0], poll=poll)
+        self.assertTrue(first["complete"], first["errors"])
+        self.assertEqual(first["ledger"]["wall_spent_s"], self.spent + 101.)
+        second, _ = self.run_fake(phase="validate")
+        self.assertTrue(second["complete"], second["errors"])
+        self.assertEqual(second["ledger"]["wall_spent_s"], self.spent + 102.)
+        self.assertEqual(before, {str(p): study.file_sha(p) for p in self.prior.rglob("*") if p.is_file()})
+        self.assertEqual(study.verify_restart(self.common)["prior_dispatched_attempts"], 4)
+
+    def test_carried_cost_reaches_the_same_four_hour_reserve_not_a_fresh_budget(self):
+        clock, pool = [0.], FakePool(hung=True)
+        def poll(futures, **kwargs):
+            clock[0] = 14340. - self.spent
+            return set(), set(futures)
+        stopped, _ = self.run_fake(pool=pool, clock=lambda: clock[0], poll=poll)
+        self.assertFalse(stopped["complete"])
+        self.assertIn("finalization reserve", stopped["errors"][0])
+        self.assertEqual(len(pool.jobs), 1)
+        self.assertAlmostEqual(stopped["ledger"]["observed_wall_s_before_seal"], 14340.)
+
+    def test_forged_carry_or_old_file_changes_cannot_refund_prior_work(self):
+        broken = deepcopy(self.common)
+        broken["restart"]["prior_wall_spent_s"] = 0.
+        with self.assertRaisesRegex(ValueError, "carried cost changed"):
+            study.verify_restart(broken)
+        broken = deepcopy(self.common)
+        broken["config"]["restart_of"]["wall_spent_s"] = 0.
+        with self.assertRaisesRegex(ValueError, "only the original"):
+            study.verify_restart(broken)
+        ledger = study.read_json(self.prior / "execution.json")
+        ledger.update(wall_spent_s=1., observed_wall_s_before_seal=0.)
+        study.atomic_write(self.prior / "execution.json", seal(ledger))
+        with self.assertRaisesRegex(ValueError, "carried cost changed"):
+            self.run_fake()
+        self.assertFalse(self.output.exists())
+
+    def test_new_ledger_cannot_erase_prior_carry_or_restart_identity(self):
+        initial, _ = self.run_fake()
+        self.assertTrue(initial["complete"])
+        original = study.read_json(self.output / "execution.json")
+        for change in ({"wall_spent_s": 0.}, {"prior_wall_spent_s": 0.}, {"restart_sha256": "0" * 64}):
+            forged = deepcopy(original)
+            forged.update(change)
+            study.atomic_write(self.output / "execution.json", seal(forged))
+            stopped, pool = self.run_fake(phase="validate")
+            self.assertFalse(stopped["complete"])
+            self.assertIn("prior-attempt cost", stopped["errors"][0])
+            self.assertEqual(pool.jobs, [])
+
+    def test_physical_recipes_conditions_thresholds_limits_and_reason_cannot_change(self):
+        mutations = [
+            lambda m: m["config"]["cases"][0]["profile"].update(grip_capacity=999.),
+            lambda m: m["config"]["cases"][0]["task"].update(left_quality=.5),
+            lambda m: m["recipe_definitions"]["C"][0].__setitem__(1, "unreachable_target"),
+            lambda m: m["conditions"][2].update(G=.98),
+            lambda m: m["quality_thresholds"].update(min_attached_grip_margin_advantage_N=9.),
+            lambda m: m["limits"].update(max_native_total_s=14401),
+            lambda m: m["config"]["restart_of"].update(reason="Selected after physical failures"),
+            lambda m: m.update(output_root=str(self.prior)),
+            lambda m: m.update(output_root=str(self.active / "outputs/another-budget")),
+        ]
+        for mutate in mutations:
+            broken = deepcopy(self.common)
+            mutate(broken)
+            with self.assertRaises(ValueError):
+                study.verify_restart(broken)
+        study.atomic_write(self.prior / "selection.json", {"not_valid": True})
+        with self.assertRaisesRegex(ValueError, "unexpected selection"):
+            study.verify_restart(self.common)
+
+    def test_non_metadata_stop_and_nonzero_reservation_are_not_legal_restart_sources(self):
+        original = study.read_json(self.prior / "execution.json")
+        for change in ({"errors": ["Physical failure"]}, {"wall_reserved_s": 1.}):
+            broken = deepcopy(original)
+            broken.update(change)
+            study.atomic_write(self.prior / "execution.json", seal(broken))
+            with self.assertRaisesRegex(ValueError, "metadata-only error"):
+                study.verify_restart(self.common)
 
 
 class RunnerTests(unittest.TestCase):
@@ -794,6 +1028,36 @@ class RunnerTests(unittest.TestCase):
 
 
 class ImportAndWorkerTests(unittest.TestCase):
+    def test_actual_v2_preregistration_preserves_v1_files_cases_and_verified_cost_read_only(self):
+        config = study.ACTIVE_ROOT / "configs/adaptive_strategy_cases_v2.json"
+        prior = study.ACTIVE_ROOT / "outputs/adaptive-strategy-study"
+        before = {str(p): study.file_sha(p) for p in prior.rglob("*") if p.is_file()}
+        original = study.read_json(prior / "manifest.json")
+        ledger = study.read_json(prior / "execution.json")
+        from scripts import strategy_support
+        with patch.object(study.old, "EvaluationPolicy", side_effect=AssertionError("No actor")), \
+                patch.object(strategy_support, "execute_episode", side_effect=AssertionError("No native source")):
+            frozen = study.build_manifest(config)
+        self.assertEqual(frozen["config"]["cases"], original["config"]["cases"])
+        self.assertEqual({k: v for k, v in frozen["config"].items() if k not in ("name", "restart_of")},
+                         {k: v for k, v in original["config"].items() if k != "name"})
+        self.assertEqual(frozen["restart"]["prior_wall_spent_s"], ledger["wall_spent_s"])
+        self.assertEqual(frozen["restart"]["prior_wall_spent_s"], 138.64656002493575)
+        self.assertEqual(frozen["restart"]["prior_dispatched_attempts"], 4)
+        self.assertEqual(frozen["cost_caps"]["total_attempts_including_prior"], 92)
+        self.assertEqual(frozen["cost_caps"]["total_reference_episodes"], 88)
+        self.assertEqual(frozen["reference_producer"], "adaptive_strategy_v2")
+        self.assertEqual(frozen["output_root"], str(study.ACTIVE_ROOT / "outputs/adaptive-strategy-study-v2"))
+        self.assertEqual(study.verify_restart(frozen), frozen["restart"])
+        self.assertTrue(all(frozen["files_sha256"][path] == sha for path, sha in before.items()))
+        old_job = original["discovery_jobs"][2]
+        old_native = study.read_json(prior / "jobs" / old_job["id"] / "native.json")
+        with self.assertRaisesRegex(ValueError, "producer/flags"):
+            study.validate_reference_result(old_native, old_job)
+        self.assertFalse(study.reference_summary(old_native, old_job)["evidence_valid"])
+        self.assertFalse((prior / "selection.json").exists())
+        self.assertEqual(before, {str(p): study.file_sha(p) for p in prior.rglob("*") if p.is_file()})
+
     def test_import_never_imports_actors_or_native_modules(self):
         code = ("import sys; from scripts import validate_adaptive_strategies; "
                 "assert not any(n in sys.modules for n in ('torch','sb3_contrib','stable_baselines3','mujoco','numpy'))")

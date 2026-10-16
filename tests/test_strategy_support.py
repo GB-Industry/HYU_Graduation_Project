@@ -79,7 +79,9 @@ class FakeEnv(gym.Env):
     def __init__(self, case, *, meter, timestep):
         self.case, self.timestep = case, timestep
         self.observation_space, self.action_space = observation_space(), spaces.Discrete(37)
-        self.env = SimpleNamespace(unwrapped=SimpleNamespace(last_transfer=None, last_selection=None))
+        self.env = SimpleNamespace(unwrapped=SimpleNamespace(last_transfer=None, last_selection=None,
+            manager=SimpleNamespace(fatigue_enabled=True),
+            _readiness={"ready": False, "duration": 0., "reason": "source not ready", "time": 2.}))
         self.steps, self.closed, self.quality_reads = [], False, 0
         self.wait_action = 36
         self.created.append(self)
@@ -117,7 +119,8 @@ class FakeEnv(gym.Env):
                "status": status, "reward": .25, "native_intervals": 1, "action_duration_s": self.timestep,
                "large_fall": False, "physical_failure": outcome.get("physical_failure", False),
                "invalid_action": status == "INVALID_ACTION", "contact_invalid": False,
-               "preexecution_rejection": status != "SUCCESS", "after": {"contacts_valid": True}}
+               "preexecution_rejection": status != "SUCCESS", "after": {"contacts_valid": True,
+                   "fatigue": {"LEFT_HAND": {"stamina": .7}, "RIGHT_HAND": {"stamina": .9}}}}
         self.env.unwrapped.last_transfer = {"primitive": "native_hand", "terminal_observation": {"phase": "CAPTURE"}}
         self.env.unwrapped.last_selection = SimpleNamespace(feasible=True, selected_index=2,
             selected_name="conservative", classification="ADMITTED", reason="already produced")
@@ -244,6 +247,9 @@ class EpisodeTests(unittest.TestCase):
             transform=strategy.capability_bundle_nominal, max_requests=3, label="reference-B")
         self.assertEqual(seen, [0, 1, 2])
         self.assertEqual(record["source"]["source_native_steps"], 2000)
+        self.assertEqual(strategy.SCHEMA_VERSION, 2)
+        self.assertEqual(record["schema_version"], 2)
+        self.assertEqual(record["producer"], "adaptive_strategy_v2")
         self.assertEqual(record["route"]["exact_route"], "B")
         self.assertEqual(record["stop_reason"], "max_requests")
         self.assertFalse(record["episode"]["native_terminal"])
@@ -331,6 +337,45 @@ class EpisodeTests(unittest.TestCase):
         self.assertEqual(len(FakeEnv.created), 2)
         self.assertIsNot(FakeEnv.created[0], FakeEnv.created[1])
 
+    def test_owner_truth_overrides_info_without_new_fatigue_or_contact_queries(self):
+        step = FakeEnv.step
+        def misleading_info(env, action):
+            result = step(env, action)
+            result[4].update(fatigue_enabled=False, fatigue={"invented": True}, readiness={"ready": True})
+            return result
+        def choose(obs, mask, env, index):
+            base = env.env.unwrapped
+            base.manager.fatigue_snapshot = Mock(side_effect=AssertionError("No new fatigue snapshot"))
+            base.manager.contact_snapshot = Mock(side_effect=AssertionError("No new contact snapshot"))
+            return 4
+        with patch.object(FakeEnv, "step", misleading_info), \
+                patch.object(mujoco, "mj_forward", side_effect=AssertionError("No forward solve")):
+            record = strategy.execute_episode(declaration(), choose, max_requests=1)
+        row = record["traces"][0]
+        self.assertIs(row["info"]["fatigue_enabled"], True)
+        self.assertEqual(row["info"]["fatigue"], row["after"]["fatigue"])
+        self.assertEqual(row["info"]["readiness"], FakeEnv.created[-1].env.unwrapped._readiness)
+        self.assertIs(row["info"]["readiness"]["ready"], False)
+
+    def test_disabled_owner_fatigue_and_nonfinite_owner_evidence_fail_closed(self):
+        step = FakeEnv.step
+        for invalid in ("disabled", "fatigue", "readiness"):
+            def invalid_owner(env, action):
+                result = step(env, action)
+                result[4]["fatigue_enabled"] = True
+                if invalid == "disabled":
+                    env.env.unwrapped.manager.fatigue_enabled = False
+                elif invalid == "fatigue":
+                    result[4]["pilot"]["after"]["fatigue"]["LEFT_HAND"]["stamina"] = float("nan")
+                else:
+                    env.env.unwrapped._readiness["duration"] = float("nan")
+                return result
+            with self.subTest(invalid=invalid), patch.object(FakeEnv, "step", invalid_owner):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    strategy.execute_episode(declaration(), lambda *args: 4)
+                self.assertTrue(FakeEnv.created[-1].closed)
+                self.assertEqual(FakeEnv.created[-1].steps, [4])
+
     def test_exclusive_json_output_and_no_old_worktree_or_baseline_root_patch(self):
         root = Path(strategy.__file__).resolve().parents[1]
         old_root = pilot.ROOT
@@ -375,7 +420,13 @@ class AuditedNative(synthetic.SyntheticEnv):
         self._done = False
         for _ in range(round(2. / self.timestep)):
             self.interval()
+        self._readiness = {"ready": False, "duration": 0., "reason": "source not ready", "time": self.data.time}
         return self.observation(), self.info("RESET", 0.)
+
+    def info(self, status, duration):
+        return super().info(status, duration) | {"fatigue_enabled": self.manager.fatigue_enabled,
+            "readiness": self._readiness, "native_time_s": float(self.data.time),
+            "actions_taken": 0 if status == "RESET" else 1}
 
     def interval(self):
         evaluation.runtime.compute_pose_control(self.model, self.data)
@@ -394,6 +445,12 @@ class AuditedNative(synthetic.SyntheticEnv):
         return self.limbs.index(limb) * len(self.hold_ids) + self.hold_ids.index(target)
 
     def step(self, action):
+        if self.mode == "reject":
+            reward = -1.
+            info = self.info("BOUNDED_CANDIDATE_SET_EXHAUSTED", 0.) | {"physical_failure": False,
+                "goal_reached": False, "transfer_success": False, "termination_reason": None,
+                "reward_terms": {"rejection": reward}}
+            return self.observation(), reward, False, False, info
         # Exercise every existing control alias, without integrating more steps.
         for module in (evaluation.static_control, evaluation.single_hand, evaluation.foot_transfer, evaluation.rl_env):
             module.compute_pose_control(self.model, self.data)
@@ -429,6 +486,52 @@ class AuditedSession(ExitStack):
 
 
 class AuditedEpisodeTests(unittest.TestCase):
+    def test_real_compact_omits_three_fields_but_atomic_reject_retains_owner_readiness(self):
+        case = evaluation.EvaluationCase.from_dict(declaration() | {"scope": "held_out"})
+        compact = evaluation.DeclaredEvaluationEnv._compact
+        step = evaluation.DeclaredEvaluationEnv.step
+        for ready in (True, False):
+            captured, returned_queries = [], []
+            def capture_compact(env, info):
+                for key in ("fatigue_enabled", "fatigue", "readiness"):
+                    self.assertIn(key, info)
+                result = compact(env, info)
+                self.assertTrue({"fatigue_enabled", "fatigue", "readiness"}.isdisjoint(result))
+                captured.append(dict(result))
+                return result
+            def choose(obs, mask, env, index):
+                base = env.env.unwrapped
+                base.mode = "reject"
+                base._readiness.update(ready=ready, duration=.75 if ready else 0., reason="maintained source evidence")
+                return 4
+            with self.subTest(ready=ready), AuditedSession(case) as session, \
+                    patch.object(evaluation.DeclaredEvaluationEnv, "_compact", capture_compact), \
+                    patch.object(evaluation.GraspManager, "contact_snapshot",
+                                 wraps=evaluation.GraspManager.contact_snapshot) as snapshot:
+                def capture_step(env, action):
+                    result = step(env, action)
+                    returned_queries.append(snapshot.call_count)
+                    return result
+                with patch.object(evaluation.DeclaredEvaluationEnv, "step", capture_step):
+                    record = strategy.execute_episode(declaration(), choose, stop_on_rejection=True, max_requests=3)
+                self.assertEqual(snapshot.call_count, returned_queries[-1])
+                base = session.created[-1]
+                row = record["traces"][0]
+                self.assertEqual(len(captured), 2)
+                self.assertTrue(row["preexecution_rejection"])
+                self.assertEqual(row["native_intervals"], 0)
+                self.assertEqual(base.model.calls, 1000)
+                self.assertEqual(row["before"], row["after"])
+                self.assertIs(row["info"]["fatigue_enabled"], True)
+                self.assertEqual(row["info"]["fatigue"], row["after"]["fatigue"])
+                self.assertEqual(row["info"]["readiness"], pilot.evidence_value(base._readiness))
+                self.assertIs(row["info"]["readiness"]["ready"], ready)
+                self.assertEqual(row["info"]["native_time_s"], base.data.time)
+                self.assertEqual(row["info"]["actions_taken"], 1)
+                self.assertEqual(row["compiled_model_sha256"], record["source"]["compiled_model_sha256"])
+                base._readiness["reason"] = "changed after publication"
+                self.assertEqual(row["info"]["readiness"]["reason"], "maintained source evidence")
+
     def test_two_and_one_ms_original_audits_all_aliases_source_counts_and_abort_not_fall(self):
         case = evaluation.EvaluationCase.from_dict(declaration() | {"scope": "held_out"})
         for timestep, expected in ((.002, 1000), (.001, 2000)):
@@ -445,6 +548,10 @@ class AuditedEpisodeTests(unittest.TestCase):
                 self.assertEqual(record["episode"]["fatigue_updates"], expected + 1)
                 self.assertTrue(record["episode"]["physical_failure"])
                 self.assertFalse(record["episode"]["large_fall"])
+                row = record["traces"][0]
+                self.assertIs(row["info"]["fatigue_enabled"], True)
+                self.assertEqual(row["info"]["fatigue"], row["after"]["fatigue"])
+                self.assertEqual(row["info"]["readiness"], session.created[-1]._readiness)
                 self.assertTrue(record["traces"][0]["state_fatigue_reference_checks_passed"])
                 self.assertEqual(record["quality"]["epochs"]["applied_hand_capacity"],
                                  "post_completed_native_step_fatigue_state")

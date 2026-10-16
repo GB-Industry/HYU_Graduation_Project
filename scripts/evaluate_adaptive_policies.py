@@ -142,13 +142,23 @@ def job_matrix(benchmark):
 
 
 def build_manifest(benchmark_path, artifact_root, output):
-    benchmark_path = checked_path(benchmark_path, ROOT / "outputs/adaptive-strategy-study")
+    benchmark_path = checked_path(benchmark_path, ROOT / "outputs")
+    study_root = benchmark_path.parent
+    if (study_root.parent != ROOT / "outputs" or not (study_root.name == "adaptive-strategy-study"
+            or study_root.name.startswith("adaptive-strategy-study-"))):
+        raise ValueError("Benchmark must belong to a direct active outputs/adaptive-strategy-study[-*] child")
     benchmark = validate_benchmark(read_json(benchmark_path))
     from scripts.validate_adaptive_strategies import freeze_benchmark, job_specs, select_nominees, verified_study_records
     discovery_path = checked_path(benchmark_path.parent / "manifest.json")
     discovery = read_json(discovery_path)
+    if (checked_path(discovery["output_root"], ROOT / "outputs") != study_root
+            or discovery.get("active_source_root") != str(ROOT)):
+        raise ValueError("Discovery output_root/active_source_root must match this study parent and active project exactly")
     old.validate_freeze(discovery, header=True)
     config_path = checked_path(discovery["config_path"], ROOT)
+    if (read_json(config_path) != discovery["config"] or file_sha(config_path) != discovery["config_sha256"]
+            or discovery["config_sha256"] != benchmark["config_sha256"]):
+        raise RuntimeError("Discovery embedded cases/config differ from the frozen config file/hash")
     nominal = verified_study_records(benchmark_path.parent, discovery, "discover")
     if len(nominal) != 48 or [r["job"] for r in nominal] != job_specs(discovery, "discover"):
         raise RuntimeError("Require all 48 receipt-verified nominal reference jobs")
@@ -564,7 +574,7 @@ def summarize(manifest, records, errors=()):
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--benchmark", type=Path, default=Path("outputs/adaptive-strategy-study/benchmark.json"))
+    parser.add_argument("--benchmark", type=Path, default=Path("outputs/adaptive-strategy-study-v2/benchmark.json"))
     parser.add_argument("--artifact-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("outputs/adaptive-strategy-policy-evaluation"))
     for flag in ("plan", "resume", "authorize-native"):

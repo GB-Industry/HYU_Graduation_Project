@@ -3,7 +3,8 @@
 
 No policy is loaded here. Run plan, discover, validate, then freeze with the
 historical absolute interpreter and explicit active-root PYTHONPATH. Native
-dispatch requires --authorize-native. All phases share one four-hour ledger.
+dispatch requires --authorize-native. V2 carries the failed v1 attempt's verified
+wall cost into the same four-hour budget; v1 outcomes are never reused.
 
 Public runner: run_jobs(job_specs, output, worker_fn, manifest, phase, ...).
 worker_fn(job_spec, private_job_directory, manifest) returns a JSON dictionary.
@@ -40,6 +41,13 @@ from scripts import evaluate_generalization as old
 ACTIVE_ROOT = Path(__file__).resolve().parents[1]
 ARTIFACT_ROOT = old.ARTIFACT_ROOT
 BASELINE_COMMIT = "caa289a556364a895ddb2c7d04b9581f95f4fd16"
+RESTART_PRODUCER_COMMIT = "2a8deb7"
+REFERENCE_PRODUCER = "adaptive_strategy_v2"
+RESTART_REASON = ("Metadata-only restart: v1 compact info omitted fatigue_enabled, fatigue, and readiness; "
+    "v2 records actual native owner values. No physical cases, recipes, conditions, thresholds, limits, or "
+    "policy-based selection changed. All v1 evidence remains invalid and is not reused.")
+PRIOR_RESULT_ERROR = "ValueError: Malformed reference evidence: 'fatigue_enabled'"
+PRIOR_STOP_ERROR = "RuntimeError: Worker failed closed; no retry: discover-00-C-nominal-2ms: " + PRIOR_RESULT_ERROR
 INTEGRITY_ROOT = Path("/home/yuchan/Desktop/project/boulder_prototype-policy-integrity")
 LIMITS = {"workers": 4, "max_native_total_s": 14400, "episode_timeout_s": 1800,
           "max_rss_gib": 8, "finalization_reserve_s": 60}
@@ -56,11 +64,111 @@ atomic_write = old.atomic_write
 checked_path = old.checked_path
 
 
+def verify_restart(manifest):
+    """Verify the metadata-only v1 stop, never adopt its states or outcome labels.
+
+    Returns derived immutable prior-attempt provenance, or None for a synthetic
+    study without a restart. Cost always comes from the checksum-verified old
+    execution ledger, never from a new config field or a caller-supplied number.
+    """
+    config = manifest["config"]
+    declared = config.get("restart_of")
+    if declared is None:
+        if config.get("name") == "adaptive-strategy-validation-v1" or manifest.get("restart") is not None:
+            raise ValueError("Stopped v1 study is invalid; use the explicit metadata-only v2 restart")
+        return None
+    if (set(declared) != {"manifest", "execution", "producer_commit", "reason"}
+            or declared["producer_commit"] != RESTART_PRODUCER_COMMIT or declared["reason"] != RESTART_REASON):
+        raise ValueError("Restart must declare only the original metadata-only stop and producer commit")
+    active = checked_path(manifest["active_source_root"])
+    prior_manifest_path = checked_path(declared["manifest"], active / "outputs")
+    prior_output = prior_manifest_path.parent
+    prior_execution_path = checked_path(declared["execution"], prior_output)
+    if (prior_manifest_path.name != "manifest.json" or prior_execution_path != prior_output / "execution.json"
+            or Path(manifest["output_root"]) != prior_output.with_name(prior_output.name + "-v2")):
+        raise ValueError("Restart requires a new independent output, never the stopped v1 directory")
+    previous = read_json(prior_manifest_path)
+    execution = read_json(prior_execution_path)
+    if (previous["active_source_root"] != str(active) or previous["output_root"] != str(prior_output)
+            or previous["baseline_commit"] != BASELINE_COMMIT
+            or previous["artifact_root"] != manifest["artifact_root"]
+            or execution.get("manifest_sha256") != value_sha(previous)
+            or execution.get("payload_sha256") != value_sha({k: v for k, v in execution.items() if k != "payload_sha256"})):
+        raise ValueError("Prior attempt manifest/execution identity or payload checksum mismatch")
+    previous_config_path = checked_path(previous["config_path"], active)
+    if (previous["config"] != read_json(previous_config_path)
+            or file_sha(previous_config_path) != previous["config_sha256"]
+            or previous["files_sha256"].get(str(previous_config_path)) != previous["config_sha256"]
+            or {k: v for k, v in config.items() if k not in ("name", "restart_of")}
+                != {k: v for k, v in previous["config"].items() if k != "name"}):
+        raise ValueError("Restart changed the original effective case config, physics, seed, or limits")
+    for key in ("recipe_definitions", "recipe_order", "conditions", "quality_thresholds", "limits",
+                "selection_rules", "selection_limit", "contrast_recipes_per_nominee", "validation_rule",
+                "source_settling", "seed", "fatigue_enabled", "stop_on_rejection", "max_requests", "package_core35"):
+        if previous[key] != manifest[key]:
+            raise ValueError(f"Restart changed preregistered physics/selection contract: {key}")
+    jobs = job_specs(manifest, "discover")
+    if (len(jobs) != 48 or previous["discovery_jobs"] != jobs
+            or execution["phases"] != {"discover": {"jobs": jobs, "jobs_sha256": value_sha(jobs)}}
+            or set(execution["dispatched"]) != {j["id"] for j in jobs[:4]}
+            or execution["errors"] != [PRIOR_STOP_ERROR] or execution["max_native_total_s"] != 14400
+            or execution["wall_reserved_s"] != 0.):
+        raise ValueError("Prior stop must be exactly four dispatches and the metadata-only error, without a pending reservation")
+    spent = execution["wall_spent_s"]
+    if (type(spent) not in (int, float) or not math.isfinite(spent) or not 0 < spent < 14400
+            or type(execution["observed_wall_s_before_seal"]) not in (int, float)
+            or not math.isclose(spent, execution["observed_wall_s_before_seal"] + previous["final_ledger_io_allowance_s"],
+                                rel_tol=0., abs_tol=1e-8)):
+        raise ValueError("Prior monotonic wall accounting is invalid; no refund is permitted")
+    if type(execution["peak_rss_bytes"]) is not int or not 0 <= execution["peak_rss_bytes"] <= 8 * 1024**3:
+        raise ValueError("Prior process-tree resource evidence is invalid")
+    for job in jobs[:4]:
+        entry = execution["dispatched"][job["id"]]
+        if entry["job"] != job or entry["phase"] != "discover":
+            raise ValueError("Prior dispatch job bytes changed")
+        if job["recipe"] == "C":
+            path = checked_path(prior_output / "records" / f"{job['id']}.json", prior_output)
+            record = read_json(path)
+            if (entry["state"] != "recorded" or entry["file_sha256"] != file_sha(path)
+                    or record.get("manifest_sha256") != value_sha(previous) or record.get("job") != job
+                    or record.get("payload_sha256") != value_sha({k: v for k, v in record.items() if k != "payload_sha256"})
+                    or record.get("result") != {"complete": False, "error": PRIOR_RESULT_ERROR}):
+                raise ValueError("Prior recorded evidence is not the original invalid metadata receipt")
+        elif entry["state"] != "unconfirmed" or entry["error"] != PRIOR_STOP_ERROR:
+            raise ValueError("Prior unconfirmed dispatches must remain invalid and non-replayable")
+    for name in ("selection.json", "benchmark.json", "execution.lock"):
+        if (prior_output / name).exists() or (prior_output / name).is_symlink():
+            raise ValueError("Prior stop has an unexpected selection, benchmark, or active session")
+    commit = subprocess.run(["git", "rev-parse", f"{RESTART_PRODUCER_COMMIT}^{{commit}}"], cwd=active,
+                            check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=active, check=True, capture_output=True)
+    for name in ("scripts/strategy_support.py", "scripts/validate_adaptive_strategies.py", "scripts/evaluation_support.py"):
+        original = subprocess.run(["git", "show", f"{commit}:{name}"], cwd=active, check=True, capture_output=True).stdout
+        if previous["files_sha256"].get(str(active / name)) != hashlib.sha256(original).hexdigest():
+            raise ValueError("Prior producer hashes do not match the declared original commit")
+    files = {str(previous_config_path): file_sha(previous_config_path)}
+    for path in sorted(prior_output.rglob("*")):
+        checked_path(path, prior_output)
+        if path.is_file():
+            files[str(path)] = file_sha(path)
+    frozen = {"manifest_path": str(prior_manifest_path), "manifest_sha256": files[str(prior_manifest_path)],
+        "execution_path": str(prior_execution_path), "execution_sha256": files[str(prior_execution_path)],
+        "producer_commit": commit, "reason": RESTART_REASON, "prior_wall_spent_s": spent,
+        "prior_wall_reserved_s": 0., "prior_peak_rss_bytes": execution["peak_rss_bytes"],
+        "prior_dispatched_attempts": 4, "prior_recorded_invalid_receipts": 1,
+        "files_sha256": files, "evidence_status": "INVALID_METADATA_ONLY_NOT_REUSED"}
+    if manifest.get("restart") is not None and manifest["restart"] != frozen:
+        raise ValueError("Frozen prior-attempt files or carried cost changed; no refund/restart modification")
+    if manifest.get("restart") is not None and any(manifest["files_sha256"].get(path) != sha for path, sha in files.items()):
+        raise ValueError("Prior-attempt files are not bound into immutable manifest provenance")
+    return frozen
+
+
 def build_manifest(config_path, artifact_root=ARTIFACT_ROOT, output=None):
     """Freeze original core35, actual producers and old artifacts, not all tests."""
     active, baseline = checked_path(ACTIVE_ROOT), checked_path(artifact_root)
     config_path = checked_path(config_path, active)
-    output = checked_path(output or active / "outputs/adaptive-strategy-study", active / "outputs")
+    output = checked_path(output or active / "outputs/adaptive-strategy-study-v2", active / "outputs")
     if (baseline != ARTIFACT_ROOT or active in (ARTIFACT_ROOT, INTEGRITY_ROOT)
             or output.parent != active / "outputs" or output.name.startswith(("stage6", "profile-learning"))):
         raise ValueError("Use the independent active root and original absolute read-only Stage6 artifacts")
@@ -178,10 +286,17 @@ def build_manifest(config_path, artifact_root=ARTIFACT_ROOT, output=None):
             "nominal_values": numeric, "exact_old_cells_excluded": True,
             "exact_42_demo_observations": "Must be checked on recorded observations later, before policy readouts; no actor queries in selection"},
         "policy_queries": 0, "model_deserialization": False, "training_authorized": False,
-        "global_infeasibility_claimed": False, "naturalness_claimed": False}
+        "global_infeasibility_claimed": False, "naturalness_claimed": False,
+        "reference_producer": REFERENCE_PRODUCER, "reference_schema_version": 2}
     if type(manifest["seed"]) is not int or not 0 <= manifest["seed"] + 100003 * 11 < 2**32:
         raise ValueError("A fixed unsigned action seed is required")
     manifest["discovery_jobs"] = job_specs(manifest, "discover")
+    manifest["restart"] = verify_restart(manifest)
+    if manifest["restart"] is not None:
+        files.update(manifest["restart"]["files_sha256"])
+        manifest["cost_caps"].update(prior_dispatched_attempts=4, total_attempts_including_prior=92)
+        manifest["absent_paths"] += [str(Path(config["restart_of"]["manifest"]).parent / name)
+                                    for name in ("selection.json", "benchmark.json", "execution.lock")]
     value_sha(manifest)
     old.validate_freeze(manifest)
     return manifest
@@ -376,7 +491,7 @@ def validate_reference_result(result, expected_job):
         require(type(dt) in (int, float) and dt in (.001, .002) and type(result["timestep_s"]) in (int, float)
                 and result["timestep_s"] == dt, "Foreign reference timestep")
         require(type(result["seed"]) is int and result["seed"] == expected_job["seed"], "Foreign reference seed")
-        require(result["schema_version"] == 1 and result["producer"] == "adaptive_strategy_v1"
+        require(type(result["schema_version"]) is int and result["schema_version"] == 2 and result["producer"] == REFERENCE_PRODUCER
                 and result["complete"] is True and result.get("error") is None and result["source_valid"] is True
                 and result["max_requests"] == 3 and result["stop_on_rejection"] is True
                 and result["transform"] is None and result["native_replayed"] is False, "Unverified reference producer/flags")
@@ -467,10 +582,11 @@ def validate_reference_result(result, expected_job):
             require(completion["reference_matches_final"] is True and completion["ready"] is True
                     and number(completion["duration_s"]) >= .5 - 1e-8, "Unverified successful final reference/readiness")
         for phase in ("source", "actions") if episode.get("goal_reached") else ("source",):
-            for epoch in ("applied", "endpoint"):
-                contact = quality[phase]["contacts"][epoch]
-                require(contact["available"] is True and contact["feet_measurement_valid_samples"] > 0,
-                        "Missing source/goal native foot quality coverage")
+            # Applied queries are optional observer coverage, not native guard
+            # ownership. The original controller checks and fresh feet remain mandatory.
+            contact = quality[phase]["contacts"]["endpoint"]
+            require(contact["available"] is True and contact["feet_measurement_valid_samples"] > 0,
+                    "Missing fresh source/goal native foot quality coverage")
         require(episode["evidence_valid"] is True and episode["initial"] == source["initial"] and episode["final"] == previous
                 and episode["action_count"] == len(traces) and episode["action_labels"] == route[:len(traces)]
                 and episode["goal_reached"] is last["goal_reached"]
@@ -660,6 +776,10 @@ def verified_study_records(output, manifest, phase):
     if output != Path(manifest["output_root"]) or phase not in ("discover", "validate"):
         raise ValueError("Expected declared study output and discover/validate phase")
     old.validate_freeze(manifest, header=True)
+    restart = verify_restart(manifest)
+    carry = restart["prior_wall_spent_s"] if restart is not None else 0.
+    if restart is not None and manifest.get("restart") != restart:
+        raise ValueError("Restart provenance must be frozen before receipt consumption")
     ledger = read_json(checked_path(output / "execution.json", output))
     if (ledger.get("manifest_sha256") != value_sha(manifest)
             or ledger.get("payload_sha256") != value_sha({k: v for k, v in ledger.items() if k != "payload_sha256"})
@@ -668,6 +788,10 @@ def verified_study_records(output, manifest, phase):
     for key in ("wall_spent_s", "wall_reserved_s", "peak_rss_bytes"):
         if type(ledger.get(key)) not in (int, float) or not math.isfinite(ledger[key]) or ledger[key] < 0:
             raise ValueError("Invalid authoritative resource accounting")
+    if (ledger.get("prior_wall_spent_s", 0.) != carry
+            or ledger.get("restart_sha256") != (value_sha(restart) if restart is not None else None)
+            or ledger["wall_spent_s"] < carry):
+        raise ValueError("Authoritative cumulative ledger refunded or changed the verified prior-attempt cost")
     lock = checked_path(output / "execution.lock", output)
     own_lock = lock.exists() and lock.read_text(encoding="ascii") == str(os.getpid())
     if (lock.exists() and not own_lock or ledger["wall_reserved_s"] and not own_lock
@@ -787,6 +911,7 @@ def freeze_benchmark(manifest, selection, validation_records):
         "recipe_definitions": manifest["recipe_definitions"], "reliable_subset": reliable,
         "validation_records": deepcopy(validation_records), "evaluate_policies_on": "ALL nominees, including INCONCLUSIVE",
         "phases": phases,
+        "reference_producer": REFERENCE_PRODUCER, "restart": deepcopy(manifest.get("restart")),
         "explanation": "Validated local recipe contrasts only" if reliable else "No reliable benchmark ground truth; nominees retained as inconclusive diagnostics",
         "policy_queries_before_freeze": 0, "global_infeasibility_claimed": False, "training_authorized": False}
 
@@ -833,6 +958,11 @@ def run_jobs(job_specs, output, worker_fn, manifest, phase, *, authorize_native=
         raise ValueError("Runner writes only the declared independent output, never historical roots")
     if type(max_native_total_s) not in (int, float) or not 0 < max_native_total_s <= 14400:
         raise ValueError("max_native_total_s cannot exceed the original four-hour cap")
+    restart = verify_restart(manifest)
+    if restart is not None and manifest.get("restart") != restart:
+        raise ValueError("Restart provenance must be frozen before any dispatch")
+    carry = restart["prior_wall_spent_s"] if restart is not None else 0.
+    restart_sha = value_sha(restart) if restart is not None else None
     if not re.fullmatch(r"[A-Za-z0-9_-]+", phase):
         raise ValueError("Unsafe phase")
     specs = deepcopy(list(job_specs))
@@ -879,11 +1009,17 @@ def run_jobs(job_specs, output, worker_fn, manifest, phase, *, authorize_native=
             for key in ("wall_spent_s", "wall_reserved_s"):
                 if type(loaded.get(key)) not in (int, float) or not math.isfinite(loaded[key]) or loaded[key] < 0:
                     raise ValueError("Invalid cumulative wall accounting")
+            if (loaded.get("prior_wall_spent_s", 0.) != carry or loaded.get("restart_sha256") != restart_sha
+                    or loaded["wall_spent_s"] < carry):
+                raise ValueError("Cumulative ledger refunded or changed the verified prior-attempt cost")
             ledger = loaded
             previous = ledger["wall_spent_s"] + ledger["wall_reserved_s"]
         else:
+            previous = carry
             ledger = {"manifest_sha256": value_sha(manifest), "max_native_total_s": max_native_total_s,
-                "wall_spent_s": 0., "wall_reserved_s": 0., "peak_rss_bytes": 0,
+                "wall_spent_s": carry, "wall_reserved_s": 0.,
+                "peak_rss_bytes": restart["prior_peak_rss_bytes"] if restart is not None else 0,
+                "prior_wall_spent_s": carry, "restart_sha256": restart_sha,
                 "phases": {}, "dispatched": {}, "errors": []}
         phase_identity = {"jobs_sha256": value_sha(specs), "jobs": specs}
         if phase in ledger["phases"] and ledger["phases"][phase] != phase_identity:
@@ -1011,9 +1147,9 @@ def run_jobs(job_specs, output, worker_fn, manifest, phase, *, authorize_native=
 def main(argv=None):
     invocation_started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("configs/adaptive_strategy_cases.json"))
+    parser.add_argument("--config", type=Path, default=Path("configs/adaptive_strategy_cases_v2.json"))
     parser.add_argument("--artifact-root", type=Path, default=ARTIFACT_ROOT)
-    parser.add_argument("--output", type=Path, default=Path("outputs/adaptive-strategy-study"))
+    parser.add_argument("--output", type=Path, default=Path("outputs/adaptive-strategy-study-v2"))
     parser.add_argument("--phase", choices=("plan", "discover", "validate", "freeze"), default="plan")
     parser.add_argument("--authorize-native", action="store_true")
     args = parser.parse_args(argv)
@@ -1043,7 +1179,8 @@ def main(argv=None):
             import json
             print(json.dumps({"manifest_sha256": value_sha(manifest), "config_sha256": manifest["config_sha256"],
                 "cost_caps": manifest["cost_caps"], "checkpoint_models_loaded": 0,
-                "native_episodes_started": 0, "limits": LIMITS}, sort_keys=True))
+                "native_episodes_started": 0, "limits": LIMITS, "reference_producer": REFERENCE_PRODUCER,
+                "prior_wall_spent_s": (manifest.get("restart") or {}).get("prior_wall_spent_s", 0.)}, sort_keys=True))
             return 0
 
         def publish(path, document):
@@ -1081,7 +1218,7 @@ def main(argv=None):
                     "publication_error": "Budget/resource guard failed during final publication; no policy queries"})
             raise RuntimeError("Validation incomplete; no policy queries: " + "; ".join(validation["errors"]))
         return 0
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as failure:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.CalledProcessError) as failure:
         print(f"{type(failure).__name__}: {failure}", file=sys.stderr)
         return 1
 

@@ -1,9 +1,10 @@
-"""Version-1 adaptive-strategy evidence, not a new physics or policy producer.
+"""Version-2 adaptive-strategy evidence, not a new physics or policy producer.
 
 execute_episode returns source, initial_observation, traces, episode and one final
 quality summary (separate source/actions). Each trace extends the unchanged pilot
-row with raw `observation`, `actor_observation`, mask, compact info and strictly
-post-execution metadata. choose_action(obs, rawmask, env, zero_based_index) returns
+row with raw `observation`, `actor_observation`, mask, compact info augmented with
+owner fatigue/readiness, and strictly post-execution metadata.
+choose_action(obs, rawmask, env, zero_based_index) returns
 one integer; learned-policy adapters must forward ONLY obs/mask to their actor.
 Witness callers use max_requests=3, stop_on_rejection=True. StopIteration from a
 chooser means recipe exhaustion, never native termination. output is an optional
@@ -28,6 +29,8 @@ from scripts.evaluate_ppo_pilot import value_sha
 from scripts.ppo_pilot_support import evidence_value, write_json
 from scripts.probe_profile_policy import BINARY_KEYS, HOLD_IDS, SHAPES, observation_sha
 
+
+SCHEMA_VERSION = 2
 
 ROUTES = {
     "A": [["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"],
@@ -249,11 +252,19 @@ def execute_episode(case: dict, choose_action: callable, *, output=None, seed=93
                 raise TypeError("choose_action must return one integer action")
             action = int(action)
             observation, _, terminated, truncated, info = env.step(action)
+            base = env.env.unwrapped
             row = {key: value for key, value in info["pilot"].items() if key != "quality"}
             if row["action_index"] != action or (row["terminated"], row["truncated"]) != (terminated, truncated):
                 raise RuntimeError("Pilot dispatch/terminal evidence mismatch")
+            # The historical compact transport omits these already-owned values.
+            info_metadata = {key: value for key, value in info.items()
+                             if key not in ("quality", "pilot", "pilot_episode", "episode")}
+            info_metadata.update(fatigue_enabled=bool(base.manager.fatigue_enabled),
+                                 fatigue=row["after"]["fatigue"], readiness=evidence_value(base._readiness))
+            if not info_metadata["fatigue_enabled"]:
+                raise RuntimeError("Declared evaluation requires enabled owner fatigue")
             metadata = post_execution_metadata(env, row)
-            selection = env.env.unwrapped.last_selection
+            selection = base.last_selection
             metadata["selected_candidate"] = None if selection is None else {
                 key: evidence_value(getattr(selection, key)) for key in
                 ("feasible", "selected_index", "selected_name", "classification", "reason")}
@@ -261,8 +272,7 @@ def execute_episode(case: dict, choose_action: callable, *, output=None, seed=93
                 observation_sha256=value_sha(raw_payload), raw_observation_bytes_sha256=raw_hash,
                 actor_observation_sha256=value_sha(actor_payload), mask=mask.astype(bool).tolist(),
                 transfer_success=bool(info.get("transfer_success")), post_execution=metadata,
-                info={key: value for key, value in info.items()
-                      if key not in ("quality", "pilot", "pilot_episode", "episode")})
+                info=evidence_value(info_metadata))
             traces.append(row)
             if terminated or truncated:
                 stop = "native_terminal"
@@ -299,7 +309,7 @@ def execute_episode(case: dict, choose_action: callable, *, output=None, seed=93
                 "termination_reason": info.get("termination_reason")}
         episode.update(native_terminal=bool(terminated or truncated), terminated=bool(terminated),
                        truncated=bool(truncated))
-        record = evidence_value({"schema_version": 1, "producer": "adaptive_strategy_v1",
+        record = evidence_value({"schema_version": SCHEMA_VERSION, "producer": "adaptive_strategy_v2",
             "case": declared, "label": label, "seed": int(seed), "timestep_s": timestep,
             "max_requests": int(max_requests), "stop_on_rejection": stop_on_rejection,
             "transform": None if transform is None else getattr(transform, "__name__", type(transform).__name__),
