@@ -379,3 +379,29 @@ allowance was not spent. Full regression ran once: **840 passed, one skipped**.
 Reproducible dataset, BC, continuation, evaluation and probe commands, artifact
 paths, costs and scientific limitations are in the
 [Milestone 2 report](docs/verification/milestone2-profile-learning.md).
+
+## Policy Integrity And Generalization
+
+The isolated follow-up verifies that **PPO genuinely updated all six actor tensors
+and changed policy distributions**. Saved checkpoint identities, probabilities and
+all 218 BC/PPO sampled actions reproduce. Equal old-bank outcomes came from mostly
+identical sampled actions and an equivalent mirror route, not stale checkpoints.
+Historical per-transition GAE/gradient arrays remain unavailable; new export/math
+diagnostics are tested without rewriting or retraining the old experiment.
+
+Eight preregistered fixed-morphology capability/hold-quality cases produced 144
+native evaluation episodes. BC and PPO each reach **24/24 goals in the six cases
+with native goal witnesses**, and **24/32 over all eight cases**. Neither stock
+route nor learned policy succeeds in the two extrapolation cases; global
+feasibility remains unknown. Matched-input probes show capability sensitivity,
+but both routes work in every supported case, so necessary held-out adaptation
+is not established. No unseen morphology/geometry or naturalness claim is made.
+
+Reusable observational quality metering covers root/joint motion, smoothness,
+torque/work, contact epochs and actual owner readiness, including abort intervals.
+Native ON/OFF equivalence passes. Evaluation costs **2.288 h** under a four-hour
+cap, with **zero new training**. Raw full discovery ran 921 tests with three legacy
+fixture-path failures; all three pass through an explicit verified test-only
+fixture bridge. This is not relabeled as a newly green full invocation.
+
+See [integrity diagnosis, held-out results, motion metrics, validation qualifications and commands](docs/verification/policy-integrity-generalization.md).

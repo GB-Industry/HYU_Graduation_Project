@@ -1,0 +1,71 @@
+{
+  "name": "policy-integrity-generalization-v1",
+  "baseline_commit": "10d438d97df51e22298f8a756e5e72749de3faf0",
+  "purpose": "Evaluation only: fixed checkpoints, fixed morphology, no model selection or training",
+  "selection_basis": "Numerical interpolation, recombination, bounded extrapolation and joint environmental-quality changes selected before new native outcomes; retain every case even if unresolved",
+  "held_out_definition": "Not in the nine-cell BC training bank; not a claim of never appearing in any historical declaration",
+  "environment_scope": "Hand-hold qualities change actual capacities; geometry, normals, friction, collision rules, motors and gates are unchanged",
+  "seeds": [9301, 9302, 9303, 9304],
+  "workers": 4,
+  "max_wall_s": 14400,
+  "max_rss_gib": 8,
+  "episode_timeout_s": 1800,
+  "cost_estimate": {
+    "episodes": 144,
+    "maximum_decisions": 1584,
+    "historical_extrapolated_hours": 2.07,
+    "metered_planning_hours": [2.0, 3.0],
+    "hard_wall_hours": 4,
+    "interpretation": "Historical 216-episode evaluation cost 3.10 hours; harder cases and metering may increase cost. No guarantee of completion or success. No paid GPU or optimizer steps."
+  },
+  "cases": [
+    {
+      "id": "H1-profile-interpolation-left",
+      "category": "profile_interpolation",
+      "profile": {"name": "H1", "grip_capacity": 637.5, "grip_fatigue_rate": 0.03, "grip_recovery_rate": 0.055},
+      "task": {"left_quality": 1.0, "right_quality": 0.3}
+    },
+    {
+      "id": "H2-profile-interpolation-right",
+      "category": "profile_interpolation",
+      "profile": {"name": "H2", "grip_capacity": 637.5, "grip_fatigue_rate": 0.03, "grip_recovery_rate": 0.055},
+      "task": {"left_quality": 0.3, "right_quality": 1.0}
+    },
+    {
+      "id": "H3-known-level-recombination-left",
+      "category": "unseen_capability_combination",
+      "profile": {"name": "H3", "grip_capacity": 850.0, "grip_fatigue_rate": 0.05, "grip_recovery_rate": 0.02},
+      "task": {"left_quality": 1.0, "right_quality": 0.3}
+    },
+    {
+      "id": "H4-known-level-recombination-right",
+      "category": "unseen_capability_combination",
+      "profile": {"name": "H4", "grip_capacity": 425.0, "grip_fatigue_rate": 0.01, "grip_recovery_rate": 0.1},
+      "task": {"left_quality": 0.3, "right_quality": 1.0}
+    },
+    {
+      "id": "H5-grip-extrapolation-left",
+      "category": "limited_grip_extrapolation",
+      "profile": {"name": "H5", "grip_capacity": 382.5, "grip_fatigue_rate": 0.05, "grip_recovery_rate": 0.02},
+      "task": {"left_quality": 1.0, "right_quality": 0.3}
+    },
+    {
+      "id": "H6-fatigue-extrapolation-right",
+      "category": "limited_fatigue_extrapolation",
+      "profile": {"name": "H6", "grip_capacity": 425.0, "grip_fatigue_rate": 0.06, "grip_recovery_rate": 0.1},
+      "task": {"left_quality": 0.3, "right_quality": 1.0}
+    },
+    {
+      "id": "H7-joint-quality-interpolation-left",
+      "category": "unseen_environment_quality_combination",
+      "profile": {"name": "H7", "grip_capacity": 425.0, "grip_fatigue_rate": 0.05, "grip_recovery_rate": 0.02},
+      "task": {"left_quality": 0.65, "right_quality": 0.45}
+    },
+    {
+      "id": "H8-joint-quality-interpolation-right",
+      "category": "unseen_environment_quality_combination",
+      "profile": {"name": "H8", "grip_capacity": 425.0, "grip_fatigue_rate": 0.05, "grip_recovery_rate": 0.02},
+      "task": {"left_quality": 0.45, "right_quality": 0.65}
+    }
+  ]
+}
