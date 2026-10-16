@@ -145,6 +145,40 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(info["scope_case"], child.case.name)
             self.assertEqual(info["discount_contract"], "ordinary_per_action")
 
+    def test_timestep_rejected_before_either_constructor_can_build_native_model(self):
+        case = evaluation.EvaluationCase.from_dict(declaration())
+        with patch.object(evaluation, "BoulderEnv", side_effect=AssertionError("No construction")) as native:
+            for value in (True, False, None, ".001", .003, .0005, float("nan"), float("inf"), [.001]):
+                for factory in (evaluation._DeclaredBudgetEnv, evaluation.DeclaredEvaluationEnv):
+                    with self.subTest(value=value, factory=factory), self.assertRaises(ValueError):
+                        factory(case, timestep=value)
+            native.assert_not_called()
+
+    def test_one_ms_constructor_and_reset_reconstruct_requested_model_case_and_meter(self):
+        from tests.test_strategy_support import AuditedSession
+        case = evaluation.EvaluationCase.from_dict(declaration(grip_capacity=613., grip_fatigue_rate=.037))
+        with AuditedSession(case) as session:
+            env = evaluation.DeclaredEvaluationEnv(case, timestep=.001)
+            self.addCleanup(env.close)
+            initial, initial_meter = env.env.unwrapped, env.meter
+            self.assertEqual(initial.model.opt.timestep, .001)
+            self.assertEqual(initial.profile.grip_capacity, 613.)
+            for seed in (31, 32):
+                _, info = env.reset(seed=seed)
+                base = env.env.unwrapped
+                self.assertIsNot(base, initial)
+                self.assertIsNot(env.meter, initial_meter)
+                self.assertEqual(base.timestep, .001)
+                self.assertEqual(base.model.opt.timestep, .001)
+                self.assertEqual(base.profile, case.profile)
+                self.assertEqual(env.case.task, case.task)
+                self.assertEqual(info["pilot"]["source_native_steps"], 2000)
+                self.assertEqual(info["quality"]["source"]["native_intervals"], 2000)
+                self.assertEqual(info["quality"]["source"]["fatigue_updates"], 2000)
+                self.assertEqual(info["quality"]["actions"]["native_intervals"], 0)
+                initial, initial_meter = base, env.meter
+            self.assertTrue(all(base.closed for base in session.created[:-1]))
+
 
 def foot(hold, *, supporting=True, slipping=False):
     contact = FootContact(hold, "shoe", "geom_" + hold, (0., 0., 0.), (0., 0., 1.), (0., 0., 10.),

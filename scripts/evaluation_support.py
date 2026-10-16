@@ -75,11 +75,13 @@ class EvaluationCase:
 
 
 class _DeclaredBudgetEnv(BoundedGripEnv):
-    def __init__(self, case):
+    def __init__(self, case, *, timestep=.002):
+        if isinstance(timestep, bool) or not isinstance(timestep, (int, float)) or timestep not in (.002, .001):
+            raise ValueError("Declared timestep must be .002 or .001 seconds")
         self._case = case
         gym.Wrapper.__init__(self, BoulderEnv(
             case.profile, task=case.task, execution_mode="training", fatigue_enabled=True,
-            timestep=.002, max_actions=12, max_time_s=120., record_samples=False))
+            timestep=timestep, max_actions=12, max_time_s=120., record_samples=False))
 
     def _scope_info(self, info, native_terminated=False, native_truncated=False, budget_terminal=False):
         return super()._scope_info(info, native_terminated, native_truncated, budget_terminal) | {
@@ -475,16 +477,19 @@ class QualityMeter:
 class DeclaredEvaluationEnv(PilotEnv):
     """Original schema-2 pilot, constructed solely from an immutable declaration."""
 
-    def __init__(self, case, output=None, meter=True):
+    def __init__(self, case, output=None, meter=True, *, timestep=.002):
         if not isinstance(case, EvaluationCase):
             raise TypeError("case must be an EvaluationCase")
         if not isinstance(meter, bool):
             raise TypeError("meter must be a bool")
+        if isinstance(timestep, bool) or not isinstance(timestep, (int, float)) or timestep not in (.002, .001):
+            raise ValueError("Declared timestep must be .002 or .001 seconds")
+        self._declared_timestep = timestep
         self._declared_case, self._meter_enabled = case, meter
         super().__init__(output=output, training=False, case_index=0)
 
     def _make_env(self, index):
-        env = _DeclaredBudgetEnv(replace(self._declared_case))
+        env = _DeclaredBudgetEnv(replace(self._declared_case), timestep=self._declared_timestep)
         self.meter = QualityMeter(env) if self._meter_enabled else None
         return env
 

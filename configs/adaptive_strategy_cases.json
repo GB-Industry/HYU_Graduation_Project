@@ -1,0 +1,42 @@
+{
+  "name": "adaptive-strategy-validation-v1",
+  "baseline_commit": "caa289a556364a895ddb2c7d04b9581f95f4fd16",
+  "purpose": "Independent physical recipe discovery and validation before frozen-policy evaluation; no training",
+  "primary_objective": "Native goal attainment; recipe failure is local to the maintained controller, never a global infeasibility certificate",
+  "secondary_objective": "Among successful settled recipes, at least 10 N greater minimum attached-hand margin without more than 5 percent additional absolute joint work; otherwise no invented ordering",
+  "discovery_design": "Six fixed profile families, each on a poor-right and poor-left mirror. Compare profiles on identical quality settings separately from environment-side reversal.",
+  "held_out_scope": "All nominal G/f/r/left-quality/right-quality tuples differ from the nine-cell BC bank. Quality levels and some capability levels are intentionally known; no unseen-morphology claim.",
+  "validation_design": "Nominees and two contrast recipes selected deterministically from nominal reference outcomes only; no replacement after validation. Re-run nominal at 1 ms and capability N-minus/N-plus at both 2 ms and 1 ms. N-minus is G*.99,f*1.01,r*.99; N-plus is G*1.01,f*.99,r*1.01. These are local 1 percent neighborhoods, not physiological robustness bounds.",
+  "seed": 9501,
+  "workers": 4,
+  "max_native_total_s": 14400,
+  "episode_timeout_s": 1800,
+  "max_rss_gib": 8,
+  "finalization_reserve_s": 60,
+  "cost_estimate": {
+    "discovery_episodes": 48,
+    "validation_episodes_max": 40,
+    "reference_episodes_max": 88,
+    "source_intervals_plus_full_recipe_estimate": 1613248,
+    "elapsed_planning_hours": [2.0, 3.0],
+    "reference_hard_wall_hours": 4,
+    "policy_episodes_max": 100,
+    "policy_planning_hours": [1.5, 2.5],
+    "policy_hard_wall_hours": 3,
+    "basis": "Prior metered successful 2 ms recipes cost about 239-271 seconds; 1 ms costs roughly twice as much. Four independent CPU workers. Estimates are not guarantees; incomplete evidence remains explicit at the cap."
+  },
+  "cases": [
+    {"id":"D01-left","category":"novel_recovery_interpolation","family_id":"F1","side":"left","profile":{"name":"D01","grip_capacity":425.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.05},"task":{"left_quality":1.0,"right_quality":0.3}},
+    {"id":"D02-right","category":"novel_recovery_interpolation","family_id":"F1","side":"right","profile":{"name":"D02","grip_capacity":425.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.05},"task":{"left_quality":0.3,"right_quality":1.0}},
+    {"id":"D03-left","category":"endurance_recombination","family_id":"F2","side":"left","profile":{"name":"D03","grip_capacity":425.0,"grip_fatigue_rate":0.04,"grip_recovery_rate":0.1},"task":{"left_quality":1.0,"right_quality":0.3}},
+    {"id":"D04-right","category":"endurance_recombination","family_id":"F2","side":"right","profile":{"name":"D04","grip_capacity":425.0,"grip_fatigue_rate":0.04,"grip_recovery_rate":0.1},"task":{"left_quality":0.3,"right_quality":1.0}},
+    {"id":"D05-left","category":"capacity_interpolation","family_id":"F3","side":"left","profile":{"name":"D05","grip_capacity":500.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.02},"task":{"left_quality":1.0,"right_quality":0.3}},
+    {"id":"D06-right","category":"capacity_interpolation","family_id":"F3","side":"right","profile":{"name":"D06","grip_capacity":500.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.02},"task":{"left_quality":0.3,"right_quality":1.0}},
+    {"id":"D07-left","category":"joint_quality_recovery_change","family_id":"F4","side":"left","profile":{"name":"D07","grip_capacity":425.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.05},"task":{"left_quality":1.0,"right_quality":0.32}},
+    {"id":"D08-right","category":"joint_quality_recovery_change","family_id":"F4","side":"right","profile":{"name":"D08","grip_capacity":425.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.05},"task":{"left_quality":0.32,"right_quality":1.0}},
+    {"id":"D09-left","category":"unseen_joint_capability_combination","family_id":"F5","side":"left","profile":{"name":"D09","grip_capacity":500.0,"grip_fatigue_rate":0.04,"grip_recovery_rate":0.1},"task":{"left_quality":1.0,"right_quality":0.32}},
+    {"id":"D10-right","category":"unseen_joint_capability_combination","family_id":"F5","side":"right","profile":{"name":"D10","grip_capacity":500.0,"grip_fatigue_rate":0.04,"grip_recovery_rate":0.1},"task":{"left_quality":0.32,"right_quality":1.0}},
+    {"id":"D11-left","category":"higher_capacity_endurance_combination","family_id":"F6","side":"left","profile":{"name":"D11","grip_capacity":575.0,"grip_fatigue_rate":0.03,"grip_recovery_rate":0.02},"task":{"left_quality":1.0,"right_quality":0.32}},
+    {"id":"D12-right","category":"higher_capacity_endurance_combination","family_id":"F6","side":"right","profile":{"name":"D12","grip_capacity":575.0,"grip_fatigue_rate":0.03,"grip_recovery_rate":0.02},"task":{"left_quality":0.32,"right_quality":1.0}}
+  ]
+}
