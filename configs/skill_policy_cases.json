@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"id":"strong","category":"fixed-environment grip/endurance control","scope":"held_out","profile":{"name":"strong","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},"task":{"left_quality":1.0,"right_quality":0.3},"reference_jobs":{"B":"cap-strong-B","D":"cap-strong-D"}},
+    {"id":"weak","category":"fixed-environment grip/endurance control","scope":"held_out","profile":{"name":"weak","grip_capacity":425.0,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.1},"task":{"left_quality":1.0,"right_quality":0.3},"reference_jobs":{"B":"cap-weak-B","D":"cap-weak-D"}},
+    {"id":"low","category":"limited grip extrapolation","scope":"held_out","profile":{"name":"low","grip_capacity":382.5,"grip_fatigue_rate":0.05,"grip_recovery_rate":0.02},"task":{"left_quality":1.0,"right_quality":0.3},"reference_jobs":{"B":"cap-low-B","D":"cap-low-D"}}
+  ]
+}

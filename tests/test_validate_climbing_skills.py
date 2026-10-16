@@ -16,6 +16,7 @@ import numpy as np
 
 from boulder_v1 import climbing_skills
 from boulder_v1.fatigue import HandFatigueState, advance_stamina
+from boulder_v1.rl_fixture import TaskConfig
 from boulder_v1.schema import Affordance, Limb, SourceType
 from scripts import evaluation_support, ppo_pilot_support, render_skill_sequence
 from scripts import validate_climbing_skills as runner
@@ -82,8 +83,9 @@ class FakeSession:
     extra_step = False
     instances = []
 
-    def __init__(self, profile, timestep, *, fixture, foot_reference_mode):
+    def __init__(self, profile, timestep, *, fixture, foot_reference_mode, **kwargs):
         self.profile, self.timestep = profile, timestep
+        self.kwargs = kwargs
         self.model = SimpleNamespace(opt=SimpleNamespace(timestep=timestep), nq=32, nv=31, nu=25, neq=2,
             njnt=26, jnt_type=np.array([0] + [3] * 25), jnt_qposadr=np.array([0, *range(7, 32)]))
         self.data = SimpleNamespace(time=0., qpos=np.zeros(32), qvel=np.zeros(31), ctrl=np.zeros(25),
@@ -231,8 +233,42 @@ class RunnerTests(TestWorkspace):
         self.assertTrue(all(all(v for k, v in b.items() if k not in ("time_s", "move_index"))
                             for b in result["sequence_boundaries"]))
         self.assertEqual(result["macro_rows"][-1]["fatigue"]["LEFT_HAND"]["step_count"], 1240)
+        self.assertEqual(FakeSession.instances[-1].kwargs, {})
         with self.assertRaises(FileExistsError):
             runner.run_one(declared, self.output)
+
+    def test_task_is_physical_constructor_input_with_actual_profile_and_unchanged_source_counts(self):
+        jobs = []
+        for capacity, dt in ((850., .002), (425., .001), (382.5, .002)):
+            declared = job(f"task-{capacity}", dt=dt)
+            declared.update(task={"left_quality": 1, "right_quality": .3},
+                            profile={"name": f"capacity-{capacity}", "grip_capacity": capacity})
+            jobs.append(declared)
+        self.freeze(jobs)
+        self.native_fakes()
+        for declared in jobs:
+            with self.subTest(capacity=declared["profile"]["grip_capacity"]):
+                self.dispatch(declared)
+                result = runner.run_one(declared, self.output)
+                session = FakeSession.instances[-1]
+                self.assertEqual(session.kwargs, {"task": TaskConfig(left_quality=1., right_quality=.3)})
+                self.assertEqual(session.profile.grip_capacity, declared["profile"]["grip_capacity"])
+                self.assertEqual(result["job"], declared)
+                self.assertEqual(result["source_steps"], round(2. / declared["timestep"]))
+                self.assertEqual(result["quality"]["source"]["native_intervals"], result["source_steps"])
+                self.assertEqual(result["completed_moves"], 8)
+                self.assertTrue(result["goal_contacts_match"])
+                self.assertTrue(result["success"], result["error"])
+
+    def test_invalid_task_is_rejected_before_attempt_or_session_construction(self):
+        declared = {**job(), "task": {"left_quality": 1., "right_quality": True}}
+        self.freeze([declared])
+        directory = self.dispatch(declared)
+        with patch.object(climbing_skills, "NativeClimbingSession") as construct:
+            with self.assertRaisesRegex(ValueError, "task requires"):
+                runner.run_one(declared, self.output)
+            construct.assert_not_called()
+        self.assertFalse((directory / "attempt.json").exists())
 
     def test_1ms_source_counts_and_terminal_sparse_contract(self):
         declared = job(record=True, dt=.001)
@@ -428,7 +464,11 @@ class PlanTests(TestWorkspace):
         blob = hashlib.sha1(b"blob 12\0# synthetic\n").hexdigest()
         tree = "\n".join(f"100644 blob {blob}\t{name}" for name in originals)
         config = self.root / "configs/climbing_skill_experiments.json"
-        config.write_text(json.dumps({"jobs": [job()]}), encoding="ascii")
+        declared_jobs = [job("legacy"), *[
+            {**job(f"task-{capacity}"), "task": {"left_quality": 1, "right_quality": .3},
+             "profile": {"name": f"capacity-{capacity}", "grip_capacity": capacity}}
+            for capacity in (850., 425., 382.5)]]
+        config.write_text(json.dumps({"jobs": declared_jobs}), encoding="ascii")
         with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=tree)), \
                 patch.object(runner, "runtime_identity", return_value={"python": "read-only"}), \
                 patch.object(mujoco.MjModel, "from_xml_string", side_effect=AssertionError("Plan compiled a model")), \
@@ -436,13 +476,22 @@ class PlanTests(TestWorkspace):
             manifest = runner.build_manifest(config, self.output)
             self.assertEqual(len([p for p in manifest["files_sha256"] if p.startswith("src/")]), 37)
             self.assertEqual(manifest["baseline_commit"], runner.BASELINE)
+            self.assertEqual(manifest["config"]["jobs"], declared_jobs)
+            self.assertNotIn("task", manifest["config"]["jobs"][0])
             runner.write_json(self.output / "manifest.json", manifest)
             runner.verify_manifest(self.output)
+            declared_jobs[-1]["task"]["right_quality"] = .4
+            config.write_text(json.dumps({"jobs": declared_jobs}), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "Frozen config"):
+                runner.verify_manifest(self.output)
+            declared_jobs[-1]["task"]["right_quality"] = .3
+            config.write_text(json.dumps({"jobs": declared_jobs}), encoding="ascii")
             (self.root / originals[2]).write_text("changed\n", encoding="ascii")
             with self.assertRaisesRegex(ValueError, "native source"):
                 runner.verify_manifest(self.output)
         # A fresh CLI process must not even import the native/ML packages.
         code = ("import sys; from scripts import validate_climbing_skills; "
+                f"validate_climbing_skills.validate_config({{'jobs': {declared_jobs!r}}}); "
                 "assert not any(n in sys.modules for n in ('boulder_v1','mujoco','numpy','torch','gymnasium'))")
         subprocess.run([sys.executable, "-B", "-c", code], check=True, cwd=Path(runner.__file__).resolve().parents[1])
 
@@ -454,6 +503,18 @@ class PlanTests(TestWorkspace):
                 runner.validate_config({"jobs": [job()], **change})
         with self.assertRaises(ValueError):
             runner.checked_output(self.root / "elsewhere")
+
+    def test_task_requires_exact_keys_and_finite_nonboolean_qualities(self):
+        for task in (None, [], "left_grip_easy", {}, {"left_quality": 1.}, {"right_quality": .3},
+                     {"left_quality": 1., "right_quality": .3, "extra": 1.}, *[
+                         {"left_quality": value, "right_quality": .3}
+                         for value in (True, False, 0, -.1, 1.01, float("nan"), float("inf"), "1", None)], *[
+                         {"left_quality": 1., "right_quality": value}
+                         for value in (True, False, 0, -.1, 1.01, float("nan"), float("inf"), ".3", None)]):
+            with self.subTest(task=task), self.assertRaisesRegex(ValueError, "task requires"):
+                runner.validate_config({"jobs": [{**job(), "task": task}]})
+        config = {"jobs": [{**job(), "task": {"left_quality": 1, "right_quality": .3}}]}
+        self.assertIs(runner.validate_config(config), config)
 
 
 class FakeProcess:
@@ -590,6 +651,55 @@ class DispatchTests(TestWorkspace):
                 self.assertIn("RSS limit", report["errors"][0])
                 self.output = self.root / "outputs" / (condition + "-next")
                 self.output.mkdir()
+
+    def test_slow_verify_and_dispatch_or_completion_fsync_recheck_all_resource_limits(self):
+        import psutil
+        original_write = runner.write_json
+        for resource in ("wall", "rss", "episode"):
+            for checkpoint in ("verify", "ledger_dispatch", "dispatch_receipt", "complete"):
+                with self.subTest(resource=resource, checkpoint=checkpoint):
+                    jobs = [job("C"), job("D"), job("later")]
+                    self.freeze(jobs)
+                    self.fake_workers()
+                    clock, rss = [0.], [0]
+
+                    def expire():
+                        if resource == "rss":
+                            rss[0] = 9 * 1024**3
+                        else:
+                            clock[0] = 14400. - 60. if resource == "wall" else 1800.
+
+                    def verify(output):
+                        if checkpoint == "verify" and runner.run_one.call_count == 1:
+                            expire()
+                        return self.manifest
+
+                    def write(path, value, **kwargs):
+                        original_write(path, value, **kwargs)
+                        if (checkpoint == "ledger_dispatch" and path.name == "execution.json"
+                                and value["dispatched"].get("D", {}).get("state") == "dispatched"):
+                            expire()
+                        if checkpoint == "dispatch_receipt" and path.name == "dispatch.json" and path.parent.name == "D":
+                            expire()
+                        if (checkpoint == "complete" and path.name == "execution.json"
+                                and value["dispatched"].get("C", {}).get("state") == "complete"):
+                            expire()
+
+                    process = SimpleNamespace(children=lambda recursive: [], memory_info=lambda: SimpleNamespace(rss=rss[0]))
+                    with patch.object(runner, "verify_manifest", side_effect=verify), \
+                            patch.object(runner, "write_json", side_effect=write), \
+                            patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                            patch.object(psutil, "Process", return_value=process):
+                        self.assertFalse(runner.run_jobs(self.output))
+                    submitted = [call.args[0]["id"] for call in runner.run_one.call_args_list]
+                    self.assertEqual(submitted, ["C", "D"] if checkpoint == "complete" else ["C"])
+                    report = runner.read_json(self.output / "results.json")
+                    self.assertIn("RSS limit", report["errors"][0])
+                    self.assertEqual(report["records"][-1]["state"], "unattempted")
+                    if checkpoint == "complete":
+                        self.assertEqual([r["state"] for r in report["records"][:2]], ["complete", "unconfirmed"])
+                    self.output = self.root / "outputs" / f"{resource}-{checkpoint}-next"
+                    self.output.mkdir()
 
 
 if __name__ == "__main__":

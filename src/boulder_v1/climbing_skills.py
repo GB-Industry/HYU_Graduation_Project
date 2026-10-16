@@ -46,12 +46,13 @@ def _model_hash(model):
     return hashlib.sha256(buffer.tobytes()).hexdigest()
 
 
-def build_skill_fixture(profile=None, timestep=.002, *, levels=2):
+def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None):
     """Return model, untouched data, immutable scene, profile, seed and inputs.
 
     Level one is the original short fixture. Level two adds exactly four holds;
     no unused third-tier ledges are compiled. All coordinates are world-fixed,
     including for profiles with different lengths or grip capacity.
+    The constructor task sets hand-column quality; added hands inherit it.
     """
     if isinstance(levels, bool) or not isinstance(levels, int) or levels not in (1, 2):
         raise ValueError("Only levels=1 (short) and levels=2 are supported")
@@ -59,21 +60,52 @@ def build_skill_fixture(profile=None, timestep=.002, *, levels=2):
         raise ValueError("Skill fixtures require a 1 ms or 2 ms native timestep")
     if profile is not None and not isinstance(profile, ClimberProfile):
         raise TypeError("profile must be a ClimberProfile")
-    _, _, source_scene, profile, seed, baseline_inputs = make_rl_fixture(profile, timestep)
+    _, _, source_scene, profile, seed, baseline_inputs = make_rl_fixture(profile, timestep, task=task)
     baseline = ClimberProfile("geometry_reference")
     hand_pitch, foot_pitch = .25 * baseline.arm_reach, .1 * baseline.leg_reach
     additions = []
+    forward_clearance, shoe_half_extents, geometry_preflight = 0., {}, None
     if levels == 2:
+        # Read shoe dimensions from a baseline-only compilation, never the
+        # actor's morphology. This model is geometry evidence, not an episode.
+        geometry_model = mujoco.MjModel.from_xml_string(build_mjcf(source_scene, baseline))
+        shoe_half_extents = {l.value: tuple(float(v) for v in geometry_model.geom(f"{l.value.lower()}_geom").size)
+                             for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
+        ledge_depth = max(canonical_geometry(source_scene.region(source_scene.start_configuration[l])).size[1]
+                          for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT))
+        forward_clearance = max(size[1] for size in shoe_half_extents.values()) + ledge_depth + .02 * baseline.leg_reach
+        geometry_preflight = {"scope": "Analytic static boxes and ideal vertical source lift only; not native feasibility",
+                              "whole_body_wall_clearance_certified": False,
+                              "unassessed": "Body/wall collisions, shoe rotation and actual motion paths remain unassessed",
+                              "margin_m": .02 * baseline.leg_reach, "feet": {}}
         for limb, first in ((Limb.RIGHT_HAND, "reach_target"), (Limb.LEFT_HAND, "left_reach_target")):
             region = source_scene.region(first)
             additions.append(replace(region, id=LEVEL_TWO_TARGETS[limb],
                                      position=(*region.position[:2], region.position[2] + hand_pitch)))
-        # Tier one is already outboard. Return inboard to the original source
-        # columns, rather than stacking a ledge directly above the stance shoe.
+        # Return inboard, but forward of the initial source shoe's lift envelope.
         for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
             region = source_scene.region(source_scene.start_configuration[limb])
-            additions.append(replace(region, id=LEVEL_TWO_TARGETS[limb],
-                                     position=(*region.position[:2], region.position[2] + 2 * foot_pitch)))
+            geometry = canonical_geometry(region)
+            into = np.array(geometry.body_frame.rotation)[:, 1]
+            position = np.array(region.position) + forward_clearance * into + [0., 0., 2 * foot_pitch]
+            target = replace(region, id=LEVEL_TWO_TARGETS[limb], position=tuple(position))
+            target_geometry = canonical_geometry(target)
+            wall_gaps = {}
+            for wall in source_scene.walls:
+                normal = np.array(wall.normal)
+                wall_geom = geometry_model.geom(f"{wall.id}_geom")
+                wall_center = geometry_model.body(int(wall_geom.bodyid[0])).pos + wall_geom.pos
+                target_extent = np.abs(normal @ np.array(target_geometry.body_frame.rotation)) @ target_geometry.size
+                gap = float((position - wall_center) @ normal - np.abs(normal) @ wall_geom.size - target_extent)
+                if gap <= 0:
+                    raise ValueError(f"{target.id}: second-tier ledge crosses the compiled wall's outward face")
+                wall_gaps[wall.id] = gap
+            lift_gap = forward_clearance - shoe_half_extents[limb.value][1] - geometry.size[1]
+            if lift_gap <= 0:
+                raise ValueError(f"{target.id}: second-tier ledge overlaps the ideal source-lift envelope")
+            geometry_preflight["feet"][limb.value] = {"source_to_first_tier_lift_m": foot_pitch + .02,
+                "source_lift_forward_gap_m": lift_gap, "wall_face_gaps_m": wall_gaps}
+            additions.append(target)
     scene = replace(source_scene, contact_regions=(*source_scene.contact_regions, *additions),
                     goal_regions=tuple(LEVEL_TWO_TARGETS.values()) if levels == 2 else source_scene.goal_regions)
     tree = ET.fromstring(build_mjcf(scene, profile))
@@ -82,10 +114,14 @@ def build_skill_fixture(profile=None, timestep=.002, *, levels=2):
     # Preserve the exact construction inputs before allocating the live data.
     inputs = {"fixture": "climbing_skill_two_level" if levels == 2 else "climbing_skill_short",
               "levels": levels, "profile": profile.to_dict(), "scene": scene.to_dict(),
+              "task": dict(baseline_inputs["task"]),
               "seed_qpos": tuple(float(v) for v in seed), "dt_s": float(timestep),
               "mjcf_xml": xml, "model_xml_sha256": hashlib.sha256(xml.encode()).hexdigest(),
               "baseline_model_xml_sha256": baseline_inputs["model_xml_sha256"],
               "hand_pitch_m": hand_pitch, "foot_pitch_m": foot_pitch,
+              "foot_tier_forward_clearance_m": forward_clearance,
+              "foot_tier_baseline_shoe_half_extents_m": shoe_half_extents,
+              "foot_tier_geometry_preflight": geometry_preflight,
               "level_two_targets": {l.value: h for l, h in LEVEL_TWO_TARGETS.items()} if levels == 2 else {},
               "contact_geometry": {r.id: canonical_geometry(r) for r in scene.contact_regions}}
     model = mujoco.MjModel.from_xml_string(xml)
@@ -165,10 +201,10 @@ class NativeClimbingSession:
     """
 
     def __init__(self, profile=None, timestep=.002, *, fixture="two_level", foot_reference_mode="stock",
-                 execution_mode="training", keep_samples=False):
+                 execution_mode="training", keep_samples=False, task=None):
         if fixture not in ("short", "two_level"):
             raise ValueError("fixture must be 'short' or 'two_level'")
-        self._bind(*build_skill_fixture(profile, timestep, levels=1 if fixture == "short" else 2),
+        self._bind(*build_skill_fixture(profile, timestep, levels=1 if fixture == "short" else 2, task=task),
                    foot_reference_mode=foot_reference_mode, execution_mode=execution_mode, keep_samples=keep_samples)
 
     def _bind(self, model, data, scene, profile, seed, inputs, *, foot_reference_mode, execution_mode, keep_samples):
@@ -399,10 +435,10 @@ def execute_skill_sequence(model, data, scene, profile, reference, manager, spec
 
 
 def run_skill_sequence(spec, profile=None, timestep=.002, *, fixture="two_level", foot_reference_mode="stock",
-                       keep_samples=False, execution_mode="training", observer=None):
+                       keep_samples=False, execution_mode="training", observer=None, task=None):
     """Own one fresh episode. Use the session API instead for per-move taps."""
     session = NativeClimbingSession(profile, timestep, fixture=fixture, foot_reference_mode=foot_reference_mode,
-                                    execution_mode=execution_mode, keep_samples=keep_samples)
+                                    execution_mode=execution_mode, keep_samples=keep_samples, task=task)
     spec.validate(session.scene)
     session.initialize(observer=observer)
     result = session.execute(spec, observer=observer)

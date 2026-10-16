@@ -108,6 +108,12 @@ def validate_config(config):
                     or move[0] not in ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT")
                     or not isinstance(move[1], str) or not move[1].strip()):
                 raise ValueError("Declare explicit LIMB/hold pairs")
+        if "task" in job:
+            task = job["task"]
+            if (not isinstance(task, dict) or set(task) != {"left_quality", "right_quality"}
+                    or any(type(q) not in (int, float) or not math.isfinite(q) or not 0 < q <= 1
+                           for q in task.values())):
+                raise ValueError("task requires both finite, nonboolean hand qualities in (0, 1]")
         ids.append(job["id"])
     if len(ids) != len(set(ids)):
         raise ValueError("Duplicate job ids")
@@ -268,6 +274,7 @@ def run_one(job, output_dir):
     manifest = verify_manifest(output)
     if job not in manifest["config"]["jobs"]:
         raise ValueError("Job is not a frozen input")
+    validate_config({"jobs": [job]})
     directory = checked_output(output / "jobs" / job["id"])
     receipt = read_json(directory / "dispatch.json")
     if receipt["job"] != job or receipt["manifest_sha256"] != file_sha(output / "manifest.json"):
@@ -287,8 +294,12 @@ def run_one(job, output_dir):
     from scripts.ppo_pilot_support import PilotEnv, evidence_value
 
     started = time.monotonic()
+    task_options = {}
+    if "task" in job:
+        from boulder_v1.rl_fixture import TaskConfig
+        task_options["task"] = TaskConfig(**job["task"])
     session = NativeClimbingSession(ClimberProfile(**job["profile"]), job["timestep"],
-                                   fixture=job["fixture"], foot_reference_mode=job["foot_reference_mode"])
+                                   fixture=job["fixture"], foot_reference_mode=job["foot_reference_mode"], **task_options)
     spec = SequenceSpec(job["id"], tuple((Limb(l), h) for l, h in job["moves"]),
                         {Limb(l): h for l, h in job["goal_contacts"].items()}, job["min_pelvis_rise_m"])
     spec.validate(session.scene)
@@ -449,6 +460,21 @@ def run_jobs(output, selected=None):
               "wall_reserved_s": 0., "peak_rss_bytes": 0, "dispatched": {}}
     previous, reserved, ledger_valid = 0., False, False
     cap = config.get("max_wall_s", 14400)
+
+    def guard():
+        processes = [psutil.Process(), *psutil.Process().children(recursive=True)]
+        rss = 0
+        for process in processes:
+            try:
+                rss += process.memory_info().rss
+            except psutil.NoSuchProcess:
+                pass
+        ledger["peak_rss_bytes"] = max(ledger["peak_rss_bytes"], rss)
+        now = time.monotonic()
+        if (previous + now - started >= cap - LIMITS["publication_reserve_s"] or rss > LIMITS["max_rss_bytes"]
+                or any(now - launch >= LIMITS["episode_timeout_s"] for _, _, launch in active.values())):
+            raise RuntimeError("Cumulative wall, episode deadline or process-tree RSS limit reached")
+
     try:
         if ledger_path.exists():
             ledger = read_json(ledger_path)
@@ -481,27 +507,19 @@ def run_jobs(output, selected=None):
         write_json(ledger_path, ledger)
         reserved = True
         while todo or active:
-            now = time.monotonic()
-            processes = [psutil.Process(), *psutil.Process().children(recursive=True)]
-            rss = 0
-            for process in processes:
-                try:
-                    rss += process.memory_info().rss
-                except psutil.NoSuchProcess:
-                    pass
-            ledger["peak_rss_bytes"] = max(ledger["peak_rss_bytes"], rss)
-            if (previous + now - started >= cap - 60 or rss > LIMITS["max_rss_bytes"]
-                    or any(now - launch >= LIMITS["episode_timeout_s"] for _, _, launch in active.values())):
-                raise RuntimeError("Cumulative wall, episode deadline or process-tree RSS limit reached")
+            guard()
             while todo and len(active) < config.get("workers", 2):
                 verify_manifest(output)
+                guard()
                 job = todo.pop(0)
                 ledger["dispatched"][job["id"]] = {"state": "dispatched", "job_sha256": value_sha(job)}
                 write_json(ledger_path, ledger)
+                guard()
                 directory = checked_output(output / "jobs" / job["id"])
                 directory.mkdir(parents=True, exist_ok=False)
                 write_json(directory / "dispatch.json", {"job": job, "manifest_sha256": ledger["manifest_sha256"]}, exclusive=True)
                 process = mp.get_context("spawn").Process(target=_worker, args=(job, output))
+                guard()
                 process.start()
                 active[job["id"]] = (process, job, time.monotonic())
             for key, (process, job, _) in list(active.items()):
@@ -517,6 +535,7 @@ def run_jobs(output, selected=None):
                 ledger["dispatched"][key].update(state="complete", sha256=file_sha(path))
                 write_json(ledger_path, ledger)
                 del active[key]
+                guard()
             if active:
                 time.sleep(.1)
         verify_manifest(output)
