@@ -34,7 +34,7 @@ ARMS = tuple(f"{p}_{v}" for p in ("bc", "ppo") for v in
 SEEDS = (9401, 9402, 9403, 9404)
 LIMITS = dict(workers=4, max_wall_s=10800, max_rss_gib=8, episode_timeout_s=1800)
 RESERVE_S = 60.
-FINAL_IO_ALLOWANCE_S = 1.
+FINAL_IO_ALLOWANCE_S = RESERVE_S
 file_sha, value_sha, read_json = old.file_sha, old.value_sha, old.read_json
 atomic_write, checked_path = old.atomic_write, old.checked_path
 EvaluationPolicy = old.EvaluationPolicy
@@ -215,6 +215,7 @@ def build_manifest(benchmark_path, artifact_root, output):
         "prediction_deterministic": False, "timestep_s": .002, "source_settling_s": 2.,
         "max_requests": 12, "native_max_time_s": 120., "finalization_reserve_s": RESERVE_S,
         "final_ledger_io_allowance_s": FINAL_IO_ALLOWANCE_S,
+        "publication_protocol": "prepaid_final_io_v2", "completion_file": "execution.json",
         "fixed_witnesses": "Reuse frozen A/B/C/D reference provenance; no reruns or independent-physics seed claim",
         "intervention_scope": "Synthetic sensor interventions only. Profile-only is not full capability blindness. "
             "Bundle is a distribution shift; raw dynamic state, qvel and masks can leak capability; quality stays visible.",
@@ -571,6 +572,72 @@ def summarize(manifest, records, errors=()):
         "global_infeasibility_claimed": False, "naturalness_claimed": False, "training_authorized": False}
 
 
+def finalize_report(output, report, ledger, *, base, started):
+    """Prepay bounded publication; the small ledger certifies the large report.
+
+    A complete report additionally requires a complete checksum-bound completion
+    ledger matching report_sha256 and no execution.lock. Observed I/O is only a
+    measured prefix, never an exact counter including the write recording it.
+    """
+    output, limit = checked_path(output), LIMITS["max_wall_s"]
+    path, before_io = output / "execution.json", time.monotonic()
+    observed = max(base + before_io - started, ledger["wall_spent_s"])
+    charged = observed + FINAL_IO_ALLOWANCE_S
+    evidence_complete = report["complete"]
+    ledger.update(observed_pre_final_io=observed, charged_wall_s=charged,
+        observed_pre_final_io_scope="Prior charged/reserved wall plus current-invocation elapsed wall before publication",
+        final_io_allowance_s=FINAL_IO_ALLOWANCE_S, actual_observed_final_io=None,
+        actual_observed_final_io_scope="Measured through report publication/hash; excludes completion-ledger persistence",
+        wall_spent_s=charged, wall_reserved_s=max(0., limit - charged),
+        publication_protocol="prepaid_final_io_v2", publication_state="pending", report_sha256=None)
+    report.update(publication_protocol="prepaid_final_io_v2", completion_file="execution.json",
+        completion_requires="Complete checksum-bound completion ledger matching report_sha256, and no execution.lock",
+        resources_scope="Prepaid publication snapshot; completion_file holds final status and observed-I/O prefix")
+
+    def guard():
+        sample, now = old.process_tree_rss(), time.monotonic()
+        ledger["peak_rss_bytes"] = max(ledger["peak_rss_bytes"], sample["rss_bytes"])
+        if sample["rss_bytes"] > LIMITS["max_rss_gib"] * 1024**3:
+            raise RuntimeError("Process-tree RSS exceeded 8 GiB during finalization")
+        if charged >= limit or base + now - started >= limit:
+            raise RuntimeError("Three-hour budget exhausted during finalization/publication")
+        if now - before_io > FINAL_IO_ALLOWANCE_S:
+            raise RuntimeError("Final publication I/O exceeded its prepaid 60-second allowance")
+        return now - before_io
+
+    def publish():
+        report["errors"] = list(dict.fromkeys([*report["errors"], *ledger["errors"]]))
+        report.update(complete=evidence_complete and not report["errors"],
+                      resources={k: v for k, v in ledger.items() if k != "payload_sha256"})
+        atomic_write(output / "report.json", report)
+
+    try:
+        # Persist the charge with all unused budget still reserved before publication.
+        old.write_execution(path, ledger)
+        if any("still alive" in e or "Cleanup unverified" in e for e in ledger["errors"]):
+            raise RuntimeError("Cleanup unverified; no publication certification")
+        guard()
+        publish()
+        ledger["report_sha256"] = file_sha(output / "report.json")
+        ledger["actual_observed_final_io"] = guard()
+        ledger.update(publication_state="complete", wall_reserved_s=0.)
+        old.write_execution(path, ledger)
+        guard()  # The completion write itself must also fit the prepaid envelope.
+    except BaseException as failure:
+        now = time.monotonic()
+        ledger["errors"].append(f"Finalization/publication failed closed: {type(failure).__name__}: {failure}")
+        # Uncertain repair I/O cannot create credit for a resumed invocation.
+        spent = max(float(limit), charged, base + now - started)
+        ledger.update(wall_spent_s=spent, charged_wall_s=spent, wall_reserved_s=0.,
+            publication_state="failed", report_sha256=None, actual_observed_final_io=now - before_io,
+            actual_observed_final_io_scope="Measured through failure detection; excludes failure-repair I/O")
+        old.write_execution(path, ledger)
+        publish()
+        ledger["report_sha256"] = file_sha(output / "report.json")
+        old.write_execution(path, ledger)
+    return report["complete"]
+
+
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -586,7 +653,9 @@ def main(argv=None):
         baseline = checked_path(args.artifact_root)
         output = checked_path(args.output if args.output.is_absolute() else ROOT / args.output)
         benchmark = checked_path(args.benchmark if args.benchmark.is_absolute() else ROOT / args.benchmark)
-        if (not args.artifact_root.is_absolute() or output != ROOT / "outputs/adaptive-strategy-policy-evaluation"
+        if (not args.artifact_root.is_absolute() or output.parent != ROOT / "outputs"
+                or not (output.name == "adaptive-strategy-policy-evaluation"
+                        or output.name.startswith("adaptive-strategy-policy-evaluation-"))
                 or baseline == ROOT):
             raise ValueError("Require absolute separate artifact root and dedicated adaptive-strategy-policy-evaluation output")
         if output.exists() and any(output.iterdir()) and not (output / "manifest.json").is_file():
@@ -644,42 +713,9 @@ def main(argv=None):
                        for k, e in ledger["dispatched"].items() if e["state"] == "recorded"]
             old.validate_freeze(manifest, header=True)
             report = summarize(manifest, records, ledger["errors"])
-            evidence_complete, report["complete"] = report["complete"], False
             report.update(manifest_sha256=value_sha(manifest), episode_files_sha256={k: e.get("file_sha256")
                           for k, e in ledger["dispatched"].items()})
-            atomic_write(output / "report.json", report)
-            sample = old.process_tree_rss()
-            observed = base + time.monotonic() - started
-            ledger["observed_wall_s_before_seal"] = observed
-            ledger["wall_spent_s"] = observed + FINAL_IO_ALLOWANCE_S
-            safe = not any("still alive" in e or "Cleanup unverified" in e for e in ledger["errors"])
-            ledger["wall_reserved_s"] = 0. if safe else max(0., 10800 - ledger["wall_spent_s"])
-            if ledger["wall_spent_s"] >= 10800:
-                ledger["errors"].append("Three-hour budget exhausted during finalization/publication")
-            if sample["rss_bytes"] > 8 * 1024**3:
-                ledger["errors"].append("Process-tree RSS exceeded 8 GiB during finalization")
-
-            def publish_seal():
-                report["errors"] = list(dict.fromkeys([*report["errors"], *ledger["errors"]]))
-                report.update(complete=evidence_complete and not report["errors"],
-                              resources={k: v for k, v in ledger.items() if k != "payload_sha256"})
-                old.write_execution(path, ledger)
-                atomic_write(output / "report.json", report)
-
-            try:
-                publish_seal()
-                sample = old.process_tree_rss()
-                finished = base + time.monotonic() - started
-                if finished > ledger["wall_spent_s"]:
-                    raise RuntimeError("Final ledger/report I/O exceeded its bounded one-second allowance")
-                if finished >= 10800 or sample["rss_bytes"] > 8 * 1024**3:
-                    raise RuntimeError("Three-hour/RSS limit exceeded during final ledger/report I/O")
-            except BaseException as failure:
-                ledger["errors"].append(f"Finalization/publication failed closed: {type(failure).__name__}: {failure}")
-                # Unbounded/failed seal work spends the entire remaining budget, never a refund.
-                ledger["wall_spent_s"] = max(10800., ledger["wall_spent_s"], base + time.monotonic() - started)
-                ledger["wall_reserved_s"] = 0.
-                publish_seal()
+            finalize_report(output, report, ledger, base=base, started=started)
             sealed = True
             return 0 if report["complete"] else 1
         finally:

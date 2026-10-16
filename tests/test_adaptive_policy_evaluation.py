@@ -830,65 +830,135 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(futures[3], shutdown.call_args.args[1])
             self.assertFalse(futures[3].done())
 
+    def completed_policy_fixture(self, root, base=10700.):
+        output = root / "outputs/adaptive-strategy-policy-evaluation-future"
+        (output / "episodes").mkdir(parents=True)
+        common = manifest(output, n=1)
+        common.update(publication_protocol="prepaid_final_io_v2", completion_file="execution.json",
+                      final_ledger_io_allowance_s=evaluation.FINAL_IO_ALLOWANCE_S)
+        evaluation.atomic_write(output / "manifest.json", common)
+        ledger = {"manifest_sha256": evaluation.value_sha(common), "wall_spent_s": base, "wall_reserved_s": 0.,
+                  "peak_rss_bytes": 1, "errors": [], "dispatched": {}}
+        for job in evaluation.job_matrix(common["benchmark"]):
+            key = evaluation.old.episode_key(job)
+            path = output / "episodes" / f"{key}.json"
+            evaluation.atomic_write(path, saved_record(common, job))
+            ledger["dispatched"][key] = {"job": list(job), "state": "recorded", "file_sha256": evaluation.file_sha(path)}
+        evaluation.old.write_execution(output / "execution.json", ledger)
+        return output, common
+
     def test_final_wall_includes_resume_preflight_publication_and_timing_seal(self):
-        for mode in ("publication", "timing_seal", "slow_report", "slow_ledger", "seal_rss", "seal_failure",
-                     "failed_correction", "precharge_crossing", "within_budget"):
+        successful = {"report_2s", "report_20s", "completion_20s", "within_budget"}
+        for mode in (*sorted(successful), "report_61s", "completion_61s", "seal_rss", "seal_failure",
+                     "failed_correction", "precharge_crossing", "deadline_crossing"):
             with self.subTest(mode=mode), TemporaryDirectory() as folder:
                 root, clock, reports, ledger_delayed = Path(folder), [0.], [0], [False]
-                output = root / "outputs/adaptive-strategy-policy-evaluation"
-                (output / "episodes").mkdir(parents=True)
-                common = manifest(output, n=1)
-                evaluation.atomic_write(output / "manifest.json", common)
-                ledger = {"manifest_sha256": evaluation.value_sha(common), "wall_spent_s": 10700., "wall_reserved_s": 0.,
-                          "peak_rss_bytes": 1, "errors": [], "dispatched": {}}
-                for job in evaluation.job_matrix(common["benchmark"]):
-                    key = evaluation.old.episode_key(job)
-                    path = output / "episodes" / f"{key}.json"
-                    evaluation.atomic_write(path, saved_record(common, job))
-                    ledger["dispatched"][key] = {"job": list(job), "state": "recorded", "file_sha256": evaluation.file_sha(path)}
-                evaluation.old.write_execution(output / "execution.json", ledger)
+                base = 10730. if mode == "precharge_crossing" else 10700.
+                output, common = self.completed_policy_fixture(root, base)
                 original = evaluation.atomic_write
                 def publish(path, value, **kwargs):
                     if path.name == "report.json":
                         reports[0] += 1
-                        if reports[0] >= 2 and (mode == "failed_correction" or mode == "seal_failure" and reports[0] == 2):
+                        prepaid = evaluation.read_json(output / "execution.json")
+                        self.assertEqual(prepaid["charged_wall_s"], prepaid["wall_spent_s"])
+                        self.assertGreaterEqual(prepaid["wall_spent_s"] + prepaid["wall_reserved_s"], 10800.)
+                        if prepaid["publication_state"] == "pending":
+                            self.assertEqual(prepaid["wall_spent_s"], prepaid["observed_pre_final_io"] + evaluation.RESERVE_S)
+                            self.assertIsNone(value["resources"]["actual_observed_final_io"])
+                        if mode == "failed_correction" or mode == "seal_failure" and reports[0] == 1:
                             raise OSError("synthetic timing-seal fsync failure")
                     original(path, value, **kwargs)
-                    if path.name == "report.json":
-                        if reports[0] == 1:
-                            self.assertFalse(value["complete"])
-                            clock[0] = {"publication": 101., "timing_seal": 98., "precharge_crossing": 99.5}.get(mode, 17.)
-                        elif reports[0] == 2 and mode == "timing_seal":
-                            clock[0] = 101.
-                        elif reports[0] == 2 and mode == "slow_report":
-                            clock[0] += 2.
+                    if path.name == "report.json" and reports[0] == 1:
+                        clock[0] += {"report_2s": 2., "report_20s": 20., "report_61s": 61.,
+                                     "deadline_crossing": 101.}.get(mode, 0.)
                 original_ledger = evaluation.old.write_execution
                 def persist(path, value):
                     original_ledger(path, value)
-                    if mode == "slow_ledger" and "observed_wall_s_before_seal" in value and not ledger_delayed[0]:
+                    if mode.startswith("completion_") and value.get("publication_state") == "complete" and not ledger_delayed[0]:
                         ledger_delayed[0] = True
-                        clock[0] += 2.
+                        clock[0] += 20. if mode == "completion_20s" else 61.
+                def verify(*args, **kwargs):
+                    clock[0] = max(clock[0], 17.)
                 with patch.object(evaluation, "ROOT", root), patch.object(evaluation, "build_manifest", return_value=common), \
-                        patch.object(evaluation.old, "validate_freeze"), patch.object(evaluation, "atomic_write", side_effect=publish), \
+                        patch.object(evaluation.old, "validate_freeze", side_effect=verify), \
+                        patch.object(evaluation, "atomic_write", side_effect=publish), \
                         patch.object(evaluation.old, "write_execution", side_effect=persist), \
                         patch.object(evaluation.old, "process_tree_rss", side_effect=lambda: {"rss_bytes":
-                            9 * 1024**3 if mode == "seal_rss" and reports[0] >= 2 else 1}), \
+                            9 * 1024**3 if mode == "seal_rss" and reports[0] >= 1 else 1}), \
                         patch.object(evaluation.time, "monotonic", side_effect=lambda: clock[0]), \
                         patch.object(evaluation, "collect_episodes", side_effect=AssertionError("No replay")), \
+                        patch.object(evaluation, "EvaluationPolicy", side_effect=AssertionError("No actor query")), \
                         patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                    status = evaluation.main(["--artifact-root", str(evaluation.old.ARTIFACT_ROOT), "--resume", "--authorize-native"])
-                report = evaluation.read_json(output / "report.json")
+                    status = evaluation.main(["--artifact-root", str(evaluation.old.ARTIFACT_ROOT), "--output", str(output),
+                                              "--resume", "--authorize-native"])
                 final_ledger = evaluation.read_json(output / "execution.json")
-                self.assertEqual(status, 0 if mode == "within_budget" else 1, stderr.getvalue())
-                self.assertEqual(report["complete"], mode == "within_budget")
-                if mode == "within_budget":
-                    self.assertEqual(final_ledger["wall_spent_s"], 10700. + clock[0] + evaluation.FINAL_IO_ALLOWANCE_S)
+                success = mode in successful
+                self.assertEqual(status, 0 if success else 1, stderr.getvalue())
+                self.assertEqual(final_ledger["final_io_allowance_s"], evaluation.RESERVE_S)
+                self.assertEqual(final_ledger["observed_pre_final_io"], base + 17.)
+                self.assertEqual(final_ledger["publication_state"], "complete" if success else "failed")
+                self.assertEqual(final_ledger["charged_wall_s"], final_ledger["wall_spent_s"])
+                if success:
+                    self.assertEqual(reports[0], 1)
+                    self.assertEqual(final_ledger["wall_spent_s"], base + 17. + evaluation.RESERVE_S)
+                    self.assertEqual(final_ledger["actual_observed_final_io"], {"report_2s": 2., "report_20s": 20.}.get(mode, 0.))
+                    self.assertIn("excludes completion-ledger", final_ledger["actual_observed_final_io_scope"])
                 else:
-                    self.assertGreaterEqual(final_ledger["wall_spent_s"], max(10800., 10700. + clock[0]))
+                    self.assertGreaterEqual(final_ledger["wall_spent_s"], max(10800., base + clock[0]))
                 self.assertEqual(final_ledger["wall_reserved_s"], 0.)
                 self.assertEqual((output / "execution.lock").exists(), mode == "failed_correction")
                 if mode != "failed_correction":
+                    report = evaluation.read_json(output / "report.json")
+                    self.assertEqual(report["complete"], success)
+                    self.assertEqual(report["completion_file"], "execution.json")
+                    self.assertEqual(final_ledger["report_sha256"], evaluation.file_sha(output / "report.json"))
                     self.assertEqual(report["resources"]["wall_spent_s"], final_ledger["wall_spent_s"])
+
+    def test_resume_never_refunds_prepaid_or_uncertain_final_io(self):
+        with TemporaryDirectory() as folder:
+            root, clock = Path(folder), [0.]
+            output, common = self.completed_policy_fixture(root, base=10400.)
+            original = evaluation.atomic_write
+            def publish(path, value, **kwargs):
+                original(path, value, **kwargs)
+                if path.name == "report.json":
+                    clock[0] += 2.
+            with patch.object(evaluation, "ROOT", root), patch.object(evaluation, "build_manifest", return_value=common), \
+                    patch.object(evaluation.old, "validate_freeze"), patch.object(evaluation, "atomic_write", side_effect=publish), \
+                    patch.object(evaluation.old, "process_tree_rss", return_value={"rss_bytes": 1}), \
+                    patch.object(evaluation.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(evaluation, "collect_episodes", side_effect=AssertionError("No replay")), \
+                    patch.object(evaluation, "EvaluationPolicy", side_effect=AssertionError("No actor query")):
+                args = ["--artifact-root", str(evaluation.old.ARTIFACT_ROOT), "--output", str(output), "--resume", "--authorize-native"]
+                for expected in (10460., 10520.):
+                    self.assertEqual(evaluation.main(args), 0)
+                    ledger = evaluation.read_json(output / "execution.json")
+                    self.assertEqual(ledger["wall_spent_s"], expected)
+                    self.assertEqual(ledger["actual_observed_final_io"], 2.)
+                ledger.update(publication_state="pending", wall_reserved_s=10800. - ledger["wall_spent_s"])
+                evaluation.old.write_execution(output / "execution.json", ledger)
+                self.assertEqual(evaluation.main(args), 1)
+            spent = evaluation.read_json(output / "execution.json")
+            self.assertGreaterEqual(spent["wall_spent_s"], 10800.)
+            self.assertFalse(evaluation.read_json(output / "report.json")["complete"])
+
+    def test_frozen_historical_output_is_refused_without_rewrite_or_resume(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "outputs/adaptive-strategy-policy-evaluation"
+            output.mkdir(parents=True)
+            evaluation.atomic_write(output / "manifest.json", {"producer_commit": "6e03a90", "final_ledger_io_allowance_s": 1.})
+            evaluation.atomic_write(output / "execution.json", {"wall_spent_s": 10800., "wall_reserved_s": 0.})
+            evaluation.atomic_write(output / "report.json", {"complete": False, "error": "Historical one-second seal failed"})
+            before = {p.name: evaluation.file_sha(p) for p in output.iterdir()}
+            proposed = manifest(output, n=1)
+            proposed.update(publication_protocol="prepaid_final_io_v2", final_ledger_io_allowance_s=evaluation.RESERVE_S)
+            with patch.object(evaluation, "ROOT", root), patch.object(evaluation, "build_manifest", return_value=proposed), \
+                    patch.object(evaluation, "finalize_report", side_effect=AssertionError("No historical republication")), \
+                    patch.object(evaluation, "collect_episodes", side_effect=AssertionError("No historical resume")), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(evaluation.main(["--artifact-root", str(evaluation.old.ARTIFACT_ROOT), "--resume", "--authorize-native"]), 1)
+            self.assertEqual(before, {p.name: evaluation.file_sha(p) for p in output.iterdir()})
 
     def test_report_retains_every_nominee_and_explains_nonadaptive_rule_matches(self):
         common = manifest()

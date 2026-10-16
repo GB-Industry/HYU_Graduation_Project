@@ -405,3 +405,26 @@ fixture-path failures; all three pass through an explicit verified test-only
 fixture bridge. This is not relabeled as a newly green full invocation.
 
 See [integrity diagnosis, held-out results, motion metrics, validation qualifications and commands](docs/verification/policy-integrity-generalization.md).
+
+## Adaptive Strategy Validation
+
+Independent four-recipe discovery and 1/2 ms plus local-capability validation find
+one robust opposite A/B mirror pair. Two other nominees fail validation and remain
+inconclusive. No same-environment profile goal-set crossover was found.
+
+Frozen BC/PPO, both explicit high-level capability-channel interventions, and a
+profile-insensitive source-quality rule all execute the same successful nominal
+recipes. Each learned arm has 16/16 goals, including 8/8 reliably labeled trials;
+the quality rule has 4/4 goals. This supports useful environment-dependent choice
+over constant A/B recipes, **not an incremental high-level profile-information
+benefit**. The low-level controller still uses actual capabilities.
+
+All 88 reference and 100 policy episodes are independently verified. The original
+policy report remains incomplete after a final publication-seal failure; a separate
+offline evidence audit preserves that distinction. Publication accounting is fixed
+and tested without native reruns. Full integration regression passes 1039 tests,
+one skipped (1040 total). No new policy training or physics/gate/reward changes.
+
+See [the complete scientific and technical handoff](docs/verification/adaptive-strategy-validation.md)
+for frozen cases, controls, motion quality, costs, operational failure analysis,
+reproduction, and next research priorities.
