@@ -26,6 +26,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "fb445e9d38bd896fdb76ea3e7ca25994b70cc532"
+CONTROLLER_VERSION = "bounded-foot-staged-lift-v2"
+MODIFIED_NATIVE_SOURCES = ("src/boulder_v1/rl_env.py", "src/boulder_v1/foot_transfer.py",
+                           "src/boulder_v1/transfers.py")
 RUNTIME_PYTHON = ROOT.with_name("boulder_prototype-stage6") / ".venv/bin/python"
 LIMITS = {"max_wall_s": 14400, "max_episodes": 20, "workers": 2,
           "episode_timeout_s": 1800, "max_rss_bytes": 8 * 1024**3, "publication_reserve_s": 60}
@@ -155,7 +158,7 @@ def build_manifest(config_path, output):
         if path != path.resolve():
             raise ValueError(f"Noncanonical frozen input: {path}")
         relative, data = str(path.relative_to(ROOT)), path.read_bytes()
-        if relative.startswith("src/") and relative in baseline and relative != "src/boulder_v1/rl_env.py":
+        if relative.startswith("src/") and relative in baseline and relative not in MODIFIED_NATIVE_SOURCES:
             if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != baseline[relative]:
                 raise ValueError(f"Original native source changed: {relative}")
         files[relative] = hashlib.sha256(data).hexdigest()
@@ -163,7 +166,10 @@ def build_manifest(config_path, output):
         "src/boulder_v1/climbing_skills.py", "src/boulder_v1/foot_reference_candidates.py"}
     if {p for p in files if p.startswith("src/")} != expected or len(expected) != 37:
         raise ValueError("Freeze the full original 35 plus two skill modules")
-    return {"format_version": "climbing_skill_plan_v1", "baseline_commit": BASELINE,
+    return {"format_version": "climbing_skill_plan_v2", "controller_version": CONTROLLER_VERSION,
+            "experimental_native_sources": {name: {"baseline_git_blob": baseline[name], "sha256": files[name]}
+                                            for name in MODIFIED_NATIVE_SOURCES if name in baseline},
+            "baseline_commit": BASELINE,
             "baseline_git_blobs": baseline, "active_root": str(ROOT), "output_root": str(checked_output(output)),
             "config_path": str(config_path), "config": config, "files_sha256": files,
             "runtime": runtime_identity(), "limits": LIMITS, "source_duration_s": 2.,

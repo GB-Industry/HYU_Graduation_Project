@@ -57,6 +57,37 @@ class FootRequest:
     lift_m: float = .03
     clearance_m: float = .02
     airborne_pitch_rad: float = 0.
+    separation_m: float = 0.
+    separation_s: float = 0.
+
+
+def _validate_separation(request, dt):
+    """Both zero disables staging; otherwise both segments need native ticks."""
+    if any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v < 0
+           for v in (request.separation_m, request.separation_s)):
+        raise ValueError("Separation distance/time must be finite nonnegative numbers")
+    if request.separation_m == request.separation_s == 0.:
+        return
+    if (not 0. < request.separation_m <= request.lift_m
+            or not 0. < request.separation_s < request.lift_s):
+        raise ValueError("Separation requires 0 < separation_m <= lift_m and 0 < separation_s < lift_s")
+    if any(not math.isfinite(intervals := v / dt) or round(intervals) < 1
+           or abs(intervals - round(intervals)) > 1e-8
+           for v in (request.separation_s, request.lift_s - request.separation_s)):
+        raise ValueError("Both lift segments require positive integral native intervals")
+
+
+def _lift_frame(begin, clear, time, request):
+    """Validated optional vertical separation, followed by ascent and shoe pitch."""
+    if request.separation_s == 0.:
+        return reach_frame(begin, clear, time, request.lift_s, 0.)
+    x, y, z = begin.position
+    if time <= request.separation_s:
+        b, _ = minimum_jerk(time, request.separation_s)
+        return Frame((x, y, z + b * request.separation_m), begin.rotation)
+    separated = Frame((x, y, z + request.separation_m), begin.rotation)
+    return reach_frame(separated, clear, time - request.separation_s,
+                       request.lift_s - request.separation_s, 0.)
 
 
 def make_foot_transfer_fixture(timestep=.002, *, profile=None, target_friction=.9):
@@ -314,6 +345,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         if (isinstance(request.airborne_pitch_rad, bool) or not isinstance(request.airborne_pitch_rad, Real)
                 or not math.isfinite(request.airborne_pitch_rad) or abs(request.airborne_pitch_rad) > math.pi / 6):
             raise ValueError("Airborne shoe pitch must be finite and bounded by 30 degrees")
+        _validate_separation(request, dt)
         request_summary = asdict(request)
         target = scene.region(request.target)
         if target.source_type != SourceType.HOLD or Affordance.STEP not in target.affordances:
@@ -590,7 +622,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             clear = Frame(clear.position, tuple(map(tuple, rotation)))
         enter("LIFT")
         for i in range(round(request.lift_s / dt)):
-            desired_frame = reach_frame(begin, clear, (i + 1) * dt, request.lift_s, 0.)
+            desired_frame = _lift_frame(begin, clear, (i + 1) * dt, request)
             step(leg_goal(desired_frame), allocation(supports)["torques_Nm"])
         if not released or manager.contact_snapshot().feet[request.limb].contacting:
             status = FootTransferStatus.CONTACT_LOSS

@@ -195,6 +195,9 @@ class SkillPolicyModeTests(unittest.TestCase):
         request = self.execute.call_args.args[6]
         self.stock.assert_called_once_with(env.model, env.data, env.scene, env.profile,
                                            replace(request, whole_body=None), 4.)
+        self.assertEqual((request.foot_request.lift_s, request.foot_request.separation_m,
+                          request.foot_request.separation_s), (1.5, 0., 0.))
+        self.assertIs(self.stock.call_args.args[4].foot_request, request.foot_request)
         self.chooser.assert_not_called()
         self.assertIs(self.execute.call_args.args[4], incoming)
         self.assertIs(request.whole_body, self.motion)
@@ -231,10 +234,14 @@ class SkillPolicyModeTests(unittest.TestCase):
         self.assertEqual(request.foot_request.airborne_pitch_rad, -.25)
         self.assertEqual(request.foot_request.clearance_m, .02)
         self.assertEqual(request.foot_request.settle_timeout_s, 5.)
+        self.assertEqual((request.foot_request.lift_s, request.foot_request.separation_m,
+                          request.foot_request.separation_s), (3., .01, .3))
         executed = self.execute.call_args
         self.assertIs(executed.args[4], incoming)
         self.assertEqual(executed.args[6], replace(request, whole_body=self.motion))
         self.assertIs(executed.args[6].foot_request, request.foot_request)
+        foot = executed.args[6].foot_request
+        self.assertEqual((foot.lift_s, foot.separation_m, foot.separation_s), (3., .01, .3))
         self.assertEqual(executed.kwargs, {"keep_samples": True})
         self.assertIs(env.last_foot_selection, self.selection)
         self.assertIsNone(env.last_selection)

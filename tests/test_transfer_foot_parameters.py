@@ -135,6 +135,61 @@ class TransferFootParameterTests(unittest.TestCase):
             with self.subTest(lift=candidate.lift_m):
                 self.assertIs(self.dispatch(replace(self.request, foot_request=candidate)), candidate)
 
+    def test_staged_lift_dispatch_preserves_fields_and_accepts_native_endpoint_cases(self):
+        staged = replace(self.foot, lift_s=3., lift_m=.102, separation_m=.01, separation_s=.3,
+                         airborne_pitch_rad=math.pi / 6)
+        for foot in (staged, replace(staged, separation_m=staged.lift_m, airborne_pitch_rad=-math.pi / 6),
+                     replace(staged, lift_s=.004, separation_s=.002)):
+            with self.subTest(foot=foot):
+                request = replace(self.request, foot_request=foot)
+                self.assertIs(self.dispatch(request), foot)
+                for dt in (.001, .002):
+                    self.assertIsNone(transfers._request_error(self.scene, request, dt))
+                encoded = _json_value(request)["foot_request"]
+                self.assertEqual((encoded["separation_m"], encoded["separation_s"]),
+                                 (foot.separation_m, foot.separation_s))
+
+    def test_staged_lift_invalid_parameters_are_atomic_at_both_entry_points(self):
+        staged = replace(self.foot, lift_s=3., lift_m=.102, separation_m=.01, separation_s=.3)
+        bad = [replace(staged, **{field: value})
+               for field in ("separation_m", "separation_s")
+               for value in (0., -.001, math.nan, math.inf, -math.inf, True, False, "0.01", None, 10 ** 1000)]
+        bad += [replace(staged, separation_m=.103), replace(staged, separation_m=1e308),
+                replace(staged, separation_s=3.), replace(staged, separation_s=3.002),
+                replace(staged, separation_s=1e308), replace(staged, separation_s=.0025),
+                replace(staged, separation_s=1e-12),
+                replace(staged, separation_s=math.nextafter(staged.lift_s, 0.)),
+                replace(staged, lift_s=.002, separation_s=.001),
+                replace(staged, lift_m=0.),
+                replace(self.foot, separation_m=True, separation_s=False),
+                replace(self.foot, separation_m=False, separation_s=0.)]
+        bad += [replace(staged, airborne_pitch_rad=value)
+                for value in (math.pi / 6 + 1e-8, -math.pi / 6 - 1e-8, math.nan, math.inf, True)]
+        for foot in bad:
+            with self.subTest(foot=foot):
+                self.reject(replace(self.request, foot_request=foot))
+                before = _integration_state(self.model, self.data)
+                lifecycle = copy.deepcopy((self.manager.capture_events, self.manager.releases))
+                # Only source identity is stubbed for this unstepped fixture.
+                # Primitive reference admission remains real and scratch-only.
+                with patch.object(self.manager, "contact_configuration", return_value=self.contacts), ExitStack() as stack:
+                    forbidden = [stack.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
+                                 for module, name in ((ft, "compute_pose_control"), (ft, "solve_foot_reference"),
+                                                      (mujoco, "mj_step"))]
+                    result = ft.execute_foot_transfer(*self.args, foot)
+                    for callback in forbidden:
+                        callback.assert_not_called()
+                self.assertEqual(result["status"], "REACH_INFEASIBLE", result["reason"])
+                self.assertTrue(result["terminal_observation"]["source_reference_admitted"])
+                self.assertEqual((result["steps"], result["duration_s"], result["samples"], result["phases"]),
+                                 (0, 0., [], []))
+                self.assertFalse(result["success"] or result["released"])
+                self.assertIsNone(result["final_reference"])
+                self.assertIsNone(result["support_admission"])
+                self.assertEqual(result["initial_state"], result["final_state"])
+                np.testing.assert_array_equal(_integration_state(self.model, self.data), before)
+                self.assertEqual((self.manager.capture_events, self.manager.releases), lifecycle)
+
     def test_explicit_request_type_and_exact_typed_intent_are_required(self):
         invalid = (object(), asdict(self.foot), replace(self.foot, limb=self.foot.limb.value),
                    replace(self.foot, limb=True), replace(self.foot, limb=Limb.RIGHT_FOOT),

@@ -272,6 +272,8 @@ class BoulderEnv(gym.Env):
                 foot = FootRequest(limb, contacts[limb], target,
                                    lift_m=max(0., goal_frame.position[2] - source_frame.position[2]) + .02,
                                    airborne_pitch_rad=-.25)
+                if self.foot_reference_mode == "bounded":
+                    foot = replace(foot, lift_s=3., separation_m=.01, separation_s=.3)
             request = TransferRequest(limb, contacts[limb], target, contacts,
                                       support_contacts={l: h for l, h in contacts.items() if l != limb},
                                       hand_reach_s=3., foot_request=foot)

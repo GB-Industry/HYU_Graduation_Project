@@ -452,8 +452,8 @@ class RunnerTests(TestWorkspace):
 class PlanTests(TestWorkspace):
     def test_plan_freezes_inputs_and_git_baseline_without_native_import_or_compilation(self):
         (self.root / "configs").mkdir()
-        originals = ["src/boulder_v1/__init__.py", "src/boulder_v1/rl_env.py", *[
-            f"src/boulder_v1/core{i}.py" for i in range(33)]]
+        originals = ["src/boulder_v1/__init__.py", *runner.MODIFIED_NATIVE_SOURCES, *[
+            f"src/boulder_v1/core{i}.py" for i in range(31)]]
         paths = [*originals, "src/boulder_v1/climbing_skills.py", "src/boulder_v1/foot_reference_candidates.py",
                  "scripts/validate_climbing_skills.py", "tests/test_validate_climbing_skills.py",
                  "pyproject.toml", "requirements.txt", "requirements-ppo.in", "requirements-ppo.lock"]
@@ -476,6 +476,12 @@ class PlanTests(TestWorkspace):
             manifest = runner.build_manifest(config, self.output)
             self.assertEqual(len([p for p in manifest["files_sha256"] if p.startswith("src/")]), 37)
             self.assertEqual(manifest["baseline_commit"], runner.BASELINE)
+            self.assertEqual(manifest["format_version"], "climbing_skill_plan_v2")
+            self.assertEqual(manifest["controller_version"], "bounded-foot-staged-lift-v2")
+            self.assertEqual(set(manifest["experimental_native_sources"]), set(runner.MODIFIED_NATIVE_SOURCES))
+            for name in runner.MODIFIED_NATIVE_SOURCES:
+                self.assertEqual(manifest["experimental_native_sources"][name],
+                                 {"baseline_git_blob": blob, "sha256": runner.file_sha(self.root / name)})
             self.assertEqual(manifest["config"]["jobs"], declared_jobs)
             self.assertNotIn("task", manifest["config"]["jobs"][0])
             runner.write_json(self.output / "manifest.json", manifest)
@@ -486,7 +492,13 @@ class PlanTests(TestWorkspace):
                 runner.verify_manifest(self.output)
             declared_jobs[-1]["task"]["right_quality"] = .3
             config.write_text(json.dumps({"jobs": declared_jobs}), encoding="ascii")
-            (self.root / originals[2]).write_text("changed\n", encoding="ascii")
+            for name in runner.MODIFIED_NATIVE_SOURCES:
+                source = self.root / name
+                source.write_text("# experimental change\n", encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "Frozen config, producers"):
+                    runner.verify_manifest(self.output)
+                source.write_text("# synthetic\n", encoding="ascii")
+            (self.root / originals[4]).write_text("changed\n", encoding="ascii")
             with self.assertRaisesRegex(ValueError, "native source"):
                 runner.verify_manifest(self.output)
         # A fresh CLI process must not even import the native/ML packages.

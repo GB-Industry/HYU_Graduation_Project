@@ -18,13 +18,16 @@ import numpy as np
 
 from scripts import evaluate_skill_policies as evaluation
 from scripts.evaluation_support import DeclaredEvaluationEnv, EvaluationCase
-from boulder_v1.schema import ClimberProfile
+from boulder_v1.foot_reference_candidates import FootCandidateSelection
+from boulder_v1.reference_candidates import CandidateSelection
+from boulder_v1.schema import Affordance, BoulderScene, ClimberProfile, ContactRegion, Limb, SourceType
 
 
 def config():
-    return {"cases": [dict(id=name, category="grip", scope="held_out", profile=dict(name=name,
+    return {"cases": [dict(id=name, category="limited extrapolation" if name == "low" else "training-bank control",
+        scope="held_out", profile=dict(name=name,
         grip_capacity=g, grip_fatigue_rate=f, grip_recovery_rate=r), task=dict(left_quality=1., right_quality=.3),
-        reference_jobs={route: f"{name}-{route}" for route in "BD"})
+        reference_jobs={route: f"cap-{name}-{route}" for route in "BD"})
         for name, g, f, r in (("strong", 850., .01, .05), ("weak", 425., .05, .1), ("low", 382.5, .05, .02))]}
 
 
@@ -42,22 +45,34 @@ def quality(n=0):
            for p, count in (("source", 1000), ("actions", n))})
 
 
-def reference(row, route):
+def synthetic_scene():
     holds = ("left_hand", "left_reach_target", "right_hand", "reach_target", "left_foot", "right_foot",
              "foot_target", "right_foot_target", "unreachable_target")
-    scene = dict(contact_regions=[dict(id=h, source_type="HOLD", position=[i * .1, 0., 1.],
-        grip_quality=.3 if h in ("right_hand", "reach_target") else 1.) for i, h in enumerate(holds)])
+    return BoulderScene(coordinate_system="Z-up", scale=1., walls=(), contact_regions=tuple(
+        ContactRegion(id=h, source_type=SourceType.HOLD, position=(i * .1, 0., 1.), normal=(0., -1., 0.), friction=.9,
+            affordances=frozenset((Affordance.STEP if "foot" in h else Affordance.GRASP,)),
+            grip_quality=.3 if h in ("right_hand", "reach_target") else 1.) for i, h in enumerate(holds)),
+        start_configuration={limb: limb.value.lower() for limb in Limb},
+        goal_regions=("left_reach_target", "reach_target", "foot_target", "right_foot_target"))
+
+
+def reference(row, route):
+    scene = json.loads(json.dumps(synthetic_scene().to_dict()))
     xml = f'<mujoco model="{row["profile"]["name"]}"><option timestep="0.002"/><worldbody/><actuator/></mujoco>'
     sha = hashlib.sha256(xml.encode()).hexdigest()
     job = dict(id=row["reference_jobs"][route], fixture="short", foot_reference_mode="bounded", timestep=.002,
-        profile=row["profile"], task=row["task"], moves=evaluation.ROUTES[route], goal_contacts=dict(evaluation.ROUTES[route]),
+        profile=row["profile"], task=row["task"], moves=evaluation.ROUTES[route],
+        goal_contacts=scene["start_configuration"] | dict(evaluation.ROUTES[route]),
         min_pelvis_rise_m=.07, record=False, group="nominal")
+    moves = [dict(steps=1, success=True)] * 3 if route == "D" else [dict(steps=1, success=True), dict(steps=1, success=False)]
+    steps = len(moves)
     return dict(format_version="climbing_skill_result_v1", complete=True, error=None, success=route == "D", job=job,
         fixture_inputs=dict(profile=ClimberProfile(**row["profile"]).to_dict(), scene=scene, task=row["task"], mjcf_xml=xml,
             model_xml_sha256=sha, baseline_model_xml_sha256=sha, model_binary_sha256="a" * 64),
         scene=scene, source_steps=1000, source_duration_s=2., initial_static=dict(success=True),
-        initial_measurement=dict(contacts_valid=True), quality=quality(2), action_steps=2, native_steps=1002,
-        steps=2, fatigue_updates=1002, successful_prefix=1, moves=[dict(steps=1, success=True), dict(steps=1, success=False)],
+        initial_measurement=dict(contacts_valid=True, contacts=scene["start_configuration"]), quality=quality(steps),
+        action_steps=steps, native_steps=1000 + steps, steps=steps, fatigue_updates=1000 + steps,
+        successful_prefix=3 if route == "D" else 1, moves=moves,
         artifacts_sha256={})
 
 
@@ -68,6 +83,9 @@ def manifest(output):
         reference_paths={r: str(output / "refs" / row["reference_jobs"][r]) for r in "BD"})
         for row in bank["cases"] for controller in ("stock", "bounded") for policy in ("bc", "ppo")]
     return dict(output_root=str(output), limits=evaluation.LIMITS, jobs=jobs,
+        case_classification={row["id"]: row["category"] for row in bank["cases"]},
+        declaration_scope="EvaluationCase.scope='held_out' is a legacy API marker, not a generalization claim",
+        held_out_generalization_claimed=False,
         references={r["id"]: {route: reference(r, route) for route in "BD"} for r in bank["cases"]},
         checkpoints={p: dict(decisions=n) for p, n in (("bc", 0), ("ppo", 256))})
 
@@ -110,6 +128,7 @@ class FakeEnv:
     instances = []
     reject = True
     source_failure = False
+    selection_kind = "foot"
 
     def __init__(self, case, controller):
         row = next(r for r in config()["cases"] if r["id"] == case.id)
@@ -117,9 +136,14 @@ class FakeEnv:
         self.case, self.calls, self.controller, self.closed = case, 0, controller, False
         self.quality = quality()
         self.base = SimpleNamespace(profile=case.profile, fixture_inputs=ref["fixture_inputs"],
-            scene=SimpleNamespace(to_dict=lambda: ref["scene"]), last_selection=None,
-            last_foot_selection=SimpleNamespace(selected_name="half_lateral_no_rise", selected_index=3,
-                classification="synthetic", reason="diagnostic only"), reference=dict(qpos=[1.]), last_transfer=None)
+            scene=synthetic_scene(), last_selection=None,
+            last_foot_selection=None, reference=dict(qpos=[1.]), last_transfer=None)
+        if self.selection_kind == "foot":
+            self.base.last_foot_selection = FootCandidateSelection(feasible=True, selected_name="half_lateral_no_rise",
+                motion=None, assessments=(), classification="synthetic", reason="diagnostic only")
+        elif self.selection_kind == "hand":
+            self.base.last_selection = CandidateSelection(feasible=True, selected_index=1, selected_name="neutral_yaw",
+                motion=None, assessments=(), classification="synthetic", reason="diagnostic only")
         self.env = SimpleNamespace(unwrapped=self.base)
         self.instances.append(self)
 
@@ -163,9 +187,9 @@ class ComparisonTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {"torch": SimpleNamespace(no_grad=nullcontext),
             "scripts.train_profile_bc": SimpleNamespace(policy_hashes=lambda model: {"actor_sha256": "actor", "critic_sha256": "critic"})}))
 
-    def run_synthetic(self, *, reject=True, failure=False):
+    def run_synthetic(self, *, reject=True, failure=False, controller="stock"):
         common = manifest(self.output)
-        job = common["jobs"][0]
+        job = next(j for j in common["jobs"] if j["controller"] == controller)
         directory = self.output / "jobs" / job["id"]
         directory.mkdir(parents=True)
         evaluation.write_json(self.output / "manifest.json", common)
@@ -183,7 +207,7 @@ class ComparisonTests(unittest.TestCase):
 
     def test_config_three_fixed_force_triplets_not_profile_labels(self):
         self.assertEqual(len(evaluation.validate_config(config())), 3)
-        for kind in ("body", "force", "task", "duplicate", "extended", "oracle"):
+        for kind in ("body", "force", "task", "duplicate", "extended", "oracle", "classification"):
             bad = config()
             if kind == "body":
                 bad["cases"][0]["profile"]["strength_scale"] = 2.
@@ -195,8 +219,10 @@ class ComparisonTests(unittest.TestCase):
                 bad["cases"][1]["reference_jobs"] = bad["cases"][0]["reference_jobs"]
             elif kind == "extended":
                 bad["cases"][1]["fixture"] = "two_level"
-            else:
+            elif kind == "oracle":
                 bad["cases"][1]["route_label"] = "D"
+            else:
+                bad["cases"][0]["category"] = "held-out generalization"
             with self.subTest(kind=kind), self.assertRaises((ValueError, TypeError)):
                 evaluation.validate_config(bad)
 
@@ -210,7 +236,9 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(sum(source["mask"]), 11)
         self.assertEqual(source["critic_value"], 2.5)
         self.assertEqual(source["observation"], {k: v.tolist() for k, v in observation().items()})
-        self.assertEqual(result["traces"][0]["post_execution"]["selections"]["last_foot_selection"]["selected_name"], "half_lateral_no_rise")
+        foot = result["traces"][0]["post_execution"]["selections"]["last_foot_selection"]
+        self.assertEqual(foot, dict(selected_name="half_lateral_no_rise", classification="synthetic", reason="diagnostic only"))
+        self.assertIsInstance(FakeEnv.instances[-1].base.last_foot_selection, FootCandidateSelection)
         actor = FakeActor.instances[-1]
         actor.model.learn.assert_not_called()
         self.assertTrue(all(call.kwargs["deterministic"] is True for call in actor.model.predict.call_args_list))
@@ -222,6 +250,34 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("demo coverage", report["cells"][0]["diagnosis"])
         self.assertTrue(report["library_gate"]["strong"])
         self.assertNotIn("wilson95", report["cells"][0])
+        self.assertEqual(report["case_classification"], {"strong": "training-bank control",
+            "weak": "training-bank control", "low": "limited extrapolation"})
+        self.assertFalse(report["held_out_generalization_claimed"])
+        self.assertIn("legacy API marker", report["declaration_scope"])
+        self.assertTrue(all(c["classification"] == report["case_classification"][c["case_id"]] for c in report["cells"]))
+
+    def test_bounded_foot_selection_has_no_invented_index(self):
+        _, result = self.run_synthetic(controller="bounded")
+        self.assertTrue(result["complete"], result["error"])
+        selection = result["traces"][0]["post_execution"]["selections"]
+        self.assertIsNone(selection["last_selection"])
+        self.assertEqual(selection["last_foot_selection"]["selected_name"], "half_lateral_no_rise")
+        self.assertNotIn("selected_index", selection["last_foot_selection"])
+
+    def test_source_scene_normalizes_live_tuples_against_frozen_json(self):
+        common, result = self.run_synthetic()
+        self.assertTrue(result["complete"], result["error"])
+        self.assertIsInstance(FakeEnv.instances[-1].base.scene.to_dict()["contact_regions"][0]["position"], tuple)
+        self.assertEqual(result["source"]["scene"], common["references"]["strong"]["B"]["scene"])
+
+    def test_hand_selection_keeps_its_declared_index(self):
+        with patch.object(FakeEnv, "selection_kind", "hand"):
+            _, result = self.run_synthetic()
+        self.assertTrue(result["complete"], result["error"])
+        selection = result["traces"][0]["post_execution"]["selections"]
+        self.assertIsNone(selection["last_foot_selection"])
+        self.assertEqual(selection["last_selection"], dict(selected_name="neutral_yaw", selected_index=1,
+            classification="synthetic", reason="diagnostic only"))
 
     def test_native_abort_is_complete_but_source_exception_is_not(self):
         _, result = self.run_synthetic(reject=False)
@@ -303,6 +359,36 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(evaluation.xml_physics(a["fixture_inputs"]["mjcf_xml"]), evaluation.xml_physics(b["fixture_inputs"]["mjcf_xml"]))
         self.assertNotEqual(evaluation.xml_physics('<mujoco><option timestep="0.001"/></mujoco>'), evaluation.xml_physics(a["fixture_inputs"]["mjcf_xml"]))
 
+    def test_real_cap_jobs_require_all_four_postroute_contacts(self):
+        bank = evaluation.old.read_json(evaluation.ROOT / "configs/skill_policy_cases.json")
+        self.assertEqual(bank, config())
+        declared = evaluation.old.read_json(evaluation.ROOT / "configs/climbing_skill_experiments.json")
+        for row in bank["cases"]:
+            for route in "BD":
+                original = reference(row, route)
+                original["job"] = next(j for j in declared["jobs"] if j["id"] == row["reference_jobs"][route])
+                self.assertIs(evaluation.validate_reference(original, row, route), original)
+                self.assertEqual(set(original["job"]["goal_contacts"]), {limb.value for limb in Limb})
+                self.assertEqual(original["job"]["goal_contacts"]["LEFT_FOOT"], "left_foot")
+                for mode in ("missing_goal", "changed_goal", "missing_start", "partial_start", "unknown_hold"):
+                    bad = copy.deepcopy(original)
+                    if mode == "missing_goal":
+                        del bad["job"]["goal_contacts"]["LEFT_FOOT"]
+                    elif mode == "changed_goal":
+                        bad["job"]["goal_contacts"]["LEFT_FOOT"] = "foot_target"
+                    elif mode == "missing_start":
+                        del bad["scene"]["start_configuration"]
+                    elif mode == "partial_start":
+                        del bad["scene"]["start_configuration"]["LEFT_HAND"]
+                    else:
+                        bad["scene"]["start_configuration"]["LEFT_FOOT"] = "not-a-hold"
+                    with self.subTest(case=row["id"], route=route, mode=mode), self.assertRaises(ValueError):
+                        evaluation.validate_reference(bad, row, route)
+                changed = copy.deepcopy(original)
+                changed["scene"]["start_configuration"]["LEFT_FOOT"] = "foot_target"
+                changed["job"]["goal_contacts"]["LEFT_FOOT"] = "foot_target"
+                self.assertIs(evaluation.validate_reference(changed, row, route), changed)
+
 
 class PlanningTests(unittest.TestCase):
     def test_lazy_import_has_no_checkpoint_native_or_training_imports(self):
@@ -323,9 +409,10 @@ class PlanningTests(unittest.TestCase):
             refs = [reference(row, r) for row in config()["cases"] for r in "BD"]
             producer = root / "producer.py"
             producer.write_text("# synthetic frozen producer\n")
-            native = dict(files_sha256={"producer.py": evaluation.file_sha(producer)},
+            native = dict(active_root=str(root), output_root=str(study), config_path=str(cfg),
+                files_sha256={"producer.py": evaluation.file_sha(producer)},
                 config=dict(jobs=[r["job"] for r in refs] + [dict(id="unattempted-other-14")]))
-            pm = dict(active_root=str(root), output_root=str(study), config_path=str(cfg), **native)
+            pm = copy.deepcopy(native)
             evaluation.write_json(study / "manifest.json", pm)
             dispatched = {}
             for ref in refs:
@@ -348,12 +435,65 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(len(common["jobs"]), 12)
                 self.assertEqual({j["seed"] for j in common["jobs"]}, {9701})
                 self.assertEqual(set(common["checkpoints"]), {"bc", "ppo"})
+                self.assertEqual(common["case_classification"], {"strong": "training-bank control",
+                    "weak": "training-bank control", "low": "limited extrapolation"})
+                self.assertFalse(common["held_out_generalization_claimed"])
                 self.assertFalse(output.exists())
                 self.assertTrue(all(str(study / "jobs" / r["job"]["id"] / "result.json") in common["files_sha256"] for r in refs))
                 directory = study / "jobs" / refs[-1]["job"]["id"]
                 (directory / "result.json").unlink()
                 with self.assertRaises(FileNotFoundError):
                     evaluation.build_manifest(cfg, study, evaluation.old.ARTIFACT_ROOT, output)
+
+    def test_plan_rejects_incomplete_or_stale_runner_source_and_runtime_freezes(self):
+        sources = [str(p.relative_to(evaluation.ROOT)) for p in (evaluation.ROOT / "src").rglob("*.py")]
+        self.assertEqual(len(sources), 37)
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
+            root = Path(folder)
+            study, output, cfg = root / "outputs/physical", root / "outputs/comparison", root / "configs/cases.json"
+            study.mkdir(parents=True)
+            cfg.parent.mkdir()
+            cfg.write_text(json.dumps(config()))
+            paths = [*sources, "scripts/validate_climbing_skills.py", "scripts/evaluate_skill_policies.py"]
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# synthetic frozen source\n")
+            native = dict(active_root=str(root), output_root=str(study), config_path=str(cfg), config=dict(jobs=[]),
+                files_sha256={name: evaluation.file_sha(root / name) for name in paths}, runtime=dict(python="synthetic"))
+            for mode in ("missing_source", "missing_runner", "changed_runner", "runtime"):
+                frozen = copy.deepcopy(native)
+                if mode == "missing_source":
+                    del frozen["files_sha256"]["src/boulder_v1/foot_reference_candidates.py"]
+                elif mode == "missing_runner":
+                    del frozen["files_sha256"]["scripts/validate_climbing_skills.py"]
+                elif mode == "changed_runner":
+                    frozen["files_sha256"]["scripts/validate_climbing_skills.py"] = "b" * 64
+                else:
+                    frozen["runtime"]["python"] = "old-runtime"
+                evaluation.write_json(study / "manifest.json", frozen)
+                with self.subTest(mode=mode), patch.object(evaluation, "ROOT", root), \
+                        patch.object(evaluation.physical, "build_manifest", return_value=native), \
+                        patch.object(evaluation.old, "freeze_core", side_effect=AssertionError("Reject before artifact checks")), \
+                        self.assertRaisesRegex(RuntimeError, "refreeze.*current runner.*37 sources"):
+                    evaluation.build_manifest(cfg, study, evaluation.old.ARTIFACT_ROOT, output)
+                self.assertFalse(output.exists())
+
+    def test_invalid_execution_ledger_releases_lock_without_dispatch_or_overwrite(self):
+        for contents in ('{"dispatched": {}}', '{not json'):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
+                output = Path(folder)
+                common = manifest(output)
+                evaluation.write_json(output / "manifest.json", common)
+                ledger = output / "execution.json"
+                ledger.write_text(contents)
+                with patch.object(evaluation, "verify_manifest", return_value=common), \
+                        patch.object(evaluation, "ProcessPoolExecutor", side_effect=AssertionError("No dispatch")) as pool:
+                    self.assertFalse(evaluation.run_jobs(output))
+                pool.assert_not_called()
+                self.assertEqual(ledger.read_text(), contents)
+                self.assertFalse((output / "execution.lock").exists())
+                self.assertFalse((output / "jobs").exists())
 
     def test_watchdogs_and_slow_dispatch_io_never_start_more_than_one_job(self):
         for mode in ("timeout", "rss", "wall", "dispatch_io", "previous_reservation"):

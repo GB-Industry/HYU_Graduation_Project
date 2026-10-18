@@ -56,6 +56,14 @@ class ConstructionTests(unittest.TestCase):
         for name in ("jnt_axis", "jnt_range", "dof_damping", "dof_armature",
                      "actuator_gear", "actuator_ctrlrange", "actuator_trnid", "actuator_trntype"):
             np.testing.assert_array_equal(getattr(model, name), getattr(old, name), err_msg=name)
+        for index in range(old.ngeom):
+            original = old.geom(index)
+            if original.name:
+                current = model.geom(original.name)
+                for name in ("size", "pos", "quat", "friction", "contype", "conaffinity", "condim",
+                             "solref", "solimp", "margin", "gap"):
+                    np.testing.assert_array_equal(getattr(current, name), getattr(original, name),
+                                                  err_msg=f"{original.name}.{name}")
         np.testing.assert_array_equal(model.opt.gravity, old.opt.gravity)
         self.assertEqual(model.nu, 25)
         self.assertTrue(np.all(model.jnt_type[model.actuator_trnid[:, 0]] == mujoco.mjtJoint.mjJNT_HINGE))
@@ -76,23 +84,27 @@ class ConstructionTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             scene.start_configuration[Limb.LEFT_FOOT] = "foot_target_2"
 
-    def test_second_tier_uses_fixed_pitch_and_inboard_clearance(self):
+    def test_second_tier_v2_uses_common_fixed_pitch_and_original_foot_columns(self):
         model, _, scene, _, _, inputs = self.fixture
+        self.assertEqual(inputs["geometry_version"], 2)
+        self.assertEqual(inputs["hand_pitch_m"], .18)
+        self.assertEqual(inputs["foot_pitch_m"], .18)
+        self.assertNotIn("foot_tier_forward_clearance_m", inputs)
         for limb, first in ((Limb.RIGHT_HAND, "reach_target"), (Limb.LEFT_HAND, "left_reach_target")):
             a, b = scene.region(first), scene.region(skills.LEVEL_TWO_TARGETS[limb])
             self.assertEqual(b.position[:2], a.position[:2])
-            self.assertAlmostEqual(b.position[2] - a.position[2], .145)
+            self.assertAlmostEqual(b.position[2] - a.position[2], .18)
             self.assertEqual(replace(b, id=a.id, position=a.position), a)
         for limb, first in ((Limb.LEFT_FOOT, "foot_target"), (Limb.RIGHT_FOOT, "right_foot_target")):
             source = scene.region(scene.start_configuration[limb])
             tier1, tier2 = scene.region(first), scene.region(skills.LEVEL_TWO_TARGETS[limb])
-            self.assertEqual(tier2.position[0], source.position[0])
-            self.assertAlmostEqual(tier2.position[1] - source.position[1], inputs["foot_tier_forward_clearance_m"])
+            self.assertEqual(tier2.position[:2], source.position[:2])
+            self.assertEqual(tier2.position[1], -.36)
             self.assertAlmostEqual(abs(tier2.position[0]), .1275)
-            self.assertAlmostEqual(tier2.position[2] - source.position[2], 2 * .082)
+            self.assertAlmostEqual(tier2.position[2] - tier1.position[2], .18)
+            self.assertAlmostEqual(tier2.position[2] - source.position[2], .262)
             self.assertEqual(tier2.half_size, (.06, .05, .03))
-            self.assertEqual(tier2.friction, source.friction)
-            self.assertEqual(tier2.normal, source.normal)
+            self.assertEqual(replace(tier2, id=source.id, position=source.position), source)
             # No horizontal overlap above the first-tier stance box or its shoe.
             separation = abs(tier1.position[0] - tier2.position[0])
             self.assertGreater(separation, tier1.half_size[0] + tier2.half_size[0])
@@ -100,51 +112,98 @@ class ConstructionTests(unittest.TestCase):
             body = model.body(int(model.geom("geom_" + tier2.id).bodyid[0]))
             np.testing.assert_allclose(body.pos, canonical_geometry(tier2).body_frame.position)
 
-    def test_second_tier_clears_ideal_source_lift_aabb_and_compiled_wall(self):
-        model, _, scene, _, _, inputs = self.fixture
+    def test_actual_site_offsets_and_full_pitched_box_bound_the_ideal_lift(self):
+        _, _, scene, _, _, inputs = self.fixture
         baseline_model = self.baseline[0]
-        margin = .02 * ClimberProfile("geometry_reference").leg_reach
         preflight = inputs["foot_tier_geometry_preflight"]
         self.assertFalse(preflight["whole_body_wall_clearance_certified"])
-        self.assertIn("unassessed", preflight["unassessed"])
+        self.assertFalse(preflight["native_success_certified"])
+        self.assertIn("not native feasibility", preflight["scope"])
+        self.assertIn("Actual native shoe paths", preflight["unassessed"])
+        self.assertIn("full-body/wall collisions remain unassessed", preflight["unassessed"])
+        self.assertEqual(preflight["pitch_interval_rad"], (-.25, 0.))
+        pitches = np.linspace(-.25, 0., 4097)
+        rotations = np.zeros((len(pitches), 3, 3))
+        rotations[:, 0, 0] = 1.
+        rotations[:, 1, 1] = rotations[:, 2, 2] = np.cos(pitches)
+        rotations[:, 2, 1] = np.sin(pitches)
+        rotations[:, 1, 2] = -np.sin(pitches)
         for limb, first in ((Limb.LEFT_FOOT, "foot_target"), (Limb.RIGHT_FOOT, "right_foot_target")):
             source = canonical_geometry(scene.region(scene.start_configuration[limb]))
             target = canonical_geometry(scene.region(skills.LEVEL_TWO_TARGETS[limb]))
-            half = baseline_model.geom(f"{limb.value.lower()}_geom").size.copy()
-            self.assertEqual(inputs["foot_tier_baseline_shoe_half_extents_m"][limb.value], tuple(half))
-            clearance = half[1] + source.size[1] + margin
-            self.assertEqual(inputs["foot_tier_forward_clearance_m"], clearance)
-            self.assertAlmostEqual(clearance, .1614)
+            shoe = baseline_model.geom(f"{limb.value.lower()}_geom")
+            site = baseline_model.site(f"{limb.value.lower()}_site")
+            np.testing.assert_array_equal(shoe.size, [.04, .095, .018])
+            np.testing.assert_array_equal(shoe.pos, [0., .035, -.018])
+            np.testing.assert_array_equal(shoe.quat, [1., 0., 0., 0.])
+            np.testing.assert_array_equal(site.pos, [0., .09, -.025])
+            evidence = preflight["feet"][limb.value]
+            self.assertEqual(evidence["shoe_half_extents_m"], tuple(shoe.size))
+            self.assertEqual(evidence["shoe_collider_center_local_m"], tuple(shoe.pos))
+            self.assertEqual(evidence["shoe_site_local_m"], tuple(site.pos))
+            corners = shoe.pos - site.pos + np.array([(x, y, z) for x in (-1, 1)
+                                                     for y in (-1, 1) for z in (-1, 1)]) * shoe.size
+            swept = np.einsum("pij,cj->pci", rotations, corners)
+            roof = evidence["shoe_roof_above_site_m"]
+            self.assertAlmostEqual(roof, .06133340443094456, places=14)
+            self.assertAlmostEqual(roof, swept[:, :, 2].max(), places=14)
+            self.assertTrue(np.all(swept[:, :, 2] <= roof + 1e-14))
+            self.assertAlmostEqual(swept[-1, :, 2].max(), .025)
+            self.assertGreater(roof, swept[-1, :, 2].max())
             lift = canonical_geometry(scene.region(first)).foot_frame.position[2] - source.foot_frame.position[2] + .02
-            # A flat shoe centered on the original column conservatively reaches
-            # farther forward than its actual offset-behind-the-toe-site proxy.
-            shoe_min = np.array(source.foot_surface_frame.position) - [half[0], half[1], 0.]
-            shoe_max = np.array(source.foot_surface_frame.position) + [half[0], half[1], 2 * half[2] + lift]
+            self.assertAlmostEqual(lift, .102)
+            target_bottom = target.body_frame.position[2] - target.size[2]
+            gap = target_bottom - (source.foot_frame.position[2] + lift + roof)
+            self.assertAlmostEqual(evidence["source_to_first_tier_lift_m"], lift)
+            self.assertAlmostEqual(evidence["ideal_source_lift_vertical_gap_m"], .027666595569055437, places=14)
+            self.assertAlmostEqual(evidence["ideal_source_lift_vertical_gap_m"], gap, places=14)
+            self.assertTrue(np.all(source.foot_frame.position[2] + lift + swept[:, :, 2] < target_bottom))
+
+    def test_old_v1_forward_aabb_misses_overhang_after_72mm_site_drift(self):
+        model, _, scene, _, _, _ = self.fixture
+        for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
+            region = scene.region(scene.start_configuration[limb])
+            source = canonical_geometry(region)
+            old = canonical_geometry(replace(region, position=(region.position[0], region.position[1] + .1614,
+                                                              region.position[2] + .164)))
+            old_min = np.array(old.body_frame.position) - old.size
+            old_max = np.array(old.body_frame.position) + old.size
+            shoe = model.geom(f"{limb.value.lower()}_geom")
+            site = model.site(f"{limb.value.lower()}_site")
+            flat_max_y = source.foot_surface_frame.position[1] + shoe.size[1]
+            self.assertAlmostEqual(old_min[1] - flat_max_y, .0164)
+            c, s = np.cos(-.25), np.sin(-.25)
+            rotation = np.array(((1., 0., 0.), (0., c, -s), (0., s, c)))
+            corners = shoe.pos - site.pos + np.array([(x, y, z) for x in (-1, 1)
+                                                     for y in (-1, 1) for z in (-1, 1)]) * shoe.size
+            # Geometric counterexample only, not a reconstruction of a native path.
+            lifted_site = np.array(source.foot_frame.position) + [0., .072, .102]
+            actual_box = lifted_site + corners @ rotation.T
+            self.assertTrue(np.any(np.all((actual_box > old_min) & (actual_box < old_max), axis=1)))
+            # At the original y, the old 0.164 m height also undercuts the roof.
+            self.assertLess(old_min[2] - (lifted_site[2] + (corners @ rotation.T)[:, 2].max()), 0.)
+
+    def test_second_tier_compiled_wall_clearance_and_collision_flags_remain_intact(self):
+        model, _, scene, _, _, inputs = self.fixture
+        for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
+            target = canonical_geometry(scene.region(skills.LEVEL_TWO_TARGETS[limb]))
             target_half = np.abs(np.array(target.body_frame.rotation)) @ target.size
             target_min = np.array(target.body_frame.position) - target_half
             target_max = np.array(target.body_frame.position) + target_half
-            gaps = np.maximum(target_min - shoe_max, shoe_min - target_max)
-            self.assertLess(gaps[0], 0.)
-            self.assertGreater(gaps[1], 0.)
-            self.assertLess(gaps[2], 0.)
-            evidence = preflight["feet"][limb.value]
-            self.assertAlmostEqual(evidence["source_lift_forward_gap_m"], gaps[1])
-            self.assertAlmostEqual(gaps[1], margin)
-            self.assertAlmostEqual(evidence["source_to_first_tier_lift_m"], lift)
-            # Moving this same ledge back to its old y recreates the overhang.
-            old_min, old_max = target_min.copy(), target_max.copy()
-            old_min[1] -= clearance
-            old_max[1] -= clearance
-            self.assertTrue(np.all(np.maximum(old_min - shoe_max, shoe_min - old_max) < 0.))
+            evidence = inputs["foot_tier_geometry_preflight"]["feet"][limb.value]
             for wall in scene.walls:
                 wall_geom = model.geom(f"{wall.id}_geom")
                 wall_center = model.body(int(wall_geom.bodyid[0])).pos + wall_geom.pos
                 wall_min, wall_max = wall_center - wall_geom.size, wall_center + wall_geom.size
                 wall_gaps = np.maximum(target_min - wall_max, wall_min - target_max)
-                self.assertGreater(wall_gaps[1], 0.)
+                self.assertAlmostEqual(wall_gaps[1], .31)
                 self.assertAlmostEqual(evidence["wall_face_gaps_m"][wall.id], wall_gaps[1])
-            self.assertGreater(model.geom(f"{limb.value.lower()}_geom").contype[0], 0)
-            self.assertGreater(model.geom("geom_" + skills.LEVEL_TWO_TARGETS[limb]).contype[0], 0)
+            source = model.geom("geom_" + scene.start_configuration[limb])
+            added = model.geom("geom_" + skills.LEVEL_TWO_TARGETS[limb])
+            for geom in (source, added, model.geom(f"{limb.value.lower()}_geom")):
+                self.assertEqual(geom.contype[0], 1)
+                self.assertEqual(geom.conaffinity[0], 1)
+            np.testing.assert_array_equal(added.friction, source.friction)
 
     def test_complete_hand_registration_matrix_includes_targets_without_starts(self):
         model, data, scene, profile, _, _ = self.fixture
@@ -177,8 +236,7 @@ class ConstructionTests(unittest.TestCase):
                 self.assertEqual(model.opt.timestep, .001)
                 self.assertEqual(len(seed), model.nq)
                 self.assertEqual(inputs["scene"], baseline_scene.to_dict())
-                for name in ("foot_tier_forward_clearance_m", "foot_tier_baseline_shoe_half_extents_m",
-                             "foot_tier_geometry_preflight"):
+                for name in ("geometry_version", "hand_pitch_m", "foot_pitch_m", "foot_tier_geometry_preflight"):
                     self.assertEqual(inputs[name], self.fixture[-1][name])
                 for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
                     np.testing.assert_array_equal(model.geom(f"{limb.value.lower()}_geom").size,
@@ -205,6 +263,23 @@ class ConstructionTests(unittest.TestCase):
             for dt in (True, .003, 0, float("nan")):
                 with self.assertRaises(ValueError):
                     skills.build_skill_fixture(timestep=dt)
+
+    def test_short_xml_and_binary_hashes_are_frozen_at_both_timesteps(self):
+        hashes = {
+            .002: ("b91d2d76d5580b1d2bccbd7e612bd81a1758264ecd171067b1a2f9ee3642cb3d",
+                   "22ed2a132b874c227e55aaf469591da02c58138e47824c2c61972ac0b7d51434"),
+            .001: ("10376ec9d2eef591e0508a3ca7afd86ada6e6681153e3f6f734af53ce316f93e",
+                   "21c8ba03c7249ccdc8037f846682abb13773c2dea851d0592429658e35a9eb4c"),
+        }
+        with patch("mujoco.mj_step", side_effect=AssertionError("Hash checks must not integrate")):
+            for timestep, (xml_hash, binary_hash) in hashes.items():
+                with self.subTest(timestep=timestep):
+                    model, _, _, _, _, inputs = skills.build_skill_fixture(timestep=timestep, levels=1)
+                    self.assertEqual(inputs["geometry_version"], 1)
+                    self.assertEqual(inputs["model_xml_sha256"], xml_hash)
+                    self.assertEqual(hashlib.sha256(inputs["mjcf_xml"].encode()).hexdigest(), xml_hash)
+                    self.assertEqual(inputs["model_binary_sha256"], binary_hash)
+                    self.assertEqual(skills._model_hash(model), binary_hash)
 
     def test_fixed_task_changes_only_column_quality_across_grip_profiles(self):
         task = TaskConfig(left_quality=1, right_quality=.3)
@@ -370,6 +445,12 @@ class ContinuationTests(unittest.TestCase):
                 goal = canonical_geometry(self.session.scene.region(request.target)).foot_frame
                 self.assertAlmostEqual(foot.lift_m, max(0., goal.position[2] - source.position[2]) + .02)
                 self.assertEqual(foot.airborne_pitch_rad, -.25)
+                self.assertEqual(foot.unload_s, 2.)
+                self.assertEqual(foot.lift_s, 1.5)
+                self.assertEqual(foot.support_s, .5)
+                self.assertEqual(foot.reach_s, 3.)
+                self.assertEqual(foot.contact_timeout_s, 3.)
+                self.assertEqual(foot.load_s, 2.)
                 self.assertEqual(foot.clearance_m, .02)
                 self.assertEqual(foot.settle_timeout_s, 5.)
                 self.assertEqual(request.whole_body.prepare_s, 4.)
@@ -505,6 +586,17 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Climbing boundary changed"):
             self.session.move(*MOVES[1])
 
+    def test_stock_foot_request_retains_exact_constructor_arguments(self):
+        limb, target = MOVES[1]
+        source = self.contacts[limb]
+        start = canonical_geometry(self.session.scene.region(source)).foot_frame
+        goal = canonical_geometry(self.session.scene.region(target)).foot_frame
+        with patch.object(skills, "FootRequest", wraps=skills.FootRequest) as request:
+            self.session.move(limb, target)
+        request.assert_called_once_with(limb, source, target,
+            lift_m=max(0., goal.position[2] - start.position[2]) + .02, airborne_pitch_rad=-.25)
+        self.foot.assert_called_once()
+
     def test_bounded_foot_import_is_lazy_and_receives_same_explicit_request(self):
         self.session.foot_reference_mode = "bounded"
         selector = Mock(return_value=SimpleNamespace(feasible=True, motion=SimpleNamespace(prepare_s=4.)))
@@ -513,6 +605,12 @@ class ContinuationTests(unittest.TestCase):
             move = self.session.move(*MOVES[1])
         selection_request = selector.call_args.args[6]
         self.assertIs(move["request"].foot_request, selection_request.foot_request)
+        foot = selection_request.foot_request
+        self.assertEqual((foot.lift_s, foot.separation_m, foot.separation_s), (3., .01, .3))
+        stock = skills.FootRequest(foot.limb, foot.source, foot.target,
+                                  lift_m=foot.lift_m, airborne_pitch_rad=-.25)
+        self.assertEqual(replace(foot, lift_s=stock.lift_s,
+                                 separation_m=stock.separation_m, separation_s=stock.separation_s), stock)
         self.assertEqual(selector.call_args.kwargs, {"prepare_s": 4.})
         self.assertIs(self.session.last_selection, selector.return_value)
         self.foot.assert_not_called()

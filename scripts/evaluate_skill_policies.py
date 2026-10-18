@@ -3,6 +3,7 @@
 
 Config cases have EvaluationCase's five fields plus reference_jobs={B: id, D: id}.
 Only these six completed short-fixture references are required, not the full study.
+The legacy scope='held_out' marker is not a held-out generalization claim.
 Plan reads metadata/XML/hashes only; native execution needs --resume --authorize-native.
 run_episode(job, activeoutput) consumes a frozen, write-ahead-dispatched job once.
 No training, action remapping, rejection early stop, or native-state adoption.
@@ -42,7 +43,8 @@ read_json, write_json = physical.read_json, physical.write_json
 
 def validate_config(config):
     from scripts.evaluation_support import EvaluationCase
-    if not isinstance(config, dict) or set(config) != {"cases"} or len(config["cases"]) != 3:
+    if (not isinstance(config, dict) or set(config) != {"cases"}
+            or not isinstance(config["cases"], list) or len(config["cases"]) != 3):
         raise ValueError("Declare exactly three cases; resource limits and seed are fixed")
     cases, triplets = [], []
     for row in config["cases"]:
@@ -56,8 +58,9 @@ def validate_config(config):
         cases.append(case)
         triplets.append((case.profile.grip_capacity, case.profile.grip_fatigue_rate, case.profile.grip_recovery_rate))
     if (len({c.id for c in cases}) != 3 or triplets != [(850., .01, .05), (425., .05, .1), (382.5, .05, .02)]
+            or [c.category for c in cases] != ["training-bank control", "training-bank control", "limited extrapolation"]
             or len({v for r in config["cases"] for v in r["reference_jobs"].values()}) != 6):
-        raise ValueError("Keep ordered strong/weak/low grip cases and six distinct references, without outcome selection")
+        raise ValueError("Keep ordered strong/weak controls, low extrapolation and six distinct references, without outcome selection")
     return cases
 
 
@@ -68,16 +71,22 @@ def xml_physics(xml):
 
 
 def validate_reference(record, row, route):
-    from boulder_v1.schema import ClimberProfile
+    from boulder_v1.schema import ClimberProfile, Limb
     job, inputs = record["job"], record["fixture_inputs"]
     scene = record["scene"]
     task = row["task"]
     regions = {r["id"]: r for r in scene["contact_regions"] if r["source_type"] == "HOLD"}
+    start = scene.get("start_configuration")
+    if (not isinstance(start, dict) or set(start) != {limb.value for limb in Limb}
+            or any(hold not in regions for hold in start.values())):
+        raise ValueError("Reference scene must declare all four physical start contacts")
+    goal_contacts = start | dict(ROUTES[route])
     if (record.get("format_version") != "climbing_skill_result_v1" or record.get("complete") is not True
             or record.get("error") is not None or type(record.get("success")) is not bool
             or job["fixture"] != "short" or job["foot_reference_mode"] != "bounded" or job["timestep"] != .002
             or job["id"] != row["reference_jobs"][route] or job["moves"] != ROUTES[route]
-            or job["goal_contacts"] != dict(ROUTES[route]) or job["min_pelvis_rise_m"] != .07
+            or job["goal_contacts"] != goal_contacts or any(hold not in regions for hold in goal_contacts.values())
+            or job["min_pelvis_rise_m"] != .07
             or ClimberProfile(**job["profile"]) != ClimberProfile(**row["profile"])
             or inputs["profile"] != ClimberProfile(**row["profile"]).to_dict()
             or job.get("task") != task or inputs.get("task") != task or inputs["scene"] != scene
@@ -108,12 +117,8 @@ def build_manifest(config_path, study, baseline, output):
     reference_manifest = read_json(study / "manifest.json")
     native = physical.build_manifest(reference_manifest["config_path"], study)
     files = {str(checked_path(ROOT / p, ROOT)): sha for p, sha in native["files_sha256"].items()}
-    for name, sha in reference_manifest["files_sha256"].items():
-        if files.get(str(checked_path(ROOT / name, ROOT))) != sha:
-            raise RuntimeError(f"Physical reference producer changed: {name}")
-    if (reference_manifest["active_root"] != str(ROOT) or reference_manifest["output_root"] != str(study)
-            or reference_manifest["config"] != native["config"]):
-        raise ValueError("Physical study belongs to another source/output root")
+    if {k: v for k, v in reference_manifest.items() if k != "payload_sha256"} != native:
+        raise RuntimeError("Physical reference producers/config/runtime changed; refreeze with the current runner and all 37 sources")
     ledger = read_json(study / "execution.json")
     if ledger["manifest_sha256"] != file_sha(study / "manifest.json"):
         raise ValueError("Physical study ledger belongs to another frozen plan")
@@ -150,6 +155,9 @@ def build_manifest(config_path, study, baseline, output):
         jobs=jobs, checkpoints={p: checkpoints[p] for p in ("bc", "ppo")}, files_sha256=files, absent_paths=absent,
         package_core35=core, runtime=old.runtime_guard(ROOT, baseline), limits=LIMITS,
         common_scene_sha256=next(iter(scenes)), common_physics_sha256=next(iter(models)),
+        case_classification={row["id"]: row["category"] for row in config["cases"]},
+        declaration_scope="EvaluationCase.scope='held_out' is a legacy API marker, not a generalization claim",
+        held_out_generalization_claimed=False,
         prediction_deterministic=True, original_prediction_deterministic=False, seed=SEED, n_per_cell=1,
         training_authorized=False, native_state_adoption=False, inference_architecture="shared flatten402; actor/critic 64/64; obs14/action37")
     old.validate_freeze(manifest)
@@ -233,9 +241,9 @@ def run_episode(job, activeoutput):
         base = env.env.unwrapped
         source = evidence_value(info["pilot"])
         source.update(actual_profile=evidence_value(base.profile), actual_task=base.fixture_inputs["task"],
-                      scene=base.scene.to_dict(), fixture_inputs=evidence_value(base.fixture_inputs))
+                      scene=evidence_value(base.scene.to_dict()), fixture_inputs=evidence_value(base.fixture_inputs))
         if (base.fixture_inputs["task"] != job["case"]["task"] or base.profile != env.case.profile
-                or base.scene.to_dict() != manifest["references"][env.case.id]["B"]["scene"]
+                or source["scene"] != manifest["references"][env.case.id]["B"]["scene"]
                 or base.fixture_inputs["model_xml_sha256"] != manifest["references"][env.case.id]["B"]["fixture_inputs"]["baseline_model_xml_sha256"]
                 or source["compiled_model_sha256"] != manifest["references"][env.case.id]["B"]["fixture_inputs"]["model_binary_sha256"]
                 or source["source_native_steps"] != 1000 or int(observation["action_mask"].sum()) != 11):
@@ -249,8 +257,11 @@ def run_episode(job, activeoutput):
             old.stream_event(directory / "decisions.jsonl", event)
             observation, _, terminated, truncated, info = env.step(action)
             row = {k: v for k, v in info["pilot"].items() if k != "quality"}
-            selections = {k: None if getattr(base, k) is None else {n: getattr(getattr(base, k), n) for n in
-                ("selected_name", "selected_index", "classification", "reason")} for k in ("last_selection", "last_foot_selection")}
+            selections = {}
+            for key in ("last_selection", "last_foot_selection"):
+                selection = getattr(base, key)
+                fields = ("selected_name", "classification", "reason") + (("selected_index",) if key == "last_selection" else ())
+                selections[key] = None if selection is None else {name: getattr(selection, name) for name in fields}
             row.update(event, post_execution=evidence_value(dict(selections=selections, final_reference=base.reference,
                 reference_matches_final=base.reference is base.last_transfer["final_reference"] if info.get("transfer_success") else None)))
             traces.append(row)
@@ -286,7 +297,8 @@ def summarize(manifest, records, errors):
         record = lookup.get(job["id"], dict(complete=False, error="Missing or unconfirmed job", episode=None, quality=None, traces=[]))
         episode = record.get("episode") or {}
         refs = manifest["references"][job["case"]["id"]]
-        cells.append(dict(case_id=job["case"]["id"], policy=job["policy"], controller=job["controller"], n=int(job["id"] in lookup),
+        cells.append(dict(case_id=job["case"]["id"], classification=manifest["case_classification"][job["case"]["id"]],
+            policy=job["policy"], controller=job["controller"], n=int(job["id"] in lookup),
             complete=record["complete"], error=record["error"], episode=episode, quality=record["quality"],
             reasons=[{k: t.get(k) for k in ("status", "reason", "preexecution_rejection", "physical_failure")} for t in record["traces"]],
             fixed_B_D={r: {k: v.get(k) for k in ("success", "successful_prefix", "status", "steps", "duration_s", "pelvis_rise_m", "climber_com_rise_m", "quality")} for r, v in refs.items()},
@@ -302,6 +314,8 @@ def summarize(manifest, records, errors):
         cells=cells, errors=errors, requested_episodes=12, seed=SEED, prediction_deterministic=True,
         uncertainty="n=1 deterministic structural competence, not success probability or confidence intervals; old evaluator was stochastic",
         reference_scope="Six fixed nominal B/D physical references reused, not stochastic replicates; no new rule episodes",
+        case_classification=manifest["case_classification"], declaration_scope=manifest["declaration_scope"],
+        held_out_generalization_claimed=False,
         library_gate={cid: refs["D"]["success"] and not refs["B"]["success"] for cid, refs in manifest["references"].items()},
         interpretation="Model confidence is not feasibility; the chosen B/D library contrast is not a global impossibility test",
         global_infeasibility_claimed=False, training_authorized=False)
@@ -313,7 +327,7 @@ def run_jobs(output):
     path, lock = output / "execution.json", output / "execution.lock"
     with lock.open("x"):
         pass
-    ledger = read_json(path) if path.exists() else dict(manifest_sha256=file_sha(output / "manifest.json"),
+    ledger = dict(manifest_sha256=file_sha(output / "manifest.json"),
         wall_spent_s=0., wall_reserved_s=0., peak_rss_bytes=0, dispatched={})
     pool, active, records, errors, reserved = None, [], [], [], False
     previous = 0.
@@ -324,6 +338,8 @@ def run_jobs(output):
                 or launch is not None and now - launch >= LIMITS["episode_timeout_s"]):
             raise RuntimeError("Cumulative two-hour/reserve, 8 GiB RSS or 1800-second episode cap reached")
     try:
+        if path.exists():
+            ledger = read_json(path)
         if (ledger["manifest_sha256"] != file_sha(output / "manifest.json")
                 or any(type(ledger[k]) not in (int, float) or not math.isfinite(ledger[k]) or ledger[k] < 0 for k in ("wall_spent_s", "wall_reserved_s"))
                 or set(ledger["dispatched"]) - {j["id"] for j in manifest["jobs"]}):
