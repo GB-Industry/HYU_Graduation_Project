@@ -15,7 +15,7 @@ from boulder_v1 import foot_transfer as ft, transfers
 from boulder_v1 import foot_planning as planning
 from boulder_v1.contact_geometry import ContactMode, Frame, canonical_geometry
 from boulder_v1.contact_ik import FootReferenceWorkspace, HandReferenceResult, solve_foot_reference
-from boulder_v1.geometry_preflight import GeometryPreflightResult, contact_pairs
+from boulder_v1.geometry_preflight import GeometryPreflightResult, contact_pairs, inspect_path_geometry
 from boulder_v1.grasp import HandGraspState
 from boulder_v1.mjcf_builder import build_mjcf
 from boulder_v1.motion_support import estimate_support_torques
@@ -89,11 +89,12 @@ class FootPlanningTests(unittest.TestCase):
         lift, reach, knots = planning.foot_path_frames(self.begin, self.target, spec, dt=.001)
         for frame in lift[:1000]:
             np.testing.assert_allclose(frame.rotation, self.begin.rotation, rtol=0, atol=1e-14)
+            np.testing.assert_allclose(frame.position, knots["separated"].position, rtol=0, atol=1e-14)
         self.assertGreater(np.linalg.norm(np.asarray(lift[-1].rotation) - self.begin.rotation), .1)
         for frame in reach[2000:]:
             np.testing.assert_allclose(frame.rotation, self.target.rotation, rtol=0, atol=1e-14)
         self.assertEqual(knots["target"], self.target)
-        for rows, starts in ((lift, (self.begin,)), (reach, (lift[-1],))):
+        for rows, starts in ((lift, (knots["separated"],)), (reach, (lift[-1],))):
             positions = np.asarray([starts[0].position, *(f.position for f in rows)])
             for index in ((1000, 4000) if rows is lift else (2000, 3000, 4000)):
                 velocity = (positions[index] - positions[index - 1]) / .001
@@ -221,14 +222,14 @@ class FootPlanningTests(unittest.TestCase):
             planning.foot_reference_goal(self.model, desired, previous, velocity, .002)
 
     def test_ten_mm_in_300ms_rejects_real_ik_without_geometry_or_steps(self):
-        spec = planning.FootPathSpec(separation_s=.3)
+        spec = planning.FootPathSpec(bridge_s=.3)
         with patch("boulder_v1.geometry_preflight.inspect_path_geometry",
                    side_effect=AssertionError("rate-infeasible path reached geometry")):
             plan = planning.plan_foot_path(self.model, self.seed, Limb.RIGHT_FOOT, self.begin,
                                            self.target, spec, dt=.002)
         self.assertFalse(plan.feasible)
         self.assertEqual(plan.classification, "PATH_PLAN_INFEASIBLE")
-        self.assertEqual(plan.metadata["failed_stage"], "lift")
+        self.assertEqual(plan.metadata["failed_stage"], "bridge")
         self.assertGreater(plan.metadata["max_acceleration_rad_s2"], 2.)
         self.assertIn("not global", plan.reason)
         self.assertFalse(plan.metadata["automatic_retiming"])
@@ -242,6 +243,7 @@ class FootPlanningTests(unittest.TestCase):
         self.assertLessEqual(plan.metadata["max_speed_rad_s"], .5 + 1e-10)
         self.assertLessEqual(plan.metadata["max_acceleration_rad_s2"], 2. + 1e-10)
         self.assertFalse(plan.metadata["native_execution"] or plan.metadata["root_adopted"])
+        self.assertFalse(plan.metadata["source_reentry_checked"])
         self.assertEqual(self.model.body_mass.tobytes(), before)
         self.assertEqual(self.seed.tobytes(), seed)
         with self.assertRaises(TypeError):
@@ -254,16 +256,30 @@ class FootPlanningTests(unittest.TestCase):
     def test_real_ik_and_real_full_body_geometry_can_pass_without_native_integration(self):
         supports = contact_pairs(self.model, {l: h for l, h in self.scene.start_configuration.items()
                                               if l != Limb.RIGHT_FOOT})
-        plan = planning.plan_foot_path(self.model, self.seed, Limb.RIGHT_FOOT, self.begin, self.target,
-            planning.FootPathSpec().retimed(2.), dt=.04, allowed_pairs=supports,
-            source_pair=("right_foot_geom", "geom_right_foot"))
+        source, spec, dt = ("right_foot_geom", "geom_right_foot"), planning.FootPathSpec().retimed(2.), .04
+
+        def inspect(model, poses, **kwargs):
+            boundary = round(spec.bridge_s / dt)
+            self.assertIn(source, kwargs["policies"][boundary - 1])
+            self.assertNotIn(source, kwargs["policies"][boundary])
+            self.assertNotIn(source, kwargs["policies"][boundary + 1])
+            return inspect_path_geometry(model, poses, **kwargs)
+
+        with patch("boulder_v1.geometry_preflight.inspect_path_geometry", new=inspect):
+            plan = planning.plan_foot_path(self.model, self.seed, Limb.RIGHT_FOOT, self.begin, self.target,
+                spec, dt=dt, allowed_pairs=supports, source_pair=source)
         self.assertTrue(plan.feasible, plan.reason)
         geometry = plan.metadata["geometry"]
         self.assertTrue(geometry["feasible"])
         self.assertFalse(geometry["continuous_certified"])
         self.assertFalse(plan.metadata["continuous_certified"])
+        self.assertTrue(plan.metadata["source_reentry_checked"])
+        self.assertTrue(plan.metadata["source_reentry_check_complete"])
+        self.assertTrue(plan.metadata["source_reentry_passed"])
+        self.assertGreaterEqual(plan.metadata["source_bridge_end_gap_m"], spec.clearance_margin_m)
         count = 1 + len(plan.bridge_qpos) + len(plan.lift_qpos) + len(plan.reach_qpos)
         self.assertEqual(plan.metadata["geometry_sample_budget"], 2 * count - 1)
+        self.assertEqual(plan.metadata["source_samples_checked"], 2 * count - 1)
         self.assertGreater(geometry["samples_checked"], len(plan.lift_qpos))
         self.assertGreaterEqual(geometry["minimum_clearance_m"], .001 - 1e-6)
 
@@ -285,6 +301,95 @@ class FootPlanningTests(unittest.TestCase):
                            reference[int(self.model.joint("right_knee").qposadr[0])])
         np.testing.assert_array_equal(first[:7], self.seed[:7])
         np.testing.assert_array_equal(reference[:3], self.seed[:3] + [.1, -.1, .05])
+
+    def airborne_reference(self, height, knee_speed):
+        workspace = FootReferenceWorkspace(self.model)
+        position = np.array(self.begin.position) + height * np.array(self.begin.normal)
+        target = replace(self.begin, position=tuple(position))
+        result = solve_foot_reference(self.model, self.seed, Limb.RIGHT_FOOT, target, workspace=workspace)
+        self.assertTrue(result.converged, result.reason)
+        reference = np.asarray(result.qpos)
+        shifted = solve_foot_reference(self.model, reference, Limb.RIGHT_FOOT,
+            replace(target, position=tuple(position + 1e-5 * np.array(self.begin.normal))), workspace=workspace)
+        self.assertTrue(shifted.converged, shifted.reason)
+        velocity = np.zeros(self.model.nv)
+        mujoco.mj_differentiatePos(self.model, velocity, 1., reference, np.asarray(shifted.qpos))
+        velocity *= knee_speed / velocity[int(self.model.joint("right_knee").dofadr[0])]
+        self.assertLessEqual(np.max(np.abs(velocity)), .5)
+        return reference, velocity
+
+    def test_already_airborne_reference_with_positive_knee_rate_launches_instead_of_returning_to_source(self):
+        reference, velocity = self.airborne_reference(24e-6, .184)
+        before = reference.tobytes(), velocity.tobytes(), self.seed.tobytes()
+        spec = planning.FootPathSpec().retimed(2.)
+        supports = contact_pairs(self.model, {l: h for l, h in self.scene.start_configuration.items()
+                                              if l != Limb.RIGHT_FOOT})
+        plan = planning.plan_foot_path(self.model, reference, Limb.RIGHT_FOOT, self.begin, self.target,
+            spec, dt=.02, initial_velocity=velocity, measured_qpos=self.seed, allowed_pairs=supports,
+            source_pair=("right_foot_geom", "geom_right_foot"))
+        self.assertTrue(plan.feasible, plan.reason)
+        end = foot_frame(self.model, plan.bridge_qpos[-1])
+        separated = np.array(self.begin.position) + spec.separation_m * np.array(self.begin.normal)
+        np.testing.assert_allclose(end.position, separated, rtol=0, atol=1e-7)
+        self.assertGreater(np.linalg.norm(np.array(end.position) - self.begin.position), .5 * spec.separation_m)
+        for frame in plan.lift_frames[:round(spec.separation_s / .02)]:
+            np.testing.assert_allclose(frame.position, separated, rtol=0, atol=1e-14)
+        self.assertEqual(plan.metadata["source_first_departure_parameter"], 0)
+        self.assertTrue(plan.metadata["source_reentry_passed"])
+        self.assertGreater(plan.metadata["source_min_gap_after_departure_m"], 1e-6)
+        self.assertGreaterEqual(plan.metadata["source_bridge_end_gap_m"], spec.clearance_margin_m)
+        self.assertFalse(plan.metadata["continuous_certified"] or plan.metadata["native_execution"])
+        self.assertEqual((reference.tobytes(), velocity.tobytes(), self.seed.tobytes()), before)
+
+    def test_full_shoe_reentry_inside_bridge_is_rejected_despite_safe_endpoints(self):
+        reference, velocity = self.airborne_reference(.002, -.3)
+        spec = planning.FootPathSpec().retimed(2.)
+        source = ("right_foot_geom", "geom_right_foot")
+        separated = replace(self.begin, position=tuple(np.array(self.begin.position)
+                            + spec.separation_m * np.array(self.begin.normal)))
+        end = solve_foot_reference(self.model, reference, Limb.RIGHT_FOOT, separated)
+        self.assertTrue(end.converged, end.reason)
+        scratch = mujoco.MjData(self.model)
+        scratch.eq_active[:] = False
+        for pose in (reference, end.qpos):
+            scratch.qpos[:] = pose
+            mujoco.mj_kinematics(self.model, scratch)
+            gap = mujoco.mj_geomDistance(self.model, scratch, self.model.geom(source[0]).id,
+                                        self.model.geom(source[1]).id, 1., None)
+            self.assertGreater(gap, spec.clearance_margin_m)
+        with patch("boulder_v1.geometry_preflight.inspect_path_geometry",
+                   side_effect=AssertionError("source reentry reached geometry admission")):
+            plan = planning.plan_foot_path(self.model, reference, Limb.RIGHT_FOOT, self.begin, self.target,
+                spec, dt=.02, initial_velocity=velocity, measured_qpos=self.seed, source_pair=source)
+        self.assertFalse(plan.feasible)
+        self.assertEqual(plan.classification, "PATH_PLAN_INFEASIBLE")
+        self.assertEqual(plan.metadata["failed_stage"], "source_clearance")
+        failure = plan.metadata["source_reentry_failure"]
+        self.assertEqual(failure["phase"], "bridge")
+        self.assertGreater(failure["path_parameter"], 0)
+        self.assertLess(failure["path_parameter"], round(spec.bridge_s / .02))
+        self.assertLessEqual(failure["distance_m"], 1e-6)
+        self.assertIn("re-entry", plan.reason)
+        self.assertTrue(plan.metadata["source_reentry_checked"])
+        self.assertFalse(plan.metadata["source_reentry_passed"] or plan.metadata["source_reentry_check_complete"])
+
+    def test_reach_only_bridge_still_aligns_to_actual_airborne_begin(self):
+        airborne, _ = self.airborne_reference(.02, .01)
+        begin = foot_frame(self.model, airborne)
+        reference = airborne.copy()
+        reference[int(self.model.joint("right_knee").qposadr[0])] += .001
+        spec = planning.FootPathSpec().retimed(2.)
+        supports = contact_pairs(self.model, {l: h for l, h in self.scene.start_configuration.items()
+                                              if l != Limb.RIGHT_FOOT})
+        plan = planning.plan_foot_path(self.model, reference, Limb.RIGHT_FOOT, begin, self.target,
+            spec, dt=.04, measured_qpos=airborne, allowed_pairs=supports,
+            source_pair=("right_foot_geom", "geom_right_foot"), phase="reach")
+        self.assertTrue(plan.feasible, plan.reason)
+        self.assertEqual(plan.lift_qpos, ())
+        end = foot_frame(self.model, plan.bridge_qpos[-1])
+        np.testing.assert_allclose(end.position, begin.position, rtol=0, atol=1e-7)
+        self.assertEqual(plan.metadata["bridge_target_frame"], begin)
+        self.assertTrue(plan.metadata["source_reentry_passed"])
 
     def test_mismatched_actual_begin_and_noncanonical_target_are_rejected(self):
         spec = planning.FootPathSpec()
@@ -314,14 +419,13 @@ class FootPlanningTests(unittest.TestCase):
         with patch.object(planning, "solve_foot_reference", new=fake_ik):
             plan = planning.plan_foot_path(model, self.seed, Limb.RIGHT_FOOT, begin, begin, spec, dt=.01,
                 allowed_pairs=contact_pairs(model, {l: h for l, h in self.scene.start_configuration.items()
-                                                    if l != Limb.RIGHT_FOOT}),
-                source_pair=("right_foot_geom", "geom_right_foot"))
+                                                    if l != Limb.RIGHT_FOOT}))
         self.assertFalse(plan.feasible)
         self.assertEqual(plan.metadata["failed_stage"], "geometry")
         violations = plan.metadata["geometry"]["violations"]
         self.assertTrue(any("path_obstacle" in v["geoms"] for v in violations), violations)
 
-    def test_source_permission_ends_at_separation_and_full_shoe_is_checked(self):
+    def test_bridge_end_requires_full_shoe_source_clearance(self):
         def fake_ik(model, pose, *args, **kwargs):
             return HandReferenceResult(tuple(pose), True, 0, 0., 0., 1., "TEST_ONLY nonmoving IK")
 
@@ -333,12 +437,31 @@ class FootPlanningTests(unittest.TestCase):
             plan = planning.plan_foot_path(self.model, self.seed, Limb.RIGHT_FOOT, self.begin,
                                            self.target, spec, dt=.01, allowed_pairs=supports, source_pair=source)
         self.assertFalse(plan.feasible)
-        self.assertEqual(plan.metadata["failed_stage"], "geometry")
-        violations = plan.metadata["geometry"]["violations"]
-        self.assertTrue(any(set(v["geoms"]) == set(source) and not v["intended"] for v in violations), violations)
+        self.assertEqual(plan.metadata["failed_stage"], "source_clearance")
+        self.assertTrue(plan.metadata["source_reentry_checked"])
+        self.assertFalse(plan.metadata["source_reentry_check_complete"])
+        self.assertLess(plan.metadata["source_bridge_end_gap_m"], spec.clearance_margin_m)
+        self.assertIn("bridge ends below", plan.reason)
         with self.assertRaisesRegex(ValueError, "phase-specific"):
             planning.plan_foot_path(self.model, self.seed, Limb.RIGHT_FOOT, self.begin, self.target,
                                    spec, dt=.01, allowed_pairs=(*supports, source), source_pair=source)
+
+    def test_predeparture_source_permission_still_enforces_intended_penetration_limit(self):
+        below = replace(self.begin, position=tuple(np.array(self.begin.position)
+                        - .002 * np.array(self.begin.normal)))
+        solution = solve_foot_reference(self.model, self.seed, Limb.RIGHT_FOOT, below)
+        self.assertTrue(solution.converged, solution.reason)
+        supports = contact_pairs(self.model, {l: h for l, h in self.scene.start_configuration.items()
+                                              if l != Limb.RIGHT_FOOT})
+        plan = planning.plan_foot_path(self.model, solution.qpos, Limb.RIGHT_FOOT, self.begin, self.target,
+            planning.FootPathSpec().retimed(2.), dt=.04, measured_qpos=self.seed, allowed_pairs=supports,
+            source_pair=("right_foot_geom", "geom_right_foot"))
+        self.assertFalse(plan.feasible)
+        self.assertTrue(plan.metadata["source_reentry_passed"])
+        self.assertEqual(plan.metadata["failed_stage"], "geometry")
+        violations = plan.metadata["geometry"]["violations"]
+        self.assertTrue(any(v["intended"] and v["classification"] == "INTENDED_PENETRATION"
+                            and "geom_right_foot" in v["geoms"] for v in violations), violations)
 
     def test_invalid_path_specs_are_atomic_in_generic_request_validation(self):
         contacts = self.scene.start_configuration

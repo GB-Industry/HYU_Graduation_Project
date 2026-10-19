@@ -16,7 +16,7 @@
   "maximum_episode_wall_s_proposed": 1500,
   "estimate": "Approximately 60-110 wall-minutes if all gates pass, with an absolute two-hour ceiling including preflight, execution, collection and audit. Four small mirrored timestep checks, one contact-order check, one currently blocked weak-capability check, and conditional six/eight-transfer jobs. Stop early rather than replace rejected jobs. Use one worker if measured two-worker RSS or CPU contention is excessive.",
   "runner_status": "No native execution entry point is provided by this proposal. Historical core-37 runners must keep rejecting this changed producer. A future authorized runner must freeze this complete source tree and exact per-job requests before any dispatch.",
-  "preflight_report": "outputs/physical-reliability-final/report.json",
+  "preflight_report": "outputs/physical-reliability-final-v2/report.json",
   "required_release_checks": [
     "Separate explicit user approval of native episodes, wall/RSS limits and producer freeze; no carry-over from earlier recovery",
     "Every exact job source passes complete collidable-body geometry inspection with intended contact identities before initialization",
@@ -29,14 +29,14 @@
     "foot_reference_mode": "bounded",
     "allocation_mode": "constrained",
     "path": {"lift_s": 8.0, "reach_s": 8.0, "separation_s": 2.0, "bridge_s": 2.0, "separation_m": 0.01, "clearance_m": 0.02, "outward_m": 0.01, "airborne_pitch_rad": 0.0, "clearance_margin_m": 0.001},
-    "timing_note": "Explicit 2x retiming of FootPathSpec, not automatic stretching. Prefix-specific canonical jobs may declare toe-down -0.25 before their freeze only if exact preflight admits it. Measured replans retain declared timing; failure does not authorize retuning.",
+    "timing_note": "Explicit 2x retiming of FootPathSpec, not automatic stretching. The flight bridge launches to source-normal clearance, followed by the declared separation hold; it must not return a separated reference to the old source. Prefix-specific canonical jobs may declare toe-down -0.25 before their freeze only if exact preflight admits it. Measured replans retain declared timing; failure does not authorize retuning.",
     "native_guards_changed": false,
     "reference_speed_rad_s": 0.5,
     "reference_acceleration_rad_s2": 2.0
   },
   "experiments": [
     {"id":"LF-bench-2ms","timestep_s":0.002,"fixture":"canonical small-step bench: source plus 20mm up and 105mm outboard","intent":"One complete native LF transfer, including true separation, touchdown, loading and readiness","requires_success":[],"release":"Exact source/path/support preflight at2ms; no motion inferred from the old bench's historical success"},
-    {"id":"RF-bench-2ms","timestep_s":0.002,"fixture":"Explicit mirrored small-step bench, compiled before episode","intent":"Mirrored complete transfer with constrained allocation and continuous references","requires_success":[],"release":"Same static requirements, mirrored geometry not remapped live"},
+    {"id":"RF-bench-2ms","timestep_s":0.002,"fixture":"RF small-step variant retaining both LF and RF targets, exactly as static bench_paths.RIGHT_FOOT; not a mirror-only world","intent":"Opposite-foot complete transfer with constrained allocation and continuous references","requires_success":[],"release":"Freeze the exact recorded variant and its extra unused LF target; geometry is not remapped live"},
     {"id":"LF-bench-1ms","timestep_s":0.001,"fixture":"Identical fixed LF bench","intent":"Timestep robustness and liftoff margin","requires_success":["LF-bench-2ms"],"release":"Independent1ms path/rate checks, not interpolation of2ms acceptance"},
     {"id":"RF-bench-1ms","timestep_s":0.001,"fixture":"Identical fixed RF bench","intent":"Mirror/timestep robustness","requires_success":["RF-bench-2ms"],"release":"Independent1ms path/rate checks"},
     {"id":"D-short-2ms","timestep_s":0.002,"fixture":"Unchanged short geometry, fixed L=1/R=.3 hand qualities, strong profile","intent":"LH upper -> RH upper -> RF step, one state-continuous native episode","requires_success":["LF-bench-2ms","RF-bench-2ms"],"release":"Nominal prefix and exact measured-phase path checks; saved terminal-state static checks are not this episode's source admission"},

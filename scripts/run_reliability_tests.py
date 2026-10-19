@@ -7,6 +7,7 @@ selected IDs, not the full suite or physical reliability. A separate, explicitly
 authorized native validation proposal must freeze current sources, declare jobs,
 episodes, checkpoints (if any), budgets and acceptance gates before execution.
 This runner is not authorization for that proposal.
+Memory budgets apply to parent-sampled process-tree RSS, not virtual reservations.
 """
 from __future__ import annotations
 
@@ -313,7 +314,15 @@ def install_io_fence(state, artifact_root=None):
             paths = [(args[0], args[2]), (args[1], args[3])]
         elif event == "os.symlink":
             paths = [(args[1], args[2])]
-        elif event in ("ctypes.dlopen", "os.system", "os.fork", "os.forkpty", "os.exec", "os.posix_spawn"):
+        elif event == "ctypes.dlopen":
+            # ctypes initializes pythonapi with PyDLL(None), not a library load.
+            if args[0] is not None:
+                state.deny(event)
+        elif event in ("ctypes.dlsym", "ctypes.dlsym/handle"):
+            symbol = os.fsdecode(args[1]) if isinstance(args[1], (str, bytes)) else args[1]
+            if symbol in ("mj_step", "mj_step1", "mj_step2"):
+                state.deny(f"{event} {symbol}")
+        elif event in ("os.system", "os.fork", "os.forkpty", "os.exec", "os.posix_spawn"):
             state.deny(event)
         for value, dir_fd in paths:
             if isinstance(value, (str, bytes, os.PathLike)):
@@ -462,8 +471,7 @@ def worker(manifest_path, module, result_path):
         raise RuntimeError("Missing or changed allowlisted tests")
     cpu = min(os.sched_getaffinity(0))
     os.sched_setaffinity(0, {cpu})
-    cap = limits["rss_gib"] * 1024**3
-    resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+    # The parent caps process-tree RSS; native arenas may reserve much larger VMS.
     state = install_guards()
     install_io_fence(state, Path(manifest["artifact_root"]) if manifest["artifact_root"] else None)
     guard_child_processes(state)

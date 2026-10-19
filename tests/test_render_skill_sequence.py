@@ -63,6 +63,7 @@ class RenderSkillSequenceTests(unittest.TestCase):
                          "physics_certified": False, "source": {"frozen_sha256": "toy-source-not-a-certificate"}}
         self.save()
         stack = self.enterContext(ExitStack())
+        stack.enter_context(mock.patch("imageio_ffmpeg.get_ffmpeg_exe", return_value="/synthetic/ffmpeg"))
         for name in ("mj_step", "mj_step1", "mj_step2", "mj_forward", "mj_inverse", "mj_resetData",
                      "mj_integratePos", "mj_normalizeQuat", "mj_fwdPosition", "mj_fwdVelocity",
                      "mj_fwdActuation", "mj_fwdAcceleration", "mj_fwdConstraint"):

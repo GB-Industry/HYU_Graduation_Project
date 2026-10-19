@@ -458,3 +458,29 @@ failure and a recorded staged capacity-limit failure, not a new successful trans
 
 See [skill coverage, native failures, interrupted budget, verification qualifications
 and recorded demonstrations](docs/verification/climbing-skill-expansion.md).
+
+## Physical Execution Reliability
+
+Milestone **6B-3R** adds an opt-in execution-planning foundation, not a new native
+success claim. Whole-body preflight rejects the archived shin-colliding fixture
+before source admission. A separately named, collider-derived outboard task passes
+source geometry checks for nominal and +/-5% limb lengths without changing the
+original nine holds, body, collision masks, or safety limits.
+
+Timed foot paths now check IK, compiled ROM, joint speed/acceleration and reproduction
+through the existing reference shaper. Measured-phase replanning preserves incoming
+references instead of resetting them. An optional constrained support allocator
+resolves both archived static allocation false negatives while retaining the exact
+capacity, friction, root-balance and motor constraints. These estimates do not prove
+native tracking, loading, future fatigue, or continuous clearance.
+
+Guarded nonphysical regression passes **405 selected checks in 22 isolated shards**,
+with no native integration, training, or checkpoint loads. The historical failed full
+suite remains unsuccessful and has not been rerun or relabeled. At a 2 ms static
+grid, both canonical small-step variants and the saved strong-D path pass sampled
+reference checks; weak-B remains locally reach/ROM-limited.
+
+See [root causes, APIs, static evidence, regression qualifications, and the gated
+native validation proposal](docs/verification/physical-execution-reliability.md).
+The proposed maximum eight native episodes require separate approval and a new
+producer freeze. The old 18/19 attempt count grants no remaining authorization.

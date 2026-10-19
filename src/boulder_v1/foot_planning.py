@@ -62,9 +62,13 @@ class FootPathSpec:
     """Small clearance-first path, anchored to measured phase frames.
 
     This opt-in spec owns flight timing/geometry, instead of FootRequest's legacy
-    lift/reach scalars. bridge_s is additional declared reference-alignment time.
-    lift_s includes separation_s. reach_s includes swing, flatten and descent.
-    All knots use minimum jerk (zero endpoint velocity AND acceleration).
+    lift/reach scalars. The flight bridge aligns references AND launches to the
+    source-normal separated frame. lift_s includes separation_s, now a clearance
+    hold AFTER that bridge, followed by ascent/outward motion. A reach-only bridge
+    still aligns to the measured airborne begin frame. Declared totals do not
+    change: bridge_s is additional to lift_s/reach_s.
+    Position/orientation waypoint segments use minimum jerk with zero endpoint
+    velocity and acceleration. The reference bridge preserves incoming rates.
     retimed() changes every duration together, preserving the flight curve and
     safety limits. The state-dependent reference bridge is always revalidated.
     """
@@ -257,7 +261,7 @@ def foot_path_frames(begin, target, spec, *, dt, phase="flight"):
     reach_begin = p0 if phase == "reach" else outward
     reach_rotation = r0 if phase == "reach" else flight_rotation
     positions = {
-        "lift": ((0., p0), (spec.separation_s, separated), (spec.lift_s, outward)),
+        "lift": ((0., separated), (spec.separation_s, separated), (spec.lift_s, outward)),
         "reach": ((0., reach_begin), (swing_time, swing), (flat_time, approach), (spec.reach_s, pg)),
     }
     rotations = {
@@ -285,7 +289,7 @@ def foot_path_frames(begin, target, spec, *, dt, phase="flight"):
                            for name, values in positions.items()},
              "orientation": {name: tuple((t, tuple(map(tuple, r))) for t, r in values)
                               for name, values in rotations.items()},
-             "source": begin, "target": target,
+             "source": begin, "separated": Frame(tuple(separated), begin.rotation), "target": target,
              "outward_axis_world": tuple(-r0[:, 1]), "target_normal_world": target.normal}
     return frames["lift"], frames["reach"], knots
 
@@ -335,7 +339,9 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
     seed is the existing q_ref, initial_velocity the existing qd_ref. Optional
     measured_qpos supplies the actual root and validates the actual begin frame;
     seed motor coordinates are never replaced with measured joints. A declared
-    quintic bridge aligns the foot while stopping all initial reference rates.
+    quintic flight bridge launches to source-normal separation while stopping
+    initial reference rates; it never targets a return to the source begin frame.
+    A reach-only bridge still aligns to the measured airborne begin frame.
     The geometry backend is deliberately required, and failure is fail-closed.
     target_pair binds target to its compiled canonical STEP site; omitting it
     permits a world-frame kinematic query, not a canonical target admission.
@@ -379,6 +385,16 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
         raise ValueError("allowed_pairs must contain exact compiled geom-name pairs")
     if any(model.geom(shoe).name in pair for pair in supports):
         raise ValueError("Moving-shoe permissions must use phase-specific source_pair/target_pair, not allowed_pairs")
+    source_geom = None
+    if source_pair is not None:
+        pair = tuple(source_pair)
+        if (len(pair) != 2 or any(not isinstance(name, str) or not name.strip() for name in pair)
+                or model.geom(shoe).name not in pair):
+            raise ValueError("source_pair must identify this foot and its world-fixed HOLD geom")
+        hold = pair[1] if pair[0] == model.geom(shoe).name else pair[0]
+        if not hold.startswith("geom_") or model.body_weldid[model.geom(hold).bodyid[0]] != 0:
+            raise ValueError("Foot source must be a world-fixed HOLD")
+        source_geom = model.geom(hold).id
 
     def frame_at(pose):
         scratch.qpos[:] = pose
@@ -401,6 +417,7 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
         if (not np.allclose(canonical.xpos, target.position, rtol=0, atol=1e-9)
                 or not np.allclose(canonical.xmat.reshape(3, 3), target.rotation, rtol=0, atol=1e-9)):
             raise ValueError("Target must equal the compiled canonical foot-site Frame, including its offset")
+    bridge_target = knots["separated"] if phase == "flight" else begin
     metadata = {"scope": "sampled scratch geometry and motor references only; no native validation",
                 "native_execution": False, "root_adopted": False, "phase": phase,
                 "continuous_certified": False,
@@ -419,11 +436,55 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 "initial_reference_qpos": tuple(start),
                 "initial_motor_velocity_rad_s": tuple(initial[vi]),
                 "bridge_initial_acceleration_assumed_rad_s2": 0.,
+                "bridge_target_frame": bridge_target,
+                "separation_s_scope": "clearance hold after the launching flight bridge",
+                "source_reentry_checked": False, "source_reentry_check_complete": False,
+                "source_reentry_passed": False,
+                "source_clearance_margin_m": spec.clearance_margin_m, "source_gap_epsilon_m": 1e-6,
+                "source_bridge_end_gap_m": None, "source_first_departure_parameter": None,
+                "source_min_gap_after_departure_m": None, "source_samples_checked": 0,
+                "source_reentry_failure": None,
+                "source_reentry_scope": "SAMPLED full-shoe distance at reference knots and position-space midpoints; "
+                                        "no continuous or native release certificate; unassessed without source_pair",
                 "knots": knots, "geometry": None}
     paths, displays = {"bridge": [], "lift": [], "reach": []}, {"bridge": [], "lift": [], "reach": []}
     stage = "bridge"
     previous, velocity = start.copy(), initial.copy()
     max_speed = max_acceleration = 0.
+    source_departed = False
+
+    def check_source(pose, parameter, name, index):
+        nonlocal source_departed
+        if source_geom is None:
+            return
+        metadata["source_reentry_checked"] = True
+        scratch.qpos[:] = pose
+        mujoco.mj_kinematics(model, scratch)
+        cap = max(1., float(np.linalg.norm(scratch.geom_xpos[shoe] - scratch.geom_xpos[source_geom])
+                            + model.geom_rbound[shoe] + model.geom_rbound[source_geom] + spec.clearance_margin_m))
+        gap = float(mujoco.mj_geomDistance(model, scratch, shoe, source_geom, cap, None))
+        metadata["source_samples_checked"] += 1
+        at_bridge_end = name == "bridge" and parameter == round(spec.bridge_s / dt)
+        if at_bridge_end:
+            metadata["source_bridge_end_gap_m"] = gap
+        failure = None
+        if not math.isfinite(gap) or gap >= cap:
+            failure = "Full-shoe source distance is nonfinite or query-capped"
+        elif source_departed and gap <= metadata["source_gap_epsilon_m"]:
+            failure = "Nominal full-shoe source re-entry after sampled departure"
+        else:
+            if gap > metadata["source_gap_epsilon_m"]:
+                if not source_departed:
+                    metadata["source_first_departure_parameter"] = parameter
+                    source_departed = True
+                previous_gap = metadata["source_min_gap_after_departure_m"]
+                metadata["source_min_gap_after_departure_m"] = min(previous_gap if previous_gap is not None else gap, gap)
+            if at_bridge_end and phase == "flight" and gap < spec.clearance_margin_m:
+                failure = "Flight bridge ends below the declared full-shoe source clearance margin"
+        if failure is not None:
+            metadata["source_reentry_failure"] = {"phase": name, "phase_index": index,
+                "path_parameter": parameter, "distance_m": gap, "reason": failure}
+            raise ValueError(f"{failure} at {name}[{index}], signed gap {gap:.9g} m")
 
     def append_pose(name, pose, frame):
         nonlocal previous, velocity, max_speed, max_acceleration
@@ -438,7 +499,16 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
             metadata["limiting_acceleration_joint"] = model.joint(int(joints[np.argmax(np.abs(acceleration))])).name
         metadata.update(max_speed_rad_s=max_speed, max_acceleration_rad_s2=max_acceleration,
                         sample_index=len(paths[name]), failed_stage=name)
-        _, previous, velocity = foot_reference_goal(model, pose, previous, velocity, dt)
+        _, shaped, rates = foot_reference_goal(model, pose, previous, velocity, dt)
+        parameter = 1 + sum(len(path) for path in paths.values())
+        if source_geom is not None:
+            tangent = np.zeros(model.nv)
+            mujoco.mj_differentiatePos(model, tangent, 1., previous, shaped)
+            midpoint = previous.copy()
+            mujoco.mj_integratePos(model, midpoint, tangent, .5)
+            check_source(midpoint, parameter - .5, name, len(paths[name]))
+            check_source(shaped, parameter, name, len(paths[name]))
+        previous, velocity = shaped, rates
         paths[name].append(pose)
         displays[name].append(frame)
 
@@ -448,8 +518,9 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                             *(tuple(displays[name]) for name in ("bridge", "lift", "reach")), metadata)
 
     try:
+        check_source(start, 0, "initial", 0)
         workspace = FootReferenceWorkspace(model)
-        solution = solve_foot_reference(model, start, limb, begin, workspace=workspace)
+        solution = solve_foot_reference(model, start, limb, bridge_target, workspace=workspace)
         if not solution.converged:
             raise ValueError("Reference-start bridge IK: " + solution.reason)
         end = np.array(solution.qpos)
@@ -485,11 +556,13 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                     # the real reference history used for subsequent samples.
                     foot_reference_goal(model, end_pose, end_pose, end_rate, dt)
         metadata.update(max_speed_rad_s=max_speed, max_acceleration_rad_s2=max_acceleration)
+        metadata["source_reentry_check_complete"] = source_geom is not None
+        metadata["source_reentry_passed"] = source_geom is not None
         stage = "geometry"
         from .geometry_preflight import inspect_path_geometry
         poses = [start, *paths["bridge"], *paths["lift"], *paths["reach"]]
         policies = []
-        release_index = len(paths["bridge"]) + round(spec.separation_s / dt)
+        release_index = len(paths["bridge"])
         landing_index = len(paths["bridge"]) + len(paths["lift"]) + 3 * len(paths["reach"]) // 4
         for index in range(len(poses)):
             allowed = supports
@@ -510,5 +583,5 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                         sample_counts={name: len(path) for name, path in paths.items()})
         return finish(True, "Local timed reference and sampled geometry admitted; native tracking/support remain untested")
     except (ValueError, ImportError) as error:
-        metadata["failed_stage"] = stage
+        metadata["failed_stage"] = "source_clearance" if metadata["source_reentry_failure"] is not None else stage
         return finish(False, f"{stage}: {error}. Local path failure is not global physical infeasibility")

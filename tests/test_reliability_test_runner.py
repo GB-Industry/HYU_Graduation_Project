@@ -4,6 +4,7 @@ import gc
 import importlib
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import signal
@@ -431,6 +432,81 @@ class Leaf(Middle):
         with self.assertRaises(runner.NonphysicalViolation):
             audit("ctypes.dlopen", ("libmujoco.so",))
 
+    def test_ctypes_fence_allows_only_none_and_denies_engine_symbols(self):
+        state = runner.GuardState()
+        with patch.object(sys, "addaudithook") as install:
+            runner.install_io_fence(state)
+        audit = install.call_args.args[0]
+        audit("ctypes.dlopen", (None,))
+        audit("ctypes.dlsym", (None, "PyCapsule_GetPointer"))
+        self.assertFalse(state.violations)
+        for library in ("", b"", "libmujoco.so", "/actual/library.so"):
+            with self.subTest(library=library), self.assertRaises(runner.NonphysicalViolation):
+                audit("ctypes.dlopen", (library,))
+        for event in ("ctypes.dlsym", "ctypes.dlsym/handle"):
+            for symbol in ("mj_step", "mj_step1", "mj_step2", b"mj_step", b"mj_step1", b"mj_step2"):
+                with self.subTest(event=event, symbol=symbol), self.assertRaises(runner.NonphysicalViolation):
+                    audit(event, (None, symbol))
+        self.assertEqual(len(state.violations), 16)
+
+    def readonly_child(self, code, returncode):
+        bootstrap = f"from scripts.run_reliability_tests import readonly_probe; readonly_probe({code!r})"
+        result = subprocess.run([sys.executable, "-B", "-c", bootstrap], cwd=runner.ROOT,
+            env={**os.environ, "PYTHONPATH": f"{runner.ROOT / 'src'}:{runner.ROOT}",
+                 "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+            capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
+        return result
+
+    def test_readonly_child_cold_numpy_and_process_handle_are_allowed(self):
+        result = self.readonly_child('''
+import sys
+assert "numpy" not in sys.modules and "ctypes" not in sys.modules
+import numpy
+import ctypes
+assert numpy.__version__ and ctypes.PyDLL(None)._name is None
+assert not any(name in sys.modules for name in ("mujoco", "torch", "sb3_contrib", "gymnasium"))
+print("cold numpy imported under fence")
+''', 0)
+        self.assertIn("cold numpy imported under fence", result.stdout)
+
+    def test_readonly_child_real_library_load_is_blocked_and_sticky(self):
+        result = self.readonly_child('''
+import ctypes
+import numpy._core._multiarray_umath as extension
+from pathlib import Path
+from scripts.run_reliability_tests import NonphysicalViolation
+library = Path(extension.__file__)
+assert library.is_file()
+try:
+    ctypes.CDLL(str(library))
+except NonphysicalViolation:
+    print("caught actual library-path load guard")
+else:
+    raise AssertionError("Real shared-library load escaped the fence")
+''', 1)
+        self.assertIn("caught actual library-path load guard", result.stdout, result.stderr)
+
+    def test_readonly_child_engine_symbol_lookups_are_blocked_and_sticky(self):
+        result = self.readonly_child('''
+import ctypes
+import _ctypes
+from scripts.run_reliability_tests import NonphysicalViolation
+process = ctypes.CDLL(None)
+blocked = 0
+for name in ("mj_step", "mj_step1", "mj_step2"):
+    for lookup in (lambda: getattr(process, name), lambda: _ctypes.dlsym(process._handle, name)):
+        try:
+            lookup()
+        except NonphysicalViolation:
+            blocked += 1
+        else:
+            raise AssertionError("Engine symbol lookup escaped the fence")
+assert blocked == 6
+print("caught all six engine symbol lookup guards")
+''', 1)
+        self.assertIn("caught all six engine symbol lookup guards", result.stdout)
+
     def test_io_fence_allows_only_readonly_stdlib_archive_and_normal_missing_probe(self):
         state = runner.GuardState()
         archive = (Path(sys.base_prefix).resolve() / "lib"
@@ -544,7 +620,20 @@ class Leaf(Middle):
                     self.assertEqual(result["rss_measurement"], "parent_psutil_sampled_process_tree")
                     self.assertEqual(result["abort_reason"], "process_tree_rss_cap" if rss > cap else None)
 
-    def test_worker_highwater_is_diagnostic_and_address_space_limits_stay_enforced(self):
+    def test_high_virtual_low_rss_reservation_is_allowed(self):
+        import psutil
+        process = psutil.Process()
+        before = process.memory_info()
+        reservation_bytes = 3 * 1024**3
+        with mmap.mmap(-1, reservation_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=0):
+            after = process.memory_info()
+            self.assertGreaterEqual(after.vms - before.vms, reservation_bytes)
+            self.assertGreater(after.vms, runner.LIMITS["rss_gib"] * 1024**3)
+            self.assertLess(after.rss, runner.LIMITS["rss_gib"] * 1024**3)
+            self.assertLess(after.rss - before.rss, 16 * 1024**2)
+            runner.time.sleep(.05)
+
+    def test_worker_highwater_is_diagnostic_and_never_imposes_address_space_limit(self):
         for gib in (2, 4):
             with self.subTest(gib=gib), tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
                 directory = Path(folder)
@@ -563,7 +652,7 @@ class Leaf(Middle):
                         patch.object(runner.resource, "getrusage", return_value=SimpleNamespace(ru_maxrss=5 * 1024**2)), \
                         patch.object(runner, "write_json") as publish:
                     self.assertEqual(runner.worker(manifest_path, shard["module"], directory / "result.json"), 0)
-                limit.assert_called_once_with(runner.resource.RLIMIT_AS, (gib * 1024**3, gib * 1024**3))
+                limit.assert_not_called()
                 receipt = publish.call_args.args[1]
                 self.assertEqual(receipt["inherited_ru_maxrss_bytes"], 5 * 1024**3)
                 self.assertIn("diagnostic only", receipt["ru_maxrss_note"])
@@ -582,7 +671,7 @@ class Leaf(Middle):
         self.assertEqual(len(manifest["shards"]), len(runner.ALLOWLIST))
 
     def test_coordinator_reports_counts_and_stops_without_retry_on_any_failure(self):
-        for mode in ("success", "failure", "missing", "launch_error", "corrupt_receipt", "source_change"):
+        for mode in ("success", "failure", "rss", "missing", "launch_error", "corrupt_receipt", "source_change"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
                 root, before = Path(folder), {"src/synthetic.py": "a" * 64}
                 output = root / "outputs/fresh"
@@ -597,7 +686,10 @@ class Leaf(Middle):
                     else:
                         runner.write_json(path, dict(ok=mode != "failure", tests_run=1, skips=[], failures=[], errors=[],
                                                      inherited_ru_maxrss_bytes=5 * 1024**3))
-                    return dict(returncode=0, abort_reason=None, elapsed_s=.01, sampled_tree_peak_rss_bytes=14 * 1024**2)
+                    return dict(returncode=-9 if mode == "rss" else 0,
+                        abort_reason="process_tree_rss_cap" if mode == "rss" else None, elapsed_s=.01,
+                        sampled_tree_peak_rss_bytes=runner.LIMITS["rss_gib"] * 1024**3 + 1
+                        if mode == "rss" else 14 * 1024**2)
                 after = {**before, "src/new.py": "b" * 64} if mode == "source_change" else before
                 with patch.object(runner, "ROOT", root), patch.object(runner, "runtime_identity", return_value={}), \
                         patch.object(runner, "source_hashes", side_effect=[before, after]), \
