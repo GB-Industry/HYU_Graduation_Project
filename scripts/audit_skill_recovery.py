@@ -218,6 +218,9 @@ def audit(directory, producer_commit=None):
                               and move["final_contacts"].get(limb) == target and move["final_reference"]["contact_intent"] == move["final_contacts"], f"move {index} physical readiness/contact", errors)
                     native = move.get("underlying_result") or move
                     classification = ("success" if success else "source_safety_failure" if move["status"] == "INITIALIZATION_FAILURE"
+                                      else "controller_support_estimate_capacity_limit" if move["status"] == "CONTROL_FAILURE"
+                                      and native.get("reason") == "Support reference exceeds remaining-hand capacity"
+                                      and native.get("guard_failure") is None
                                       else "atomic_controller_limitation" if move["steps"] == 0 else "native_physical_failure")
                     evidence = {"move_index": index, "limb": limb, "source": move["request"].get("source"), "target": target, "status": move["status"], "steps": move["steps"],
                                 "foot_request": move["request"].get("foot_request"),

@@ -2,11 +2,15 @@
 
 ## Current Status
 
-**PARTIAL / BLOCKED, not complete.** The original bounded foot-reference expansion
+**PARTIAL, with the authorized recovery finished, not a completed climbing milestone.** The original bounded foot-reference expansion
 has a three-transfer C witness at 2 ms and a mirrored D witness at 2 ms. Its 1 ms
 C confirmation fails physically. Three longer v1 sequences fail after the same
 one-transfer prefix. No full six/eight-transfer climb or profile adaptation is
-demonstrated. The staged-lift/geometry v2 revision has **no confirmed episode results**.
+demonstrated. Recovery exercised the staged right-foot request five times, with
+**zero successful foot transfers**. Three D attempts recontact their source; two B
+attempts stop at support-reference capacity limits. The longer fixture is rejected
+before integration because added ledges intersect both shins. Of eight recovery
+dispatches, six have complete records and two remain incomplete; no job was retried.
 Frozen-policy evaluation is **UNRUN**. Full current-source regression is **not green**;
 its twelve affected methods separately pass in fresh processes.
 
@@ -172,7 +176,8 @@ inputs remain in the manifest and commit `eb892f5`, and no old job may resume.
 
 ## Unrun Policy Work
 
-Six current B/D references are unavailable: `cap-{strong,weak,low}-{B,D}`.
+The complete six-case B/D reference set is unavailable: recovery now provides five
+completed negative controls, but `cap-strong-B` remains interrupted without a result.
 All use the same short scene and L=1/R=0.3 qualities, varying only grip/endurance:
 
 | Case | Grip N | Fatigue / Recovery s^-1 | Scientific Scope |
@@ -211,11 +216,194 @@ Conservatively the **entire 10000 s reservation is spent**, not measured runtime
 | Core attempts | 8 complete v1 + 2 unconfirmed v2 = 10 | Not ten physical failures; v1 has three goals, one local rejection, four contact losses |
 | Overall core cap | 19 attempts | Numerical slots alone do not authorize more work |
 | V2 registered / attempted | 11 / 2 | Nine unattempted, including long jobs, six B/D references and negative control |
-| Proposed recovery | Eight new jobs / one hour | Permission request unanswered, NOT authorized; deferred |
+| Later recovery authorization | Eight new jobs / one hour | Explicitly approved by the user; results below |
 
-No extra episodes may launch unilaterally. V2 is not resumable; retired v1 jobs cannot
-replay under changed sources. Future native work needs an approved new plan/budget
-and destination preserving spent work; a generic request to continue is not permission.
+The user subsequently approved exactly eight remaining jobs within one additional
+wall-hour, including collection/publication. This does not refund the table's earlier
+costs or permit retrying interrupted diagnostics. The original v2 study stays preserved
+and nonresumable. No ninth recovery job or additional resources were requested.
+
+## Authorized Recovery
+
+The shared clock starts at **2026-10-19 04:33:26 UTC**, deadline **05:33:26 UTC**.
+`outputs/skill-recovery-preservation-v1.json` records the corresponding monotonic clock,
+authorization, ten prior attempts and 362 preserved-file hashes. Continuation snapshot
+`skill-recovery-preservation-v2.json` retains that exact clock, not another hour.
+Final elapsed time, publication reserve, artifact hashes and commit identity are in
+`outputs/climbing-skill-recovery-completion-v1.json`.
+
+The eight jobs are the never-dispatched six-transfer climb, six fixed-environment B/D
+controls and the unreachable-target negative. Controller, gains, source pose, fatigue,
+contact/capture/readiness guards and compiled body are unchanged throughout recovery.
+Two workers, one BLAS thread each, the existing 8 GiB process-tree limit and native
+episode deadlines remain active. Tool timeouts exceed the respective driver limits.
+
+### Scheduling And Source Admission
+
+`configs/climbing_skill_recovery_v1.json`, frozen in commit `77795f2`, caps its driver
+at 2400 s including publication, leaving shared-clock time for auditing. Its first
+job, `six-foot-first`, fails with `InitialContactError` before initialization and
+before **any native interval**. Its concurrently dispatched `cap-strong-B` is stopped
+by the fail-closed parent and has no result. Both dispatches remain spent/unconfirmed;
+the source-error receipt is incomplete, not a successfully collected physical negative.
+
+The continuation registers only the **six never-dispatched jobs**, not replacements:
+`configs/climbing_skill_recovery_remaining_v1.json`, producer commit `2c51664`, driver
+cap 1800 s. All six complete evidence collection. The new accounting is
+**10 earlier + 2 first-phase + 6 continuation = 18 cumulative spent attempts**, below
+19 and exactly eight recovery attempts. Unknown strong-B integration work is not
+invented, cached or refunded. Remaining time/one unused original slot is not spent
+pursuing another result.
+
+The eight-transfer trial is **withheld, not failed or successful**. Its C1/C2 success
+prerequisites are unconfirmed and cannot be retried; the six-transfer prerequisite
+also does not succeed. It is deliberately absent from both dispatchable recovery plans.
+
+The source-geometry diagnostic identifies **28.208349 mm penetration** between
+`geom_foot_target_2` / `left_shin_collider` and the mirrored right pair. Returning
+the upper ledges to y=-0.36 at z=0.583219 m cleared the ideal shoe sweep but intersects
+the unchanged shins. The old extended and short fixtures have no loaded unallowed
+contacts in the same inspection. The saved diagnostic uses three isolated scratch
+`mj_forward` calls, no step, reset, capture, controller or new episode. Its roughly
+3.65 kN normal reactions are scratch estimates, **not applied climb forces** or an
+exact recreation of post-capture admission. See
+`outputs/climbing-skills-recovery-v1/source-geometry-diagnostic.json`.
+
+### Native Outcomes
+
+All continuation jobs use dt=2 ms and genuine 2 s native source settling. Source plus
+action counts equal fatigue updates; complete evidence does not mean a completed goal.
+
+| Recovery Job | Successful Moves | Source / Action / Total Intervals | Result And Interpretation |
+| --- | ---: | --- | --- |
+| `six-foot-first` | None attempted | 0 / 0 / 0 recorded | Incomplete source-admission error, not a native climb failure |
+| `cap-strong-B` | Unknown | Unknown | Interrupted/unconfirmed, no result; never retried |
+| `cap-strong-D` | 2/3 | 1000 / 9406 / 10406 | `CONTACT_LOSS`: moving RF recontacts source |
+| `cap-weak-B` | 1/3 | 1000 / 8939 / 9939 | `CONTROL_FAILURE`: support-reference capacity estimate refuses continuation |
+| `cap-weak-D` | 2/3 | 1000 / 9406 / 10406 | `CONTACT_LOSS`: same RF source recontact |
+| `cap-low-B` | 1/3 | 1000 / 7350 / 8350 | `CONTROL_FAILURE`: support-reference capacity estimate refuses continuation |
+| `cap-low-D` | 2/3 | 1000 / 9406 / 10406 | `CONTACT_LOSS`: same RF source recontact |
+| `unreachable-negative` | 0/1 | 1000 / 0 / 1000 | Atomic `BOUNDED_CANDIDATE_SET_EXHAUSTED`; valid source, no transfer integration |
+
+The six complete records account for **6000 source + 44507 action = 50507 known native
+intervals**, and 50507 fatigue updates. Strong-B's unknown work is outside this known
+total. There are **zero goals among six complete records**, not an eight-trial success
+rate with incomplete runs silently treated as measured failures.
+
+Each of the five executed foot requests actually contains `lift_s=3`, `separation_m=.01`,
+`separation_s=.3`, and `airborne_pitch_rad=-.25`. None reaches touchdown, first support,
+acquisition or full loading; none has terminal foot readiness.
+
+The three D profiles have identical motion up to the guard: foot duration **4.594 s**,
+including source stabilization .502 s, preparation 4 s and only **.092 s of LIFT**.
+Separation at native time **20.808 s** has zero contacts/force and about **1.080 micrometre**
+positive distance. At **20.812 s**, the fresh-endpoint guard sees one renewed RF/source
+contact, **0.749594 N**, with pair `[geom_right_foot, right_foot_geom]`. This occurs
+inside the first .3 s orientation-held segment, before scheduled toe-down. Delaying
+pitch alone has therefore not solved early source bounce. The other foot supports
+about 700 N without slipping, and hand decisions still say `maintain=true`.
+
+Weak-B executes all 3 s of LIFT and .5 s three-point support, then stops .014 s into
+LANDING at **19.878 s**. Low-B executes all LIFT but only .086 s of three-point support,
+stopping at **16.700 s**. Both report `Support reference exceeds remaining-hand capacity`,
+without `guard_failure` or grip release. Measured right-hand terminal load/capacity is
+**87.8491 / 89.1708 N** for weak-B and **81.2233 / 81.9679 N** for low-B; the hands
+remain attached and valid. These are **controller support-estimate limits after native
+progress**, not measured grip rupture, atomic preflight rejection, or proof of global
+physical impossibility. Raw statuses remain unchanged; the final auditor distinguishes
+`controller_support_estimate_capacity_limit` from `native_physical_failure`.
+
+### Stability And Interpretation
+
+Eight hand transfers genuinely succeed with sustained .5 s readiness and the requested
+contacts. The five foot attempts yield **0/5 successful transfers**, with no new LF
+execution. Thus the staged implementation is **native-exercised but not physically
+validated as a transfer skill**, and is not robustly separated even at 2 ms. No new
+1 ms robustness result exists. No longer sequence succeeds: the new six-transfer
+fixture cannot admit its source, and the eight-transfer trial is gated out.
+
+| Complete Capability Job | Minimum Endpoint Hand Margin L/R, N | Foot-Phase Stance Slip Max m/s | Peak Motor Utilization | Applied Contact Coverage |
+| --- | ---: | ---: | ---: | ---: |
+| strong-D | 753.613 / 167.382 | .005132 | .5133 | 24.421% |
+| weak-B | 308.782 / 1.32175 | .005284 | .7624 | 60.219% |
+| weak-D | 321.518 / 27.8115 | .005132 | .5133 | 24.421% |
+| low-B | 279.105 / .744606 | .005238 | .7624 | 51.619% |
+| low-D | 277.947 / 13.2304 | .005132 | .5133 | 24.421% |
+
+Required-stance endpoint validity is 100% but excludes the moving foot and cannot
+override its recontact failure. Applied contact coverage is partial; source applied
+contact coverage is unavailable. Recorded clipping, applied-at-limit flags, external
+and root-actuator forces, and warning counts are zero. Sparse endpoint/event evidence
+does not reconstruct every force epoch or establish human-like naturalness. D's
+93.161 mm pelvis rise is not a goal without target contact/readiness; weak/low B rise
+only 63.775/65.541 mm and also miss the 70 mm goal threshold.
+
+Slip maxima in the table are scoped to the foot primitive; D's whole-job supporting
+foot maximum is .005201 m/s during its first hand transfer, still below .01 m/s.
+
+All five capability jobs have identical serialized geometry, full body, actuators and
+ROM, and L=1/R=.3 qualities. Strong/weak remain training-bank controls; low is limited
+extrapolation. The B capacity limits expose meaningful profile/endurance constraints,
+but missing strong-B and zero complete recipes prevent a profile-dependent successful
+strategy contrast. Learned-policy evaluation remains unrun and no training occurs.
+
+### Independent Audit And Publication
+
+The final offline audits are `outputs/climbing-skills-recovery-v1-audit-final.json`
+and `outputs/climbing-skills-recovery-remaining-v1-audit-final.json`. The first must
+remain incomplete; the continuation verifies six complete records, not six goals.
+They check payload/file/dispatch hashes, exact serialized state/reference continuity,
+native clocks, source/action/fatigue counts, readiness, contact goals, all 37 physical
+source files and literal NPZ endpoints. Runtime object identity remains an in-process
+claim, not independently recoverable from JSON. Five failed foot attempts are not
+upgraded into successes by analytic geometry or a passing integrity audit.
+
+The initial offline auditor needed receipt-schema corrections: its embedded-ledger
+comparison incorrectly included an outer payload checksum, and its initial status
+labels conflated positive-step capacity refusal with contact failure. Original reports
+are preserved. Exact historical Git bindings cover **only the auditor and its test**
+at `77795f2` / `2c51664`; native producer sources must still match their freezes.
+Final classifications and source bindings are explicit, not a general stale-source waiver.
+
+A separate raw-evidence review is `outputs/recovery-independent-review-v1.json`.
+It independently checks hashes, native event chronology, physics distinctions, NPZ
+endpoints, counters and geometry; its earlier source-comparison results are preserved
+as observed. All 362 original preservation hashes and all 375 continuation preservation
+hashes match, including historical checkpoints and the interrupted reservation. Final
+audit counts include the snapshot files themselves (363 / 376). The two driver ledgers
+charge **61.582063 + 528.531314 = 590.113377 s**, including their publication reserves;
+this is not total shared-hour usage. Setup, diagnostics, tests, independent auditing
+and final publication are additionally included by the unchanged shared clock and
+completion receipt. Continuation peak process-tree RSS is **685752320 bytes**.
+
+Focused audit/runner/policy-contract verification passes **61 tests**. This does not
+rerun or repair the historical full-suite result below, which remains unsuccessful.
+No new training, paid GPU, push, merge, physics retuning or extra episode was used.
+
+The new kinematics-only recording is
+`outputs/skill-demonstrations-recovery-v1/cap-weak-B-staged-capacity-limit.mp4`:
+537 frames, 1280x720, 30 fps, encoded duration 17.900 s versus 17.878 s recorded
+action time. It depicts the actual capacity-limited failure, not landing success.
+The accompanying exact `_final.png` shows native time 19.878 s; that endpoint is
+between video ticks. No interpolation, `mj_step`, `mj_forward` or force reconstruction
+is used. Video evidence does not upgrade the failed foot primitive.
+
+Read-only reproduction, from this worktree with the Stage6 runtime and active
+`PYTHONPATH`, uses new output names because audits publish exclusively:
+
+```bash
+PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
+export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1
+"$PY" -B scripts/audit_skill_recovery.py --input outputs/climbing-skills-recovery-v1 --output outputs/recovery-phase1-new-audit.json --producer-commit 77795f2
+"$PY" -B scripts/audit_skill_recovery.py --input outputs/climbing-skills-recovery-remaining-v1 --output outputs/recovery-phase2-new-audit.json --producer-commit 2c51664
+jq '{complete, errors, records: [.records[] | {id: .job.id, state, status: .result.status, prefix: .result.successful_prefix}]}' outputs/climbing-skills-recovery-v1/results.json outputs/climbing-skills-recovery-remaining-v1/results.json
+jq . outputs/climbing-skill-recovery-completion-v1.json
+```
+
+The first audit intentionally exits 1 for an incomplete phase; the second exits 0
+only for valid complete evidence, not goal success. After the shared deadline,
+audits still check files but report expired timing and cannot issue an in-budget seal.
+Do not resume either experiment or remove old locks to regenerate physics.
 
 ## Verification State
 
@@ -276,7 +464,7 @@ stay intact. This run checks current sources, not historical byte identity.
 Exact stems in `outputs/skill-demonstrations-v1/` are
 `C-bounded-2ms-v1-original-experimental-success` and
 `six-foot-first-v1-original-experimental-failure`, each with `.mp4`, `.json`, `_first.png`,
-`_final.png`. These depict **v1 only**, not the unconfirmed revision.
+`_final.png`. These depict **v1 only**, not the staged revision.
 Agent report JSON and independently read ffprobe agree: H.264/yuv420p, 1280x720,
 30/1 fps; success 802 frames / 26.733333 s, failure 382 / 12.733333 s. Recorded action-only
 native durations are 26.722/12.704 s. Both recordings start at native time 2 s, after
@@ -301,6 +489,8 @@ ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_na
 ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate,duration,nb_read_frames -of json outputs/skill-demonstrations-v1/six-foot-first-v1-original-experimental-failure.mp4
 ```
 
-**Next priority:** bounded physical verification of the staged path/clearance fix, then
-justified continuous-climb and fixed-environment B/D checks, blocked by budget/permission.
-More learning does not resolve that block. 6B3 remains partial, not full climb or adaptation.
+**Remaining blockers:** full-body-safe source geometry, uninterrupted native source
+clearance during lift, and a capacity-admissible continuation through landing/loading.
+These precede longer sequences or additional learning. The authorized eight recovery
+jobs are spent; no further resources are requested to pursue a positive result.
+6B3 remains partial, not a validated long climb or learned adaptation.

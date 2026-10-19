@@ -110,6 +110,27 @@ class RecoveryAuditTests(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         self.assertTrue(report["jobs"][0]["physical_success"])
 
+    def test_native_support_estimate_limit_is_not_measured_grip_failure(self):
+        move = self.result["moves"][0]
+        end = {**move["initial_state"], "time": 2.02}
+        move.update(status="CONTROL_FAILURE", steps=10, duration_s=.02, final_state=end,
+                    final_integration_state=[2.02, 0., 0., 1.], guard_failure=None,
+                    reason="Support reference exceeds remaining-hand capacity")
+        final = {**self.result["final_measurement"], "state": end, "time_s": 2.02,
+                 "integration_state": move["final_integration_state"]}
+        self.result.update(final_measurement=final, macro_rows=[{"measurement": final}], action_steps=10,
+                           steps=10, native_steps=1010, fatigue_updates=1010, duration_s=.02,
+                           total_native_duration_s=2.02)
+        self.result["quality"]["actions"].update(native_intervals=10, fatigue_updates=10,
+                                                duration_s=.02, fatigue_duration_s=.02)
+        self.seal()
+        report = auditor.audit(self.output)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["jobs"][0]["outcome"], "controller_support_estimate_capacity_limit")
+        move["guard_failure"] = {"force_epoch": "fresh_endpoint_solve"}
+        self.seal()
+        self.assertEqual(auditor.audit(self.output)["jobs"][0]["outcome"], "native_physical_failure")
+
     def test_illegal_success_promotion_and_tampered_counts(self):
         for field, value in (("success", True), ("native_steps", 1001), ("goal_contacts_match", True)):
             original = self.result[field]

@@ -437,11 +437,14 @@ recontacts its source, and the longer v1 climbs strike an added upper ledge afte
 one completed transfer. No six/eight-transfer climb or new learned profile adaptation
 is demonstrated.
 
-An opt-in staged foot lift and clearance-aware upper hold bank are implemented,
-with stock behavior and contact guards preserved. Their native validation was
-interrupted before results; the full reservation is conservatively spent, not reset.
-Further physical and frozen-policy comparisons require a separately authorized
-recovery plan. No new native-policy training was performed.
+An opt-in staged foot lift and upper hold bank are implemented, with stock behavior
+and contact guards preserved. The authorized one-hour recovery spent exactly eight
+additional dispatches, for 18 cumulative attempts. Six records are complete and two
+incomplete; none was retried. Five staged RF executions yield no successful foot
+transfer: three source-recontact failures and two support-reference capacity limits.
+The revised long fixture intersects both shins and fails source admission before
+integration; eight-transfer execution remains gated out. The revised skill is
+native-exercised, **not physically validated**. No new native-policy training occurred.
 
 Current-source regression ran 1196 methods with three explicit historical-artifact
 exclusions: 1183 passed, one skipped, and twelve methods failed/errored. All twelve
@@ -449,8 +452,9 @@ separately pass in fresh processes with real resource guards, but the original
 full invocation remains unsuccessful. Default 14404-step native equivalence and
 preservation of all 312 historical artifacts pass. Scratch-test guards were then
 changed to avoid retaining large MuJoCo arguments, and the final combined focused
-check passes 153 tests. Verified videos show only the preserved v1 success and
-failure, not the unconfirmed staged revision.
+check passes 153 tests. The recovery adds 61 passing focused audit/contract checks,
+not a new green full-suite invocation. Videos include the preserved v1 success and
+failure and a recorded staged capacity-limit failure, not a new successful transfer.
 
 See [skill coverage, native failures, interrupted budget, verification qualifications
 and recorded demonstrations](docs/verification/climbing-skill-expansion.md).
