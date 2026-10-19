@@ -4,7 +4,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from scripts import audit_skill_recovery as auditor
 from scripts.validate_climbing_skills import file_sha, read_json, value_sha, write_json
@@ -23,7 +25,14 @@ class RecoveryAuditTests(unittest.TestCase):
         self.job = {"id": "unreachable-negative", "timestep": .002, "record": False,
                     "moves": [["RIGHT_HAND", "unreachable_target"]],
                     "goal_contacts": {"RIGHT_HAND": "unreachable_target"}, "min_pelvis_rise_m": .07}
-        config = {"jobs": [self.job], "max_episodes": 8, "max_wall_s": 3600}
+        old = self.root / "old.txt"
+        old.write_text("preserved\n")
+        self.snapshot = self.root / "snapshot.json"
+        self.clock = time.monotonic()
+        self.snapshot.write_text(json.dumps({"files_sha256": {str(old): file_sha(old)},
+            "started_monotonic_s": self.clock, "deadline_monotonic_s": self.clock + 3600}))
+        config = {"jobs": [self.job], "max_episodes": 8, "max_wall_s": 3600,
+                  "preserved_inputs_sha256": {str(self.snapshot): file_sha(self.snapshot)}}
         self.config_path = self.root / "config.json"
         self.config_path.write_text(json.dumps(config))
         self.manifest = {"active_root": str(self.root), "output_root": str(self.output), "config": config,
@@ -60,10 +69,11 @@ class RecoveryAuditTests(unittest.TestCase):
         write_json(self.folder / "dispatch.json", {"job": self.job, "manifest_sha256": sha})
         write_json(self.folder / "attempt.json", {"job_sha256": value_sha(self.job)})
         write_json(self.folder / "result.json", self.result)
-        ledger = {"manifest_sha256": sha, "wall_reserved_s": 0., "wall_spent_s": 12.,
+        ledger = {"manifest_sha256": sha, "wall_reserved_s": 0., "wall_spent_s": 12., "errors": [],
                   "dispatched": {self.job["id"]: {"state": "complete", "job_sha256": value_sha(self.job), "sha256": file_sha(self.folder / "result.json")}}}
         write_json(self.output / "execution.json", ledger)
-        write_json(self.output / "results.json", {"manifest_sha256": sha, "ledger": read_json(self.output / "execution.json"),
+        write_json(self.output / "results.json", {"manifest_sha256": sha, "ledger": ledger,
+                   "complete": True, "selected_complete": True, "errors": [],
                    "records": [{"job": self.job, "state": "complete", "result": read_json(self.folder / "result.json")}]})
 
     def test_completed_atomic_and_native_failures_are_not_incomplete(self):
@@ -123,7 +133,8 @@ class RecoveryAuditTests(unittest.TestCase):
         old = self.root / "old-profile.json"
         old.write_text("{}")
         snapshot = self.root / "snapshot.json"
-        snapshot.write_text(json.dumps({str(old): file_sha(old)}))
+        snapshot.write_text(json.dumps({"files_sha256": {str(old): file_sha(old)},
+            "started_monotonic_s": self.clock, "deadline_monotonic_s": self.clock + 3600}))
         self.manifest["config"]["preserved_inputs_sha256"] = {str(snapshot): file_sha(snapshot)}
         self.seal()
         self.assertEqual(auditor.audit(self.output)["preserved_inputs"]["expected_paths"], 2)
@@ -131,6 +142,119 @@ class RecoveryAuditTests(unittest.TestCase):
         self.assertFalse(auditor.audit(self.output)["ok"])
         (self.root / "src/source0.py").write_text("changed")
         self.assertTrue(any("frozen input" in e for e in auditor.audit(self.output)["errors"]))
+
+    def test_real_embedded_ledger_only_outer_checksum_normalized(self):
+        self.assertTrue(auditor.audit(self.output)["ok"])
+        results = read_json(self.output / "results.json")
+        results["ledger"]["wall_spent_s"] = 13.
+        write_json(self.output / "results.json", results)
+        self.assertIn("results ledger differs from execution receipt", auditor.audit(self.output)["errors"])
+
+    def test_empty_preservation_rejected(self):
+        self.manifest["config"]["preserved_inputs_sha256"] = {}
+        self.seal()
+        report = auditor.audit(self.output)
+        self.assertFalse(report["ok"])
+        self.assertIn("nonempty preserved_inputs_sha256 required", report["errors"])
+
+    def test_source_zero_step_status_not_controller_limitation(self):
+        self.result["moves"][0]["status"] = "INITIALIZATION_FAILURE"
+        self.seal()
+        report = auditor.audit(self.output)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["jobs"][0]["outcome"], "source_safety_failure")
+        self.assertEqual(report["jobs"][0]["failure_evidence"][0]["classification"], "source_safety_failure")
+
+    def test_partial_source_error_and_unattempted(self):
+        self.result.update(complete=False, error="InitialContactError: literal source error", source_steps=0,
+                           initial_measurement=None, final_measurement=None, initial_static=None)
+        self.seal()
+        ledger = read_json(self.output / "execution.json")
+        ledger["dispatched"][self.job["id"]].update(state="unconfirmed")
+        ledger["errors"] = ["Worker failed closed"]
+        write_json(self.output / "execution.json", ledger)
+        results = read_json(self.output / "results.json")
+        results.update(ledger={k: v for k, v in ledger.items() if k != "payload_sha256"},
+                       complete=False, selected_complete=False, errors=ledger["errors"])
+        results["records"][0]["state"] = "unconfirmed"
+        write_json(self.output / "results.json", results)
+        report = auditor.audit(self.output)
+        self.assertFalse(report["complete"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["errors"], [])
+        item = report["jobs"][0]
+        self.assertEqual(item["state"], "incomplete_source_admission")
+        self.assertEqual(item["recorded_error"], self.result["error"])
+        self.assertEqual(item["source_steps"], 0)
+        self.assertIsNone(item["time_s"])
+        results["records"][0].update(state="unattempted", result=None)
+        ledger["dispatched"] = {}
+        results["ledger"] = {k: v for k, v in ledger.items() if k != "payload_sha256"}
+        write_json(self.output / "execution.json", ledger)
+        write_json(self.output / "results.json", results)
+        for path in self.folder.iterdir():
+            path.unlink()
+        self.folder.rmdir()
+        report = auditor.audit(self.output)
+        self.assertEqual(report["jobs"][0]["state"], "unattempted")
+        self.assertEqual(report["jobs"][0]["errors"], [])
+
+    def test_shared_deadline_includes_audit(self):
+        with patch.object(auditor.time, "monotonic", side_effect=[self.clock + 3599, self.clock + 3601]):
+            report = auditor.audit(self.output)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["timing"]["remaining_s"], -1.)
+
+    def test_successful_foot_requires_consistent_first_support(self):
+        limb, target = "RIGHT_FOOT", "foot_target"
+        self.job.update(moves=[[limb, target]], goal_contacts={limb: target})
+        move = self.result["moves"][0]
+        contacts = {limb: target}
+        end = {**move["initial_state"], "time": 2.6, "contact_configuration": contacts}
+        foot = {"measurement_valid": True, "supporting": True, "slipping": False, "normal_force": 10.,
+                "support_regions": [target], "contacts": [{"region_id": target, "surface_geom": "geom_" + target,
+                                                           "admissible": True, "normal_force": 10.}]}
+        request = {"lift_s": 3., "separation_s": .3, "separation_m": .01, "airborne_pitch_rad": -.25, "load_s": .3}
+        move.update(request={"limb": limb, "source": "right_foot", "target": target, "foot_request": request},
+            success=True, status="SUCCESS", steps=300, duration_s=.6, final_state=end,
+            final_integration_state=[2.6, 0., 0., 1.], final_contacts=contacts,
+            readiness={"ready": True, "duration": .5, "time": 2.6},
+            final_reference={"qpos": [0., 0., 1.], "contact_intent": contacts}, released=True,
+            release={"contact_count": 0, "normal_force_N": 0, "signed_source_geom_distance_m": .01,
+                     "time_s": 2.1, "source": "right_foot"},
+            touchdown={"time_s": 2.2, "normal_force_N": 10., "foot": foot},
+            first_support={"time_s": 2.3, "normal_force_N": 10., "foot": foot},
+            acquisition={"time_s": 2.4, "normal_force_N": 10., "foot": foot, "sustained_s": .1, "first_support_time_s": 2.3},
+            load_start_time_s=2.2, load_complete_time_s=2.5, load_duration_s=.3)
+        final = {**self.result["final_measurement"], "state": end, "time_s": 2.6, "contacts": contacts,
+                 "pelvis_world_m": [0., 0., 1.1], "integration_state": move["final_integration_state"]}
+        self.result.update(success=True, completed_moves=1, goal_contacts_match=True, pelvis_rise_m=.1,
+            final_measurement=final, macro_rows=[{"measurement": final}], action_steps=300, steps=300,
+            native_steps=1300, fatigue_updates=1300, duration_s=.6, total_native_duration_s=2.6)
+        self.result["quality"]["actions"].update(native_intervals=300, fatigue_updates=300, duration_s=.6, fatigue_duration_s=.6)
+        self.seal()
+        self.assertTrue(auditor.audit(self.output)["ok"])
+        for mapping, key, value in ((move, "released", False), (move["acquisition"], "first_support_time_s", 2.2),
+                                    (foot, "measurement_valid", False), (foot, "normal_force", 5.),
+                                    (move, "load_start_time_s", 2.35)):
+            original = mapping[key]
+            mapping[key] = value
+            self.seal()
+            self.assertFalse(auditor.audit(self.output)["ok"], key)
+            mapping[key] = original
+
+    def test_producer_errors_prevent_completion(self):
+        results = read_json(self.output / "results.json")
+        ledger = read_json(self.output / "execution.json")
+        ledger["errors"] = ["publication error"]
+        results.update(errors=ledger["errors"], complete=False, selected_complete=False,
+                       ledger={k: v for k, v in ledger.items() if k != "payload_sha256"})
+        write_json(self.output / "execution.json", ledger)
+        write_json(self.output / "results.json", results)
+        report = auditor.audit(self.output)
+        self.assertFalse(report["complete"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["errors"], [])
 
     def test_cli_exclusive_and_no_native_imports(self):
         import numpy as np
