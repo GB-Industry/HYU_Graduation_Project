@@ -53,6 +53,10 @@ class TransferFeasibilityTests(unittest.TestCase):
                                                         if l != Limb.RIGHT_HAND})
         cls.nominal = None
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.nominal, cls.args, cls.request, cls.seed
+
     def assess(self, request=None, args=None, **kwargs):
         args = self.args if args is None else args
         model, live, scene, profile, reference, manager = args
@@ -79,9 +83,9 @@ class TransferFeasibilityTests(unittest.TestCase):
             return native_reset(m, d)
 
         with patch("mujoco.mj_step", side_effect=AssertionError("assessment stepped physics")), \
-                patch.object(feasibility, "initialize_static_reference", side_effect=admit), \
+                patch.object(feasibility, "initialize_static_reference", new=admit), \
                 patch.object(GraspManager, "attach", new=attach), \
-                patch("mujoco.mj_resetData", side_effect=reset):
+                patch("mujoco.mj_resetData", new=reset):
             result = feasibility.assess_hand_transfer(*args, self.request if request is None else request, **kwargs)
         np.testing.assert_array_equal(_integration_state(model, live), state)
         for name, value in channels.items():

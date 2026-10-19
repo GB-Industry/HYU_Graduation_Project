@@ -56,6 +56,10 @@ class FootReferenceTests(unittest.TestCase):
         # Construction only: never run the single-hand benchmark or live physics.
         cls.model, _, cls.scene, cls.profile, cls.seed = make_single_hand_fixture()
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.model, cls.scene, cls.profile, cls.seed
+
     def assert_model_unchanged(self, model, before):
         after = model_snapshot(model)
         self.assertEqual(after.keys(), before.keys())
@@ -225,8 +229,8 @@ class FootReferenceTests(unittest.TestCase):
             self.assertEqual(data.qpos[qfrozen].tobytes(), measured[qfrozen].tobytes())
             native_forward(m, data)
 
-        with patch("mujoco.mj_integratePos", side_effect=integrate), \
-                patch("mujoco.mj_forward", side_effect=forward), \
+        with patch("mujoco.mj_integratePos", new=integrate), \
+                patch("mujoco.mj_forward", new=forward), \
                 patch("mujoco.mj_step", side_effect=AssertionError("leg reference stepped physics")), \
                 patch.object(GraspManager, "attach", side_effect=AssertionError("leg reference attempted capture")), \
                 patch("boulder_v1.contact_ik.initialize_static_reference",

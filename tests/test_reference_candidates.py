@@ -60,6 +60,11 @@ class ReferenceCandidateTests(unittest.TestCase):
                 raise AssertionError(hold["reason"])
             cls.sessions[name] = (model, data, scene, profile, reference, manager)
 
+    @classmethod
+    def tearDownClass(cls):
+        cls.selections.clear()
+        cls.sessions.clear()
+
     def request(self, args):
         contacts = args[4].contact_intent
         return TransferRequest(Limb.RIGHT_HAND, contacts[Limb.RIGHT_HAND], "reach_target", contacts,
@@ -105,11 +110,11 @@ class ReferenceCandidateTests(unittest.TestCase):
             return native_reset(m, d)
 
         request = self.request(args)
-        with patch.object(candidates, "assess_hand_transfer", side_effect=assess), \
+        with patch.object(candidates, "assess_hand_transfer", new=assess), \
                 patch("mujoco.mj_step", side_effect=AssertionError("selection stepped physics")), \
-                patch.object(feasibility, "initialize_static_reference", side_effect=admit), \
+                patch.object(feasibility, "initialize_static_reference", new=admit), \
                 patch.object(GraspManager, "attach", new=attach), \
-                patch("mujoco.mj_resetData", side_effect=reset):
+                patch("mujoco.mj_resetData", new=reset):
             result = candidates.choose_hand_reference(*args, request, **kwargs)
         self.assertEqual(calls, [policy for _, policy in candidates.REFERENCE_CANDIDATES])
         np.testing.assert_array_equal(_integration_state(model, live), before)
@@ -218,8 +223,14 @@ class ReferenceCandidateTests(unittest.TestCase):
         args = self.sessions["baseline"]
         assessments = self.selection("baseline").assessments
         for duration in (.002, 4., 6., np.int64(8)):
-            with patch.object(candidates, "assess_hand_transfer",
-                              side_effect=[assessment for _, assessment in assessments]) as assess:
+            policies = []
+            pending = iter(assessment for _, assessment in assessments)
+
+            def assess(*args, **kwargs):
+                policies.append(kwargs["policy"])
+                return next(pending)
+
+            with patch.object(candidates, "assess_hand_transfer", new=assess):
                 result = candidates.choose_hand_reference(*args, self.request(args), prepare_s=duration)
             self.assertEqual(result.selected_index, 0)
             self.assertEqual(result.assessments, assessments)
@@ -229,8 +240,7 @@ class ReferenceCandidateTests(unittest.TestCase):
             self.assertEqual(result.motion.prepare_s, float(duration))
             self.assertIsInstance(result.motion.prepare_s, float)
             self.assertEqual(result.motion.root_target, assessments[0][1].motion.root_target)
-            self.assertEqual([call.kwargs["policy"] for call in assess.call_args_list],
-                             [policy for _, policy in candidates.REFERENCE_CANDIDATES])
+            self.assertEqual(policies, [policy for _, policy in candidates.REFERENCE_CANDIDATES])
 
     def test_first_feasible_order_exhaustion_and_callback_errors(self):
         args = self.sessions["baseline"]

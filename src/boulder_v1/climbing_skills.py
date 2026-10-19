@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import math
 from numbers import Real
@@ -21,6 +21,8 @@ import numpy as np
 from .ascending_sequence import foot_motion
 from .contact_geometry import ContactMode, canonical_geometry
 from .execution import ExecutionContext, execution_boundary
+from .geometry_preflight import contact_pairs, inspect_path_geometry, inspect_pose_geometry
+from .foot_planning import FootPathSpec
 from .grasp import GraspManager
 from .locomotion import _supported_hold_geometry, get_state_summary
 from .mjcf_builder import build_mjcf
@@ -30,6 +32,7 @@ from .schema import Affordance, ClimberProfile, Limb, SourceType
 from .static_control import execute_static_hold
 from .static_state import _integration_state, initialize_static_reference
 from .support import FORCE_TOLERANCE, MAX_SLIP_SPEED, MIN_FOOT_LOAD, fresh_data
+from .support_allocation import support_allocation_scope
 from .foot_transfer import FootRequest
 from .transfers import TransferRequest, _request_error, execute_transfer
 
@@ -46,13 +49,23 @@ def _model_hash(model):
     return hashlib.sha256(buffer.tobytes()).hexdigest()
 
 
-def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None):
+def _planning_config(foot_path, allocation_mode):
+    if foot_path is None and allocation_mode == "legacy":
+        return {}
+    return {"planning_config": {"foot_path": asdict(foot_path) if foot_path is not None else None,
+            "foot_path_role": "session_default", "allocation_mode": allocation_mode, "native_success_certified": False,
+            "continuous_certified": False, "actual_shaper_certified": False}}
+
+
+def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None, layout="legacy"):
     """Return model, untouched data, immutable scene, profile, seed and inputs.
 
     Level one is the original short fixture. Level two geometry v2 adds exactly
     four holds at a common 0.18 m first-to-second-tier pitch. All coordinates are
     world-fixed, including for profiles with different lengths or grip capacity.
-    The constructor task sets hand-column quality; added hands inherit it.
+    The constructor task sets hand-column quality; added hands inherit it. Opt-in
+    outboard v3 is a NEW task, not a repair of archived v2: only its added feet
+    move, from fixed baseline source/first-tier shoe envelope inequalities.
     """
     if isinstance(levels, bool) or not isinstance(levels, int) or levels not in (1, 2):
         raise ValueError("Only levels=1 (short) and levels=2 are supported")
@@ -60,15 +73,56 @@ def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None):
         raise ValueError("Skill fixtures require a 1 ms or 2 ms native timestep")
     if profile is not None and not isinstance(profile, ClimberProfile):
         raise TypeError("profile must be a ClimberProfile")
+    if not isinstance(layout, str) or layout not in ("legacy", "outboard") or layout == "outboard" and levels != 2:
+        raise ValueError("layout must be 'legacy', or 'outboard' with levels=2")
     _, _, source_scene, profile, seed, baseline_inputs = make_rl_fixture(profile, timestep, task=task)
     baseline = ClimberProfile("geometry_reference")
     hand_pitch, foot_pitch = (.18, .18) if levels == 2 else (.25 * baseline.arm_reach, .1 * baseline.leg_reach)
     additions = []
     geometry_preflight = None
+    outboard = None
     if levels == 2:
         # Read shoe dimensions from a baseline-only compilation, never the
         # actor's morphology. This model is geometry evidence, not an episode.
-        geometry_model = mujoco.MjModel.from_xml_string(build_mjcf(source_scene, baseline))
+        if layout == "outboard":
+            geometry_model, _, design_scene, _, design_seed, _ = make_rl_fixture(baseline, timestep, task=task)
+            design_data = mujoco.MjData(geometry_model)
+            design_data.qpos[:] = design_seed
+            design_data.eq_active[:] = False
+            mujoco.mj_kinematics(geometry_model, design_data)
+            colliders = []
+            paired = set(map(int, np.r_[geometry_model.pair_geom1, geometry_model.pair_geom2]))
+            for gid in range(geometry_model.ngeom):
+                if (geometry_model.body_weldid[geometry_model.geom_bodyid[gid]] == 0
+                        or not (geometry_model.geom_contype[gid] or geometry_model.geom_conaffinity[gid] or gid in paired)):
+                    continue
+                rotation = design_data.geom_xmat[gid].reshape(3, 3)
+                size, kind = geometry_model.geom_size[gid], int(geometry_model.geom_type[gid])
+                if kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+                    half = np.full(3, size[0])
+                elif kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+                    half = size[0] + np.abs(rotation[:, 2]) * size[1]
+                elif kind == mujoco.mjtGeom.mjGEOM_BOX:
+                    half = np.abs(rotation) @ size
+                elif kind == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+                    half = np.sqrt((rotation ** 2) @ (size ** 2))
+                else:
+                    radius = float(geometry_model.geom_rbound[gid])
+                    if not math.isfinite(radius) or radius <= 0:
+                        raise ValueError("Outboard design requires a finite collider bound")
+                    half = np.full(3, radius)
+                center = design_data.geom_xpos[gid]
+                colliders.append({"geom": geometry_model.geom(gid).name, "geom_type": kind,
+                                  "minimum_world_m": tuple(map(float, center - half)),
+                                  "maximum_world_m": tuple(map(float, center + half))})
+            outboard = {"scope": "Fixed baseline source AABBs and nominal first-tier planted shoe envelopes only; NEW task",
+                        "source_only": True, "whole_motion_clearance_certified": False,
+                        "native_success_certified": False, "construction_margin_m": .02,
+                        "design_profile": baseline.to_dict(), "design_seed_qpos": tuple(map(float, design_seed)),
+                        "design_model_binary_sha256": _model_hash(geometry_model),
+                        "source_colliders": colliders, "feet": {}}
+        else:
+            geometry_model = mujoco.MjModel.from_xml_string(build_mjcf(source_scene, baseline))
         pitch_interval = (-.25, 0.)
         geometry_preflight = {"scope": "Analytic full shoe-box pitch sweep and ideal vertical source lift only; not native feasibility",
                                "whole_body_wall_clearance_certified": False,
@@ -102,6 +156,22 @@ def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None):
                                 + np.cos(pitches[:, None]) * corners[:, 2]))
             lift = first_geometry.foot_frame.position[2] - geometry.foot_frame.position[2] + .02
             target_half = np.abs(np.array(target_geometry.body_frame.rotation)) @ target_geometry.size
+            if outboard is not None:
+                band = (position[2] - target_half[2], position[2] + target_half[2])
+                intersecting = [c for c in colliders
+                                if c["minimum_world_m"][2] <= band[1] and c["maximum_world_m"][2] >= band[0]]
+                body_bound = max((max(abs(c["minimum_world_m"][0]), abs(c["maximum_world_m"][0]))
+                                  for c in intersecting), default=0.)
+                planted = np.array(first_geometry.foot_frame.position) + corners @ np.array(first_geometry.foot_frame.rotation).T
+                shoe_bound = float(np.max(np.abs(planted[:, 0])))
+                outboard["feet"][limb.value] = {
+                    "upper_ledge_z_band_m": tuple(map(float, band)),
+                    "source_band_colliders": tuple(c["geom"] for c in intersecting),
+                    "source_body_abs_x_bound_m": body_bound, "first_tier_shoe_abs_x_bound_m": shoe_bound,
+                    "first_tier_shoe_minimum_world_m": tuple(map(float, np.min(planted, axis=0))),
+                    "first_tier_shoe_maximum_world_m": tuple(map(float, np.max(planted, axis=0))),
+                    "ledge_x_half_extent_m": float(target_half[0]),
+                    "required_abs_x_m": max(body_bound, shoe_bound) + float(target_half[0]) + .02}
             gap = float(position[2] - target_half[2] - (geometry.foot_frame.position[2] + lift + roof))
             if gap <= 0:
                 raise ValueError(f"{target.id}: second-tier ledge overlaps the ideal pitched source-lift envelope")
@@ -122,6 +192,12 @@ def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None):
                 "shoe_roof_above_site_m": roof, "source_to_first_tier_lift_m": lift,
                 "ideal_source_lift_vertical_gap_m": gap, "wall_face_gaps_m": wall_gaps}
             additions.append(target)
+        if outboard is not None:
+            common_x = max(f["required_abs_x_m"] for f in outboard["feet"].values())
+            outboard["common_abs_x_m"] = common_x
+            feet = {LEVEL_TWO_TARGETS[l] for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
+            additions = [replace(r, position=(math.copysign(common_x, r.position[0]), *r.position[1:]))
+                         if r.id in feet else r for r in additions]
     scene = replace(source_scene, contact_regions=(*source_scene.contact_regions, *additions),
                     goal_regions=tuple(LEVEL_TWO_TARGETS.values()) if levels == 2 else source_scene.goal_regions)
     tree = ET.fromstring(build_mjcf(scene, profile))
@@ -140,6 +216,31 @@ def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None):
               "level_two_targets": {l.value: h for l, h in LEVEL_TWO_TARGETS.items()} if levels == 2 else {},
               "contact_geometry": {r.id: canonical_geometry(r) for r in scene.contact_regions}}
     model = mujoco.MjModel.from_xml_string(xml)
+    if outboard is not None:
+        inputs.update(fixture="climbing_skill_outboard_two_level", layout="outboard", geometry_version=3,
+                      outboard_geometry_design=outboard)
+        report = inspect_pose_geometry(model, seed, contact_pairs(model, scene.start_configuration))
+        inputs["source_geometry_preflight"] = report.to_dict()
+        if not report.feasible:
+            raise ValueError("GEOMETRY_PREFLIGHT_FAILED: outboard actor source: " + str(report.to_dict()))
+        checks = []
+        for scale in (.95, 1., 1.05):
+            design_profile = replace(baseline, name=f"geometry_reference_lengths_{scale}",
+                upper_arm_length=baseline.upper_arm_length * scale, forearm_length=baseline.forearm_length * scale,
+                thigh_length=baseline.thigh_length * scale, shin_length=baseline.shin_length * scale)
+            if scale == 1.:
+                checked_seed = design_seed
+            else:
+                _, _, checked_scene, _, checked_seed, _ = make_rl_fixture(design_profile, timestep, task=task)
+                if checked_scene != design_scene:
+                    raise ValueError("Outboard validation cannot move the fixed source world")
+            checked_model = mujoco.MjModel.from_xml_string(build_mjcf(scene, design_profile))
+            checked = inspect_pose_geometry(checked_model, checked_seed,
+                                            contact_pairs(checked_model, scene.start_configuration))
+            checks.append({"length_scale": scale, "profile": design_profile.to_dict(), "geometry": checked.to_dict()})
+            if not checked.feasible:
+                raise ValueError("GEOMETRY_PREFLIGHT_FAILED: outboard declared source domain: " + str(checks[-1]))
+        outboard["declared_source_checks"] = checks
     inputs["model_binary_sha256"] = _model_hash(model)
     data = mujoco.MjData(model)
     registration = GraspManager(model, data, scene, profile=profile)
@@ -213,45 +314,77 @@ class NativeClimbingSession:
     limb metadata when collecting action quality. There is no reset or Gym done.
     ``last_transfer`` is the raw native mapping with continuation audit fields;
     ``last_selection`` is the hand/bounded-foot selection object, or None.
+    Opt-in foot_path also requires selected nominal preparation evidence; stock
+    feet without a bounded assessment reject locally instead of inventing poses.
     """
 
     def __init__(self, profile=None, timestep=.002, *, fixture="two_level", foot_reference_mode="stock",
-                 execution_mode="training", keep_samples=False, task=None):
-        if fixture not in ("short", "two_level"):
-            raise ValueError("fixture must be 'short' or 'two_level'")
-        self._bind(*build_skill_fixture(profile, timestep, levels=1 if fixture == "short" else 2, task=task),
-                   foot_reference_mode=foot_reference_mode, execution_mode=execution_mode, keep_samples=keep_samples)
+                 execution_mode="training", keep_samples=False, task=None, allocation_mode="legacy",
+                 foot_path: FootPathSpec | None = None):
+        if fixture not in ("short", "two_level", "outboard_two_level"):
+            raise ValueError("fixture must be 'short', 'two_level' or 'outboard_two_level'")
+        layout = {"layout": "outboard"} if fixture == "outboard_two_level" else {}
+        self._bind(*build_skill_fixture(profile, timestep, levels=1 if fixture == "short" else 2, task=task, **layout),
+                   foot_reference_mode=foot_reference_mode, execution_mode=execution_mode, keep_samples=keep_samples,
+                   allocation_mode=allocation_mode, **({"foot_path": foot_path} if foot_path is not None else {}))
 
-    def _bind(self, model, data, scene, profile, seed, inputs, *, foot_reference_mode, execution_mode, keep_samples):
+    def _bind(self, model, data, scene, profile, seed, inputs, *, foot_reference_mode, execution_mode, keep_samples,
+              allocation_mode="legacy", foot_path: FootPathSpec | None = None):
         ExecutionContext(execution_mode)
+        with support_allocation_scope(allocation_mode):
+            pass  # Validate without changing the enclosing allocation policy.
         if foot_reference_mode not in ("stock", "bounded"):
             raise ValueError("foot_reference_mode must be 'stock' or 'bounded'")
         if not isinstance(keep_samples, bool):
             raise TypeError("keep_samples must be a bool")
+        if foot_path is not None:
+            if not isinstance(foot_path, FootPathSpec):
+                raise ValueError("foot_path must be an immutable FootPathSpec or None")
+            foot_path.validate(float(model.opt.timestep))
         self.model, self.data, self.scene, self.profile = model, data, scene, profile
         self.seed, self.fixture_inputs = seed, inputs
         self.foot_reference_mode, self.execution_mode, self.keep_samples = foot_reference_mode, execution_mode, keep_samples
+        self.allocation_mode = allocation_mode
+        self.foot_path = foot_path
         self.reference = self.manager = None
         self.last_transfer = self.last_selection = self.initial_static = None
+        self.source_geometry_preflight = None
         self.initialized = self._initialization_attempted = self._stopped = False
 
     @property
     def unwrapped(self):
         return self
 
+    def preflight_source(self):
+        """Read-only full seed inspection; no admission, capture, reset or integration."""
+        return inspect_pose_geometry(self.model, self.seed, contact_pairs(self.model, self.scene.start_configuration))
+
     @execution_boundary
     def initialize(self, *, observer=None):
         if self._initialization_attempted:
             raise RuntimeError("A climbing session can initialize only once; construct a fresh session")
         self._initialization_attempted = True
-        self.reference, self.manager = initialize_static_reference(
-            self.model, self.data, self.scene, self.profile, self.seed, self.scene.start_configuration)
-        self.manager.enable_fatigue()
-        self.initialized = True
         self._stopped = True
-        self.initial_static = execute_static_hold(
-            self.model, self.data, self.scene, self.profile, self.reference, self.manager,
-            duration=2., settle=1., score_window=.5, keep_samples=False, observer=observer)
+        try:
+            self.source_geometry_preflight = self.preflight_source()
+            if not self.source_geometry_preflight.feasible:
+                raise ValueError(str(self.source_geometry_preflight.to_dict()))
+        except ValueError as error:
+            reason = "GEOMETRY_PREFLIGHT_FAILED: " + str(error)
+            self.initial_static = {"success": False, "status": "GEOMETRY_PREFLIGHT_FAILED", "reason": reason,
+                                   "steps": 0, "duration_s": 0., "geometry_preflight":
+                                   self.source_geometry_preflight.to_dict() if self.source_geometry_preflight else None,
+                                   **_planning_config(self.foot_path, self.allocation_mode)}
+            raise ValueError(reason) from error
+        with support_allocation_scope(self.allocation_mode):
+            self.reference, self.manager = initialize_static_reference(
+                self.model, self.data, self.scene, self.profile, self.seed, self.scene.start_configuration)
+            self.manager.enable_fatigue()
+            self.initialized = True
+            self.initial_static = execute_static_hold(
+                self.model, self.data, self.scene, self.profile, self.reference, self.manager,
+                duration=2., settle=1., score_window=.5, keep_samples=False, observer=observer)
+        self.initial_static.update(_planning_config(self.foot_path, self.allocation_mode))
         self._stopped = not self.initial_static["success"]
         return self.initial_static
 
@@ -283,10 +416,62 @@ class NativeClimbingSession:
                 tuple(gm.fatigue_snapshot().items()), gm.fatigue_enabled, gm._fatigue_step_count,
                 gm._fatigue_last_time, gm.initialized,
                 (id(gm.model), id(gm.data), id(gm.scene), id(gm.profile)),
-                tuple(getattr(gm, name, None) for name in ("_fatigue_timestep", "_fatigue_warnings", "_fatigue_requested")))
+                tuple(getattr(gm, name, None) for name in ("_fatigue_timestep", "_fatigue_warnings", "_fatigue_requested")),
+                self.allocation_mode, id(self.foot_path), repr(self.foot_path))
+
+    def _preflight_selected_geometry(self, request):
+        """Inspect supplied nominal evidence only; no new IK, adoption or success inference."""
+        evidence = {"feasible": False, "classification": "GEOMETRY_PREFLIGHT_UNRESOLVED",
+                    "reason": "Selected local reference has not been inspected", "selected_candidate": None,
+                    "preparation": None, "hand_reach": None, "continuous_certified": False,
+                    "actual_shaper_certified": False, "native_success_certified": False,
+                    "scope": "selected sampled nominal candidate only; not global infeasibility or actual motion"}
+        try:
+            selection = self.last_selection
+            if selection is None or not selection.feasible:
+                raise ValueError("Require selected bounded assessment evidence, including for planned feet")
+            selected = [a for name, a in selection.assessments if name == selection.selected_name and a.feasible]
+            if len(selected) != 1:
+                raise ValueError("Require exactly one selected feasible assessment")
+            assessment = selected[0]
+            evidence["selected_candidate"] = selection.selected_name
+            preparation = tuple(assessment.preparation_qpos)
+            if not preparation:
+                raise ValueError("Selected assessment has no preparation_qpos")
+            paths = [("preparation", preparation, None)]
+            source_pairs = contact_pairs(self.model, request.source_contacts)
+            if request.limb.is_hand:
+                rows = assessment.diagnostics["reach_results"]
+                if not rows:
+                    raise ValueError("Selected hand assessment has no reach_results")
+                reach = []
+                for row in rows:
+                    result = row["result"]
+                    reach.append(result["qpos"] if isinstance(result, Mapping) else result.qpos)
+                supports = {l: h for l, h in request.source_contacts.items() if l != request.limb}
+                target_pairs = contact_pairs(self.model, {**supports, request.limb: request.target})
+                source_touch = contact_pairs(self.model, {request.limb: request.source})
+                # Join the actual supplied preparation endpoint to the first reach
+                # pose. Only that boundary/first pose retain source permission.
+                policies = (target_pairs + source_touch,) * 2 + (target_pairs,) * (len(reach) - 1)
+                paths.append(("hand_reach", (preparation[-1], *reach), policies))
+            for phase, poses, policies in paths:
+                report = inspect_path_geometry(self.model, poses, source_pairs if policies is None else (),
+                                               **({"policies": policies} if policies is not None else {}))
+                evidence[phase] = report.to_dict()
+                if not report.feasible:
+                    evidence.update(classification="GEOMETRY_PREFLIGHT_UNRESOLVED" if report.classification == "UNCERTIFIED"
+                                    else "GEOMETRY_PREFLIGHT_FAILED", reason=f"Selected nominal {phase}: {report.reason}")
+                    return evidence
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            evidence["reason"] = "Selected nominal geometry is unresolved: " + str(error)
+            return evidence
+        evidence.update(feasible=True, classification="SAMPLED_CLEAR",
+                        reason="Selected nominal samples pass; actual shaper, continuous clearance and native success UNVERIFIED")
+        return evidence
 
     @execution_boundary
-    def move(self, limb, target, *, observer=None):
+    def move(self, limb, target, *, observer=None, foot_request=None):
         if not self.initialized or self._stopped:
             raise RuntimeError("A move requires an initialized, nonfailed climbing session")
         if not isinstance(limb, Limb):
@@ -302,8 +487,12 @@ class NativeClimbingSession:
             self._stopped = True
             raise RuntimeError("Climbing boundary changed the exact previous native state/reference")
         contacts = dict(before.contact_configuration)
-        foot_request = None
-        if limb.is_foot and limb in contacts and isinstance(target, str):
+        explicit_foot = foot_request is not None
+        if explicit_foot and (not isinstance(foot_request, FootRequest) or not limb.is_foot
+                or (foot_request.limb, foot_request.source, foot_request.target) != (limb, contacts.get(limb), target)
+                or manager.mode != ContactMode.PHYSICAL or self.model.numeric("contact_mode").data[0] != 0):
+            raise ValueError("Explicit FootRequest requires matching limb/source/target and physical contact mode")
+        if not explicit_foot and limb.is_foot and limb in contacts and isinstance(target, str):
             try:
                 start = canonical_geometry(scene.region(contacts[limb])).foot_frame
                 goal = canonical_geometry(scene.region(target)).foot_frame
@@ -311,27 +500,35 @@ class NativeClimbingSession:
                     lift_m=max(0., goal.position[2] - start.position[2]) + .02, airborne_pitch_rad=-.25)
                 if self.foot_reference_mode == "bounded":
                     foot_request = replace(foot_request, lift_s=3., separation_m=.01, separation_s=.3)
+                if self.foot_path is not None:
+                    foot_request = replace(foot_request, path=self.foot_path)
             except KeyError:
                 pass  # The stock executor owns atomic invalid-request evidence.
         request = TransferRequest(limb, contacts.get(limb, ""), target, contacts,
                                   support_contacts={l: h for l, h in contacts.items() if l != limb},
                                   hand_reach_s=3., foot_request=foot_request)
+        if explicit_foot and (error := _request_error(scene, request, float(model.opt.timestep))) is not None:
+            raise ValueError("Invalid explicit FootRequest: " + error[1])
         self.last_selection = None
         query_before = self._query_state()
         motion = None
+        geometry_check = None
         try:
-            if _request_error(scene, request, float(model.opt.timestep)) is None:
-                if limb.is_hand:
-                    self.last_selection = choose_hand_reference(
-                        model, data, scene, profile, incoming, manager, request, prepare_s=2.)
-                elif self.foot_reference_mode == "bounded":
-                    from .foot_reference_candidates import choose_foot_reference
-                    self.last_selection = choose_foot_reference(
-                        model, data, scene, profile, incoming, manager, request, prepare_s=4.)
-                else:
-                    motion = foot_motion(model, data, scene, profile, request, 4.)
-                if self.last_selection is not None:
-                    motion = self.last_selection.motion
+            with support_allocation_scope(self.allocation_mode):
+                if _request_error(scene, request, float(model.opt.timestep)) is None:
+                    if limb.is_hand:
+                        self.last_selection = choose_hand_reference(
+                            model, data, scene, profile, incoming, manager, request, prepare_s=2.)
+                    elif self.foot_reference_mode == "bounded":
+                        from .foot_reference_candidates import choose_foot_reference
+                        self.last_selection = choose_foot_reference(
+                            model, data, scene, profile, incoming, manager, request, prepare_s=4.)
+                    else:
+                        motion = foot_motion(model, data, scene, profile, request, 4.)
+                    if self.last_selection is not None:
+                        motion = self.last_selection.motion
+                    if self.foot_path is not None and (self.last_selection is None or self.last_selection.feasible):
+                        geometry_check = self._preflight_selected_geometry(request)
         except Exception:
             self._stopped = True
             raise
@@ -341,22 +538,33 @@ class NativeClimbingSession:
                 self._stopped = True
                 raise RuntimeError("Reference query mutated live state, reference, fatigue, registry or model")
         audit = {"unchanged": True, "model_sha256_before": query_before[4], "model_sha256_after": query_after[4]}
-        if self.last_selection is not None and not self.last_selection.feasible:
-            selection = self.last_selection
-            move = {"success": False, "status": selection.classification, "reason": selection.reason,
+        if (geometry_check is not None and not geometry_check["feasible"]
+                or self.last_selection is not None and not self.last_selection.feasible):
+            failure = geometry_check if geometry_check is not None and not geometry_check["feasible"] else {
+                "classification": self.last_selection.classification, "reason": self.last_selection.reason}
+            move = {"success": False, "status": failure["classification"], "reason": failure["reason"],
                     "steps": 0, "duration_s": 0., "request": request,
                     "initial_state": before, "final_state": before,
                     "initial_integration_state": integration, "final_integration_state": integration,
                     "final_contacts": contacts, "final_reference": None,
-                    "readiness": {"ready": False, "duration": 0., "reason": selection.reason}}
+                    "readiness": {"ready": False, "duration": 0., "reason": failure["reason"]}}
         else:
             try:
-                move = execute_transfer(model, data, scene, profile, incoming, manager,
-                                        replace(request, whole_body=motion), observer=observer, keep_samples=self.keep_samples)
+                with support_allocation_scope(self.allocation_mode):
+                    move = execute_transfer(model, data, scene, profile, incoming, manager,
+                                            replace(request, whole_body=motion), observer=observer, keep_samples=self.keep_samples)
             except Exception:
                 self._stopped = True
                 raise
         move["incoming_reference"], move["reference_query_audit"] = incoming, audit
+        move.update(_planning_config(self.foot_path, self.allocation_mode))
+        if explicit_foot and "planning_config" in move:
+            move["planning_config"]["effective_foot_path"] = asdict(foot_request.path) if foot_request.path is not None else None
+            move["planning_config"]["explicit_foot_request"] = True
+        if geometry_check is not None:
+            move["geometry_preflight"] = geometry_check
+        if self.allocation_mode != "legacy":
+            move["allocation_mode"] = self.allocation_mode
         self.last_transfer = move
         endpoint = self.measure()
         if (move["initial_state"] != before or move["initial_integration_state"] != integration
@@ -435,30 +643,37 @@ class NativeClimbingSession:
                 "climber_com_rise_m": com_gain, "goal_contacts_match": goals_match, "min_pelvis_rise_met": rise_met,
                 "final_contacts": final["contacts"], "final_contact_snapshot": final["contact_snapshot"],
                 "final_reference": self.reference if success else None, "moves": moves, "candidates": selections,
-                "sequence_boundaries": boundaries, "macro_rows": rows,
-                "contact_trace": [initial["contacts"], *[dict(m["final_contacts"]) for m in moves]]}
+                 "sequence_boundaries": boundaries, "macro_rows": rows,
+                 "contact_trace": [initial["contacts"], *[dict(m["final_contacts"]) for m in moves]],
+                 **_planning_config(self.foot_path, self.allocation_mode)}
 
 
 @execution_boundary
 def execute_skill_sequence(model, data, scene, profile, reference, manager, spec, *, foot_reference_mode="stock",
-                           keep_samples=False, execution_mode="training", observer=None):
+                           keep_samples=False, execution_mode="training", observer=None, allocation_mode="legacy",
+                           foot_path: FootPathSpec | None = None):
     """Continue an already initialized source; never admit/reset a live episode."""
     manager.require_session(model, data, scene)
     session = NativeClimbingSession.__new__(NativeClimbingSession)
     session._bind(model, data, scene, profile, None, None, foot_reference_mode=foot_reference_mode,
-                  execution_mode=execution_mode, keep_samples=keep_samples)
+                  execution_mode=execution_mode, keep_samples=keep_samples, allocation_mode=allocation_mode,
+                  **({"foot_path": foot_path} if foot_path is not None else {}))
     session.reference, session.manager, session.initialized = reference, manager, True
     return session.execute(spec, observer=observer)
 
 
 def run_skill_sequence(spec, profile=None, timestep=.002, *, fixture="two_level", foot_reference_mode="stock",
-                       keep_samples=False, execution_mode="training", observer=None, task=None):
+                       keep_samples=False, execution_mode="training", observer=None, task=None, allocation_mode="legacy",
+                       foot_path: FootPathSpec | None = None):
     """Own one fresh episode. Use the session API instead for per-move taps."""
     session = NativeClimbingSession(profile, timestep, fixture=fixture, foot_reference_mode=foot_reference_mode,
-                                    execution_mode=execution_mode, keep_samples=keep_samples, task=task)
+                                    execution_mode=execution_mode, keep_samples=keep_samples, task=task,
+                                    **({"allocation_mode": allocation_mode} if allocation_mode != "legacy" else {}),
+                                    **({"foot_path": foot_path} if foot_path is not None else {}))
     spec.validate(session.scene)
     session.initialize(observer=observer)
     result = session.execute(spec, observer=observer)
     return {**result, "fixture_inputs": session.fixture_inputs, "profile": session.profile.to_dict(),
-            "initial_static": session.initial_static, "foot_reference_mode": foot_reference_mode,
-            "execution_mode": execution_mode}
+             "initial_static": session.initial_static, "foot_reference_mode": foot_reference_mode,
+             "execution_mode": execution_mode, **({"allocation_mode": allocation_mode} if allocation_mode != "legacy" else {}),
+             **_planning_config(foot_path, allocation_mode)}

@@ -101,6 +101,10 @@ class WholeBodyReferenceTests(unittest.TestCase):
                            position=tuple(np.array(cls.start_root.position) + [0., 0., .04]),
                            rotation=tuple(map(tuple, yaw_rotation(math.radians(4.)))))
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.model, cls.scene, cls.profile, cls.seed, cls.intent, cls.source, cls.start_root, cls.goal
+
     def solve(self, **kwargs):
         options = dict(root_target=self.goal, waist_target={**WAIST, "waist_pitch": .07})
         options.update(kwargs)
@@ -311,8 +315,8 @@ class WholeBodyReferenceTests(unittest.TestCase):
             forwarded.append(data.qpos.copy())
             native_forward(m, data)
 
-        with patch("mujoco.mj_integratePos", side_effect=integrate), \
-                patch("mujoco.mj_forward", side_effect=forward), \
+        with patch("mujoco.mj_integratePos", new=integrate), \
+                patch("mujoco.mj_forward", new=forward), \
                 patch("mujoco.mj_step", side_effect=AssertionError("generator stepped physics")), \
                 patch.object(GraspManager, "attach", side_effect=AssertionError("generator attempted capture")), \
                 patch("boulder_v1.static_state.initialize_static_reference",
@@ -414,7 +418,7 @@ class WholeBodyReferenceTests(unittest.TestCase):
             self.assertEqual(tangent[passive_va], 0.)
             native(m, qpos, tangent, dt)
 
-        with patch("mujoco.mj_integratePos", side_effect=integrate):
+        with patch("mujoco.mj_integratePos", new=integrate):
             result = solve_whole_body_reference(model, self.scene, self.profile, seed, self.intent,
                                                root_target=self.goal, waist_target={**WAIST, "waist_pitch": .07})
         self.assert_evidence(model, result)

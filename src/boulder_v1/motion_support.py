@@ -11,15 +11,22 @@ from .contact_geometry import canonical_geometry
 from .runtime import validate_reference_pose
 from .schema import Limb
 from .static_state import _foot_residual
+from .support_allocation import allocate_support_forces, current_allocation_mode
 
 
-def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None):
+def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None,
+                            allocation_mode=None):
     """Project nominal gravity shares onto six free-root balance rows.
 
     One or two ordinary feet and bounded hands are required. Real sole/face
     overlap centers define foot force points. This estimate is not measured
     support, and its forces are never injected into native physics.
+    None inherits the explicit allocation scope; the default scope is legacy.
+    Constrained mode bounds feedforward, not future impedance-feedback headroom.
     """
+    mode = current_allocation_mode() if allocation_mode is None else allocation_mode
+    if not isinstance(mode, str) or mode not in ("legacy", "constrained"):
+        raise ValueError("allocation_mode must be 'legacy' or 'constrained'")
     feet = tuple(limb for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT) if limb in contacts)
     hands = tuple(limb for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND) if limb in contacts)
     if (not isinstance(contacts, Mapping) or any(not isinstance(l, Limb) for l in contacts)
@@ -69,6 +76,19 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
     root = jacobian[:6]
     nominal = np.array(nominal)
     force = nominal + np.linalg.lstsq(root, data.qfrc_bias[:6] - root @ nominal, rcond=None)[0]
+    if mode == "constrained":
+        joints = model.actuator_trnid[:, 0]
+        dofs = model.jnt_dofadr[joints]
+        ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
+        force, allocation_diagnostics = allocate_support_forces(
+            root, data.qfrc_bias[:6], nominal,
+            foot_constraints={i: (canonical_geometry(scene.region(contacts[l])).foot_surface_frame.rotation,
+                                    min(1.8, scene.region(contacts[l]).friction))
+                              for i, l in enumerate((*feet, *hands)) if l.is_foot},
+            hand_capacities={i: bounded_capacity(effective_grip_capacity(
+                profile, scene.region(contacts[l]), scene.region(contacts[l]).normal), l, grip_capacities)
+                             for i, l in enumerate((*feet, *hands)) if l.is_hand},
+            motor_rows=jacobian[dofs], motor_bias=data.qfrc_bias[dofs], motor_limits=ceiling)
     if not np.isfinite(force).all() or np.max(np.abs(root @ force - data.qfrc_bias[:6])) > 1e-8:
         raise ValueError("Support reference root balance failed")
     for index, limb in enumerate((*feet, *hands)):
@@ -87,7 +107,10 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
     ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
     if not np.isfinite(torque).all() or np.any(np.abs(torque) > ceiling):
         raise ValueError("Support reference exceeds original motor capability")
-    return {"torques_Nm": {model.joint(int(j)).name: float(v) for j, v in zip(joints, torque)},
-            "contacts": dict(contacts), "forces_world_N": force.reshape(-1, 3).tolist(), "points_world_m": points,
-            "root_balance_residual": float(np.max(np.abs(root @ force - data.qfrc_bias[:6]))),
-            "scope": "estimated support reactions; only derived hinge motor torque is applied"}
+    result = {"torques_Nm": {model.joint(int(j)).name: float(v) for j, v in zip(joints, torque)},
+              "contacts": dict(contacts), "forces_world_N": force.reshape(-1, 3).tolist(), "points_world_m": points,
+              "root_balance_residual": float(np.max(np.abs(root @ force - data.qfrc_bias[:6]))),
+              "scope": "estimated support reactions; only derived hinge motor torque is applied"}
+    if mode == "constrained":
+        result["allocation_diagnostics"] = allocation_diagnostics
+    return result

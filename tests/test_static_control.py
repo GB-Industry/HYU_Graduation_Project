@@ -167,9 +167,16 @@ class StaticControlTests(unittest.TestCase):
                     "saturation_fraction": result.get("saturation_fraction"), "recovery": result.get("recovery")},
                     allow_nan=False), flush=True)
 
+    @classmethod
+    def tearDownClass(cls):
+        cls.results.clear()
+        cls.audits.clear()
+        cls.run_errors.clear()
+
     @staticmethod
     def audited_benchmark(dt, *, disturbance=None, observer=None):
         audits = []
+        initializations = 0
         native_step, native_control = mujoco.mj_step, static_control.compute_pose_control
         native_guard, native_sample = GraspManager.evaluate_and_update, ReadinessTracker.sample_after_step
         native_attach = GraspManager.attach
@@ -180,6 +187,8 @@ class StaticControlTests(unittest.TestCase):
                 return fixture
 
             def initialize(model, data, scene, profile, seed, intent):
+                nonlocal initializations
+                initializations += 1
                 audit = audits[-1]
 
                 def attach(manager, limb, region, force=False):
@@ -230,15 +239,15 @@ class StaticControlTests(unittest.TestCase):
                     audit.readiness_samples += 1
                 return native_sample(tracker, before)
 
-            stack.enter_context(patch("boulder_v1.contact_benchmarks.make_mixed_fixture", side_effect=factory))
-            initializer = stack.enter_context(patch("boulder_v1.static_state.initialize_static_reference", side_effect=initialize))
-            stack.enter_context(patch("mujoco.mj_step", side_effect=step))
-            stack.enter_context(patch("boulder_v1.static_control.compute_pose_control", side_effect=control))
+            stack.enter_context(patch("boulder_v1.contact_benchmarks.make_mixed_fixture", new=factory))
+            stack.enter_context(patch("boulder_v1.static_state.initialize_static_reference", new=initialize))
+            stack.enter_context(patch("mujoco.mj_step", new=step))
+            stack.enter_context(patch("boulder_v1.static_control.compute_pose_control", new=control))
             stack.enter_context(patch.object(GraspManager, "evaluate_and_update", guard))
             stack.enter_context(patch.object(ReadinessTracker, "sample_after_step", sample))
             result = static_control.run_static_benchmark(dt, disturbance=disturbance, observer=observer)
             audit = audits[-1]
-            audit.record(len(audits) == 1 and initializer.call_count == 1, "benchmark did not reuse exactly one Stage2 fixture")
+            audit.record(len(audits) == 1 and initializations == 1, "benchmark did not reuse exactly one Stage2 fixture")
             audit.record(np.array_equal(audit.fixture.data.qpos, audit.previous_qpos)
                          and np.array_equal(audit.fixture.data.qvel, audit.previous_qvel),
                          "generalized state assigned after final native step")
@@ -634,7 +643,7 @@ class StaticControlTests(unittest.TestCase):
                     return (2. * capacity, 0., 0.) if forced and limb == Limb.LEFT_HAND else original(limb, measured_data)
 
                 native = mujoco.mj_step
-                with patch.object(manager, "_reaction", side_effect=overloaded), \
+                with patch.object(manager, "_reaction", new=overloaded), \
                         patch("mujoco.mj_resetData", side_effect=AssertionError("overload reset")), \
                         patch("mujoco.mj_step", wraps=native) as step:
                     result = static_control.execute_static_hold(model, data, manager.scene, fixture.profile,
@@ -700,7 +709,7 @@ class StaticControlTests(unittest.TestCase):
                             foot, status=FootStatus.SLIPPING, supporting=False, slipping=True, tangential_speed=.02)})
                     return snapshot
 
-                with patch.object(manager, "contact_snapshot", side_effect=final_slip), \
+                with patch.object(manager, "contact_snapshot", new=final_slip), \
                         patch("mujoco.mj_resetData", side_effect=AssertionError("final endpoint reset")):
                     result = static_control.execute_static_hold(model, data, manager.scene, fixture.profile,
                                                                reference, manager, duration=duration,

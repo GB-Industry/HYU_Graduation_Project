@@ -1,4 +1,5 @@
 """Construction and mocked continuation contracts, not native climb certification."""
+from contextlib import ExitStack
 from dataclasses import FrozenInstanceError, asdict, replace
 import hashlib
 import sys
@@ -13,12 +14,29 @@ import numpy as np
 from boulder_v1 import climbing_skills as skills
 from boulder_v1.contact_geometry import ContactMode, canonical_geometry
 from boulder_v1.fatigue import HandFatigueState
+from boulder_v1.foot_planning import FootPathSpec
 from boulder_v1.grasp import ContactSnapshot, GraspManager, HandGraspState
 from boulder_v1.locomotion import get_state_summary
 from boulder_v1.rl_fixture import TaskConfig
 from boulder_v1.schema import Affordance, ClimberProfile, Limb, SourceType
 from boulder_v1.static_state import StaticReference, _integration_state
 from boulder_v1.support import FootContact, FootSupportState, FootStatus
+from boulder_v1.support_allocation import current_allocation_mode, support_allocation_scope
+
+
+def forbidden_native_step(*args, **kwargs):
+    raise AssertionError("No native integration in climbing skill contract tests")
+
+
+def setUpModule():
+    global native_guards
+    native_guards = ExitStack()
+    for name in ("mj_step", "mj_step1", "mj_step2"):
+        native_guards.enter_context(patch.object(mujoco, name, new=forbidden_native_step))
+
+
+def tearDownModule():
+    native_guards.close()
 
 
 MOVES = ((Limb.RIGHT_HAND, "reach_target"), (Limb.LEFT_FOOT, "foot_target"),
@@ -330,6 +348,162 @@ class ConstructionTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 skills.build_skill_fixture(task={"left_quality": 1., "right_quality": .3})
 
+    def test_outboard_is_new_derived_task_without_changing_archived_v2(self):
+        model, data, scene, profile, seed, inputs = skills.build_skill_fixture(layout="outboard")
+        design = inputs["outboard_geometry_design"]
+        self.assertEqual(inputs["geometry_version"], 3)
+        self.assertEqual(inputs["fixture"], "climbing_skill_outboard_two_level")
+        self.assertEqual(scene.contact_regions[:9], self.baseline[2].contact_regions)
+        self.assertEqual(scene.walls, self.baseline[2].walls)
+        self.assertEqual(scene.start_configuration, self.baseline[2].start_configuration)
+        np.testing.assert_array_equal(seed, self.baseline[4])
+        for old in range(self.baseline[0].ngeom):
+            original = self.baseline[0].geom(old)
+            for field in ("size", "pos", "quat", "contype", "conaffinity", "friction"):
+                np.testing.assert_array_equal(getattr(model.geom(original.name), field), getattr(original, field))
+        self.assertEqual(design["design_profile"], ClimberProfile("geometry_reference").to_dict())
+        self.assertEqual(design["construction_margin_m"], .02)
+        self.assertEqual(len(design["source_colliders"]), 21)
+        self.assertTrue(design["source_only"])
+        self.assertFalse(design["whole_motion_clearance_certified"] or design["native_success_certified"])
+        self.assertIn("NEW task", design["scope"])
+        requirements = []
+        for limb, first in ((Limb.LEFT_FOOT, "foot_target"), (Limb.RIGHT_FOOT, "right_foot_target")):
+            foot = design["feet"][limb.value]
+            band = foot["upper_ledge_z_band_m"]
+            source_bound = max(max(abs(c["minimum_world_m"][0]), abs(c["maximum_world_m"][0]))
+                               for c in design["source_colliders"]
+                               if c["minimum_world_m"][2] <= band[1] and c["maximum_world_m"][2] >= band[0])
+            self.assertAlmostEqual(foot["source_body_abs_x_bound_m"], source_bound)
+            self.assertAlmostEqual(source_bound, .1655)
+            self.assertAlmostEqual(foot["first_tier_shoe_abs_x_bound_m"], .3125)
+            requirement = max(source_bound, foot["first_tier_shoe_abs_x_bound_m"]) + foot["ledge_x_half_extent_m"] + .02
+            self.assertEqual(foot["required_abs_x_m"], requirement)
+            requirements.append(requirement)
+            target = scene.region(skills.LEVEL_TWO_TARGETS[limb])
+            self.assertEqual(target.position[1], -.36)
+            self.assertAlmostEqual(target.position[2] - scene.region(first).position[2], .18)
+            self.assertEqual(abs(target.position[0]), design["common_abs_x_m"])
+            self.assertAlmostEqual(abs(self.fixture[2].region(target.id).position[0]), .1275)
+        self.assertEqual(design["common_abs_x_m"], max(requirements))
+        self.assertAlmostEqual(design["common_abs_x_m"], .3925)
+        for name in ("reach_target_2", "left_reach_target_2"):
+            self.assertEqual(scene.region(name), self.fixture[2].region(name))
+        self.assertTrue(inputs["source_geometry_preflight"]["feasible"])
+        self.assertEqual([c["length_scale"] for c in design["declared_source_checks"]], [.95, 1., 1.05])
+        self.assertTrue(all(c["geometry"]["feasible"] for c in design["declared_source_checks"]))
+        self.assertEqual(data.time, 0.)
+        self.assertFalse(data.eq_active.any())
+        manager = GraspManager(model, data, scene, profile=profile)
+        for region in scene.contact_regions:
+            if Affordance.GRASP in region.affordances:
+                for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
+                    manager.registered_attachment(limb, region)
+        self.assertFalse(manager.initialized)
+
+    def test_outboard_coordinates_do_not_follow_actor_grip_or_morphology(self):
+        expected_scene = expected_design = None
+        base = ClimberProfile("actor")
+        for scale, grip in ((1., 850.), (.95, 425.), (1.05, 382.5)):
+            actor = replace(base, name=f"actor_{scale}_{grip}", grip_capacity=grip,
+                upper_arm_length=base.upper_arm_length * scale, forearm_length=base.forearm_length * scale,
+                thigh_length=base.thigh_length * scale, shin_length=base.shin_length * scale)
+            fixture = skills.build_skill_fixture(actor, .001, layout="outboard", task="left_grip_easy")
+            _, data, scene, returned, _, inputs = fixture
+            self.assertIs(returned, actor)
+            if expected_scene is None:
+                expected_scene, expected_design = scene, inputs["outboard_geometry_design"]
+            self.assertEqual(scene, expected_scene)
+            self.assertEqual(inputs["outboard_geometry_design"], expected_design)
+            self.assertTrue(inputs["source_geometry_preflight"]["feasible"])
+            self.assertEqual(data.time, 0.)
+
+    def test_outboard_rejects_failed_domain_inspection_without_searching_placement(self):
+        original = skills.inspect_pose_geometry
+        calls = []
+
+        def inspect(model, seed, pairs):
+            calls.append(skills._model_hash(model))
+            result = original(model, seed, pairs)
+            return replace(result, feasible=False, classification="UNCERTIFIED", reason="synthetic domain rejection") if len(calls) == 3 else result
+
+        with patch.object(skills, "inspect_pose_geometry", new=inspect), self.assertRaisesRegex(ValueError, "declared source domain"):
+            skills.build_skill_fixture(layout="outboard")
+        self.assertEqual(len(calls), 3)
+        with patch.object(skills, "make_rl_fixture", new=forbidden_native_step):
+            for options in ({"layout": "unknown"}, {"layout": True}, {"layout": "outboard", "levels": 1}):
+                with self.assertRaises(ValueError):
+                    skills.build_skill_fixture(**options)
+
+
+class SourcePreflightTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.short = skills.build_skill_fixture(levels=1)
+        cls.bad = skills.build_skill_fixture()
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.short, cls.bad
+
+    def session(self, fixture):
+        session = skills.NativeClimbingSession.__new__(skills.NativeClimbingSession)
+        session._bind(*fixture, foot_reference_mode="stock", execution_mode="training", keep_samples=False)
+        return session
+
+    def test_short_preflight_is_pure_and_does_not_initialize(self):
+        session = self.session(self.short)
+        before = _integration_state(session.model, session.data).tobytes(), skills._model_hash(session.model), session.seed.tobytes()
+        with ExitStack() as stack:
+            for owner, name in ((skills, "initialize_static_reference"), (skills, "execute_static_hold"),
+                                (GraspManager, "attach"), (mujoco, "mj_resetData")):
+                stack.enter_context(patch.object(owner, name, new=forbidden_native_step))
+            result = session.preflight_source()
+        self.assertTrue(result.feasible, result.reason)
+        self.assertEqual(result.pair_counts["moving_geoms"], 21)
+        self.assertEqual(before, (_integration_state(session.model, session.data).tobytes(),
+                                 skills._model_hash(session.model), session.seed.tobytes()))
+        self.assertFalse(session.initialized or session._initialization_attempted or session._stopped)
+        self.assertIsNone(session.source_geometry_preflight)
+        self.assertIsNone(session.manager)
+
+    def test_archived_bad_source_rejects_before_admission_capture_or_step(self):
+        session = self.session(self.bad)
+        before = _integration_state(session.model, session.data).tobytes()
+        with ExitStack() as stack:
+            for owner, name in ((skills, "initialize_static_reference"), (skills, "execute_static_hold"),
+                                (GraspManager, "attach"), (mujoco, "mj_resetData")):
+                stack.enter_context(patch.object(owner, name, new=forbidden_native_step))
+            with self.assertRaisesRegex(ValueError, "GEOMETRY_PREFLIGHT_FAILED.*left_shin_collider"):
+                session.initialize()
+        self.assertEqual(_integration_state(session.model, session.data).tobytes(), before)
+        self.assertFalse(session.initialized)
+        self.assertTrue(session._stopped and session._initialization_attempted)
+        self.assertIsNone(session.manager)
+        self.assertEqual(session.initial_static["status"], "GEOMETRY_PREFLIGHT_FAILED")
+        self.assertEqual(session.initial_static["steps"], 0)
+        self.assertEqual(session.initial_static["geometry_preflight"], session.source_geometry_preflight.to_dict())
+        for side, target in (("left", "foot_target_2"), ("right", "right_foot_target_2")):
+            violation = next(v for v in session.source_geometry_preflight.violations
+                             if set(v.geoms) == {f"{side}_shin_collider", f"geom_{target}"})
+            self.assertAlmostEqual(violation.distance_m, -.028208348754011507)
+        with self.assertRaisesRegex(RuntimeError, "only once"):
+            session.initialize()
+
+    def test_initialization_rechecks_geometry_instead_of_trusting_constructor_report(self):
+        session = skills.NativeClimbingSession(fixture="outboard_two_level")
+        self.assertTrue(session.fixture_inputs["source_geometry_preflight"]["feasible"])
+        hold = session.model.body("contact_foot_target_2")
+        hold.pos[0] = session.scene.region("left_foot").position[0]
+        before = _integration_state(session.model, session.data).tobytes()
+        with patch.object(skills, "initialize_static_reference", new=forbidden_native_step), \
+                patch.object(GraspManager, "attach", new=forbidden_native_step), \
+                self.assertRaisesRegex(ValueError, "GEOMETRY_PREFLIGHT_FAILED.*left_shin_collider"):
+            session.initialize()
+        self.assertFalse(session.source_geometry_preflight.feasible)
+        self.assertTrue(session.fixture_inputs["source_geometry_preflight"]["feasible"])
+        self.assertEqual(_integration_state(session.model, session.data).tobytes(), before)
+
 
 class ContinuationTests(unittest.TestCase):
     @classmethod
@@ -615,6 +789,128 @@ class ContinuationTests(unittest.TestCase):
         self.assertIs(self.session.last_selection, selector.return_value)
         self.foot.assert_not_called()
 
+    def test_explicit_stock_foot_request_is_forwarded_by_identity(self):
+        limb, target = MOVES[1]
+        foot = skills.FootRequest(limb, self.contacts[limb], target, lift_s=2., lift_m=.15,
+                                  reach_s=4., airborne_pitch_rad=.1)
+        move = self.session.move(limb, target, foot_request=foot)
+        self.assertIs(move["request"].foot_request, foot)
+        self.assertIs(self.calls[0][1].foot_request, foot)
+        self.assertIs(self.foot.call_args.args[4].foot_request, foot)
+        self.assertNotIn("allocation_mode", move)
+
+    def test_explicit_bounded_foot_request_is_not_overwritten_by_auto_staging(self):
+        self.session.foot_reference_mode = "bounded"
+        self.session.allocation_mode = "constrained"
+        limb, target = MOVES[1]
+        foot = skills.FootRequest(limb, self.contacts[limb], target, lift_s=2., lift_m=.15,
+                                  reach_s=4., airborne_pitch_rad=.1)
+        native = self.fake_transfer
+
+        def choose(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            self.assertIs(args[6].foot_request, foot)
+            return SimpleNamespace(feasible=True, motion=SimpleNamespace(prepare_s=4.))
+
+        def execute(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            self.assertIs(args[6].foot_request, foot)
+            return native(*args, **kwargs)
+
+        self.transfer.side_effect = execute
+        module = SimpleNamespace(choose_foot_reference=choose)
+        with patch.dict(sys.modules, {"boulder_v1.foot_reference_candidates": module}):
+            move = self.session.move(limb, target, foot_request=foot)
+        self.assertEqual(current_allocation_mode(), "legacy")
+        self.assertIs(move["request"].foot_request, foot)
+        self.assertEqual(move["allocation_mode"], "constrained")
+        self.assertEqual((foot.lift_s, foot.separation_m, foot.separation_s), (2., 0., 0.))
+        self.foot.assert_not_called()
+
+    def test_explicit_foot_mismatches_and_bad_parameters_are_atomic(self):
+        limb, target = MOVES[1]
+        foot = skills.FootRequest(limb, self.contacts[limb], target)
+        before = self.session._query_state()
+        marker = object()
+        self.session.last_selection = marker
+        cases = [object(), replace(foot, limb=Limb.RIGHT_FOOT), replace(foot, limb="LEFT_FOOT"),
+                 replace(foot, source="right_foot"), replace(foot, target="foot_target_2"),
+                 replace(foot, lift_s=.003), replace(foot, lift_m=float("nan"))]
+        for request in cases:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.session.move(limb, target, foot_request=request)
+        with self.assertRaises(ValueError):
+            self.session.move(*MOVES[0], foot_request=foot)
+        with patch.object(self.gm, "mode", ContactMode.IDEALIZED_DEBUG), self.assertRaises(ValueError):
+            self.session.move(limb, target, foot_request=foot)
+        mode = self.session.model.numeric("contact_mode").data
+        mode[0] = 1.
+        try:
+            with self.assertRaises(ValueError):
+                self.session.move(limb, target, foot_request=foot)
+        finally:
+            mode[0] = 0.
+        self.assertEqual(self.session._query_state(), before)
+        self.assertIs(self.session.last_selection, marker)
+        self.assertFalse(self.session._stopped)
+        self.hand.assert_not_called()
+        self.foot.assert_not_called()
+        self.transfer.assert_not_called()
+
+    def test_allocation_scope_owns_hand_query_and_executor_and_restores_outer_policy(self):
+        native = self.fake_transfer
+
+        def choose(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "legacy")
+            return self.selection
+
+        def execute(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "legacy")
+            return native(*args, **kwargs)
+
+        self.hand.side_effect, self.transfer.side_effect = choose, execute
+        with support_allocation_scope("constrained"):
+            move = self.session.move(*MOVES[0])
+            self.assertEqual(current_allocation_mode(), "constrained")
+        self.assertNotIn("allocation_mode", move)
+        self.assertEqual(current_allocation_mode(), "legacy")
+
+    def test_constrained_query_exception_restores_allocation_scope(self):
+        self.session.allocation_mode = "constrained"
+
+        def choose(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            raise ValueError("synthetic chooser rejection")
+
+        self.hand.side_effect = choose
+        with self.assertRaisesRegex(ValueError, "synthetic chooser rejection"):
+            self.session.move(*MOVES[0])
+        self.assertEqual(current_allocation_mode(), "legacy")
+        self.transfer.assert_not_called()
+
+    def test_constrained_executor_exception_restores_allocation_scope(self):
+        self.session.allocation_mode = "constrained"
+
+        def execute(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            raise RuntimeError("synthetic executor error")
+
+        self.transfer.side_effect = execute
+        with self.assertRaisesRegex(RuntimeError, "synthetic executor error"):
+            self.session.move(*MOVES[0])
+        self.assertTrue(self.session._stopped)
+        self.assertEqual(current_allocation_mode(), "legacy")
+
+    def test_allocation_mode_mutation_during_query_is_detected(self):
+        def choose(*args, **kwargs):
+            self.session.allocation_mode = "constrained"
+            return self.selection
+
+        self.hand.side_effect = choose
+        with self.assertRaisesRegex(RuntimeError, "Reference query mutated"):
+            self.session.move(*MOVES[0])
+        self.transfer.assert_not_called()
+
     def test_continuation_function_never_initializes_source_or_fatigue(self):
         session = self.session
         result = skills.execute_skill_sequence(session.model, session.data, session.scene, session.profile,
@@ -660,7 +956,9 @@ class ContinuationTests(unittest.TestCase):
             self.assertEqual(kwargs["score_window"], .5)
             return {"success": True, "status": "SUCCESS", "reason": "mock source"}
 
-        with patch.object(skills, "initialize_static_reference", return_value=(self.reference, self.gm)) as initialize, \
+        # This is mocked lifecycle plumbing, not a waiver for the archived bad source.
+        with patch.object(session, "preflight_source", return_value=SimpleNamespace(feasible=True)) as preflight, \
+                patch.object(skills, "initialize_static_reference", return_value=(self.reference, self.gm)) as initialize, \
                 patch.object(skills, "execute_static_hold", side_effect=hold) as static:
             self.assertIs(session.unwrapped, session)
             self.assertTrue(session.initialize()["success"])
@@ -668,6 +966,33 @@ class ContinuationTests(unittest.TestCase):
                 session.initialize()
         initialize.assert_called_once()
         static.assert_called_once()
+        preflight.assert_called_once()
+
+    def test_constrained_source_scope_covers_admission_and_hold_and_restores_on_error(self):
+        session = self.session
+        session.initialized = session._initialization_attempted = False
+        session.reference = session.manager = None
+        session.allocation_mode = "constrained"
+        calls = []
+
+        def admit(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            calls.append("admit")
+            return self.reference, self.gm
+
+        def hold(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            calls.append("hold")
+            raise ValueError("synthetic hold error")
+
+        with patch.object(session, "preflight_source", return_value=SimpleNamespace(feasible=True)), \
+                patch.object(skills, "initialize_static_reference", new=admit), \
+                patch.object(skills, "execute_static_hold", new=hold):
+            with self.assertRaisesRegex(ValueError, "synthetic hold error"):
+                session.initialize()
+        self.assertEqual(calls, ["admit", "hold"])
+        self.assertTrue(session._stopped)
+        self.assertEqual(current_allocation_mode(), "legacy")
 
     def test_source_failure_cannot_execute_a_move(self):
         self.session._stopped = True
@@ -705,6 +1030,45 @@ class ContinuationTests(unittest.TestCase):
             skills.run_skill_sequence(self.spec(1, rise=None), task=task)
         self.assertIs(create.call_args.kwargs["task"], task)
 
+    def test_outboard_constructor_and_allocation_mode_helpers_preserve_default_kwargs(self):
+        with patch.object(skills, "build_skill_fixture", return_value=self.fixture) as build:
+            session = skills.NativeClimbingSession(fixture="outboard_two_level", allocation_mode="constrained")
+        build.assert_called_once_with(None, .002, levels=2, task=None, layout="outboard")
+        self.assertEqual(session.allocation_mode, "constrained")
+        for mode in ("legacy", "constrained"):
+            with patch.object(skills, "NativeClimbingSession", return_value=self.session) as create, \
+                    patch.object(self.session, "initialize", return_value={"success": True}):
+                result = skills.run_skill_sequence(self.spec(1, rise=None), allocation_mode=mode)
+            if mode == "legacy":
+                self.assertNotIn("allocation_mode", create.call_args.kwargs)
+                self.assertNotIn("allocation_mode", result)
+                self.assertNotIn("foot_path", create.call_args.kwargs)
+                self.assertNotIn("planning_config", result)
+            else:
+                self.assertEqual(create.call_args.kwargs["allocation_mode"], "constrained")
+                self.assertEqual(result["allocation_mode"], "constrained")
+
+    def test_continuation_helper_binds_constrained_mode_without_initialization(self):
+        def choose(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            return self.selection
+
+        self.hand.side_effect = choose
+        result = skills.execute_skill_sequence(self.session.model, self.session.data, self.session.scene,
+            self.session.profile, self.reference, self.gm, self.spec(1, rise=None), allocation_mode="constrained")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["moves"][0]["allocation_mode"], "constrained")
+        self.assertEqual(current_allocation_mode(), "legacy")
+        self.gm.enable_fatigue.assert_not_called()
+
+    def test_invalid_allocation_mode_rejected_by_binding_without_changing_outer_scope(self):
+        for mode in (None, True, "greedy", ""):
+            session = skills.NativeClimbingSession.__new__(skills.NativeClimbingSession)
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                session._bind(*self.fixture, foot_reference_mode="stock", execution_mode="training",
+                              keep_samples=False, allocation_mode=mode)
+            self.assertEqual(current_allocation_mode(), "legacy")
+
     def test_spec_is_frozen_and_ids_are_validated_before_execution(self):
         spec = self.spec()
         with self.assertRaises(FrozenInstanceError):
@@ -721,6 +1085,264 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.session.execute(skills.SequenceSpec("bad_affordance", ((Limb.RIGHT_HAND, "foot_target"),), spec.goal_contacts))
         self.transfer.assert_not_called()
+
+
+class PlannedSessionTests(unittest.TestCase):
+    """Synthetic continuation with real nominal geometry queries, never a native rollout."""
+    snapshot = ContinuationTests.snapshot
+    fake_transfer = ContinuationTests.fake_transfer
+    spec = ContinuationTests.spec
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = skills.build_skill_fixture(levels=1)
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.fixture
+
+    def setUp(self):
+        ContinuationTests.setUp(self)
+        self.path = FootPathSpec()
+        self.session.foot_path = self.path
+        self.session.foot_reference_mode = "bounded"
+        pose = tuple(self.fixture[4])
+        self.assessment = SimpleNamespace(feasible=True, preparation_qpos=(pose, pose),
+            diagnostics={"reach_results": ({"phase": "clearance", "result": {"qpos": pose}},
+                                           {"phase": "reach", "result": SimpleNamespace(qpos=pose)})})
+        self.selection.selected_name = "synthetic-hand"
+        self.selection.assessments = (("synthetic-hand", self.assessment),)
+        self.foot_selection = SimpleNamespace(feasible=True, selected_name="synthetic-foot",
+            assessments=(("synthetic-foot", self.assessment),), motion=SimpleNamespace(prepare_s=4.))
+        self.foot_selector = Mock(return_value=self.foot_selection)
+        self.enterContext(patch.dict(sys.modules, {"boulder_v1.foot_reference_candidates":
+                                                  SimpleNamespace(choose_foot_reference=self.foot_selector)}))
+
+    def blocking_model(self):
+        model, _, scene, profile, seed, _ = self.fixture
+        scratch = mujoco.MjData(model)
+        scratch.qpos[:] = seed
+        mujoco.mj_kinematics(model, scratch)
+        position = scratch.geom("pelvis_geom").xpos + [.25, .05, 0.]
+        tree = ET.fromstring(skills.build_mjcf(scene, profile))
+        ET.SubElement(tree.find("worldbody"), "geom", name="nominal_body_obstacle", type="box",
+                      size=".02 .02 .02", pos=" ".join(map(str, position)))
+        model = mujoco.MjModel.from_xml_string(ET.tostring(tree, encoding="unicode"))
+        data = mujoco.MjData(model)
+        data.qpos[:] = seed
+        self.session.model = self.gm.model = model
+        self.session.data = self.gm.data = data
+        endpoint = seed.copy()
+        endpoint[0] += .5
+        return tuple(seed), tuple(endpoint)
+
+    def test_execute_automatically_uses_one_default_path_for_both_feet(self):
+        self.session.allocation_mode = "constrained"
+        native = self.fake_transfer
+        native_geometry = skills.inspect_path_geometry
+        scopes = []
+
+        def execute(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            return native(*args, **kwargs)
+
+        def inspect(*args, **kwargs):
+            scopes.append(current_allocation_mode())
+            return native_geometry(*args, **kwargs)
+
+        def hand(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            return self.selection
+
+        def foot(*args, **kwargs):
+            self.assertEqual(current_allocation_mode(), "constrained")
+            return self.foot_selection
+
+        self.hand.side_effect = hand
+        self.foot_selector.side_effect = foot
+        self.transfer.side_effect = execute
+        with patch.object(skills, "inspect_path_geometry", new=inspect), support_allocation_scope("legacy"):
+            result = self.session.execute(self.spec(4, rise=None))
+            self.assertEqual(current_allocation_mode(), "legacy")
+        self.assertTrue(result["success"], result["reason"])
+        self.assertEqual(result["completed_moves"], 4)
+        self.assertEqual(len(self.foot_selector.call_args_list), 2)
+        for call in self.foot_selector.call_args_list:
+            self.assertIs(call.args[6].foot_request.path, self.path)
+        for _, request, _ in self.calls:
+            if request.limb.is_foot:
+                self.assertIs(request.foot_request.path, self.path)
+        self.assertEqual(scopes, ["constrained"] * 6)
+        for move in result["moves"]:
+            self.assertTrue(move["geometry_preflight"]["feasible"])
+            self.assertFalse(move["geometry_preflight"]["continuous_certified"])
+            self.assertFalse(move["geometry_preflight"]["actual_shaper_certified"])
+            self.assertEqual(move["planning_config"], result["planning_config"])
+        config = result["planning_config"]
+        self.assertEqual(config["foot_path"], asdict(self.path))
+        self.assertEqual(config["allocation_mode"], "constrained")
+        self.assertFalse(config["native_success_certified"])
+        self.foot.assert_not_called()
+
+    def test_explicit_request_overrides_default_path_without_replacement(self):
+        override = replace(self.path, outward_m=.03, lift_s=6.)
+        limb, target = MOVES[1]
+        foot = skills.FootRequest(limb, self.contacts[limb], target, path=override)
+        move = self.session.move(limb, target, foot_request=foot)
+        self.assertTrue(move["success"], move["reason"])
+        self.assertIs(self.calls[0][1].foot_request, foot)
+        self.assertIs(self.foot_selector.call_args.args[6].foot_request, foot)
+        self.assertIs(foot.path, override)
+        self.assertIs(self.session.foot_path, self.path)
+        self.assertIsNot(foot.path, self.session.foot_path)
+        self.assertEqual(move["planning_config"]["foot_path"], asdict(self.path))
+        self.assertEqual(move["planning_config"]["foot_path_role"], "session_default")
+        self.assertEqual(move["planning_config"]["effective_foot_path"], asdict(override))
+
+    def test_explicit_legacy_request_can_also_override_default_planning(self):
+        limb, target = MOVES[1]
+        foot = skills.FootRequest(limb, self.contacts[limb], target)
+        move = self.session.move(limb, target, foot_request=foot)
+        self.assertTrue(move["success"], move["reason"])
+        self.assertIs(self.calls[0][1].foot_request, foot)
+        self.assertIsNone(foot.path)
+        self.assertIsNone(move["planning_config"]["effective_foot_path"])
+
+    def test_hand_path_joins_preparation_and_revokes_only_moving_source(self):
+        native = skills.inspect_path_geometry
+        received = []
+
+        def inspect(model, poses, allowed_pairs=(), **kwargs):
+            received.append((tuple(map(tuple, poses)), allowed_pairs, kwargs))
+            return native(model, poses, allowed_pairs, **kwargs)
+
+        with patch.object(skills, "inspect_path_geometry", new=inspect):
+            move = self.session.move(*MOVES[0])
+        self.assertTrue(move["success"], move["reason"])
+        self.assertEqual(len(received), 2)
+        source = skills.contact_pairs(self.session.model, self.contacts | {Limb.RIGHT_HAND: "right_hand"})
+        self.assertEqual(received[0][1], source)
+        self.assertEqual(received[1][0][0], self.assessment.preparation_qpos[-1])
+        policies = received[1][2]["policies"]
+        source_pair = ("right_hand_geom", "geom_right_hand")
+        target_pair = ("right_hand_geom", "geom_reach_target")
+        self.assertIn(source_pair, policies[0])
+        self.assertIn(source_pair, policies[1])
+        self.assertNotIn(source_pair, policies[2])
+        self.assertTrue(all(target_pair in policy for policy in policies))
+        self.assertNotIn(("right_hand_geom", "geom_left_hand"), {pair for policy in policies for pair in policy})
+        self.assertEqual(move["geometry_preflight"]["hand_reach"]["classification"], "SAMPLED_CLEAR")
+
+    def test_hand_midpath_body_obstruction_rejects_atomically_before_execution(self):
+        source, endpoint = self.blocking_model()
+        self.assessment.preparation_qpos = (source, source)
+        self.assessment.diagnostics = {"reach_results": ({"result": {"qpos": source}}, {"result": {"qpos": endpoint}})}
+        before = self.session._query_state()
+        move = self.session.move(*MOVES[0])
+        self.assertFalse(move["success"])
+        self.assertEqual(move["status"], "GEOMETRY_PREFLIGHT_FAILED")
+        self.assertEqual(move["steps"], 0)
+        self.assertEqual(self.session._query_state(), before)
+        self.assertTrue(move["geometry_preflight"]["preparation"]["feasible"])
+        report = move["geometry_preflight"]["hand_reach"]
+        self.assertFalse(report["feasible"])
+        self.assertTrue(any("nominal_body_obstacle" in v["geoms"] and "pelvis_geom" in v["geoms"]
+                            and v["path_parameter"] == 1.5 for v in report["violations"]), report)
+        self.assertTrue(self.session._stopped)
+        self.transfer.assert_not_called()
+
+    def test_common_foot_preparation_obstruction_is_also_checked(self):
+        source, endpoint = self.blocking_model()
+        self.assessment.preparation_qpos = (source, endpoint)
+        move = self.session.move(*MOVES[1])
+        self.assertFalse(move["success"])
+        self.assertEqual(move["status"], "GEOMETRY_PREFLIGHT_FAILED")
+        self.assertFalse(move["geometry_preflight"]["preparation"]["feasible"])
+        self.assertIsNone(move["geometry_preflight"]["hand_reach"])
+        self.assertEqual(move["steps"], 0)
+        self.transfer.assert_not_called()
+
+    def test_missing_selected_or_hand_path_evidence_fails_closed(self):
+        del self.selection.assessments
+        before = self.session._query_state()
+        move = self.session.move(*MOVES[0])
+        self.assertEqual(move["status"], "GEOMETRY_PREFLIGHT_UNRESOLVED")
+        self.assertEqual(move["steps"], 0)
+        self.assertEqual(self.session._query_state(), before)
+        self.transfer.assert_not_called()
+
+    def test_missing_reach_poses_are_not_invented(self):
+        self.assessment.diagnostics = {"reach_results": ()}
+        with patch.object(skills, "inspect_path_geometry", new=forbidden_native_step):
+            move = self.session.move(*MOVES[0])
+        self.assertEqual(move["status"], "GEOMETRY_PREFLIGHT_UNRESOLVED")
+        self.assertEqual(move["steps"], 0)
+        self.transfer.assert_not_called()
+
+    def test_stock_foot_without_selected_preparation_fails_closed(self):
+        self.session.foot_reference_mode = "stock"
+        move = self.session.move(*MOVES[1])
+        self.assertEqual(move["status"], "GEOMETRY_PREFLIGHT_UNRESOLVED")
+        self.assertEqual(move["steps"], 0)
+        self.assertIn("bounded assessment evidence", move["reason"])
+        self.transfer.assert_not_called()
+
+    def test_bounded_foot_missing_preparation_poses_fails_closed(self):
+        self.assessment.preparation_qpos = ()
+        with patch.object(skills, "inspect_path_geometry", new=forbidden_native_step):
+            move = self.session.move(*MOVES[1])
+        self.assertEqual(move["status"], "GEOMETRY_PREFLIGHT_UNRESOLVED")
+        self.assertEqual(move["steps"], 0)
+        self.transfer.assert_not_called()
+
+    def test_geometry_query_cannot_mutate_default_path_configuration(self):
+        def inspect(*args, **kwargs):
+            self.session.foot_path = replace(self.path, outward_m=.03)
+            raise ValueError("synthetic geometry error")
+
+        with patch.object(skills, "inspect_path_geometry", new=inspect), \
+                self.assertRaisesRegex(RuntimeError, "Reference query mutated"):
+            self.session.move(*MOVES[0])
+        self.transfer.assert_not_called()
+
+    def test_constructor_binding_validate_path_type_and_native_clock(self):
+        with self.assertRaises(FrozenInstanceError):
+            self.path.lift_s = 1.
+        invalid = (object(), asdict(self.path), replace(self.path, lift_s=.003),
+                   replace(self.path, separation_m=0.), replace(self.path, bridge_s=1.001))
+        for path in invalid:
+            session = skills.NativeClimbingSession.__new__(skills.NativeClimbingSession)
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                session._bind(*self.fixture, foot_reference_mode="bounded", execution_mode="training",
+                              keep_samples=False, foot_path=path)
+        with patch.object(skills, "build_skill_fixture", return_value=self.fixture):
+            session = skills.NativeClimbingSession(fixture="short", foot_reference_mode="bounded", foot_path=self.path)
+        self.assertIs(session.foot_path, self.path)
+        self.assertFalse(session.initialized)
+
+    def test_constructor_checks_path_against_its_actual_one_ms_model(self):
+        path = replace(self.path, bridge_s=1.001)
+        with self.assertRaisesRegex(ValueError, "integral native intervals"):
+            path.validate(.002)
+        session = skills.NativeClimbingSession(timestep=.001, fixture="short",
+            foot_reference_mode="bounded", foot_path=path)
+        self.assertIs(session.foot_path, path)
+        self.assertEqual(session.model.opt.timestep, .001)
+        self.assertFalse(session.initialized)
+
+    def test_run_and_continuation_helpers_forward_path_without_initialization(self):
+        with patch.object(skills, "NativeClimbingSession", return_value=self.session) as create, \
+                patch.object(self.session, "initialize", return_value={"success": True}):
+            result = skills.run_skill_sequence(self.spec(1, rise=None), foot_reference_mode="bounded", foot_path=self.path)
+        self.assertIs(create.call_args.kwargs["foot_path"], self.path)
+        self.assertEqual(result["planning_config"]["foot_path"], asdict(self.path))
+        result = skills.execute_skill_sequence(self.session.model, self.session.data, self.session.scene,
+            self.session.profile, self.session.reference, self.gm,
+            skills.SequenceSpec("next_left", (MOVES[2],), {Limb.LEFT_HAND: MOVES[2][1]}),
+            foot_reference_mode="bounded", foot_path=self.path)
+        self.assertTrue(result["success"], result["reason"])
+        self.assertEqual(result["planning_config"]["foot_path"], asdict(self.path))
+        self.gm.enable_fatigue.assert_not_called()
 
 
 if __name__ == "__main__":

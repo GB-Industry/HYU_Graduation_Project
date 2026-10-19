@@ -113,10 +113,10 @@ class FootTransferTests(unittest.TestCase):
                 display_data.eq_active[:] = False
                 display_data.xfrc_applied[:] = 999.
 
-            with patch.object(ft, "compute_pose_control", side_effect=control), \
-                    patch.object(ft, "initialize_static_reference", side_effect=admit), \
-                    patch.object(ft, "solve_foot_reference", side_effect=ik), \
-                    patch("mujoco.mj_step", side_effect=step):
+            with patch.object(ft, "compute_pose_control", new=control), \
+                    patch.object(ft, "initialize_static_reference", new=admit), \
+                    patch.object(ft, "solve_foot_reference", new=ik), \
+                    patch("mujoco.mj_step", new=step):
                 result = ft.execute_foot_transfer(*args, ft.FootRequest(Limb.LEFT_FOOT, "left_foot", "foot_target"),
                                                   observer=observer)
             for n, values in compiled.items():
@@ -333,7 +333,7 @@ class FootTransferTests(unittest.TestCase):
             rows.append(row)
             if not row["terminal"]:
                 self.data.qpos[0] += .00001
-        with patch.object(ft, "compute_pose_control", side_effect=control):
+        with patch.object(ft, "compute_pose_control", new=control):
             result = ft.execute_foot_transfer(*self.args, self.request, observer=observer)
         self.assertEqual(result["status"], "CONTROL_FAILURE")
         self.assertIn("outside the authoritative", result["reason"])
@@ -353,7 +353,7 @@ class FootTransferTests(unittest.TestCase):
                     if self.data.time > initial_time and ((measured is self.data) == (epoch == "applied_preintegration_solve")):
                         return (("left_shin_geom", "geom_left_foot"),)
                     return original(model, measured, allowed)
-                with patch.object(ft, "_unexpected_loaded_contacts", side_effect=contacts):
+                with patch.object(ft, "_unexpected_loaded_contacts", new=contacts):
                     result = ft.execute_foot_transfer(*self.args, self.request)
                 self.assertEqual(result["status"], "CONTACT_LOSS")
                 self.assertEqual(result["steps"], 1)
@@ -366,7 +366,7 @@ class FootTransferTests(unittest.TestCase):
             if measured is self.data and self.data.time > 2. and limb == Limb.LEFT_HAND:
                 return (851., 0., 0.)
             return native_reaction(limb, measured)
-        with patch.object(self.manager, "_reaction", side_effect=reaction):
+        with patch.object(self.manager, "_reaction", new=reaction):
             result = ft.execute_foot_transfer(*self.args, self.request)
         self.assertEqual(result["status"], "GRIP_FAILURE")
         self.assertEqual(result["steps"], 1)
@@ -387,7 +387,7 @@ class FootTransferTests(unittest.TestCase):
                 self.data.qfrc_applied[5] = .25
                 raise RuntimeError("unexpected guard after owned force")
             return original(model, measured, allowed)
-        with patch.object(ft, "_unexpected_loaded_contacts", side_effect=contacts):
+        with patch.object(ft, "_unexpected_loaded_contacts", new=contacts):
             result = ft.execute_foot_transfer(*self.args, self.request, fault="support_loss",
                                               observer=lambda row, *_: rows.append(row))
         np.testing.assert_array_equal(seen, [[1500., 0., 0.]])
@@ -421,7 +421,7 @@ class FootTransferTests(unittest.TestCase):
             data.time = 0.
             data.ctrl[:] = 0.
             data.eq_active[:] = False
-        with patch("mujoco.mj_step", side_effect=recover):
+        with patch("mujoco.mj_step", new=recover):
             result = ft.execute_foot_transfer(*self.args, self.request)
         self.assertEqual(result["steps"], 1)
         self.assertEqual(result["duration_s"], .002)

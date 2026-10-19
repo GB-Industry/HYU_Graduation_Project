@@ -18,6 +18,7 @@ from .locomotion import get_state_summary
 from .runtime import compute_pose_control, validate_reference_pose
 from .static_state import FEET, HANDS, ReadinessTracker, _finite_state, _unexpected_loaded_contacts
 from .support import fresh_data
+from .support_allocation import allocate_support_forces, current_allocation_mode
 
 
 class StaticStatus(str, Enum):
@@ -30,14 +31,19 @@ class StaticStatus(str, Enum):
     NONFINITE_STATE = "NONFINITE_STATE"
 
 
-def estimate_static_feedforward(model, scene, profile, reference, *, grip_capacities=None):
+def estimate_static_feedforward(model, scene, profile, reference, *, grip_capacities=None, allocation_mode=None):
     """Minimum-change six-root-row balance at real overlap centers, checked not optimized.
 
     Nominal weight shares are 45% per foot and 5% per hand. An ordinary NumPy
     least-squares projection balances root force/moment. Only derived hinge torque
     is commanded. Friction, hand capacity and original motor ceilings must admit
     this candidate; failure means this estimate failed, not physical infeasibility.
+    None inherits the explicit allocation scope (legacy by default). Opt-in
+    constrained estimates do not certify native or impedance-feedback headroom.
     """
+    mode = current_allocation_mode() if allocation_mode is None else allocation_mode
+    if not isinstance(mode, str) or mode not in ("legacy", "constrained"):
+        raise ValueError("allocation_mode must be 'legacy' or 'constrained'")
     validate_reference_pose(model, reference.qpos)
     scratch = mujoco.MjData(model)
     scratch.qpos[:] = reference.qpos
@@ -66,6 +72,19 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
     root = jacobian[:6]
     base = np.array(nominal)
     forces = base + np.linalg.lstsq(root, scratch.qfrc_bias[:6] - root @ base, rcond=None)[0]
+    if mode == "constrained":
+        joints = model.actuator_trnid[:, 0]
+        dofs = model.jnt_dofadr[joints]
+        ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
+        forces, allocation_diagnostics = allocate_support_forces(
+            root, scratch.qfrc_bias[:6], base,
+            foot_constraints={i: (canonical_geometry(scene.region(reference.contact_intent[l])).foot_surface_frame.rotation,
+                                    min(1.8, scene.region(reference.contact_intent[l]).friction))
+                              for i, l in enumerate((*FEET, *HANDS)) if l.is_foot},
+            hand_capacities={i: bounded_capacity(effective_grip_capacity(
+                profile, scene.region(reference.contact_intent[l]), scene.region(reference.contact_intent[l]).normal),
+                l, grip_capacities) for i, l in enumerate((*FEET, *HANDS)) if l.is_hand},
+            motor_rows=jacobian[dofs], motor_bias=scratch.qfrc_bias[dofs], motor_limits=ceiling)
     balance = root @ forces - scratch.qfrc_bias[:6]
     if not np.isfinite(forces).all() or np.max(np.abs(balance)) > 1e-8:
         raise ValueError("Static feedforward root balance did not converge")
@@ -85,10 +104,13 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
     ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
     if not np.isfinite(torque).all() or np.any(np.abs(torque) > ceiling):
         raise ValueError("Static force estimate exceeds available motor torque")
-    return {"torques_Nm": {model.joint(int(j)).name: float(v) for j, v in zip(joints, torque)},
-            "planned_forces_world_N": forces.reshape(4, 3).tolist(), "support_points_world_m": points,
-            "max_root_balance_residual": float(np.max(np.abs(balance))),
-            "scope": "reference force estimate; only derived hinge torques applied, no root/contact injection"}
+    result = {"torques_Nm": {model.joint(int(j)).name: float(v) for j, v in zip(joints, torque)},
+              "planned_forces_world_N": forces.reshape(4, 3).tolist(), "support_points_world_m": points,
+              "max_root_balance_residual": float(np.max(np.abs(balance))),
+              "scope": "reference force estimate; only derived hinge torques applied, no root/contact injection"}
+    if mode == "constrained":
+        result["allocation_diagnostics"] = allocation_diagnostics
+    return result
 
 
 @execution_boundary

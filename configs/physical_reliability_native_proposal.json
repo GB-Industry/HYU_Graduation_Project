@@ -1,0 +1,61 @@
+{
+  "milestone": "6B-3R",
+  "status": "PROPOSAL_ONLY_REQUIRES_SEPARATE_APPROVAL",
+  "native_authorized": false,
+  "training_authorized": false,
+  "historical_attempts_spent": 18,
+  "historical_remaining_slot_available": false,
+  "physical_source_base": "873bf1b978ba505eecd2f14b935374eed46d6bf0",
+  "new_budget_requested_automatically": false,
+  "maximum_new_episodes_proposed": 8,
+  "maximum_wall_s_proposed": 7200,
+  "publication_audit_reserve_s": 900,
+  "workers_proposed": 2,
+  "blas_threads_per_worker": 1,
+  "maximum_process_tree_rss_bytes_proposed": 4294967296,
+  "maximum_episode_wall_s_proposed": 1500,
+  "estimate": "Approximately 60-110 wall-minutes if all gates pass, with an absolute two-hour ceiling including preflight, execution, collection and audit. Four small mirrored timestep checks, one contact-order check, one currently blocked weak-capability check, and conditional six/eight-transfer jobs. Stop early rather than replace rejected jobs. Use one worker if measured two-worker RSS or CPU contention is excessive.",
+  "runner_status": "No native execution entry point is provided by this proposal. Historical core-37 runners must keep rejecting this changed producer. A future authorized runner must freeze this complete source tree and exact per-job requests before any dispatch.",
+  "preflight_report": "outputs/physical-reliability-final/report.json",
+  "required_release_checks": [
+    "Separate explicit user approval of native episodes, wall/RSS limits and producer freeze; no carry-over from earlier recovery",
+    "Every exact job source passes complete collidable-body geometry inspection with intended contact identities before initialization",
+    "Exact job path passes full-pose IK, ROM, shaper reproduction and native-grid speed/acceleration checks at its own timestep",
+    "Bounded whole-body path samples and support estimates pass, with unknown between-sample geometry, future fatigue and tracking explicitly retained",
+    "Repeat measured-phase planning with the current reference/velocity and actual root; reject without reference reset or state adoption",
+    "Any deterministic path, support or geometry failure leaves its job blocked; do not substitute another motion after observing a failed native result"
+  ],
+  "common_controller": {
+    "foot_reference_mode": "bounded",
+    "allocation_mode": "constrained",
+    "path": {"lift_s": 8.0, "reach_s": 8.0, "separation_s": 2.0, "bridge_s": 2.0, "separation_m": 0.01, "clearance_m": 0.02, "outward_m": 0.01, "airborne_pitch_rad": 0.0, "clearance_margin_m": 0.001},
+    "timing_note": "Explicit 2x retiming of FootPathSpec, not automatic stretching. Prefix-specific canonical jobs may declare toe-down -0.25 before their freeze only if exact preflight admits it. Measured replans retain declared timing; failure does not authorize retuning.",
+    "native_guards_changed": false,
+    "reference_speed_rad_s": 0.5,
+    "reference_acceleration_rad_s2": 2.0
+  },
+  "experiments": [
+    {"id":"LF-bench-2ms","timestep_s":0.002,"fixture":"canonical small-step bench: source plus 20mm up and 105mm outboard","intent":"One complete native LF transfer, including true separation, touchdown, loading and readiness","requires_success":[],"release":"Exact source/path/support preflight at2ms; no motion inferred from the old bench's historical success"},
+    {"id":"RF-bench-2ms","timestep_s":0.002,"fixture":"Explicit mirrored small-step bench, compiled before episode","intent":"Mirrored complete transfer with constrained allocation and continuous references","requires_success":[],"release":"Same static requirements, mirrored geometry not remapped live"},
+    {"id":"LF-bench-1ms","timestep_s":0.001,"fixture":"Identical fixed LF bench","intent":"Timestep robustness and liftoff margin","requires_success":["LF-bench-2ms"],"release":"Independent1ms path/rate checks, not interpolation of2ms acceptance"},
+    {"id":"RF-bench-1ms","timestep_s":0.001,"fixture":"Identical fixed RF bench","intent":"Mirror/timestep robustness","requires_success":["RF-bench-2ms"],"release":"Independent1ms path/rate checks"},
+    {"id":"D-short-2ms","timestep_s":0.002,"fixture":"Unchanged short geometry, fixed L=1/R=.3 hand qualities, strong profile","intent":"LH upper -> RH upper -> RF step, one state-continuous native episode","requires_success":["LF-bench-2ms","RF-bench-2ms"],"release":"Nominal prefix and exact measured-phase path checks; saved terminal-state static checks are not this episode's source admission"},
+    {"id":"weak-B-2ms","timestep_s":0.002,"fixture":"Same short geometry and qualities, weak profile","intent":"Assess whether improved allocation permits an actual complete B recipe","requires_success":["LF-bench-2ms","RF-bench-2ms"],"release":"BLOCKED while weak-B's deterministic local reach-IK/reference failure remains. Static force redistribution alone cannot release this job"},
+    {"id":"six-outboard-2ms","timestep_s":0.002,"fixture":"New explicitly labelled geometry-v3 outboard_two_level task","intent":"RH -> LF -> LH -> RF -> RH tier2 -> LH tier2 without reset","requires_success":["LF-bench-1ms","RF-bench-1ms","D-short-2ms"],"release":"All nominal preparation/flight/hand-reach preflights and actual source geometry pass; source-only clearance is insufficient"},
+    {"id":"eight-outboard-2ms","timestep_s":0.002,"fixture":"Same new geometry-v3 task, not a modification of archivedv2","intent":"Reach all four tier2 contacts through eight connected transfers","requires_success":["six-outboard-2ms"],"release":"Separate tier2 foot path/support preflights pass; never spend this job on an unresolved deterministic obstruction"}
+  ],
+  "native_acceptance": [
+    "Zero undeclared applied forces, resets between moves, root actuation, scratch-pose adoption or fabricated contact state",
+    "No source recontact after genuine native separation; no unintended loaded contact, stance slip or grip-capacity breach",
+    "Own admissible touchdown, more than5N support sustained0.1s, full native loading and0.5s current readiness",
+    "Original ROM, torque, capture, force-epoch, fatigue ownership and motion safety guards remain authoritative",
+    "Continuous sequences require every move's exact state/reference continuation and actual final contact goals; positive pelvis rise alone is not success"
+  ],
+  "evidence_to_record": [
+    "Immutable source/model/fixture/request hashes and write-ahead dispatch receipts, without loading or modifying old checkpoints",
+    "Source, native action and fatigue counts; desired/shaped/measured foot frames with references and rate limits at liftoff",
+    "Applied and fresh-endpoint epochs separately; release distance, source contacts, touchdown, acquisition, loading and readiness",
+    "Allocation mode, predicted force/torque margins versus measured contacts, phasewise path plans and bounded diagnostics",
+    "Physical failure, local controller rejection and incomplete execution kept separate; no automatic retry or result-based job replacement"
+  ]
+}

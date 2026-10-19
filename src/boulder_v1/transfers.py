@@ -92,6 +92,10 @@ def _request_error(scene, request, dt):
                     or not math.isfinite(foot.airborne_pitch_rad) or abs(foot.airborne_pitch_rad) > math.pi / 6):
                 return foot_error
             foot_transfer._validate_separation(foot, dt)
+            if foot.path is not None:
+                if not isinstance(foot.path, foot_transfer.FootPathSpec):
+                    return foot_error
+                foot.path.validate(dt)
         except (OverflowError, TypeError, ValueError):
             return foot_error
     primitive = "hand" if request.limb.is_hand else "foot"

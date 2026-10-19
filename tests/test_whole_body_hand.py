@@ -59,6 +59,10 @@ class WholeBodyHandContractTests(unittest.TestCase):
             cls.model, cls.data, cls.scene, cls.profile, cls.seed, cls.scene.start_configuration)
         cls.goal = demo.hand_motion(cls.model, cls.reference)
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.model, cls.data, cls.scene, cls.profile, cls.seed, cls.reference, cls.manager, cls.goal
+
     def test_source_geometry_and_original_physical_contract(self):
         original, _, scene, profile, seed = transfers.make_transfer_fixture(.002)
         self.assertEqual(self.profile.to_dict(), profile.to_dict())
@@ -104,7 +108,7 @@ class WholeBodyHandContractTests(unittest.TestCase):
             admissions.append(result[0])
             return result
 
-        with patch.object(static_state, "initialize_static_reference", side_effect=admit), \
+        with patch.object(static_state, "initialize_static_reference", new=admit), \
                 patch("mujoco.mj_step", side_effect=AssertionError("geometry stepped physics")):
             frames, path, endpoint = motion.prepare_whole_body(
                 self.model, self.scene, self.profile, self.reference, self.goal,
@@ -321,14 +325,14 @@ class WholeBodyHandNativeTests(unittest.TestCase):
                 unchanged(model, live)
 
             with ExitStack() as stack:
-                stack.enter_context(patch.object(demo, "make_whole_body_fixture", side_effect=factory))
-                stack.enter_context(patch("mujoco.mj_step", side_effect=step))
+                stack.enter_context(patch.object(demo, "make_whole_body_fixture", new=factory))
+                stack.enter_context(patch("mujoco.mj_step", new=step))
                 stack.enter_context(patch.object(single_hand, "compute_pose_control",
-                                                 side_effect=lambda *a, **kw: control(native_control, *a, **kw)))
+                                                 new=lambda *a, **kw: control(native_control, *a, **kw)))
                 stack.enter_context(patch.object(static_control, "compute_pose_control",
-                                                  side_effect=lambda *a, **kw: control(native_static, *a, static=True, **kw)))
-                stack.enter_context(patch.object(motion, "solve_whole_body_reference", side_effect=solve))
-                stack.enter_context(patch.object(single_hand, "solve_hand_reference", side_effect=ik))
+                                                  new=lambda *a, **kw: control(native_static, *a, static=True, **kw)))
+                stack.enter_context(patch.object(motion, "solve_whole_body_reference", new=solve))
+                stack.enter_context(patch.object(single_hand, "solve_hand_reference", new=ik))
                 stack.enter_context(patch.object(GraspManager, "evaluate_and_update", new=guard))
                 stack.enter_context(patch.object(GraspManager, "attach", new=attach))
                 result = demo.run_whole_body_benchmark(dt, kind="sequence", observer=observer)

@@ -6,6 +6,7 @@ No live data or manager is accepted, and the compiled model is read-only.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import math
 
@@ -248,6 +249,60 @@ def solve_hand_reference(
                                "Local failure is not a global infeasibility proof")
 
 
+class FootReferenceWorkspace:
+    """One internally allocated scratch buffer for sequential foot IK queries.
+
+    No data can be supplied, borrowed or returned through the public API. Every
+    solve validates its inputs/model anew and recomputes geometry and Jacobians.
+    This owns storage only, never a pose/result/force cache or a native episode.
+    """
+
+    __slots__ = ("__model", "__scratch", "__busy")
+
+    def __init__(self, model: mujoco.MjModel):
+        if not isinstance(model, mujoco.MjModel):
+            raise ValueError("FootReferenceWorkspace requires a compiled model, never live MjData")
+        self.__model = model
+        self._check_model(model)
+        issues = compiled_numerical_issues(model)
+        if issues:
+            raise ValueError(f"Invalid compiled numerics: {', '.join(issues)}")
+        self.__scratch = mujoco.MjData(model)
+        self.__busy = False
+
+    def _check_model(self, model):
+        if model is not self.__model:
+            raise ValueError("FootReferenceWorkspace belongs to a different model object")
+        if (model.nmocap or model.nplugin or model.nflex
+                or model.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP):
+            raise ValueError("FootReferenceWorkspace requires rigid models without mocap, plugins, flex or sleeping")
+
+    @contextmanager
+    def _lease(self, model):
+        self._check_model(model)
+        if self.__busy:
+            raise ValueError("FootReferenceWorkspace supports sequential queries only")
+        self.__busy = True
+        try:
+            scratch = self.__scratch
+            scratch.time = 0.
+            # Restore fresh-data inputs and solver seeds. Derived geometry is
+            # always rebuilt by mj_forward, never reused from the prior query.
+            for name in ("qvel", "act", "act_dot", "ctrl", "qacc", "qacc_warmstart", "qfrc_applied",
+                         "xfrc_applied", "userdata", "sensordata", "qfrc_actuator", "qfrc_constraint",
+                         "qfrc_bias", "qfrc_passive", "qfrc_smooth", "qfrc_inverse", "actuator_force",
+                         "efc_force", "solver_fwdinv", "solver_niter", "solver_nnz"):
+                getattr(scratch, name)[:] = 0
+            scratch.eq_active[:] = False
+            for warning in scratch.warning:
+                warning.number, warning.lastinfo = 0, 0
+            for timer in scratch.timer:
+                timer.duration, timer.number = 0., 0
+            yield scratch
+        finally:
+            self.__busy = False
+
+
 def solve_foot_reference(
     model: mujoco.MjModel,
     measured_qpos: Sequence[float],
@@ -256,6 +311,7 @@ def solve_foot_reference(
     *,
     max_iterations: int = 80,
     tolerance: float = 1e-7,
+    workspace: FootReferenceWorkspace | None = None,
 ) -> HandReferenceResult:
     """Generate a six-hinge leg reference, never physical contact admission.
 
@@ -279,6 +335,9 @@ def solve_foot_reference(
     accepted scratch tangent steps. Failed qpos is diagnostic only; even a
     converged reference claims no collision, support, acquisition, readiness or
     dynamically trackable trajectory. The executor owns those physical checks.
+    workspace=None preserves the original fresh-data path. An optional workspace
+    must own this exact model and its internally allocated, exclusively leased
+    scratch buffer; live/caller-provided MjData is never accepted.
     """
     if not isinstance(limb, Limb) or not limb.is_foot:
         raise ValueError("Select a foot Limb for a leg-only reference")
@@ -331,80 +390,83 @@ def solve_foot_reference(
     upper = np.where(limited, model.jnt_range[joints, 1], np.inf)
     frozen = np.ones(model.nq, dtype=bool)
     frozen[qadr] = False
-    scratch = mujoco.MjData(model)
-    scratch.qpos[:] = seed
-    scratch.eq_active[:] = False
-    mujoco.mj_forward(model, scratch)
+    if workspace is not None and type(workspace) is not FootReferenceWorkspace:
+        raise ValueError("workspace must be an internally owned FootReferenceWorkspace, never MjData")
+    owner = nullcontext(mujoco.MjData(model)) if workspace is None else workspace._lease(model)
+    with owner as scratch:
+        scratch.qpos[:] = seed
+        scratch.eq_active[:] = False
+        mujoco.mj_forward(model, scratch)
 
-    def measure(with_jacobian=False):
-        current = scratch.geom_xmat[geom].reshape(3, 3)
-        ep = position - scratch.site_xpos[site]
-        er = _rotation_error(current, rotation, False)
-        jacobian = None
-        if with_jacobian:
-            jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
-            # Site and shoe are rigid on the same body; their angular Jacobians
-            # coincide even if their compiled local rotations differ.
-            mujoco.mj_jacSite(model, scratch, jp, jr, site)
-            jacobian = np.vstack((jp[:, dofs], .12 * jr[:, dofs]))
-        return (np.r_[ep, .12 * er], jacobian, float(np.linalg.norm(ep)),
-                float(np.linalg.norm(er)), float(np.clip(current[:, 2] @ rotation[:, 2], -1., 1.)))
+        def measure(with_jacobian=False):
+            current = scratch.geom_xmat[geom].reshape(3, 3)
+            ep = position - scratch.site_xpos[site]
+            er = _rotation_error(current, rotation, False)
+            jacobian = None
+            if with_jacobian:
+                jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+                # Site and shoe are rigid on the same body; their angular Jacobians
+                # coincide even if their compiled local rotations differ.
+                mujoco.mj_jacSite(model, scratch, jp, jr, site)
+                jacobian = np.vstack((jp[:, dofs], .12 * jr[:, dofs]))
+            return (np.r_[ep, .12 * er], jacobian, float(np.linalg.norm(ep)),
+                    float(np.linalg.norm(er)), float(np.clip(current[:, 2] @ rotation[:, 2], -1., 1.)))
 
-    iterations, damping = 0, .001
-    reason = "Iteration budget exhausted"
-    for _ in range(max_iterations + 1):
-        error, jacobian, position_error, orientation_error, alignment = measure(True)
-        if position_error <= tolerance and orientation_error <= tolerance:
-            validate_reference_pose(model, scratch.qpos)
-            return HandReferenceResult(tuple(float(v) for v in scratch.qpos), True, iterations,
-                                       position_error, orientation_error, alignment,
-                                       "Leg-only geometric reference; no contact admission attempted")
-        if iterations >= max_iterations:
-            break
-        current = scratch.qpos.copy()
-        score = float(error @ error)
-        accepted = False
-        for _ in range(5):
-            active = np.ones(6, dtype=bool)
-            step = np.zeros(6)
-            for _ in range(7):
-                j = jacobian[:, active]
-                step[:] = 0.
-                step[active] = np.linalg.solve(j.T @ j + damping ** 2 * np.eye(j.shape[1]), j.T @ error)
-                outward = (((current[qadr] <= lower + 1e-10) & (step < 0))
-                           | ((current[qadr] >= upper - 1e-10) & (step > 0)))
-                if not np.any(outward & active):
-                    break
-                active[outward] = False
-            step *= min(1., .1 / max(float(np.linalg.norm(step)), 1e-12))
-            tangent = np.zeros(model.nv)
-            tangent[dofs] = step
-            for backtrack in range(12):
-                candidate = current.copy()
-                mujoco.mj_integratePos(model, candidate, tangent, .5 ** backtrack)
-                candidate[qadr] = np.clip(candidate[qadr], lower, upper)
-                candidate[frozen] = seed[frozen]
-                scratch.qpos[:] = candidate
-                mujoco.mj_forward(model, scratch)
-                trial, _, _, _, _ = measure()
-                if np.isfinite(trial).all() and float(trial @ trial) < score - 1e-24:
-                    accepted = True
-                    break
-            if accepted:
-                iterations += 1
-                damping = max(.00001, damping * .5)
+        iterations, damping = 0, .001
+        reason = "Iteration budget exhausted"
+        for _ in range(max_iterations + 1):
+            error, jacobian, position_error, orientation_error, alignment = measure(True)
+            if position_error <= tolerance and orientation_error <= tolerance:
+                validate_reference_pose(model, scratch.qpos)
+                return HandReferenceResult(tuple(float(v) for v in scratch.qpos), True, iterations,
+                                           position_error, orientation_error, alignment,
+                                           "Leg-only geometric reference; no contact admission attempted")
+            if iterations >= max_iterations:
                 break
-            damping *= 10.
-        if not accepted:
-            scratch.qpos[:] = current
-            mujoco.mj_forward(model, scratch)
-            reason = "Bounded leg-only local search stalled"
-            break
-    _, _, position_error, orientation_error, alignment = measure()
-    return HandReferenceResult(tuple(float(v) for v in scratch.qpos), False, iterations,
-                               position_error, orientation_error, alignment,
-                               f"{reason}; no contact admission attempted. "
-                               "Local failure is not a global infeasibility proof")
+            current = scratch.qpos.copy()
+            score = float(error @ error)
+            accepted = False
+            for _ in range(5):
+                active = np.ones(6, dtype=bool)
+                step = np.zeros(6)
+                for _ in range(7):
+                    j = jacobian[:, active]
+                    step[:] = 0.
+                    step[active] = np.linalg.solve(j.T @ j + damping ** 2 * np.eye(j.shape[1]), j.T @ error)
+                    outward = (((current[qadr] <= lower + 1e-10) & (step < 0))
+                               | ((current[qadr] >= upper - 1e-10) & (step > 0)))
+                    if not np.any(outward & active):
+                        break
+                    active[outward] = False
+                step *= min(1., .1 / max(float(np.linalg.norm(step)), 1e-12))
+                tangent = np.zeros(model.nv)
+                tangent[dofs] = step
+                for backtrack in range(12):
+                    candidate = current.copy()
+                    mujoco.mj_integratePos(model, candidate, tangent, .5 ** backtrack)
+                    candidate[qadr] = np.clip(candidate[qadr], lower, upper)
+                    candidate[frozen] = seed[frozen]
+                    scratch.qpos[:] = candidate
+                    mujoco.mj_forward(model, scratch)
+                    trial, _, _, _, _ = measure()
+                    if np.isfinite(trial).all() and float(trial @ trial) < score - 1e-24:
+                        accepted = True
+                        break
+                if accepted:
+                    iterations += 1
+                    damping = max(.00001, damping * .5)
+                    break
+                damping *= 10.
+            if not accepted:
+                scratch.qpos[:] = current
+                mujoco.mj_forward(model, scratch)
+                reason = "Bounded leg-only local search stalled"
+                break
+        _, _, position_error, orientation_error, alignment = measure()
+        return HandReferenceResult(tuple(float(v) for v in scratch.qpos), False, iterations,
+                                   position_error, orientation_error, alignment,
+                                   f"{reason}; no contact admission attempted. "
+                                   "Local failure is not a global infeasibility proof")
 
 
 def solve_contact_pose(

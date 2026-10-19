@@ -7,14 +7,19 @@ from dataclasses import asdict, dataclass, replace
 from enum import Enum
 import math
 from numbers import Real
+from types import MappingProxyType
 import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
 
 from .contact_geometry import ContactMode, Frame
+from .contact import effective_grip_capacity
+from .fatigue import bounded_capacity
 from .execution import NativeStats, canonical_geometry, execution_boundary, scratch_measurement, training
 from .contact_ik import solve_contact_pose, solve_foot_reference
+from .foot_planning import FootPathSpec, assess_foot_path_support, foot_reference_goal, plan_foot_path
+from .geometry_preflight import contact_pairs
 from .hand_family import make_hand_family_fixture
 from .locomotion import get_state_summary, _supported_hold_geometry
 from .mjcf_builder import build_mjcf
@@ -33,7 +38,9 @@ class FootTransferStatus(str, Enum):
     INITIALIZATION_FAILURE = "INITIALIZATION_FAILURE"
     INELIGIBLE_TARGET = "INELIGIBLE_TARGET"
     REACH_INFEASIBLE = "REACH_INFEASIBLE"
+    PATH_PLAN_INFEASIBLE = "PATH_PLAN_INFEASIBLE"
     SUPPORT_INFEASIBLE = "SUPPORT_INFEASIBLE"
+    SUPPORT_PATH_UNRESOLVED = "SUPPORT_PATH_UNRESOLVED"
     ROM_FAILURE = "ROM_FAILURE"
     CONTACT_LOSS = "CONTACT_LOSS"
     GRIP_FAILURE = "GRIP_FAILURE"
@@ -59,6 +66,7 @@ class FootRequest:
     airborne_pitch_rad: float = 0.
     separation_m: float = 0.
     separation_s: float = 0.
+    path: FootPathSpec | None = None
 
 
 def _validate_separation(request, dt):
@@ -139,6 +147,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     hand_decisions = {}
     last_decisions = {}
     body_path = None
+    flight_plan, reach_plan, path_plans = None, None, []
+    path_samples, path_samples_dropped = [], 0
+    path_trace_enabled = isinstance(request, FootRequest) and isinstance(request.path, FootPathSpec)
+    path_sample_stride = (max(1, round(.05 / dt)) if path_trace_enabled and math.isfinite(dt)
+                          and dt > 0 and math.isfinite(.05 / dt) else 1)
     joints = model.actuator_trnid[:, 0]
     qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
     names = [model.joint(int(j)).name for j in joints]
@@ -172,6 +185,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     def row(terminal=False):
         snapshot = manager.contact_snapshot()
         actual, distance, measurement_error, source_contact = None, None, None, None
+        scratch = None
         if isinstance(request, FootRequest) and isinstance(request.limb, Limb) and request.limb.is_foot:
             try:
                 scratch = fresh_data(model, data)
@@ -197,7 +211,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                             max_hinge_speed=maximum, rms_hinge_speed=float(np.sqrt(np.mean(data.qvel[vi] ** 2))))
             if status != FootTransferStatus.SUCCESS:
                 evidence.update(ready=False, duration=0., reason=reason)
-        return {"phase": phase, "time_s": float(data.time), "elapsed_s": float(data.time - start),
+        result = {"phase": phase, "time_s": float(data.time), "elapsed_s": float(data.time - start),
                 "steps": steps, "integrated_elapsed_s": steps * dt,
                 "qpos": data.qpos.tolist(), "qvel": data.qvel.tolist(),
                 "q_ref": qref.tolist() if qref is not None else None,
@@ -223,12 +237,55 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 "external_force_world_N": data.xfrc_applied.tolist(), "qfrc_applied": data.qfrc_applied.tolist(),
                 "terminal": terminal, "status": status.value if terminal else "RUNNING",
                 "reason": reason if terminal else "Actual native foot execution"}
+        if path_trace_enabled:
+            measured_frame, shaped_frame, shape_error = None, None, None
+            if scratch is not None and actual is not None:
+                measured_frame = Frame(tuple(actual), tuple(map(tuple,
+                    scratch.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3))))
+                if qref is not None:
+                    try:
+                        scratch.qpos[qi] = qref[qi]
+                        mujoco.mj_kinematics(model, scratch)
+                        site = scratch.site(f"{request.limb.value.lower()}_site")
+                        rotation = scratch.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3)
+                        if not np.isfinite(site.xpos).all() or not np.isfinite(rotation).all():
+                            raise ValueError("Nonfinite shaped foot kinematics")
+                        shaped_frame = Frame(tuple(site.xpos), tuple(map(tuple, rotation)))
+                    except (ValueError, KeyError, TypeError) as error:
+                        shape_error = str(error)
+            result["path_tracking"] = {
+                "desired_frame": asdict(desired_frame) if desired_frame else None,
+                "shaped_frame": asdict(shaped_frame) if shaped_frame else None,
+                "measured_frame": asdict(measured_frame) if measured_frame else None,
+                "desired_to_measured_error_m": result["tracking_error_m"],
+                "desired_to_shaped_error_m": float(np.linalg.norm(np.array(desired_frame.position)
+                    - shaped_frame.position)) if desired_frame and shaped_frame else None,
+                "shaped_to_measured_error_m": float(np.linalg.norm(np.array(shaped_frame.position)
+                    - measured_frame.position)) if shaped_frame and measured_frame else None,
+                "shaped_frame_scope": "last motor q_ref over current measured root; scratch FK, not achieved pose",
+                "measurement_error": shape_error or measurement_error}
+        return result
+
+    def save_path_sample(sample):
+        nonlocal path_samples_dropped
+        compact = {key: sample[key] for key in (
+            "time_s", "phase", "steps", "terminal", "status", "reason", "qpos", "qvel", "q_ref", "qd_ref",
+            "ctrl", "root_pose", "released", "source_contact", "path_tracking")}
+        if path_samples and path_samples[-1]["time_s"] == sample["time_s"]:
+            path_samples[-1] = compact
+        else:
+            if len(path_samples) >= 1024:
+                del path_samples[1]  # Keep the initial reference plus the latest bounded tail.
+                path_samples_dropped += 1
+            path_samples.append(compact)
 
     def finish():
         nonlocal hand_decisions
         if native_stats is not None:
             hand_decisions = {l.value: asdict(d) for l, d in last_decisions.items()}
         terminal = row(terminal=True)
+        if path_trace_enabled:
+            save_path_sample(terminal)
         final = get_state_summary(model, data, manager)
         observe(terminal)
         three = [s for s in samples if s["phase"] in ("THREE_POINT", "REACH", "LANDING")]
@@ -266,6 +323,15 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         if native_stats is not None:
             result.update(native_stats.transfer_fields(dt))
             result["hand_load_max_N"] = dict(native_stats.hands)
+        if path_plans:
+            result["path_plans"] = tuple(path_plans)
+        if path_trace_enabled:
+            result["sparse_path_samples"] = tuple(path_samples)
+            result["sparse_path_sampling"] = {"interval_s": path_sample_stride * dt if math.isfinite(dt) and dt > 0 else None,
+                "phase_first_steps_and_terminal": True, "max_samples": 1024,
+                "native_events_and_source_contact_changes": True,
+                "dropped_samples": path_samples_dropped, "interpolation": False,
+                "scope": "literal owned rows and scratch shaped-frame FK; no replay or state adoption"}
         if whole_body is not None and body_path is not None:
             result["whole_body"] = {"root_target": asdict(whole_body.root_target),
                                     "waist_target": dict(whole_body.waist_target),
@@ -293,6 +359,48 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             external[body, :3] = original
         if np.any(data.qfrc_applied) or np.any(external):
             raise ValueError("Foot execution forbids undeclared generalized forces or body wrenches")
+
+    def assess_support_path(plan):
+        snapshot = manager.contact_snapshot()
+        capacity_kwargs = copy.deepcopy(manager._capacity_kwargs(supports))
+        capacities = {l: bounded_capacity(effective_grip_capacity(profile, scene.region(h), scene.region(h).normal),
+                                         l, capacity_kwargs.get("grip_capacities"))
+                      for l, h in supports.items() if l.is_hand}
+        capacity_kwargs["grip_capacities"] = dict(capacities)
+        points, point_error = {}, None
+        for limb, hold in supports.items():
+            if not limb.is_foot:
+                continue
+            foot = snapshot.feet[limb]
+            own = [c.point for c in foot.contacts if c.surface_geom == "geom_" + hold and c.admissible]
+            if (not own or not foot.measurement_valid or foot.slipping
+                    or not _supported_hold_geometry(foot, hold)):
+                point_error = f"{limb.value}: no valid own native stance point for sampled support"
+            else:
+                points[limb] = tuple(float(v) for v in np.mean(own, axis=0))
+        ceiling = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
+        order = tuple(l for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT, Limb.LEFT_HAND, Limb.RIGHT_HAND) if l in supports)
+
+        def check(pose):
+            if point_error is not None:
+                raise ValueError(point_error)
+            estimate = estimate_support_torques(model, scene, profile, pose, supports, foot_points=points,
+                                                **capacity_kwargs)
+            utilization = float(np.max(np.abs([estimate["torques_Nm"][name] for name in names]) / ceiling))
+            margins = {}
+            if "forces_world_N" in estimate:
+                forces = np.asarray(estimate["forces_world_N"], dtype=float)
+                if forces.shape != (len(order), 3) or not np.isfinite(forces).all():
+                    raise ValueError("Support estimate has invalid force blocks")
+                margins = {l.value: float(capacities[l] - np.linalg.norm(forces[i]))
+                           for i, l in enumerate(order) if l.is_hand}
+            return {**estimate, "motor_utilization_max": utilization, "hand_capacity_margins_N": margins}
+
+        report = assess_foot_path_support(plan, check)
+        return MappingProxyType({**report, "observed_time_s": float(data.time),
+            "grip_capacity_bounds_N": MappingProxyType({l.value: cap for l, cap in capacities.items()}),
+            "stance_points_world_m": MappingProxyType({l.value: point for l, point in points.items()}),
+            "point_scope": "frozen own observed stance points; candidate shoe/hold patch checked by each estimate"})
 
     try:
         audit_forces()
@@ -346,6 +454,10 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 or not math.isfinite(request.airborne_pitch_rad) or abs(request.airborne_pitch_rad) > math.pi / 6):
             raise ValueError("Airborne shoe pitch must be finite and bounded by 30 degrees")
         _validate_separation(request, dt)
+        if request.path is not None:
+            if not isinstance(request.path, FootPathSpec):
+                raise ValueError("path requires a FootPathSpec or None")
+            request.path.validate(dt)
         request_summary = asdict(request)
         target = scene.region(request.target)
         if target.source_type != SourceType.HOLD or Affordance.STEP not in target.affordances:
@@ -366,7 +478,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             endpoint = solve_foot_reference(model, body_path[-1], request.limb, frame)
         preflight = asdict(endpoint)
         if not endpoint.converged:
-            status, reason = FootTransferStatus.REACH_INFEASIBLE, endpoint.reason
+            status = (FootTransferStatus.REACH_INFEASIBLE if request.path is None else
+                      FootTransferStatus.PATH_PLAN_INFEASIBLE)
+            reason = endpoint.reason
             return finish()
         side = request.limb.value.lower().removesuffix("_foot")
         leg_q = model.jnt_qposadr[[model.joint(f"{side}_{n}").id for n in
@@ -374,10 +488,39 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         opposite = Limb.RIGHT_FOOT if request.limb == Limb.LEFT_FOOT else Limb.LEFT_FOOT
         supports = {l: h for l, h in intent.items() if l != request.limb}
         new_contacts = {**intent, request.limb: request.target}
+        if request.path is not None:
+            status = FootTransferStatus.PATH_PLAN_INFEASIBLE
+            nominal = np.array(body_path[-1] if body_path is not None else seed)
+            scratch = mujoco.MjData(model)
+            scratch.qpos[:] = nominal
+            scratch.eq_active[:] = False
+            mujoco.mj_forward(model, scratch)
+            site = scratch.site(f"{request.limb.value.lower()}_site")
+            nominal_begin = Frame(tuple(site.xpos), tuple(map(tuple,
+                scratch.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3))))
+            flight_plan = plan_foot_path(
+                model, nominal, request.limb, nominal_begin, frame, request.path, dt=dt,
+                allowed_pairs=contact_pairs(model, supports),
+                source_pair=contact_pairs(model, {request.limb: request.source})[0],
+                target_pair=contact_pairs(model, {request.limb: request.target})[0])
+            path_plans.append({"scope": "nominal_preflight; predicted preparation root, not achieved native pose",
+                               "classification": flight_plan.classification, "reason": flight_plan.reason,
+                               "metadata": flight_plan.metadata})
+            if not flight_plan.feasible:
+                status, reason = FootTransferStatus.PATH_PLAN_INFEASIBLE, flight_plan.reason
+                return finish()
+            status = FootTransferStatus.SUPPORT_PATH_UNRESOLVED
+            support = assess_support_path(flight_plan)
+            path_plans[-1]["support"] = support
+            if not support["feasible"]:
+                path_plans[-1].update(classification=support["classification"], reason=support["reason"])
+                reason = support["reason"]
+                return finish()
     except Exception as error:
         if error is observer_error:
             raise
-        if status not in (FootTransferStatus.INELIGIBLE_TARGET, FootTransferStatus.ROM_FAILURE):
+        if status not in (FootTransferStatus.INELIGIBLE_TARGET, FootTransferStatus.ROM_FAILURE,
+                          FootTransferStatus.PATH_PLAN_INFEASIBLE, FootTransferStatus.SUPPORT_PATH_UNRESOLVED):
             status = FootTransferStatus.REACH_INFEASIBLE
         reason = str(error)
         return finish()
@@ -493,11 +636,12 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     session_token = tracker._session_token()
 
     @scratch_measurement
-    def step(goal, ff):
+    def step(goal, ff, *, planned=False):
         nonlocal steps, command, qref, qdref, status, reason, released, release
         nonlocal last_source_state, first_support, acquisition, support_since, expected_state
         nonlocal hand_decisions, guard_failure, last_decisions
         before = float(data.time)
+        event_count, source_change_count = len(events), len(source_changes)
         manager.require_session(model, data, scene)
         audit_forces()
         if (manager.profile is not profile or tracker._session_token() != session_token
@@ -506,7 +650,14 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             status = FootTransferStatus.CONTROL_FAILURE
             raise ValueError("Live state/session changed outside the authoritative native step")
         audit_support("pre_command_endpoint", fresh_data(model, data), manager.contact_snapshot())
-        shaped, velocity = _shape_reference(model, goal, qref, qdref, dt)
+        if planned:
+            try:
+                _, shaped, velocity = foot_reference_goal(model, goal, qref, qdref, dt)
+            except ValueError:
+                status = FootTransferStatus.PATH_PLAN_INFEASIBLE
+                raise
+        else:
+            shaped, velocity = _shape_reference(model, goal, qref, qdref, dt)
         command = compute_pose_control(model, data, dict(zip(names, shaped[qi])),
                                        target_velocity=dict(zip(names, velocity[vi])), feedforward=ff)
         qref, qdref = shaped.copy(), velocity.copy()
@@ -573,6 +724,10 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             samples.append(sample)
         else:
             native_stats.sample(data, command, snapshot, phase, decisions)
+        if path_trace_enabled and (not path_samples or path_samples[-1]["phase"] != phase
+                                   or steps % path_sample_stride == 0 or len(events) != event_count
+                                   or len(source_changes) != source_change_count):
+            save_path_sample(sample if collect_rows else row())
         expected_state = _integration_state(model, data)
         if collect_rows and steps % max(1, round(.05 / dt)) == 0:
             observe(sample)
@@ -587,6 +742,36 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         goal = qref.copy()
         goal[leg_q] = np.array(solution.qpos)[leg_q]
         return goal
+
+    def planned_goal(pose):
+        # A measured root belongs to scratch planning, never a live/reference
+        # root adoption. Only this plan's motor knots enter the existing owner.
+        goal = qref.copy()
+        goal[qi] = np.asarray(pose)[qi]
+        return goal
+
+    def replan(begin, scope, *, phase="flight"):
+        nonlocal status
+        status = FootTransferStatus.PATH_PLAN_INFEASIBLE
+        plan = plan_foot_path(
+            model, qref, request.limb, begin, frame, request.path, dt=dt,
+            initial_velocity=qdref, measured_qpos=data.qpos,
+            allowed_pairs=contact_pairs(model, supports),
+            source_pair=contact_pairs(model, {request.limb: request.source})[0],
+            target_pair=contact_pairs(model, {request.limb: request.target})[0], phase=phase)
+        path_plans.append({"scope": scope, "classification": plan.classification,
+                           "reason": plan.reason, "metadata": plan.metadata})
+        if not plan.feasible:
+            raise ValueError(plan.reason)
+        status = FootTransferStatus.SUPPORT_PATH_UNRESOLVED
+        support = assess_support_path(plan)
+        path_plans[-1]["support"] = support
+        if not support["feasible"]:
+            path_plans[-1].update(classification=support["classification"], reason=support["reason"])
+            raise ValueError(support["reason"])
+        event("PATH_PLAN", scope=scope, durations_s=plan.metadata["durations_s"])
+        status = FootTransferStatus.CONTROL_FAILURE
+        return plan
 
     status = FootTransferStatus.CONTROL_FAILURE
     try:
@@ -620,10 +805,18 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             c, s = math.cos(request.airborne_pitch_rad), math.sin(request.airborne_pitch_rad)
             rotation = np.array(begin.rotation) @ np.array(((1., 0., 0.), (0., c, -s), (0., s, c)))
             clear = Frame(clear.position, tuple(map(tuple, rotation)))
+        if request.path is not None:
+            flight_plan = replan(begin, "post_unload; current measured root and continuous reference rates")
         enter("LIFT")
-        for i in range(round(request.lift_s / dt)):
-            desired_frame = _lift_frame(begin, clear, (i + 1) * dt, request)
-            step(leg_goal(desired_frame), allocation(supports)["torques_Nm"])
+        if request.path is None:
+            for i in range(round(request.lift_s / dt)):
+                desired_frame = _lift_frame(begin, clear, (i + 1) * dt, request)
+                step(leg_goal(desired_frame), allocation(supports)["torques_Nm"])
+        else:
+            for poses, frames in ((flight_plan.bridge_qpos, flight_plan.bridge_frames),
+                                  (flight_plan.lift_qpos, flight_plan.lift_frames)):
+                for pose, desired_frame in zip(poses, frames):
+                    step(planned_goal(pose), allocation(supports)["torques_Nm"], planned=True)
         if not released or manager.contact_snapshot().feet[request.limb].contacting:
             status = FootTransferStatus.CONTACT_LOSS
             raise ValueError("Moving foot did not physically separate by lift completion")
@@ -634,11 +827,26 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         scratch = fresh_data(model, data)
         site = scratch.site(f"{request.limb.value.lower()}_site")
         begin = Frame(tuple(site.xpos), tuple(map(tuple, scratch.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3))))
+        if request.path is not None:
+            reach_plan = replan(begin, "post_three_point; measured swing-start frame", phase="reach")
         enter("REACH")
-        for i in range(round((request.reach_s + request.contact_timeout_s) / dt)):
-            if phase == "REACH" and i * dt >= request.reach_s - .25 - 1e-12:
-                enter("LANDING")
-            desired_frame = reach_frame(begin, frame, i * dt, request.reach_s, request.clearance_m)
+        reach_ticks = (round((request.reach_s + request.contact_timeout_s) / dt) if reach_plan is None else
+                       len(reach_plan.bridge_qpos) + len(reach_plan.reach_qpos) + round(request.contact_timeout_s / dt))
+        for i in range(reach_ticks):
+            if reach_plan is None:
+                if phase == "REACH" and i * dt >= request.reach_s - .25 - 1e-12:
+                    enter("LANDING")
+                desired_frame = reach_frame(begin, frame, i * dt, request.reach_s, request.clearance_m)
+            else:
+                bridge_count = len(reach_plan.bridge_qpos)
+                index = i - bridge_count
+                if phase == "REACH" and index + 1 >= 3 * len(reach_plan.reach_qpos) // 4:
+                    enter("LANDING")
+                if index < 0:
+                    pose, desired_frame = reach_plan.bridge_qpos[i], reach_plan.bridge_frames[i]
+                else:
+                    index = min(index, len(reach_plan.reach_qpos) - 1)
+                    pose, desired_frame = reach_plan.reach_qpos[index], reach_plan.reach_frames[index]
             if fault == "support_loss" and i == round(.3 / dt):
                 audit_forces()
                 if not np.array_equal(_integration_state(model, data), expected_state):
@@ -648,7 +856,10 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 owned_force = (body, data.xfrc_applied[body, :3].copy(), np.array([1500., 0., 0.]))
                 data.xfrc_applied[body, :3] = owned_force[2]
                 expected_state = _integration_state(model, data)
-            moving = step(leg_goal(desired_frame), allocation(supports)["torques_Nm"])
+            if reach_plan is None:
+                moving = step(leg_goal(desired_frame), allocation(supports)["torques_Nm"])
+            else:
+                moving = step(planned_goal(pose), allocation(supports)["torques_Nm"], planned=True)
             touch = [c for c in moving.contacts if c.surface_geom == "geom_" + request.target
                      and c.admissible and c.normal_force > 0. and c.tangential_speed <= MAX_SLIP_SPEED]
             if phase == "LANDING" and touch:

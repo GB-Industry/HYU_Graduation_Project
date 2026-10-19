@@ -126,8 +126,8 @@ def _candidate_motion(model, qpos, scene, profile, request, policy):
 def _support_evidence(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None):
     """The maintained estimator decides acceptance; unconstrained math explains it.
 
-    Repeat its gravity-share projection only for numeric rejected-candidate
-    diagnostics. These proposed forces are never capability-bypassed acceptance.
+    Repeat the legacy gravity-share projection for counterfactual diagnostics.
+    A constrained admitted estimate may differ; proposed_* never owns acceptance.
     """
     result = {"admitted": False, "contacts": dict(contacts), "nominal_foot_share": .9,
               "nominal_hand_share": .1, "scope": "estimated reactions, not measured physics"}
@@ -188,6 +188,10 @@ def _support_evidence(model, scene, profile, qpos, contacts, *, foot_points=None
                       motor_utilization_max=float(np.max(np.abs(torque) / ceiling)))
     except ValueError as error:
         result["diagnostic_error"] = str(error)
+    allocation = result.get("estimate", {}).get("allocation_diagnostics")
+    if isinstance(allocation, Mapping) and allocation.get("mode") == "constrained":
+        result["proposed_allocation_scope"] = ("legacy unconstrained counterfactual: proposed forces/torques, points, margins, "
+                                               "root residual and motor diagnostics; not the admitted constrained allocation")
     return result
 
 
@@ -457,15 +461,27 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
             path.append(solution.qpos)
             if initial_four is None:
                 initial_four = four
-            if "proposed_torques_Nm" in initial_four and "proposed_torques_Nm" in three:
-                torques = {n: (1. - blend) * initial_four["proposed_torques_Nm"][n]
-                           + blend * three["proposed_torques_Nm"][n] for n in three["proposed_torques_Nm"]}
+            endpoints, torque_sources = [], []
+            for evidence in (initial_four, three):
+                estimate = evidence.get("estimate")
+                allocation = estimate.get("allocation_diagnostics") if isinstance(estimate, Mapping) else None
+                if (evidence.get("admitted") and isinstance(estimate, Mapping)
+                        and isinstance(allocation, Mapping) and allocation.get("mode") == "constrained"):
+                    endpoints.append(estimate["torques_Nm"])
+                    torque_sources.append("admitted_constrained_estimate")
+                else:
+                    endpoints.append(evidence.get("proposed_torques_Nm"))
+                    torque_sources.append("legacy_unconstrained_counterfactual")
+            if all(t is not None for t in endpoints):
+                torques = {n: (1. - blend) * endpoints[0][n] + blend * endpoints[1][n] for n in endpoints[1]}
                 motor_margin = min(ceiling - abs(torques[model.joint(int(j)).name])
                                    for j, ceiling in zip(model.actuator_trnid[:, 0], diagnostics["motor_ceiling_Nm"]))
                 diagnostics.setdefault("load_plan", []).append({
                     "index": index, "blend": blend, "moving_hand_nominal_weight_share": .05 * (1. - blend),
                     "torques_Nm": torques, "motor_margin_min_Nm": float(motor_margin),
                     "scope": "executor's fixed source four-contact FF blended with candidate three-contact FF"})
+                if "admitted_constrained_estimate" in torque_sources:
+                    diagnostics["load_plan"][-1]["torque_sources"] = tuple(torque_sources)
         samples = tuple(_declared_hand_path(scene, request, target, policy))
         certificate = _path_collision_certificate(model, source.qpos, request, samples)
         diagnostics["path_collision_certificate"] = certificate

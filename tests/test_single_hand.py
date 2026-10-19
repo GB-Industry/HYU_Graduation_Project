@@ -316,6 +316,12 @@ class SingleHandTests(unittest.TestCase):
                 print("SINGLE_HAND_METRICS " + json.dumps({"dt_s": dt, "scenario": scenario,
                                                          "error": cls.run_errors[key]}), flush=True)
 
+    @classmethod
+    def tearDownClass(cls):
+        cls.results.clear()
+        cls.audits.clear()
+        cls.run_errors.clear()
+
     @staticmethod
     def audited_benchmark(dt, *, scenario="success", observer=None):
         audits, captures, violations = [], [], set()
@@ -952,7 +958,7 @@ class SingleHandTests(unittest.TestCase):
                 raise RuntimeError("injected unexpected guard exception after owned support-loss force")
             return original(*args, **kwargs)
 
-        with patch.object(manager, "evaluate_and_update", side_effect=guard):
+        with patch.object(manager, "evaluate_and_update", new=guard):
             try:
                 result = single_hand.execute_single_hand(*args, request, fault="support_loss")
             except RuntimeError as error:
