@@ -168,6 +168,8 @@ only about 1.027 micrometres: these are NOT native separation margins.
 `execute_foot_transfer()` plans nominally, replans after unload using actual root
 and continuous `q_ref`/`qd_ref`, then replans reach from the measured swing-start
 frame after THREE_POINT. A failed replan stops, without state repair or continuation.
+Between phase replans the joint knots assume a frozen measured root; actual root
+drift can still displace the foot. Continuous Cartesian/root feedback is not validated.
 The 18 s static flight clock is bridge 2 + lift 8 + reach 8, not full primitive time;
 execution additionally includes support, a reach bridge, loading, and readiness.
 
