@@ -6,6 +6,8 @@ and compiles no model. Resume runs only frozen jobs; --jobs narrows dispatch,
 never the manifest or final report. A dispatched, unconfirmed episode is spent,
 not a resumable physics checkpoint. run_one(job, output_dir) uses the same frozen
 study and write-ahead dispatch receipt as the CLI, including for exploration.
+requires_success releases jobs only after verified physical successes. Source or
+config changes invalidate frozen plans; old plans/ledgers are not resumable.
 """
 from __future__ import annotations
 
@@ -120,6 +122,21 @@ def validate_config(config):
         ids.append(job["id"])
     if len(ids) != len(set(ids)):
         raise ValueError("Duplicate job ids")
+    dependencies = {}
+    for job in jobs:
+        required = job.get("requires_success", [])
+        if (not isinstance(required, list) or any(not isinstance(k, str) or k not in ids or k == job["id"] for k in required)
+                or len(required) != len(set(required))):
+            raise ValueError("requires_success must list distinct registered job ids, excluding self")
+        if job["group"].startswith("conditional") and not required:
+            raise ValueError("Conditional groups require explicit nonempty requires_success dependencies")
+        dependencies[job["id"]] = set(required)
+    resolved = set()
+    while len(resolved) < len(jobs):
+        ready = {k for k, required in dependencies.items() if k not in resolved and required <= resolved}
+        if not ready:
+            raise ValueError("requires_success dependencies contain a cycle")
+        resolved.update(ready)
     value_sha(config)
     return config
 
@@ -280,14 +297,22 @@ def run_one(job, output_dir):
     manifest = verify_manifest(output)
     if job not in manifest["config"]["jobs"]:
         raise ValueError("Job is not a frozen input")
-    validate_config({"jobs": [job]})
+    validate_config(manifest["config"])
     directory = checked_output(output / "jobs" / job["id"])
     receipt = read_json(directory / "dispatch.json")
     if receipt["job"] != job or receipt["manifest_sha256"] != file_sha(output / "manifest.json"):
         raise ValueError("Dispatch receipt differs from frozen job")
-    entry = read_json(output / "execution.json")["dispatched"][job["id"]]
+    ledger = read_json(output / "execution.json")
+    entry = ledger["dispatched"][job["id"]]
     if entry["state"] != "dispatched" or entry["job_sha256"] != value_sha(job):
         raise ValueError("Job has no current write-ahead dispatch")
+    for key in job.get("requires_success", []):
+        prior = ledger["dispatched"].get(key, {})
+        if prior.get("state") != "complete":
+            raise ValueError(f"Prerequisite is not complete: {key}")
+        prerequisite = next(j for j in manifest["config"]["jobs"] if j["id"] == key)
+        if load_result(prerequisite, output, receipt["manifest_sha256"], prior["sha256"]).get("success") is not True:
+            raise ValueError(f"Prerequisite has no physical success: {key}")
     if any((directory / p).exists() for p in ("result.json", "record.json", "model.xml", "trajectory.npz")):
         raise FileExistsError("Never overwrite or rerun an existing episode")
     write_json(directory / "attempt.json", {"job_sha256": value_sha(job)}, exclusive=True)
@@ -515,9 +540,14 @@ def run_jobs(output, selected=None):
         while todo or active:
             guard()
             while todo and len(active) < config.get("workers", 2):
+                ready = next((i for i, j in enumerate(todo) if all(
+                    ledger["dispatched"].get(k, {}).get("state") == "complete"
+                    and records.get(k, {}).get("success") is True for k in j.get("requires_success", []))), None)
+                if ready is None:
+                    break
                 verify_manifest(output)
                 guard()
-                job = todo.pop(0)
+                job = todo.pop(ready)
                 ledger["dispatched"][job["id"]] = {"state": "dispatched", "job_sha256": value_sha(job)}
                 write_json(ledger_path, ledger)
                 guard()
@@ -528,6 +558,8 @@ def run_jobs(output, selected=None):
                 guard()
                 process.start()
                 active[job["id"]] = (process, job, time.monotonic())
+            if not active:
+                break  # No selected work can release the remaining prerequisites.
             for key, (process, job, _) in list(active.items()):
                 if process.is_alive():
                     continue

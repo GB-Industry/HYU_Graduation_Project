@@ -68,9 +68,10 @@ class FootReferenceCandidateTests(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch("mujoco.mj_step", side_effect=AssertionError("native integration forbidden")))
-            stack.enter_context(patch("mujoco.mj_forward", side_effect=scratch_forward))
-            stack.enter_context(patch("mujoco.mj_resetData", side_effect=scratch_reset))
-            stack.enter_context(patch.object(static_state, "initialize_static_reference", side_effect=scratch_admit))
+            # Recording these calls retains every large scratch MjData argument.
+            stack.enter_context(patch("mujoco.mj_forward", new=scratch_forward))
+            stack.enter_context(patch("mujoco.mj_resetData", new=scratch_reset))
+            stack.enter_context(patch.object(static_state, "initialize_static_reference", new=scratch_admit))
             stack.enter_context(patch.object(GraspManager, "attach", new=scratch_attach))
             stack.enter_context(patch("boulder_v1.runtime.compute_pose_control",
                                       side_effect=AssertionError("selection commanded control")))

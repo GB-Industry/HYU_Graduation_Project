@@ -428,3 +428,29 @@ one skipped (1040 total). No new policy training or physics/gate/reward changes.
 See [the complete scientific and technical handoff](docs/verification/adaptive-strategy-validation.md)
 for frozen cases, controls, motion quality, costs, operational failure analysis,
 reproduction, and next research priorities.
+
+## Climbing Skill Expansion
+
+**Milestone 6B3 remains partial.** Bounded foot-reference selection enables native
+three-transfer hand/hand/foot C and mirrored D witnesses at 2 ms. The 1 ms C run
+recontacts its source, and the longer v1 climbs strike an added upper ledge after
+one completed transfer. No six/eight-transfer climb or new learned profile adaptation
+is demonstrated.
+
+An opt-in staged foot lift and clearance-aware upper hold bank are implemented,
+with stock behavior and contact guards preserved. Their native validation was
+interrupted before results; the full reservation is conservatively spent, not reset.
+Further physical and frozen-policy comparisons require a separately authorized
+recovery plan. No new native-policy training was performed.
+
+Current-source regression ran 1196 methods with three explicit historical-artifact
+exclusions: 1183 passed, one skipped, and twelve methods failed/errored. All twelve
+separately pass in fresh processes with real resource guards, but the original
+full invocation remains unsuccessful. Default 14404-step native equivalence and
+preservation of all 312 historical artifacts pass. Scratch-test guards were then
+changed to avoid retaining large MuJoCo arguments, and the final combined focused
+check passes 153 tests. Verified videos show only the preserved v1 success and
+failure, not the unconfirmed staged revision.
+
+See [skill coverage, native failures, interrupted budget, verification qualifications
+and recorded demonstrations](docs/verification/climbing-skill-expansion.md).

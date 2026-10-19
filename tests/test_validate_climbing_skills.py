@@ -448,6 +448,31 @@ class RunnerTests(TestWorkspace):
             runner.run_one(declared, self.output)
         self.assertFalse((directory / "attempt.json").exists())
 
+    def test_run_one_checks_prerequisite_before_attempt_and_validates_full_config(self):
+        prerequisite = job("C")
+        declared = {**job(), "group": "conditional-validation", "requires_success": ["C"]}
+        self.freeze([prerequisite, declared])
+        directory = self.dispatch(declared)
+        with self.assertRaisesRegex(ValueError, "Prerequisite is not complete"):
+            runner.run_one(declared, self.output)
+        self.assertFalse((directory / "attempt.json").exists())
+        prior = self.output / "jobs/C"
+        prior.mkdir()
+        ledger = runner.read_json(self.output / "execution.json")
+        for success in (False, True):
+            runner.write_json(prior / "result.json", {"job": prerequisite, "complete": True, "success": success,
+                "manifest_sha256": runner.file_sha(self.output / "manifest.json"), "artifacts_sha256": {}})
+            ledger["dispatched"]["C"] = {"state": "complete", "job_sha256": runner.value_sha(prerequisite),
+                                         "sha256": runner.file_sha(prior / "result.json")}
+            runner.write_json(self.output / "execution.json", ledger)
+            if not success:
+                with self.assertRaisesRegex(ValueError, "no physical success"):
+                    runner.run_one(declared, self.output)
+                self.assertFalse((directory / "attempt.json").exists())
+            else:
+                self.native_fakes()
+                self.assertTrue(runner.run_one(declared, self.output)["success"])
+
 
 class PlanTests(TestWorkspace):
     def test_plan_freezes_inputs_and_git_baseline_without_native_import_or_compilation(self):
@@ -492,7 +517,8 @@ class PlanTests(TestWorkspace):
                 runner.verify_manifest(self.output)
             declared_jobs[-1]["task"]["right_quality"] = .3
             config.write_text(json.dumps({"jobs": declared_jobs}), encoding="ascii")
-            for name in runner.MODIFIED_NATIVE_SOURCES:
+            for name in (*runner.MODIFIED_NATIVE_SOURCES, "scripts/validate_climbing_skills.py",
+                         "tests/test_validate_climbing_skills.py"):
                 source = self.root / name
                 source.write_text("# experimental change\n", encoding="ascii")
                 with self.assertRaisesRegex(ValueError, "Frozen config, producers"):
@@ -528,6 +554,36 @@ class PlanTests(TestWorkspace):
         config = {"jobs": [{**job(), "task": {"left_quality": 1, "right_quality": .3}}]}
         self.assertIs(runner.validate_config(config), config)
 
+    def test_requires_success_lists_distinct_registered_ids_without_self_or_cycles(self):
+        dependent = {**job(), "requires_success": ["C"]}
+        config = {"jobs": [dependent, job("C")]}
+        self.assertIs(runner.validate_config(config), config)
+        for required in (None, "C", {}, ("C",), [True], [1], [None], [{}], ["missing"], ["C", "C"], ["eight"]):
+            with self.subTest(required=required), self.assertRaisesRegex(ValueError, "requires_success"):
+                runner.validate_config({"jobs": [{**dependent, "requires_success": required}, job("C")]})
+        for jobs in ([dependent, {**job("C"), "requires_success": ["eight"]}],
+                     [dependent, {**job("C"), "requires_success": ["D"]}, {**job("D"), "requires_success": ["eight"]}]):
+            with self.subTest(jobs=jobs), self.assertRaisesRegex(ValueError, "cycle"):
+                runner.validate_config({"jobs": jobs})
+
+    def test_conditional_groups_require_nonempty_explicit_dependencies(self):
+        for group in ("conditional", "conditional-continuous-validation", "conditional-capability-validation"):
+            for change in ({}, {"requires_success": []}):
+                with self.subTest(group=group, change=change), self.assertRaisesRegex(ValueError, "Conditional groups"):
+                    runner.validate_config({"jobs": [{**job(), "group": group, **change}]})
+
+    def test_v2_requires_both_C_checks_and_six_and_old_prose_only_configs_are_rejected(self):
+        configs = Path(runner.__file__).resolve().parents[1] / "configs"
+        config = json.loads((configs / "climbing_skill_revision_v2.json").read_text())
+        runner.validate_config(config)
+        conditional = next(j for j in config["jobs"] if j["id"] == "eight-foot-first")
+        self.assertEqual(conditional["requires_success"], ["C-bounded-1ms", "C-bounded-2ms", "six-foot-first"])
+        self.assertTrue(all("requires_success" not in j for j in config["jobs"] if j is not conditional))
+        del conditional["requires_success"]
+        for old in (config, json.loads((configs / "climbing_skill_experiments.json").read_text())):
+            with self.assertRaisesRegex(ValueError, "Conditional groups"):
+                runner.validate_config(old)
+
 
 class FakeProcess:
     def __init__(self, target, args):
@@ -548,12 +604,13 @@ class FakeProcess:
 
 
 class DispatchTests(TestWorkspace):
-    def fake_workers(self, fail=False):
+    def fake_workers(self, fail=False, successes=None):
         def execute(declared, output):
             if fail:
                 raise RuntimeError("synthetic worker failure")
             runner.write_json(output / "jobs" / declared["id"] / "result.json", {"job": declared,
-                "complete": True, "manifest_sha256": runner.file_sha(output / "manifest.json"), "artifacts_sha256": {}}, exclusive=True)
+                "complete": True, "success": (successes or {}).get(declared["id"], True),
+                "manifest_sha256": runner.file_sha(output / "manifest.json"), "artifacts_sha256": {}}, exclusive=True)
         self.enterContext(patch.object(runner, "run_one", side_effect=execute))
         self.enterContext(patch.object(runner.mp, "get_context", return_value=SimpleNamespace(Process=FakeProcess)))
 
@@ -590,15 +647,113 @@ class DispatchTests(TestWorkspace):
         self.assertFalse((self.output / "jobs/later").exists())
 
     def test_completed_checksum_mismatch_and_unknown_ids_never_dispatch(self):
-        self.freeze([job("C")])
+        self.freeze([job("C"), {**job(), "requires_success": ["C"]}])
         self.fake_workers()
         with self.assertRaisesRegex(ValueError, "registered"):
             runner.run_jobs(self.output, ["unknown"])
-        self.assertTrue(runner.run_jobs(self.output))
+        self.assertTrue(runner.run_jobs(self.output, ["C"]))
         path = self.output / "jobs/C/result.json"
         with path.open("ab") as stream:
             stream.write(b" ")
-        self.assertFalse(runner.run_jobs(self.output))
+        self.assertFalse(runner.run_jobs(self.output, ["eight"]))
+        self.assertFalse((self.output / "jobs/eight").exists())
+
+    def test_two_workers_defer_pending_prerequisites_and_skip_blocked_queue_head(self):
+        required = ["C1", "C2", "six"]
+        declared = {**job(), "group": "conditional-validation", "requires_success": required}
+        self.freeze([declared, *[job(k) for k in required], job("control")])
+        self.fake_workers()
+        launched, polls = [], {}
+        case = self
+
+        class PendingProcess(FakeProcess):
+            def start(self):
+                name = self.args[0]["id"]
+                if name == "eight":
+                    ledger = runner.read_json(case.output / "execution.json")
+                    case.assertTrue(all(ledger["dispatched"][k]["state"] == "complete" for k in required))
+                launched.append(name)
+                super().start()
+
+            def is_alive(self):
+                name = self.args[0]["id"]
+                polls[name] = polls.get(name, 0) + 1
+                pending = name in required and polls[name] == 1
+                if pending:
+                    case.assertFalse((case.output / "jobs/eight").exists())
+                return pending
+
+        with patch.object(runner.mp, "get_context", return_value=SimpleNamespace(Process=PendingProcess)), \
+                patch.object(runner.time, "sleep") as sleep:
+            self.assertTrue(runner.run_jobs(self.output))
+        self.assertEqual(launched, ["C1", "C2", "six", "control", "eight"])
+        self.assertEqual(sleep.call_count, 2)
+        self.assertTrue(runner.read_json(self.output / "results.json")["complete"])
+
+    def test_default_resume_without_jobs_requires_literal_physical_success_not_completion(self):
+        required = ["C1", "C2", "six"]
+        outcomes = [(k, False) for k in required] + [("six", None), ("six", 1), ("six", "true")]
+        for index, (failed, success) in enumerate(outcomes):
+            with self.subTest(failed=failed, success=success):
+                declared = {**job(), "group": "conditional-validation", "requires_success": required}
+                self.freeze([*[job(k) for k in required], declared, job("control")])
+                self.manifest["config_path"] = str(self.root / "configs/climbing_skill_experiments.json")
+                runner.write_json(self.output / "manifest.json", self.manifest)
+                self.fake_workers(successes={failed: success})
+                runner.main(["--output", str(self.output), "--resume", "--authorize-native"])
+                report = runner.read_json(self.output / "results.json")
+                self.assertEqual(report["errors"], [])
+                self.assertFalse(report["complete"])
+                self.assertFalse(report["selected_complete"])
+                self.assertEqual(report["records"][3]["state"], "unattempted")
+                self.assertIsNone(report["records"][3]["result"])
+                self.assertEqual(report["records"][4]["state"], "complete")
+                self.assertNotIn("eight", report["ledger"]["dispatched"])
+                self.assertFalse((self.output / "jobs/eight").exists())
+                self.assertEqual(runner.run_one.call_count, 4)
+                self.output = self.root / "outputs" / f"failure-{index}-next"
+                self.output.mkdir()
+
+    def test_explicit_conditional_without_selected_or_attempted_prerequisites_stays_unattempted(self):
+        required = ["C1", "C2", "six"]
+        for completed in ([], ["C1", "C2"]):
+            with self.subTest(completed=completed):
+                declared = {**job(), "requires_success": required}
+                self.freeze([*[job(k) for k in required], declared])
+                self.fake_workers()
+                if completed:
+                    self.assertTrue(runner.run_jobs(self.output, completed))
+                runner.run_one.reset_mock()
+                with patch.object(runner.time, "sleep", side_effect=AssertionError("Blocked work must not spin")):
+                    self.assertTrue(runner.run_jobs(self.output, ["eight"]))
+                runner.run_one.assert_not_called()
+                report = runner.read_json(self.output / "results.json")
+                self.assertFalse(report["selected_complete"])
+                self.assertEqual(report["errors"], [])
+                self.assertEqual(set(report["ledger"]["dispatched"]), set(completed))
+                self.assertEqual(report["records"][-1]["state"], "unattempted")
+                self.assertIsNone(report["records"][-1]["result"])
+                self.assertFalse((self.output / "jobs/eight").exists())
+                self.output = self.root / "outputs" / "partial-next"
+                self.output.mkdir(exist_ok=True)
+
+    def test_selected_conditional_reuses_verified_successes_outside_selection_without_refunds(self):
+        required = ["C1", "C2", "six"]
+        declared = {**job(), "requires_success": required}
+        self.freeze([declared, *[job(k) for k in required]])
+        self.fake_workers()
+        self.assertTrue(runner.run_jobs(self.output, required))
+        before = {k: runner.file_sha(self.output / "jobs" / k / "result.json") for k in required}
+        spent = runner.read_json(self.output / "execution.json")["wall_spent_s"]
+        runner.run_one.reset_mock()
+        self.assertTrue(runner.run_jobs(self.output, ["eight"]))
+        self.assertEqual([call.args[0]["id"] for call in runner.run_one.call_args_list], ["eight"])
+        report = runner.read_json(self.output / "results.json")
+        self.assertTrue(report["selected_complete"])
+        self.assertTrue(report["complete"])
+        self.assertGreaterEqual(report["ledger"]["wall_spent_s"], spent + 60.)
+        self.assertEqual(set(report["ledger"]["dispatched"]), {*required, "eight"})
+        self.assertEqual(before, {k: runner.file_sha(self.output / "jobs" / k / "result.json") for k in required})
 
     def test_cli_requires_explicit_native_authorization(self):
         self.freeze([job()])
