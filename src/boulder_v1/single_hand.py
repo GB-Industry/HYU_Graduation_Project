@@ -37,6 +37,7 @@ class SingleHandStatus(str, Enum):
     INITIALIZATION_FAILURE = "INITIALIZATION_FAILURE"
     THREE_POINT_SUPPORT_FAILURE = "THREE_POINT_SUPPORT_FAILURE"
     REACH_INFEASIBLE = "REACH_INFEASIBLE"
+    PREPARATION_REFERENCE_INFEASIBLE = "PREPARATION_REFERENCE_INFEASIBLE"
     ROM_FAILURE = "ROM_FAILURE"
     CONTACT_LOSS = "CONTACT_LOSS"
     CAPTURE_FAILURE = "CAPTURE_FAILURE"
@@ -175,6 +176,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     status_failure = None
     observer_error = None
     body_frames, body_path = None, None
+    preparation_plan = None
 
     def observe(row):
         nonlocal observer_error
@@ -302,6 +304,15 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                     "waist_target": dict(whole_body.waist_target),
                                     "prepare_s": whole_body.prepare_s,
                                     "preparation_samples": len(body_path)}
+            if preparation_plan is not None:
+                result["whole_body"].update(reference_mode="timed", timed_preparation={
+                    "feasible": preparation_plan.feasible, "classification": preparation_plan.classification,
+                    "reason": preparation_plan.reason, "native_knots": len(preparation_plan.qpos),
+                    "failure": dict(preparation_plan.failure) if preparation_plan.failure is not None else None,
+                    "source_hash": preparation_plan.metadata["source_hash"],
+                    "scope": preparation_plan.metadata["scope"],
+                    "limits": dict(preparation_plan.metadata["limits"]),
+                    "native_execution": False, "continuous_certified": False})
         return result
 
     def enter(value):
@@ -397,6 +408,14 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             body_frames, body_path, endpoint = prepare_whole_body(
                 model, scene, profile, reference, whole_body, hand_target=frame,
                 limb=request.limb, target=request.target)
+            if whole_body.reference_mode == "timed":
+                from .whole_body_motion import plan_timed_preparation
+                preparation_plan = plan_timed_preparation(
+                    model, body_path, whole_body.prepare_s, dt, last_qref, last_qdref)
+                if not preparation_plan.feasible:
+                    status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, preparation_plan.reason
+                    status_failure = dict(preparation_plan.failure)
+                    return finish()
             if manager.fatigue_enabled:
                 for pose in body_path:
                     initialize_static_reference(model, mujoco.MjData(model),
@@ -491,11 +510,25 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                        **manager._capacity_kwargs(contacts))["torques_Nm"]
 
     @scratch_measurement
-    def step(qref, ff):
+    def step(qref, ff, *, timed=False):
         nonlocal steps, status, reason, command, last_qref, last_qdref, status_failure
         before = float(data.time)
         audit_forces()
-        qref, qd = _shape_reference(model, qref, last_qref, last_qdref, dt)
+        if timed:
+            from .foot_planning import foot_reference_goal
+            wanted = np.asarray(qref).copy()
+            try:
+                goal, _, _ = foot_reference_goal(model, wanted, last_qref, last_qdref, dt)
+                qref, qd = _shape_reference(model, goal, last_qref, last_qdref, dt)
+                if not np.allclose(qref[qi], wanted[qi], rtol=0, atol=1e-10):
+                    raise ValueError("Hard reference shaper would distort timed preparation")
+            except ValueError as error:
+                status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, str(error)
+                status_failure = {"stage": "runtime_reference", "reason": reason,
+                                  **getattr(error, "metadata", {})}
+                return False
+        else:
+            qref, qd = _shape_reference(model, qref, last_qref, last_qdref, dt)
         command = compute_pose_control(model, data, dict(zip(names, qref[qi])),
                                        target_velocity=dict(zip(names, qd[vi])), feedforward=ff)
         last_qref, last_qdref = qref.copy(), qd.copy()
@@ -546,6 +579,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
 
     def run():
         nonlocal status, reason, released, captures, eligible, tracker, desired_frame, owned_force, status_failure, final_reference
+        nonlocal preparation_plan
         if not tracker.check()[0]:
             # A fresh owner must sample sustained native history; queries cannot inherit it.
             enter("SOURCE_STABILIZE")
@@ -558,17 +592,33 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         if not tracker.evidence.ready:
             status, reason = SingleHandStatus.INITIALIZATION_FAILURE, "Source did not reach sustained Stage3 readiness"
             return
+        if preparation_plan is not None and (
+                not np.array_equal(last_qref, preparation_plan.qpos[0])
+                or not np.array_equal(last_qdref, preparation_plan.qd_ref[0])):
+            from .whole_body_motion import plan_timed_preparation
+            preparation_plan = plan_timed_preparation(
+                model, body_path, whole_body.prepare_s, dt, last_qref, last_qdref)
+            if not preparation_plan.feasible:
+                status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, preparation_plan.reason
+                status_failure = dict(preparation_plan.failure)
+                return
         enter("LOAD_TRANSFER")
-        ff4 = allocation(intent)
+        ff4 = allocation(intent) if preparation_plan is None else None
         preparation_s = request.transfer_s if whole_body is None else whole_body.prepare_s
         for i in range(round(preparation_s / dt)):
             b, _ = minimum_jerk((i + 1) * dt, preparation_s)
+            if preparation_plan is not None:
+                # Both estimates use this tick's measured pose, contacts and capacities.
+                ff4 = allocation(intent)
             ff3 = allocation(supports)
             qref = np.array(reference.qpos)
-            if whole_body is not None:
+            if preparation_plan is not None:
+                qref = np.array(preparation_plan.qpos[i + 1])
+            elif whole_body is not None:
                 from .whole_body_motion import preparation_reference
                 qref = preparation_reference(model, body_path, (i + 1) * dt, preparation_s)
-            if not step(qref, {n: (1 - b) * ff4[n] + b * ff3[n] for n in names}):
+            if not step(qref, {n: (1 - b) * ff4[n] + b * ff3[n] for n in names},
+                        timed=preparation_plan is not None):
                 return
         # Unload physical palm collision before disabling its bounded point grasp.
         enter("RELEASE_CLEARANCE")

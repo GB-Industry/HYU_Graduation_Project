@@ -22,10 +22,11 @@ from .ascending_sequence import foot_motion
 from .contact_geometry import ContactMode, canonical_geometry
 from .execution import ExecutionContext, execution_boundary
 from .geometry_preflight import contact_pairs, inspect_path_geometry, inspect_pose_geometry
-from .foot_planning import FootPathSpec
+from .foot_planning import FootPathSpec, assess_foot_path_support, plan_foot_path
 from .grasp import GraspManager
 from .locomotion import _supported_hold_geometry, get_state_summary
 from .mjcf_builder import build_mjcf
+from .motion_support import estimate_support_torques
 from .reference_candidates import choose_hand_reference
 from .rl_fixture import make_rl_fixture
 from .schema import Affordance, ClimberProfile, Limb, SourceType
@@ -35,6 +36,7 @@ from .support import FORCE_TOLERANCE, MAX_SLIP_SPEED, MIN_FOOT_LOAD, fresh_data
 from .support_allocation import support_allocation_scope
 from .foot_transfer import FootRequest
 from .transfers import TransferRequest, _request_error, execute_transfer
+from .whole_body_motion import plan_timed_preparation, reference_frames
 
 
 LEVEL_TWO_TARGETS = MappingProxyType({
@@ -49,12 +51,13 @@ def _model_hash(model):
     return hashlib.sha256(buffer.tobytes()).hexdigest()
 
 
-def _planning_config(foot_path, allocation_mode):
-    if foot_path is None and allocation_mode == "legacy":
+def _planning_config(foot_path, allocation_mode, preparation_s=None):
+    if foot_path is None and allocation_mode == "legacy" and preparation_s is None:
         return {}
     return {"planning_config": {"foot_path": asdict(foot_path) if foot_path is not None else None,
             "foot_path_role": "session_default", "allocation_mode": allocation_mode, "native_success_certified": False,
-            "continuous_certified": False, "actual_shaper_certified": False}}
+            "continuous_certified": False, "actual_shaper_certified": False,
+            **({"preparation_s": preparation_s} if preparation_s is not None else {})}}
 
 
 def build_skill_fixture(profile=None, timestep=.002, *, levels=2, task=None, layout="legacy"):
@@ -314,22 +317,25 @@ class NativeClimbingSession:
     limb metadata when collecting action quality. There is no reset or Gym done.
     ``last_transfer`` is the raw native mapping with continuation audit fields;
     ``last_selection`` is the hand/bounded-foot selection object, or None.
+    preparation_s=None retains hand 2 s / foot 4 s guides. Measured-root paths
+    opt into timed preparation; explicit foot requests own their effective path.
     Opt-in foot_path also requires selected nominal preparation evidence; stock
     feet without a bounded assessment reject locally instead of inventing poses.
     """
 
     def __init__(self, profile=None, timestep=.002, *, fixture="two_level", foot_reference_mode="stock",
                  execution_mode="training", keep_samples=False, task=None, allocation_mode="legacy",
-                 foot_path: FootPathSpec | None = None):
+                 foot_path: FootPathSpec | None = None, preparation_s=None):
         if fixture not in ("short", "two_level", "outboard_two_level"):
             raise ValueError("fixture must be 'short', 'two_level' or 'outboard_two_level'")
         layout = {"layout": "outboard"} if fixture == "outboard_two_level" else {}
         self._bind(*build_skill_fixture(profile, timestep, levels=1 if fixture == "short" else 2, task=task, **layout),
                    foot_reference_mode=foot_reference_mode, execution_mode=execution_mode, keep_samples=keep_samples,
-                   allocation_mode=allocation_mode, **({"foot_path": foot_path} if foot_path is not None else {}))
+                   allocation_mode=allocation_mode, **({"foot_path": foot_path} if foot_path is not None else {}),
+                   **({"preparation_s": preparation_s} if preparation_s is not None else {}))
 
     def _bind(self, model, data, scene, profile, seed, inputs, *, foot_reference_mode, execution_mode, keep_samples,
-              allocation_mode="legacy", foot_path: FootPathSpec | None = None):
+              allocation_mode="legacy", foot_path: FootPathSpec | None = None, preparation_s=None):
         ExecutionContext(execution_mode)
         with support_allocation_scope(allocation_mode):
             pass  # Validate without changing the enclosing allocation policy.
@@ -337,6 +343,15 @@ class NativeClimbingSession:
             raise ValueError("foot_reference_mode must be 'stock' or 'bounded'")
         if not isinstance(keep_samples, bool):
             raise TypeError("keep_samples must be a bool")
+        if preparation_s is not None:
+            dt = float(model.opt.timestep)
+            if (isinstance(preparation_s, bool) or not isinstance(preparation_s, Real)
+                    or not math.isfinite(preparation_s) or preparation_s <= 0
+                    or not math.isfinite(dt) or dt <= 0
+                    or not math.isfinite(ticks := preparation_s / dt) or round(ticks) < 1
+                    or abs(ticks - round(ticks)) > 1e-8):
+                raise ValueError("preparation_s requires positive finite integral native intervals")
+            preparation_s = float(preparation_s)
         if foot_path is not None:
             if not isinstance(foot_path, FootPathSpec):
                 raise ValueError("foot_path must be an immutable FootPathSpec or None")
@@ -346,6 +361,7 @@ class NativeClimbingSession:
         self.foot_reference_mode, self.execution_mode, self.keep_samples = foot_reference_mode, execution_mode, keep_samples
         self.allocation_mode = allocation_mode
         self.foot_path = foot_path
+        self.preparation_s = preparation_s
         self.reference = self.manager = None
         self.last_transfer = self.last_selection = self.initial_static = None
         self.source_geometry_preflight = None
@@ -374,7 +390,7 @@ class NativeClimbingSession:
             self.initial_static = {"success": False, "status": "GEOMETRY_PREFLIGHT_FAILED", "reason": reason,
                                    "steps": 0, "duration_s": 0., "geometry_preflight":
                                    self.source_geometry_preflight.to_dict() if self.source_geometry_preflight else None,
-                                   **_planning_config(self.foot_path, self.allocation_mode)}
+                                   **_planning_config(self.foot_path, self.allocation_mode, self.preparation_s)}
             raise ValueError(reason) from error
         with support_allocation_scope(self.allocation_mode):
             self.reference, self.manager = initialize_static_reference(
@@ -384,7 +400,7 @@ class NativeClimbingSession:
             self.initial_static = execute_static_hold(
                 self.model, self.data, self.scene, self.profile, self.reference, self.manager,
                 duration=2., settle=1., score_window=.5, keep_samples=False, observer=observer)
-        self.initial_static.update(_planning_config(self.foot_path, self.allocation_mode))
+        self.initial_static.update(_planning_config(self.foot_path, self.allocation_mode, self.preparation_s))
         self._stopped = not self.initial_static["success"]
         return self.initial_static
 
@@ -417,9 +433,81 @@ class NativeClimbingSession:
                 gm._fatigue_last_time, gm.initialized,
                 (id(gm.model), id(gm.data), id(gm.scene), id(gm.profile)),
                 tuple(getattr(gm, name, None) for name in ("_fatigue_timestep", "_fatigue_warnings", "_fatigue_requested")),
-                self.allocation_mode, id(self.foot_path), repr(self.foot_path))
+                self.allocation_mode, id(self.foot_path), repr(self.foot_path), self.preparation_s,
+                tuple(getattr(self.data, name).tobytes() for name in
+                      ("qacc", "qfrc_actuator", "qfrc_constraint", "efc_force", "qfrc_applied", "xfrc_applied")),
+                repr(getattr(gm, "_constraints", None)), gm.mode, id(gm), id(getattr(gm, "_constraints", None)),
+                tuple((int(w.number), int(w.lastinfo)) for w in self.data.warning))
 
-    def _preflight_selected_geometry(self, request):
+    def _admit_functional_candidate(self, request, path, assessment):
+        """Nominal prepared-end admission only; no measured future source is invented."""
+        metadata = {"nominal_only": True, "native_execution": False, "continuous_certified": False,
+                    "future_fatigue_verified": False, "dynamic_feedback_verified": False,
+                    "preparation": None, "preparation_geometry": None, "flight": None, "support": None,
+                    "scope": "local timed preparation and prepared-end flight with frozen current support; "
+                             "not actual motion or a future native source"}
+        stage = "PREPARATION_REFERENCE_INFEASIBLE"
+        try:
+            duration = self.preparation_s if self.preparation_s is not None else assessment.motion.prepare_s
+            timed = plan_timed_preparation(self.model, assessment.preparation_qpos, duration,
+                float(self.model.opt.timestep), initial_qref=self.reference.qpos,
+                initial_qdref=np.zeros(self.model.nv))
+            metadata["preparation"] = {"feasible": timed.feasible, "classification": timed.classification,
+                "reason": timed.reason, "failure": timed.failure, "metadata": timed.metadata}
+            if not timed.feasible:
+                raise ValueError(timed.reason)
+            stage = "GEOMETRY_PREFLIGHT_FAILED"
+            geometry = inspect_path_geometry(self.model, timed.qpos,
+                contact_pairs(self.model, request.source_contacts), max_samples=2 * len(timed.qpos) - 1)
+            metadata["preparation_geometry"] = {k: v for k, v in geometry.to_dict().items() if k != "sample_parameters"}
+            if not geometry.feasible:
+                raise ValueError("Timed preparation geometry: " + geometry.reason)
+            stage = "PATH_PLAN_INFEASIBLE"
+            prepared = timed.qpos[-1]
+            _, frames = reference_frames(self.model, prepared)
+            supports = {l: h for l, h in request.source_contacts.items() if l != request.limb}
+            plan = plan_foot_path(self.model, prepared, request.limb, frames[request.limb],
+                canonical_geometry(self.scene.region(request.target)).foot_frame, path,
+                dt=float(self.model.opt.timestep), initial_velocity=timed.qd_ref[-1], measured_qpos=prepared,
+                allowed_pairs=contact_pairs(self.model, supports),
+                source_pair=contact_pairs(self.model, {request.limb: request.source})[0],
+                target_pair=contact_pairs(self.model, {request.limb: request.target})[0])
+            metadata["flight"] = {"feasible": plan.feasible, "classification": plan.classification,
+                "reason": plan.reason, "metadata": {k: v for k, v in plan.metadata.items() if k != "geometry"}}
+            if plan.metadata.get("geometry") is not None:
+                metadata["flight"]["geometry"] = {k: v for k, v in plan.metadata["geometry"].items()
+                                                    if k != "sample_parameters"}
+            if not plan.feasible:
+                raise ValueError(plan.reason)
+            stage = "SUPPORT_PATH_UNRESOLVED"
+            snapshot = self.manager.contact_snapshot()
+            points = {}
+            for limb, hold in supports.items():
+                if not limb.is_foot:
+                    continue
+                foot = snapshot.feet[limb]
+                own = [c.point for c in foot.contacts if c.admissible and c.surface_geom == "geom_" + hold]
+                if not own or not foot.measurement_valid or not foot.supporting or foot.slipping:
+                    raise ValueError("Require observed own stance-foot support points")
+                points[limb] = np.mean(own, axis=0).copy()
+            capacities = copy.deepcopy(self.manager._capacity_kwargs(supports))
+
+            def check(pose):
+                return estimate_support_torques(self.model, self.scene, self.profile, pose, supports,
+                                               foot_points=points, **capacities)
+
+            support = assess_foot_path_support(plan, check, max_samples="all" if path.support_coverage == "all" else 64)
+            metadata["support"] = {k: v for k, v in support.items() if k != "selected_indices"}
+            if (not support["feasible"] or path.support_coverage == "all"
+                    and support["samples_checked"] != support["total_poses"]):
+                raise ValueError(support["reason"])
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            return {"feasible": False, "classification": stage, "reason": str(error), "metadata": metadata}
+        return {"feasible": True, "classification": "NOMINAL_PREPARED_PATH_FEASIBLE",
+                "reason": "Nominal timed preparation and prepared-end flight admitted; native execution unverified",
+                "metadata": metadata}
+
+    def _preflight_selected_geometry(self, request, *, effective_path=None):
         """Inspect supplied nominal evidence only; no new IK, adoption or success inference."""
         evidence = {"feasible": False, "classification": "GEOMETRY_PREFLIGHT_UNRESOLVED",
                     "reason": "Selected local reference has not been inspected", "selected_candidate": None,
@@ -455,9 +543,21 @@ class NativeClimbingSession:
                 # pose. Only that boundary/first pose retain source permission.
                 policies = (target_pairs + source_touch,) * 2 + (target_pairs,) * (len(reach) - 1)
                 paths.append(("hand_reach", (preparation[-1], *reach), policies))
+            timed = effective_path is not None and effective_path.tracking_mode == "measured_root"
+            if timed:
+                plan = plan_timed_preparation(self.model, preparation, selection.motion.prepare_s,
+                    float(self.model.opt.timestep), initial_qref=self.reference.qpos,
+                    initial_qdref=np.zeros(self.model.nv))
+                evidence["timed_preparation"] = {"feasible": plan.feasible, "classification": plan.classification,
+                    "reason": plan.reason, "failure": plan.failure, "metadata": plan.metadata}
+                if not plan.feasible:
+                    evidence.update(classification=plan.classification, reason=plan.reason)
+                    return evidence
+                paths[0] = ("preparation", plan.qpos, None)
             for phase, poses, policies in paths:
                 report = inspect_path_geometry(self.model, poses, source_pairs if policies is None else (),
-                                               **({"policies": policies} if policies is not None else {}))
+                                               **({"policies": policies} if policies is not None else {}),
+                                               **({"max_samples": 2 * len(poses) - 1} if timed and phase == "preparation" else {}))
                 evidence[phase] = report.to_dict()
                 if not report.feasible:
                     evidence.update(classification="GEOMETRY_PREFLIGHT_UNRESOLVED" if report.classification == "UNCERTIFIED"
@@ -471,11 +571,18 @@ class NativeClimbingSession:
         return evidence
 
     @execution_boundary
-    def move(self, limb, target, *, observer=None, foot_request=None):
+    def move(self, limb, target, *, observer=None, foot_request=None, preparation_mode="auto"):
+        """Continue the owned source; none skips only an explicit foot's guide, not admission."""
         if not self.initialized or self._stopped:
             raise RuntimeError("A move requires an initialized, nonfailed climbing session")
         if not isinstance(limb, Limb):
             raise TypeError("limb must be a Limb")
+        if not isinstance(preparation_mode, str) or preparation_mode not in ("auto", "bounded", "none"):
+            raise ValueError("preparation_mode must be auto, bounded or none")
+        if preparation_mode == "bounded" and self.foot_reference_mode != "bounded":
+            raise ValueError("Bounded preparation requires foot_reference_mode='bounded'")
+        if preparation_mode == "none" and (not limb.is_foot or foot_request is None):
+            raise ValueError("No preparation requires an explicit matching foot FootRequest")
         model, data, scene, profile, manager = self.model, self.data, self.scene, self.profile, self.manager
         manager.require_session(model, data, scene)
         before = get_state_summary(model, data, manager)
@@ -509,6 +616,9 @@ class NativeClimbingSession:
                                   hand_reach_s=3., foot_request=foot_request)
         if explicit_foot and (error := _request_error(scene, request, float(model.opt.timestep))) is not None:
             raise ValueError("Invalid explicit FootRequest: " + error[1])
+        effective_path = (foot_request.path if foot_request is not None else None) if limb.is_foot else self.foot_path
+        timed = effective_path is not None and effective_path.tracking_mode == "measured_root"
+        prepare_s = self.preparation_s if self.preparation_s is not None else (2. if limb.is_hand else 4.)
         self.last_selection = None
         query_before = self._query_state()
         motion = None
@@ -516,19 +626,46 @@ class NativeClimbingSession:
         try:
             with support_allocation_scope(self.allocation_mode):
                 if _request_error(scene, request, float(model.opt.timestep)) is None:
-                    if limb.is_hand:
+                    if preparation_mode == "none":
+                        source = inspect_pose_geometry(model, data.qpos, contact_pairs(model, contacts))
+                        geometry_check = {"feasible": source.feasible,
+                            "classification": "NO_PREPARATION_REQUIRED" if source.feasible else "GEOMETRY_PREFLIGHT_FAILED",
+                            "reason": "Explicit foot primitive owns full flight admission; no preparation guide requested"
+                                      if source.feasible else source.reason,
+                            "source": source.to_dict(), "preparation": {"classification": "NO_PREPARATION_REQUIRED",
+                            "samples_checked": 0, "coverage": "not_applicable"}, "hand_reach": None,
+                            "continuous_certified": False, "native_success_certified": False}
+                    elif limb.is_hand:
                         self.last_selection = choose_hand_reference(
-                            model, data, scene, profile, incoming, manager, request, prepare_s=2.)
+                            model, data, scene, profile, incoming, manager, request, prepare_s=prepare_s)
                     elif self.foot_reference_mode == "bounded":
                         from .foot_reference_candidates import choose_foot_reference
                         self.last_selection = choose_foot_reference(
-                            model, data, scene, profile, incoming, manager, request, prepare_s=4.)
+                            model, data, scene, profile, incoming, manager, request, prepare_s=prepare_s,
+                            **({"candidate_admission": lambda assessment: self._admit_functional_candidate(
+                                request, effective_path, assessment)} if timed else {}))
                     else:
-                        motion = foot_motion(model, data, scene, profile, request, 4.)
+                        motion = foot_motion(model, data, scene, profile, request, prepare_s)
                     if self.last_selection is not None:
                         motion = self.last_selection.motion
-                    if self.foot_path is not None and (self.last_selection is None or self.last_selection.feasible):
-                        geometry_check = self._preflight_selected_geometry(request)
+                    if timed and motion is not None:
+                        motion = replace(motion, prepare_s=prepare_s, reference_mode="timed")
+                        if self.last_selection is not None:
+                            self.last_selection = replace(self.last_selection, motion=motion)
+                    if (preparation_mode != "none" and effective_path is not None
+                            and (self.last_selection is None or self.last_selection.feasible)):
+                        # Functional feet were admitted before selection; legacy planned
+                        # paths and hands still need the selected-geometry check here.
+                        if timed and limb.is_foot and self.last_selection is not None:
+                            admitted = [a.diagnostics.get("candidate_admission")
+                                        for name, a in self.last_selection.assessments
+                                        if name == self.last_selection.selected_name and a.feasible]
+                            geometry_check = (dict(admitted[0]) if len(admitted) == 1 and admitted[0] is not None
+                                              and admitted[0]["feasible"] is True else
+                                              {"feasible": False, "classification": "PATH_PLAN_INFEASIBLE",
+                                               "reason": "Selected functional foot lacks prepared-end admission"})
+                        else:
+                            geometry_check = self._preflight_selected_geometry(request, effective_path=effective_path)
         except Exception:
             self._stopped = True
             raise
@@ -557,7 +694,15 @@ class NativeClimbingSession:
                 self._stopped = True
                 raise
         move["incoming_reference"], move["reference_query_audit"] = incoming, audit
-        move.update(_planning_config(self.foot_path, self.allocation_mode))
+        functional_options = (timed or preparation_mode != "auto" or self.preparation_s is not None
+                              or explicit_foot and effective_path is not None)
+        config = _planning_config(self.foot_path, self.allocation_mode,
+                                  prepare_s if functional_options else self.preparation_s)
+        if functional_options:
+            config["planning_config"].update(effective_foot_path=asdict(effective_path) if effective_path is not None else None,
+                preparation_mode=preparation_mode, preparation_s=None if preparation_mode == "none" else prepare_s,
+                preparation_reference_mode=None if preparation_mode == "none" else "timed" if timed else "legacy")
+        move.update(config)
         if explicit_foot and "planning_config" in move:
             move["planning_config"]["effective_foot_path"] = asdict(foot_request.path) if foot_request.path is not None else None
             move["planning_config"]["explicit_foot_request"] = True
@@ -645,35 +790,37 @@ class NativeClimbingSession:
                 "final_reference": self.reference if success else None, "moves": moves, "candidates": selections,
                  "sequence_boundaries": boundaries, "macro_rows": rows,
                  "contact_trace": [initial["contacts"], *[dict(m["final_contacts"]) for m in moves]],
-                 **_planning_config(self.foot_path, self.allocation_mode)}
+                 **_planning_config(self.foot_path, self.allocation_mode, self.preparation_s)}
 
 
 @execution_boundary
 def execute_skill_sequence(model, data, scene, profile, reference, manager, spec, *, foot_reference_mode="stock",
                            keep_samples=False, execution_mode="training", observer=None, allocation_mode="legacy",
-                           foot_path: FootPathSpec | None = None):
+                           foot_path: FootPathSpec | None = None, preparation_s=None):
     """Continue an already initialized source; never admit/reset a live episode."""
     manager.require_session(model, data, scene)
     session = NativeClimbingSession.__new__(NativeClimbingSession)
     session._bind(model, data, scene, profile, None, None, foot_reference_mode=foot_reference_mode,
                   execution_mode=execution_mode, keep_samples=keep_samples, allocation_mode=allocation_mode,
-                  **({"foot_path": foot_path} if foot_path is not None else {}))
+                  **({"foot_path": foot_path} if foot_path is not None else {}),
+                  **({"preparation_s": preparation_s} if preparation_s is not None else {}))
     session.reference, session.manager, session.initialized = reference, manager, True
     return session.execute(spec, observer=observer)
 
 
 def run_skill_sequence(spec, profile=None, timestep=.002, *, fixture="two_level", foot_reference_mode="stock",
                        keep_samples=False, execution_mode="training", observer=None, task=None, allocation_mode="legacy",
-                       foot_path: FootPathSpec | None = None):
+                       foot_path: FootPathSpec | None = None, preparation_s=None):
     """Own one fresh episode. Use the session API instead for per-move taps."""
     session = NativeClimbingSession(profile, timestep, fixture=fixture, foot_reference_mode=foot_reference_mode,
                                     execution_mode=execution_mode, keep_samples=keep_samples, task=task,
                                     **({"allocation_mode": allocation_mode} if allocation_mode != "legacy" else {}),
-                                    **({"foot_path": foot_path} if foot_path is not None else {}))
+                                    **({"foot_path": foot_path} if foot_path is not None else {}),
+                                    **({"preparation_s": preparation_s} if preparation_s is not None else {}))
     spec.validate(session.scene)
     session.initialize(observer=observer)
     result = session.execute(spec, observer=observer)
     return {**result, "fixture_inputs": session.fixture_inputs, "profile": session.profile.to_dict(),
              "initial_static": session.initial_static, "foot_reference_mode": foot_reference_mode,
              "execution_mode": execution_mode, **({"allocation_mode": allocation_mode} if allocation_mode != "legacy" else {}),
-             **_planning_config(foot_path, allocation_mode)}
+             **_planning_config(foot_path, allocation_mode, preparation_s)}

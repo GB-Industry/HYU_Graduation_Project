@@ -484,3 +484,27 @@ See [root causes, APIs, static evidence, regression qualifications, and the gate
 native validation proposal](docs/verification/physical-execution-reliability.md).
 The proposed maximum eight native episodes require separate approval and a new
 producer freeze. The old 18/19 attempt count grants no remaining authorization.
+
+## Functional Climbing Macro
+
+**Macro Milestone 1 is in progress and awaiting native-budget authorization.**
+It is not complete from code, nominal references, or test counts alone.
+
+The opt-in controller now combines measured-root foot tracking, continuous
+reference/rate history through landing and loading, measured unloading and source
+release gates, and current-epoch support estimates. Contact-consistent timed
+preparation replaces independent stopping-target distortion for the declared
+four-second macro preparation. Legacy modes remain available.
+
+Exact LF/RF bench preflights pass at both 1 ms and 2 ms with complete discrete
+support coverage. Nominal connected C/D three-move previews pass without faking
+settled contact forces at shadow handoffs. These are not actual source settling,
+foot landings, native climbs, or naturalness evidence. Guarded selected regression
+passes 688 checks; the unsuccessful historical full suite is not relabeled green.
+
+See [the ongoing macro progress record, implementation, evidence and consolidated
+qualification request](docs/verification/functional-climbing-system.md).
+`configs/functional_climbing_qualification.json` defines eight primary roles and
+four non-dispatchable refinement slots within a proposed 12-attempt/four-hour
+ceiling. New native execution requires explicit manifest-bound approval; neither
+the previous eight-job proposal nor the closed historical budget is authorization.

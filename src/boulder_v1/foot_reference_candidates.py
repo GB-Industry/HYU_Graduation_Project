@@ -91,12 +91,16 @@ def _session_stamp(model, data, scene, profile, reference, manager):
     owners = (id(reference), id(manager.model), id(manager.data), id(manager.scene), id(manager.profile),
               id(manager._attachments), tuple((l, id(a)) for l, a in manager._attachments.items()),
               id(manager.capture_events), tuple(id(e) for e in manager.capture_events),
-              id(manager.releases), len(manager.releases), manager.initialized)
+              id(manager.releases), len(manager.releases), manager.initialized,
+              id(getattr(manager, "_constraints", None)), id(getattr(manager, "foot_sensor", None)),
+              id(getattr(manager, "grip_controller", None)))
     fatigue = {name: value for name, value in vars(manager).items() if name.startswith("_fatigue")}
     source = repr(_freeze((scene, profile, reference, manager._attachments, manager.capture_events,
-                           manager.releases, manager.last_capture_failure, fatigue)))
+                           manager.releases, manager.last_capture_failure, fatigue,
+                           getattr(manager, "_constraints", None), manager.mode)))
     return (state.hexdigest(), hashlib.sha256(compiled.tobytes()).hexdigest(), owners,
-            hashlib.sha256(source.encode()).hexdigest())
+            hashlib.sha256(source.encode()).hexdigest(),
+            tuple((int(w.number), int(w.lastinfo)) for w in data.warning))
 
 
 def _assess_foot_candidate(model, data, scene, profile, reference, manager, request, motion):
@@ -286,12 +290,14 @@ def _assess_foot_candidate(model, data, scene, profile, reference, manager, requ
 
 
 def choose_foot_reference(model, data, scene, profile, reference, manager, request: TransferRequest,
-                          *, prepare_s=4.) -> FootCandidateSelection:
+                          *, prepare_s=4., candidate_admission=None) -> FootCandidateSelection:
     """Try at most six generic translations on the unchanged owned session.
 
     Stock is exactly ascending_sequence.foot_motion on current live geometry.
     Alternatives shrink that guide, without changing root orientation or waist.
     Assessment stays at 4 s; prepare_s overrides only the returned execution guide.
+    Optional candidate_admission adds pure local checks before first-pass selection;
+    a rejected candidate remains diagnostic evidence and search continues in order.
     Neither exhaustion nor a failed local IK proves physical impossibility.
     """
     dt = float(model.opt.timestep)
@@ -301,6 +307,16 @@ def choose_foot_reference(model, data, scene, profile, reference, manager, reque
             or abs(intervals - round(intervals)) > 1e-8
             or abs(4. / dt - round(4. / dt)) > 1e-8):
         raise ValueError("prepare_s requires positive finite integral native intervals; assessment is fixed at 4 s")
+    if candidate_admission is not None and not callable(candidate_admission):
+        raise ValueError("candidate_admission must be callable or None")
+
+    def value_only(value):
+        if isinstance(value, Mapping):
+            return all(isinstance(k, (str, Real)) and value_only(v) for k, v in value.items())
+        if isinstance(value, tuple):
+            return all(value_only(v) for v in value)
+        return value is None or isinstance(value, (str, Real))
+
     before = _session_stamp(model, data, scene, profile, reference, manager)
     assessments = []
     motions = (("stock", None),)
@@ -335,13 +351,33 @@ def choose_foot_reference(model, data, scene, profile, reference, manager, reque
         finally:
             if _session_stamp(model, data, scene, profile, reference, manager) != before:
                 raise RuntimeError("Foot candidate assessment changed the authoritative session/model")
+        admission_rejected = False
+        if assessment.feasible and candidate_admission is not None:
+            try:
+                admission = candidate_admission(assessment)
+                if (not isinstance(admission, Mapping) or type(admission.get("feasible")) is not bool
+                        or any(not isinstance(admission.get(key), str) or not admission[key].strip()
+                               for key in ("classification", "reason"))
+                        or not isinstance(admission.get("metadata"), Mapping)):
+                    raise ValueError("candidate_admission requires literal feasible, classification, reason and metadata")
+                admission = _freeze(admission)
+                if not value_only(admission):
+                    raise ValueError("candidate_admission diagnostics must contain values only, never native owners")
+                admission_rejected = not admission["feasible"]
+                diagnostics = {**assessment.diagnostics, "candidate_admission": admission}
+                assessment = replace(assessment, diagnostics=diagnostics,
+                    **({"feasible": False, "classification": admission["classification"],
+                        "reason": admission["reason"]} if not admission["feasible"] else {}))
+            finally:
+                if _session_stamp(model, data, scene, profile, reference, manager) != before:
+                    raise RuntimeError("Foot candidate admission changed the authoritative session/model")
         assessments.append((name, assessment))
         if assessment.feasible:
             return FootCandidateSelection(True, name, replace(assessment.motion, prepare_s=float(prepare_s)),
                                           assessments, assessment.classification,
                                           "First passing local foot reference; static estimates only. Pass the exact "
                                           "incoming reference to the executor for independent native checks.")
-        if assessment.classification in ("SOURCE_INFEASIBLE", "INVALID_REQUEST", "UNSUPPORTED_PRIMITIVE"):
+        if not admission_rejected and assessment.classification in ("SOURCE_INFEASIBLE", "INVALID_REQUEST", "UNSUPPORTED_PRIMITIVE"):
             break
     return FootCandidateSelection(False, None, None, assessments, "LOCAL_FOOT_REFERENCE_SET_EXHAUSTED",
                                   "; ".join(f"{n}: {a.classification} ({a.reason})" for n, a in assessments)

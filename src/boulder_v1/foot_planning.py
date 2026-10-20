@@ -17,13 +17,14 @@ import mujoco
 import numpy as np
 
 from .contact_geometry import Frame
-from .contact_ik import FootReferenceWorkspace, solve_foot_reference
+from .contact_ik import FootReferenceWorkspace, _rotation_error, solve_foot_reference
 from .runtime import compiled_numerical_issues, validate_reference_pose
 from .schema import Limb
 from .single_hand import (_REFERENCE_ACCELERATION, _REFERENCE_SPEED,
                           _shape_reference, minimum_jerk, reach_frame)
 
 _MAX_PATH_SAMPLES = 20000
+MEASURED_ROOT_IK_TOLERANCE = 1e-10
 
 
 def _freeze(value):
@@ -82,9 +83,19 @@ class FootPathSpec:
     outward_m: float = .01
     airborne_pitch_rad: float = 0.
     clearance_margin_m: float = .001
+    tracking_mode: str = "nominal"
+    root_translation_limit_m: float = .02
+    root_rotation_limit_rad: float = .05
+    support_coverage: str = "sampled"
 
     def validate(self, dt):
         _number(dt, "dt", positive=True)
+        if not isinstance(self.tracking_mode, str) or self.tracking_mode not in ("nominal", "measured_root"):
+            raise ValueError("tracking_mode must be nominal or measured_root")
+        if not isinstance(self.support_coverage, str) or self.support_coverage not in ("sampled", "all"):
+            raise ValueError("support_coverage must be sampled or all")
+        _number(self.root_translation_limit_m, "root_translation_limit_m")
+        _number(self.root_rotation_limit_rad, "root_rotation_limit_rad")
         for name in ("lift_s", "reach_s", "separation_s", "bridge_s"):
             value = getattr(self, name)
             _number(value, name, positive=True)
@@ -135,51 +146,70 @@ class FootPathPlan:
         object.__setattr__(self, "metadata", _freeze(self.metadata))
 
 
-def assess_foot_path_support(plan, checker, max_samples=64):
+def assess_foot_path_support(plan, checker, max_samples=64, *, budget_check=None):
     """Bounded static estimates on full poses, never applied-force evidence.
 
     checker(pose) uses the caller's allocation scope, observed stance points and
     frozen current capacities. Its estimate must include root_balance_residual;
     optional motor_utilization_max and hand_capacity_margins_N are summarized.
     Both sides of every phase join and all endpoints are mandatory. Remaining
-    samples are evenly distributed. No force estimates or callback state escape.
+    samples are evenly distributed. max_samples='all' streams every stored pose,
+    including the initial reference. budget_check() runs before each estimate;
+    cancellation exceptions propagate, never becoming a completed assessment.
+    No force estimates or callback state escape.
     """
     if not isinstance(plan, FootPathPlan) or not callable(checker):
         raise ValueError("Require a FootPathPlan and a callable support checker")
-    if isinstance(max_samples, bool) or not isinstance(max_samples, Integral) or not 1 <= max_samples <= 64:
-        raise ValueError("max_samples must be an integer from 1 through 64")
-    rows, mandatory = [], set()
+    all_poses = isinstance(max_samples, str) and max_samples == "all"
+    if not all_poses and (isinstance(max_samples, bool) or not isinstance(max_samples, Integral)
+                          or not 1 <= max_samples <= 64):
+        raise ValueError("max_samples must be an integer from 1 through 64 or 'all'")
+    if budget_check is not None and not callable(budget_check):
+        raise ValueError("budget_check must be callable or None")
+    segments, mandatory, total = [], set(), 0
     if "initial_reference_qpos" in plan.metadata:
-        rows.append(("initial", 0, tuple(plan.metadata["initial_reference_qpos"])))
+        segments.append(("initial", (plan.metadata["initial_reference_qpos"],)))
         mandatory.add(0)
+        total = 1
     for phase in ("bridge", "lift", "reach"):
         poses = getattr(plan, phase + "_qpos")
         if poses:
-            mandatory.update((len(rows), len(rows) + len(poses) - 1))
-            rows.extend((phase, index, pose) for index, pose in enumerate(poses))
+            mandatory.update((total, total + len(poses) - 1))
+            segments.append((phase, poses))
+            total += len(poses)
+    limit = total if all_poses else int(max_samples)
     report = {"feasible": False, "classification": "SUPPORT_PATH_UNRESOLVED",
-              "reason": "Support path has not been assessed", "max_samples": int(max_samples),
-              "total_poses": len(rows), "samples_checked": 0, "selected_indices": (), "failure": None,
+              "reason": "Support path has not been assessed", "max_samples": "all" if all_poses else limit,
+              "total_poses": total, "samples_checked": 0, "selected_indices": (), "failure": None,
+              "coverage": "all" if all_poses else "sampled", "coverage_complete": False,
               "root_balance_residual_max": None, "motor_utilization_max": None,
               "hand_capacity_margins_min_N": {}, "allocation_modes": (),
               "continuous_certified": False, "native_execution": False,
               "future_fatigue_verified": False, "dynamic_feedback_verified": False,
               "scope": "bounded sampled quasi-static estimates with frozen current capacities; "
                        "future fatigue and dynamic feedback UNVERIFIED; not global physical infeasibility"}
-    if not plan.feasible or not rows or len(mandatory) > max_samples:
-        report["reason"] = ("Require an admitted nonempty local reference path" if not plan.feasible or not rows
+    if not plan.feasible or not total or len(mandatory) > limit:
+        report["reason"] = ("Require an admitted nonempty local reference path" if not plan.feasible or not total
                             else "Sample budget cannot cover all phase endpoints and joins")
         report["failure"] = {"phase": "sampling", "path_index": None, "phase_index": None,
                              "reason": report["reason"]}
         return _freeze(report)
-    remaining = [index for index in range(len(rows)) if index not in mandatory]
-    count = min(int(max_samples), len(rows)) - len(mandatory)
-    selected = sorted(mandatory | {remaining[index] for index in
-                                  np.linspace(0, len(remaining) - 1, count, dtype=int)})
+    if all_poses:
+        selected = range(total)
+    else:
+        remaining = [index for index in range(total) if index not in mandatory]
+        count = min(limit, total) - len(mandatory)
+        selected = sorted(mandatory | {remaining[index] for index in
+                                      np.linspace(0, len(remaining) - 1, count, dtype=int)})
     report["selected_indices"] = tuple(selected)
+    selected = set(selected) if not all_poses else range(total)
     modes = set()
-    for index in selected:
-        phase, phase_index, pose = rows[index]
+    rows = ((phase, index, pose) for phase, poses in segments for index, pose in enumerate(poses))
+    for index, (phase, phase_index, pose) in enumerate(rows):
+        if index not in selected:
+            continue
+        if budget_check is not None:
+            budget_check()
         report["samples_checked"] += 1
         try:
             estimate = checker(pose)
@@ -226,8 +256,9 @@ def assess_foot_path_support(plan, checker, max_samples=64):
                                  "reason": str(error)}
             return _freeze(report)
     report.update(feasible=True, classification="SAMPLED_SUPPORT_FEASIBLE",
+                  coverage_complete=report["samples_checked"] == total,
                   reason="Selected static support estimates passed under frozen current bounds; "
-                         "unsampled poses, future fatigue and dynamic feedback remain UNVERIFIED")
+                         "continuous support, future fatigue and dynamic feedback remain UNVERIFIED")
     return _freeze(report)
 
 
@@ -294,6 +325,14 @@ def foot_path_frames(begin, target, spec, *, dt, phase="flight"):
     return frames["lift"], frames["reach"], knots
 
 
+class FootReferenceROMError(ValueError):
+    """Unchanged ROM rejection with value-only origin diagnostics."""
+
+    def __init__(self, message, metadata):
+        super().__init__(message)
+        self.metadata = _freeze(metadata)
+
+
 def foot_reference_goal(model, desired, previous, previous_velocity, dt):
     """Invert the legacy stopping-goal shaper without bypassing its hard bounds.
 
@@ -314,7 +353,25 @@ def foot_reference_goal(model, desired, previous, previous_velocity, dt):
         raise ValueError("desired requires a finite one-dimensional model.nq pose") from None
     if wanted.shape != (model.nq,) or not np.isfinite(wanted).all():
         raise ValueError("desired requires a finite one-dimensional model.nq pose")
-    validate_reference_pose(model, wanted)
+
+    def validate(pose, origin):
+        try:
+            validate_reference_pose(model, pose)
+        except ValueError as error:
+            for joint in range(model.njnt):
+                if not model.jnt_limited[joint] or model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_HINGE:
+                    continue
+                q, v = int(model.jnt_qposadr[joint]), int(model.jnt_dofadr[joint])
+                lo, hi = model.jnt_range[joint]
+                if not lo <= pose[q] <= hi:
+                    raise FootReferenceROMError(str(error), {
+                        "origin": origin, "joint": model.joint(joint).name,
+                        "bounds_rad": (float(lo), float(hi)), "desired_rad": float(wanted[q]),
+                        "stopping_goal_rad": float(pose[q]) if origin == "braking_goal" else None,
+                        "incoming_rate_rad_s": float(previous_velocity[v])}) from error
+            raise
+
+    validate(wanted, "desired_pose")
     rate = (wanted[qi] - previous[qi]) / dt
     acceleration = _REFERENCE_ACCELERATION * dt
     if (np.max(np.abs(rate), initial=0.) > _REFERENCE_SPEED + 1e-10
@@ -324,11 +381,152 @@ def foot_reference_goal(model, desired, previous, previous_velocity, dt):
     distance = dt * (ticks * np.abs(rate) - acceleration * ticks * (ticks - 1.) / 2.)
     goal = wanted.copy()
     goal[qi] = previous[qi] + np.sign(rate) * distance
-    validate_reference_pose(model, goal)
+    validate(goal, "braking_goal")
     shaped, velocity = _shape_reference(model, goal, previous, previous_velocity, dt)
     if not np.allclose(shaped[qi], wanted[qi], rtol=0, atol=1e-10):
         raise ValueError("Hard reference shaper would distort the planned common-clock path")
     return goal, shaped, velocity
+
+
+@dataclass(frozen=True)
+class FootReferenceSample:
+    feasible: bool
+    classification: str
+    reason: str
+    q_ref: tuple[float, ...]
+    qd_ref: tuple[float, ...]
+    shaped_frame: Frame | None
+    failure: Mapping | None
+    metadata: Mapping
+
+    def __post_init__(self):
+        for name in ("q_ref", "qd_ref"):
+            object.__setattr__(self, name, tuple(float(v) for v in getattr(self, name)))
+        object.__setattr__(self, "failure", _freeze(self.failure))
+        object.__setattr__(self, "metadata", _freeze(self.metadata))
+
+
+def sample_world_foot_reference(model, measured_qpos, q_ref, qd_ref, limb, desired_frame,
+                                nominal_pose, *, dt, root_translation_limit_m=.02,
+                                root_rotation_limit_rad=.05, measured_time_s=None,
+                                reference_time_s=None, allowed_pairs=(), workspace=None,
+                                ik_tolerance=MEASURED_ROOT_IK_TOLERANCE):
+    """One nominal motor knot with measured-root swing correction, never a reset.
+
+    Root limits are relative to nominal_pose's generation root. All motors follow
+    nominal continuous knots; only swing-leg IK is corrected from the current
+    reference seed. The unchanged shaper verifies all motor rates/accelerations.
+    Root and nonmotor coordinates retain the incoming reference values.
+    Geometry uses proposed swing joints over MEASURED other joints, not the
+    reference pose, and certifies only this instantaneous predicted pose.
+    ik_tolerance controls reference numerics, never physical capture tolerances.
+    """
+    metadata = {"native_execution": False, "root_adopted": False, "measured_joints_adopted": False,
+                "non_swing_reference_policy": "nominal_continuous_knots",
+                "ik_tolerance": None, "ik_calls": 0, "ik_iterations": 0,
+                "ik_source_kind": None, "ik_position_error_m": None, "ik_orientation_error_rad": None,
+                "generation_root_input_time_s": measured_time_s, "reference_time_s": reference_time_s,
+                "reference_target_time_s": None, "geometry_scope":
+                "instantaneous predicted swing leg over current measured other joints; not achieved or swept geometry"}
+    stage = "input"
+    try:
+        _number(dt, "dt", positive=True)
+        _number(ik_tolerance, "ik_tolerance", positive=True)
+        metadata["ik_tolerance"] = float(ik_tolerance)
+        for value, label in ((root_translation_limit_m, "root_translation_limit_m"),
+                             (root_rotation_limit_rad, "root_rotation_limit_rad")):
+            _number(value, label)
+        for value, label in ((measured_time_s, "measured_time_s"), (reference_time_s, "reference_time_s")):
+            if value is not None:
+                _number(value, label)
+        if reference_time_s is not None:
+            metadata["reference_target_time_s"] = float(reference_time_s + dt)
+        if not isinstance(limb, Limb) or not limb.is_foot:
+            raise ValueError("Select an actual foot Limb")
+        _frame(desired_frame, "desired_frame")
+        measured, previous, nominal = (np.asarray(pose, dtype=float).copy()
+                                       for pose in (measured_qpos, q_ref, nominal_pose))
+        velocity = np.asarray(qd_ref, dtype=float).copy()
+        for pose in (measured, previous, nominal):
+            if pose.shape != (model.nq,):
+                raise ValueError("Supply complete finite model.nq poses")
+            validate_reference_pose(model, pose)
+        if velocity.shape != (model.nv,) or not np.isfinite(velocity).all():
+            raise ValueError("Supply finite complete model.nv reference rates")
+        roots = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_FREE)
+        if len(roots) != 1:
+            raise ValueError("Foot tracking requires exactly one free root")
+        root_q = int(model.jnt_qposadr[roots[0]])
+        root = slice(root_q, root_q + 7)
+        side = limb.value.lower().removesuffix("_foot")
+        leg = [model.joint(f"{side}_{name}").id for name in
+               ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")]
+        leg_q = model.jnt_qposadr[leg]
+        motor_q = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+        stage = "root_correction"
+        translation = float(np.linalg.norm(measured[root_q:root_q + 3] - nominal[root_q:root_q + 3]))
+        a, b = measured[root_q + 3:root_q + 7], nominal[root_q + 3:root_q + 7]
+        rotation = 2. * math.acos(float(np.clip(abs(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b)), 0., 1.)))
+        metadata.update(generation_root_qpos=tuple(measured[root]), nominal_root_qpos=tuple(nominal[root]),
+                        root_translation_m=translation, root_rotation_rad=rotation)
+        if translation > root_translation_limit_m or rotation > root_rotation_limit_rad:
+            raise ValueError("Measured root exceeds declared translation/rotation correction limits")
+        scratch = mujoco.MjData(model)
+        scratch.eq_active[:] = False
+        site = model.site(f"{limb.value.lower()}_site").id
+        shoe = model.geom(f"{limb.value.lower()}_geom").id
+
+        def frame_at(pose):
+            scratch.qpos[:] = pose
+            mujoco.mj_kinematics(model, scratch)
+            return Frame(tuple(scratch.site_xpos[site]), tuple(map(tuple, scratch.geom_xmat[shoe].reshape(3, 3))))
+
+        stage = "ik"
+        candidate = previous.copy()
+        candidate[motor_q] = nominal[motor_q]
+        generation = candidate.copy()
+        generation[root] = measured[root]
+        nominal_frame = frame_at(generation)
+        position_error = float(np.linalg.norm(np.asarray(nominal_frame.position) - desired_frame.position))
+        orientation_error = float(np.linalg.norm(_rotation_error(np.asarray(nominal_frame.rotation),
+                                                                np.asarray(desired_frame.rotation), False)))
+        fast = (np.array_equal(measured[root], nominal[root])
+                and position_error <= ik_tolerance and orientation_error <= ik_tolerance)
+        metadata["nominal_fast_path"] = bool(fast)
+        metadata.update(ik_source_kind="nominal_knot_fk", ik_position_error_m=position_error,
+                        ik_orientation_error_rad=orientation_error)
+        if not fast:
+            seed = previous.copy()
+            seed[root] = measured[root]
+            metadata.update(ik_source_kind="measured_root_ik", ik_calls=1,
+                            ik_position_error_m=None, ik_orientation_error_rad=None)
+            solution = solve_foot_reference(model, seed, limb, desired_frame, workspace=workspace,
+                                            tolerance=ik_tolerance)
+            metadata.update(ik_iterations=int(solution.iterations), ik_position_error_m=float(solution.position_error),
+                            ik_orientation_error_rad=float(solution.orientation_error))
+            if not solution.converged:
+                raise ValueError("Measured-root swing IK: " + solution.reason)
+            candidate[leg_q] = np.asarray(solution.qpos)[leg_q]
+        stage = "reference"
+        _, shaped, rates = foot_reference_goal(model, candidate, previous, velocity, dt)
+        generation = shaped.copy()
+        generation[root] = measured[root]
+        shaped_frame = frame_at(generation)
+        stage = "geometry"
+        predicted = measured.copy()
+        predicted[leg_q] = shaped[leg_q]
+        from .geometry_preflight import inspect_pose_geometry
+        report = inspect_pose_geometry(model, predicted, allowed_pairs)
+        metadata["geometry"] = report.to_dict()
+        if not report.feasible:
+            raise ValueError("Instantaneous predicted full-body geometry: " + report.reason)
+        return FootReferenceSample(True, "REFERENCE_TRACKING_FEASIBLE", "Bounded instantaneous reference only",
+                                   tuple(shaped), tuple(rates), shaped_frame, None, metadata)
+    except (ValueError, TypeError, KeyError, OverflowError, ImportError, np.linalg.LinAlgError) as error:
+        failure = {"stage": stage, "reason": str(error), **getattr(error, "metadata", {}),
+                   **{key: metadata[key] for key in ("ik_tolerance", "ik_source_kind", "ik_calls", "ik_iterations",
+                                                    "ik_position_error_m", "ik_orientation_error_rad")}}
+        return FootReferenceSample(False, "REFERENCE_TRACKING_INFEASIBLE", str(error), (), (), None, failure, metadata)
 
 
 def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_velocity=None,
@@ -418,11 +616,16 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 or not np.allclose(canonical.xmat.reshape(3, 3), target.rotation, rtol=0, atol=1e-9)):
             raise ValueError("Target must equal the compiled canonical foot-site Frame, including its offset")
     bridge_target = knots["separated"] if phase == "flight" else begin
+    ik_tolerance = MEASURED_ROOT_IK_TOLERANCE if spec.tracking_mode == "measured_root" else 1e-7
+    ik_options = {"tolerance": ik_tolerance} if spec.tracking_mode == "measured_root" else {}
     metadata = {"scope": "sampled scratch geometry and motor references only; no native validation",
                 "native_execution": False, "root_adopted": False, "phase": phase,
                 "continuous_certified": False,
                 "timing_source": "FootPathSpec; legacy FootRequest flight scalars are not used",
                 "automatic_retiming": False, "dt_s": float(dt),
+                "ik_tolerance": ik_tolerance, "ik_source_kind": "six_hinge_leg_ik",
+                "ik_calls": 0, "ik_iterations_total": 0, "ik_iterations_max": 0,
+                "ik_position_error_max_m": 0., "ik_orientation_error_max_rad": 0., "ik_last_result": None,
                 "assessment_complete": False,
                 "canonical_target_checked": target_pair is not None,
                 "reach_replan_required_at_execution": phase == "flight",
@@ -515,12 +718,24 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
     def finish(feasible, reason):
         return FootPathPlan(feasible, "KINEMATICALLY_FEASIBLE" if feasible else "PATH_PLAN_INFEASIBLE", reason,
                             *(tuple(paths[name]) for name in ("bridge", "lift", "reach")),
-                            *(tuple(displays[name]) for name in ("bridge", "lift", "reach")), metadata)
+                             *(tuple(displays[name]) for name in ("bridge", "lift", "reach")), metadata)
+
+    def solve_at(pose, frame, name, index):
+        metadata["ik_calls"] += 1
+        metadata["ik_last_result"] = {"phase": name, "sample_index": index}
+        result = solve_foot_reference(model, pose, limb, frame, workspace=workspace, **ik_options)
+        metadata["ik_iterations_total"] += int(result.iterations)
+        metadata["ik_iterations_max"] = max(metadata["ik_iterations_max"], int(result.iterations))
+        metadata["ik_position_error_max_m"] = max(metadata["ik_position_error_max_m"], float(result.position_error))
+        metadata["ik_orientation_error_max_rad"] = max(metadata["ik_orientation_error_max_rad"], float(result.orientation_error))
+        metadata["ik_last_result"].update(converged=result.converged, iterations=int(result.iterations),
+            position_error_m=float(result.position_error), orientation_error_rad=float(result.orientation_error))
+        return result
 
     try:
         check_source(start, 0, "initial", 0)
         workspace = FootReferenceWorkspace(model)
-        solution = solve_foot_reference(model, start, limb, bridge_target, workspace=workspace)
+        solution = solve_at(start, bridge_target, "bridge", None)
         if not solution.converged:
             raise ValueError("Reference-start bridge IK: " + solution.reason)
         end = np.array(solution.qpos)
@@ -534,7 +749,7 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
         current = end
         for stage, frames in (("lift", lift_frames), ("reach", reach_frames)):
             for index, frame in enumerate(frames):
-                solution = solve_foot_reference(model, current, limb, frame, workspace=workspace)
+                solution = solve_at(current, frame, stage, index)
                 if not solution.converged:
                     raise ValueError(f"{stage} sample {index}: " + solution.reason)
                 current = np.array(solution.qpos)
@@ -583,5 +798,7 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                         sample_counts={name: len(path) for name, path in paths.items()})
         return finish(True, "Local timed reference and sampled geometry admitted; native tracking/support remain untested")
     except (ValueError, ImportError) as error:
+        if isinstance(error, FootReferenceROMError):
+            metadata["reference_failure"] = error.metadata
         metadata["failed_stage"] = "source_clearance" if metadata["source_reentry_failure"] is not None else stage
         return finish(False, f"{stage}: {error}. Local path failure is not global physical infeasibility")

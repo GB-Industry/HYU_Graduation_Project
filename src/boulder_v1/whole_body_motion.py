@@ -1,7 +1,9 @@
 """Explicit whole-body reference goals; no live root command or force channel."""
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
 import math
+from numbers import Real
 from types import MappingProxyType
 
 import mujoco
@@ -17,8 +19,11 @@ class WholeBodyMotion:
     root_target: Frame
     waist_target: Mapping[str, float]
     prepare_s: float = 4.
+    reference_mode: str = "legacy"
 
     def __post_init__(self):
+        if not isinstance(self.reference_mode, str) or self.reference_mode not in ("legacy", "timed"):
+            raise ValueError("reference_mode must be legacy or timed")
         if isinstance(self.waist_target, Mapping):
             object.__setattr__(self, "waist_target", MappingProxyType(dict(self.waist_target)))
 
@@ -103,3 +108,210 @@ def preparation_reference(model, path, time, duration):
     result = path[index].copy()
     mujoco.mj_integratePos(model, result, tangent, b)
     return result
+
+
+def _freeze(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class TimedPreparationPlan:
+    """Value-only native-clock references, including t=0, NOT physical admission.
+
+    root_frames are virtual free-root frames (empty for a hinge-only model).
+    metadata includes limits, source_hash and scope. Failed plans expose no
+    usable knots. Geometry, sole overlap, support and fatigue are caller checks.
+    """
+
+    feasible: bool
+    classification: str
+    reason: str
+    qpos: tuple[tuple[float, ...], ...]
+    qd_ref: tuple[tuple[float, ...], ...]
+    root_frames: tuple[Frame, ...]
+    failure: Mapping | None
+    metadata: Mapping
+
+    def __post_init__(self):
+        for name in ("qpos", "qd_ref"):
+            object.__setattr__(self, name, tuple(tuple(float(v) for v in row)
+                                                for row in getattr(self, name)))
+        object.__setattr__(self, "root_frames", tuple(
+            Frame(tuple(float(v) for v in frame.position),
+                  tuple(tuple(float(v) for v in row) for row in frame.rotation))
+            for frame in self.root_frames))
+        object.__setattr__(self, "failure", _freeze(self.failure))
+        object.__setattr__(self, "metadata", _freeze(self.metadata))
+
+
+def plan_timed_preparation(model, path, duration, dt, initial_qref=None, initial_qdref=None):
+    """C2 local quintics in one mj_differentiatePos chart anchored at path[0].
+
+    Uniform geometric nodes retain their poses, with central-difference interior
+    tangents/accelerations and zero endpoint derivatives. Every native knot AND
+    the final hold junction must pass the existing stopping-goal shaper exactly
+    (1e-10 motor tolerance), fixed ROM, 0.5 rad/s and 2 rad/s^2 bounds. No duration
+    stretching, reference reset, live data, FK or native integration occurs here.
+    Interpolated contact closure is approximate: callers must inspect full poses
+    and interval geometry/sole overlap, not infer a continuous certificate.
+    """
+    # foot_planning imports single_hand, which consumes this planner at runtime.
+    from .foot_planning import foot_reference_goal
+    from .runtime import validate_reference_pose
+    from .single_hand import _REFERENCE_ACCELERATION, _REFERENCE_SPEED
+
+    metadata = {"scope": "timed PREPARATION motor references and virtual root metadata only; "
+                         "geometry/sole overlap/support require caller assessment; no physical certificate",
+                "native_execution": False, "continuous_certified": False,
+                "geometry_checked": False, "support_checked": False,
+                "root_actuated": False, "root_adopted": False, "automatic_retiming": False,
+                "interpolation": "C2 local quintic Hermite in first-pose position chart",
+                "limits": {"speed_rad_s": _REFERENCE_SPEED,
+                           "acceleration_rad_s2": _REFERENCE_ACCELERATION},
+                "source_hash": None, "source_hash_scope": "float64 geometric nodes, duration and dt; not model provenance",
+                "endpoint_stop_checked": False}
+    stage, origin, index = "input", "input", None
+    diagnostic = {}
+    poses, rates, frames = [], [], []
+
+    def validate(pose, label):
+        nonlocal origin, diagnostic
+        origin = label
+        try:
+            validate_reference_pose(model, pose)
+        except ValueError:
+            for joint in range(model.njnt):
+                if model.jnt_type[joint] == mujoco.mjtJoint.mjJNT_HINGE and model.jnt_limited[joint]:
+                    q = int(model.jnt_qposadr[joint])
+                    lo, hi = model.jnt_range[joint]
+                    if not lo <= pose[q] <= hi:
+                        diagnostic = {"joint": model.joint(joint).name,
+                                      "bounds_rad": (float(lo), float(hi)), "desired_rad": float(pose[q])}
+                        break
+            raise
+
+    try:
+        for value, label in ((duration, "duration"), (dt, "dt")):
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{label} requires a finite positive number")
+        ticks = duration / dt
+        if (not math.isfinite(ticks) or abs(ticks - round(ticks)) > 1e-8
+                or not 1 <= round(ticks) <= 20000):
+            raise ValueError("Preparation requires 1 through 20000 integral native intervals")
+        if not math.isclose(dt, float(model.opt.timestep), rel_tol=0, abs_tol=1e-12):
+            raise ValueError("dt must equal the compiled native timestep")
+        ticks = round(ticks)
+        nodes = np.asarray(path, dtype=float).copy()
+        if nodes.ndim != 2 or nodes.shape[0] < 2 or nodes.shape[1] != model.nq or not np.isfinite(nodes).all():
+            raise ValueError("path requires at least two complete finite model.nq poses")
+        joints = model.actuator_trnid[:, 0]
+        if (np.any(joints < 0) or np.any(joints >= model.njnt)
+                or np.any(model.actuator_trntype != mujoco.mjtTrn.mjTRN_JOINT)
+                or np.any(model.jnt_type[joints] != mujoco.mjtJoint.mjJNT_HINGE)):
+            raise ValueError("Timed preparation commands scalar hinge motors only, never a root")
+        roots = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_FREE)
+        if (len(roots) > 1 or any(int(kind) not in (mujoco.mjtJoint.mjJNT_FREE, mujoco.mjtJoint.mjJNT_HINGE)
+                                  for kind in model.jnt_type)):
+            raise ValueError("Timed preparation requires scalar hinges and at most one free root")
+        qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+        names = [model.joint(int(j)).name for j in joints]
+        metadata.update(duration_s=float(duration), dt_s=float(dt), native_intervals=ticks,
+                        node_count=len(nodes), node_times_s=tuple(np.linspace(0., duration, len(nodes))),
+                        motor_joints=tuple(names))
+        digest = hashlib.sha256()
+        digest.update(np.asarray(nodes, dtype="<f8").tobytes())
+        digest.update(np.asarray((duration, dt), dtype="<f8").tobytes())
+        metadata["source_hash"] = digest.hexdigest()
+        stage = "nodes"
+        for index, pose in enumerate(nodes):
+            validate(pose, "source_node")
+        stage, origin, index = "seed", "initial_qref", 0
+        previous = nodes[0].copy() if initial_qref is None else np.asarray(initial_qref, dtype=float).copy()
+        if previous.shape != (model.nq,) or not np.isfinite(previous).all():
+            raise ValueError("initial_qref requires a complete finite model.nq pose")
+        validate(previous, "initial_qref")
+        if not np.allclose(previous, nodes[0], rtol=0, atol=1e-10):
+            diagnostic = {"qpos_index": int(np.argmax(np.abs(previous - nodes[0])))}
+            raise ValueError("initial_qref must match the first path pose; no reset or value adoption")
+        origin = "initial_qdref"
+        velocity = np.zeros(model.nv) if initial_qdref is None else np.asarray(initial_qdref, dtype=float).copy()
+        if velocity.shape != (model.nv,) or not np.isfinite(velocity).all():
+            raise ValueError("initial_qdref requires complete finite model.nv rates")
+        if np.max(np.abs(velocity), initial=0.) > 1e-10:
+            dof = int(np.argmax(np.abs(velocity)))
+            diagnostic = {"joint": model.joint(int(model.dof_jntid[dof])).name,
+                          "incoming_rate_rad_s": float(velocity[dof])}
+            raise ValueError("initial_qdref must match the stopped first pose; no rate reset")
+        chart = np.empty((len(nodes), model.nv))
+        for i, pose in enumerate(nodes):
+            mujoco.mj_differentiatePos(model, chart[i], 1., nodes[0], pose)
+        h = duration / (len(nodes) - 1)
+        node_v, node_a = np.zeros_like(chart), np.zeros_like(chart)
+        node_v[1:-1] = (chart[2:] - chart[:-2]) / (2. * h)
+        node_a[1:-1] = (chart[2:] - 2. * chart[1:-1] + chart[:-2]) / h ** 2
+        delta = chart[1:] - chart[:-1]
+        v0, v1, a0, a1 = node_v[:-1] * h, node_v[1:] * h, node_a[:-1] * h ** 2, node_a[1:] * h ** 2
+        c0, c1, c2 = chart[:-1], v0, .5 * a0
+        c3 = 10. * delta - 6. * v0 - 4. * v1 - 1.5 * a0 + .5 * a1
+        c4 = -15. * delta + 8. * v0 + 7. * v1 + 1.5 * a0 - a1
+        c5 = 6. * delta - 3. * v0 - 3. * v1 - .5 * a0 + .5 * a1
+        metadata.update(max_speed_rad_s=0., max_acceleration_rad_s2=0.,
+                        endpoint_derivatives="zero chart velocity and acceleration; discrete hold junction checked")
+        stage = "reference"
+        for index in range(ticks + 2):
+            # The extra final hold is validated but is not a duration extension.
+            if index == 0:
+                pose = nodes[0].copy()
+            elif index >= ticks:
+                pose = nodes[-1].copy()
+            else:
+                fraction = index / ticks * (len(nodes) - 1)
+                segment = min(len(nodes) - 2, int(fraction))
+                s = fraction - segment
+                tangent = (c0[segment] + s * (c1[segment] + s * (c2[segment] + s * (
+                    c3[segment] + s * (c4[segment] + s * c5[segment])))))
+                pose = nodes[0].copy()
+                mujoco.mj_integratePos(model, pose, tangent, 1.)
+                # Keep original node values, including quaternion representation.
+                nearest = round(fraction)
+                if abs(fraction - nearest) <= 1e-10:
+                    pose = nodes[nearest].copy()
+            validate(pose, "desired_pose")
+            rate = (pose[qi] - previous[qi]) / dt
+            acceleration = (rate - velocity[vi]) / dt
+            origin = "endpoint_stop" if index > ticks else "native_knot"
+            for values, limit, label, unit in ((rate, _REFERENCE_SPEED, "speed", "rad_s"),
+                                                (acceleration, _REFERENCE_ACCELERATION, "acceleration", "rad_s2")):
+                peak = float(np.max(np.abs(values), initial=0.))
+                metadata[f"max_{label}_{unit}"] = max(metadata[f"max_{label}_{unit}"], peak)
+                tolerance = 1e-10 if label == "speed" else 1e-10 / dt
+                if peak > limit + tolerance:
+                    joint_index = int(np.argmax(np.abs(values)))
+                    diagnostic = {"joint": names[joint_index], "rate_kind": label,
+                                  "value": float(values[joint_index]), "limit": limit,
+                                  "incoming_rate_rad_s": float(velocity[vi[joint_index]])}
+                    raise ValueError(f"Timed preparation exceeds fixed {label} bound")
+            # At t=0 verify the actual incoming hold, without resetting history.
+            _, shaped, next_velocity = foot_reference_goal(model, pose, previous, velocity, dt)
+            previous, velocity = shaped, next_velocity
+            if index <= ticks:
+                poses.append(tuple(pose))
+                rates.append(tuple(velocity))
+                if len(roots):
+                    q = int(model.jnt_qposadr[roots[0]])
+                    rotation = np.empty(9)
+                    mujoco.mju_quat2Mat(rotation, pose[q + 3:q + 7])
+                    frames.append(Frame(tuple(pose[q:q + 3]), tuple(map(tuple, rotation.reshape(3, 3)))))
+        metadata["endpoint_stop_checked"] = True
+        return TimedPreparationPlan(True, "PREPARATION_REFERENCE_FEASIBLE",
+                                    "Native-clock preparation references admitted; geometry/support/physics unverified",
+                                    tuple(poses), tuple(rates), tuple(frames), None, metadata)
+    except (ValueError, TypeError, OverflowError) as error:
+        failure = {"stage": stage, "origin": origin, "sample_index": index,
+                   "reason": str(error), **diagnostic, **getattr(error, "metadata", {})}
+        return TimedPreparationPlan(False, "PREPARATION_REFERENCE_INFEASIBLE", str(error), (), (), (),
+                                    failure, metadata)
