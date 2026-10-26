@@ -487,8 +487,10 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-**Macro Milestone 1 is in progress and awaiting native-budget authorization.**
-It is not complete from code, nominal references, or test counts alone.
+**Macro Milestone 1 remains in progress after negative native qualification.**
+The approved campaign stopped with three spent dispatches: one bootstrap-unconfirmed
+attempt and two complete native negatives. No foot transfer or connected climb
+qualified; code, nominal references and test counts do not establish completion.
 
 The opt-in controller now combines measured-root foot tracking, continuous
 reference/rate history through landing and loading, measured unloading and source
@@ -502,9 +504,22 @@ settled contact forces at shadow handoffs. These are not actual source settling,
 foot landings, native climbs, or naturalness evidence. Guarded selected regression
 passes 688 checks; the unsuccessful historical full suite is not relabeled green.
 
-See [the ongoing macro progress record, implementation, evidence and consolidated
-qualification request](docs/verification/functional-climbing-system.md).
+Both 2 ms moving feet actually separated. LF stopped on reference acceleration;
+RF stopped on a supporting-shoe collision with a retained target. Both also exceed
+the unchanged source-startup joint-speed ceiling. No limits were relaxed, failed
+IDs retried, dependent jobs released, or physical source files changed during the
+campaign. Six other concrete jobs remained unattempted.
+
+The final publication is sealed at
+`outputs/functional-qualification-plan-v1/reports/0003.json`.
+Its [literal failure video](outputs/functional-qualification-plan-v1/renders/0003/artifacts/representative-failure.mp4)
+is not a functional-climbing demonstration. The publication checksum repair passes
+136 pure runner tests; the historical unsuccessful full suite remains unresolved.
+
+See [the macro progress record, native failure diagnosis, costs and evidence
+limits](docs/verification/functional-climbing-system.md).
 `configs/functional_climbing_qualification.json` defines eight primary roles and
-four non-dispatchable refinement slots within a proposed 12-attempt/four-hour
-ceiling. New native execution requires explicit manifest-bound approval; neither
-the previous eight-job proposal nor the closed historical budget is authorization.
+four provisioned refinement slots within the approved 12-dispatch/four-hour ceiling.
+The original approval, clock and nonrefundable bootstrap charge are preserved.
+No worker remains active, no further dispatch is scheduled, and no additional
+resources, training, push or merge are requested.

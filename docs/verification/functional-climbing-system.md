@@ -2,36 +2,188 @@
 
 ## Current Verdict
 
-**IN PROGRESS: engineering/preflight checkpoint; awaiting native authorization.**
+**IN PROGRESS: authorized native qualification stopped without a qualified foot transfer.**
 This is one macro milestone, not a completed physical-climbing milestone or a new
-milestone for each controller revision. No new native episode, training campaign,
-checkpoint loading, paid GPU use, push or merge has occurred. The historical
-18 spent attempts under an ended 19-attempt limit grant no remaining permission.
+milestone for each controller revision. The approved campaign spent three dispatches:
+one bootstrap-unconfirmed attempt and two complete native negatives. No training,
+checkpoint loading, paid GPU use, push or merge occurred. The historical 18 spent
+attempts under an ended 19-attempt limit remain separate and grant no permission.
 
 Branch: `feat/functional-climbing-system`.
 Worktree: `/home/yuchan/Desktop/project/boulder_prototype-functional-climbing`.
 Base: `ddd17bac82fafe614439a3f873f27c9112bb682e`.
-The final source commit and frozen approval-plan hash are recorded in the checkpoint
-artifact and the authorization request, not inferred from a passing static test.
+Engineering checkpoint: `2960a54c24c4e5c3c093fe58da01c7c0fc0549f3`.
+Native producer: `973b755`; final publication-only producer:
+`fd08b9c925ddc72bdb48e3936ffd938119ca7d9a`.
+All 40 physical source files remain byte-identical across those producers.
+The documentation commit is not a replacement native producer.
 
 The functional acceptance criteria still require a real connected hand/foot climb,
 actual contact separation/acquisition/loading, continuous state and references,
 valid support, stable final readiness and a native-recording-backed demonstration.
-Those criteria are **not yet met**. No new video is presented as native evidence.
+Those criteria are **not met**. A literal native failure recording is available,
+but it is not a qualified functional-climbing demonstration.
 
 ## Capabilities And Boundaries
 
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
 | Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior recovery 0/5 successful transfers | Measured-root tracking, source/load gates, continuous references | Actual native liftoff, touchdown, loading and readiness |
-| Foot timestep coverage | New controller unverified | Exact 1 ms and 2 ms nominal bench paths fully assessed | Independently qualified native counterparts |
+| Recent revised foot transfers | Prior recovery 0/5 successful transfers | Both 2 ms feet separate; LF tracking and RF stance collision stop execution; startup also exceeds speed bound | Valid whole-source motion, touchdown, loading and readiness |
+| Foot timestep coverage | New controller unverified | Exact 1 ms and 2 ms nominal bench paths assessed; two 2 ms native negatives | Qualified native 2 ms parents before 1 ms counterparts |
 | Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
 | Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
 | Adaptive/dynamic movement | No incremental learned capability benefit shown | No additional learning or speculative skill hierarchy | Future STATIC, DEADPOINT/DYNO and adaptive/recovery work |
 
 Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
+
+## Authorized Native Outcome
+
+The user approved the exact ROOT manifest, twelve total dispatches, a shared
+four-hour clock, two workers, 4 GiB whole-tree RSS, 3000 s per episode, and a final
+900 s publication reserve. Four fresh, independently preflighted refinement slots
+were included. This was execution authorization, not another proposal.
+
+Campaign: `outputs/functional-qualification-plan-v1/`.
+ROOT manifest SHA-256:
+`19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a`.
+Original start: `2026-10-26T00:57:41.342110+00:00`; original monotonic interval:
+`4464045.182592009` to `4478445.182592009`.
+The approval, start, failed attempt and original limits were not replaced.
+
+| Dispatch | Outcome | Native Source / Action Intervals | Charged Wall |
+| --- | --- | --- | --- |
+| Original `LF-bench-2ms` | `UNCONFIRMED_SPENT`; bootstrap before model/session, no physical verdict | Zero integration inferred from archived source/log boundary, not a historical counter | 3000 s |
+| `refinement-1`, role LF 2 ms | `REFERENCE_TRACKING_INFEASIBLE` during LIFT, plus whole-source speed failure | 1000 / 3128 | 273.969661 s |
+| `RF-bench-2ms` | `CONTACT_LOSS` during LIFT, plus whole-source speed failure | 1000 / 1366 | 235.598298 s |
+
+Both fresh jobs independently passed their exact static preflights with an explicit
+one-second launch bridge. The spent original LF request retains its two-second
+bridge. The refinement is not a retry, and there is no matched native two-second
+result demonstrating that shortening the bridge improved or worsened execution.
+
+The first worker failed because the nonphysical import fence rejected MuJoCo's
+first `_functions` import. The pinned, independently audited administrative repair
+preloads native exports only after verified episode authorization. Static/render
+workers retain no-step guards; audit workers retain their native-import ban.
+Workers now sample self RSS while the parent still checks the whole process tree.
+Read-only canonical procfs metadata has a narrow fast path; checkpoint and write
+fences remain in force. No generic native-crash recovery was introduced.
+
+The original LF attempt remains unconfirmed, charged 3000 s, and cannot qualify a
+role or dispatch again. A further **2995.921389 s nonrefundable debit** shortens the
+effective deadline to `4475449.261202916`, approximately `04:07:45.420721 UTC`.
+Generation 0001 preserved the failed ledger/log/audit and all physical sources;
+it did not restore a budget or adopt interrupted physics.
+
+### Measured Blockers
+
+1. **Startup support loading:** both episodes share the identical two-second
+   source history. Both ankle-pitch joints reach approximately **1.498097 rad/s**,
+   above the unchanged **1 rad/s** whole-source qualification ceiling. The seed
+   is geometrically admissible but not initially at force equilibrium: initial
+   vertical reactions total about 239.505 N against 768.123 N body weight. The
+   existing zero-start 0.2 s feedforward ramp leaves support compensation low
+   during the initial motion. Final-window static convergence is real, but does
+   not erase the transient. Longer settling alone cannot qualify this history.
+2. **LF measured-root acceleration:** at absolute time **8.256 s**, the next
+   `left_hip_roll` reference needs approximately **2.389608 rad/s^2**, exceeding
+   **2 rad/s^2**. IK converges and declared root-correction limits pass; the
+   controller correctly rejects before another interval rather than clip the
+   joint or reset reference history. The rejected target is early ascent, not
+   the landing endpoint. Its joint acceleration was reconstructed from saved
+   reference/root inputs; the peak joint detail is not itself persisted in the
+   original runtime error metadata.
+3. **RF achieved stance geometry:** at absolute time **4.732 s**, the supporting
+   left shoe contacts the retained LF target's side face, approximately **20.643 N**
+   in the fresh endpoint solve. This is forbidden side support, not a valid STEP
+   landing. Both targets remain in the exact declared RF world. Static reference
+   clearance does not certify achieved stance clearance.
+
+Both moving feet actually separate at approximately **4.618 s**, after the unload
+gate, with no recorded source recontact. Neither reaches qualified touchdown,
+loading or final readiness; zero moves complete. This is progress in observing
+real liftoff, not a successful transfer or proof of global physical infeasibility.
+
+The startup owner `static_control.py` is protected by the frozen refinement scope.
+Changing that owner, widening its allowlist, duplicating an owner to evade the
+scope, relaxing limits, or omitting startup samples was not attempted. A future
+repair needs deliberate source-support startup control plus dynamically feasible
+world-reference correction and achieved stance clearance. A duration-only change
+does not address all three blockers. Remaining slots were not spent on known
+unqualified sources; 1 ms, connected C/D and six/eight jobs stayed unreleased.
+
+### Publication And Cost
+
+Latest sealed report: `outputs/functional-qualification-plan-v1/reports/0003.json`.
+Publication-only generation 0002 has manifest SHA-256
+`af2133f68e4cfbb131788f398f37ef31881182df046b9843b4060012653911bb`.
+It changes only the harness and regression test, not configuration or physics.
+Invocation 0003 selects already-spent IDs and launches **no new native episode**.
+
+The offline audit found report 0002's nested ledger checksum stale, although its
+authoritative ledger, outer checksum and seal were valid. The fix embeds the exact
+ledger read back after publication, rather than its mutable in-memory predecessor.
+Report 0002 stays byte-for-byte preserved. Report 0003's nested ledger is identical
+to authoritative `execution.json`, and both checksums and the final seal verify.
+
+| Measurement | Final Sealed Value |
+| --- | --- |
+| Dispatches | 3/12; one unconfirmed, two complete negatives; zero qualified roles |
+| Actual integration / fatigue ownership | 6494 native intervals / 6494 fatigue updates |
+| Simulated time | 12.988 s; 2000 source and 4494 action intervals |
+| Shared observed wall through ledger | 6262.172658 s, including engineering and publication |
+| Conservative wall including bootstrap debit | 9258.094047 s; 9258.858611 s through seal preparation, below 14400 s |
+| Sum of attempt wall charges | 3509.567960 s; not a replacement shared clock |
+| Peak sampled whole-process-tree RSS | 531513344 bytes, about 506.9 MiB, below 4 GiB |
+| Peak observed root speed | 0.067123 m/s linear; 0.238147 rad/s angular |
+| Peak recorded actuator torque | 57.307267 Nm |
+| Recorded ROM/motor violations, external/root force injection, warnings, clock errors | Zero |
+
+Final ledger SHA-256:
+`eff3413771cc16864e6a8bc421715b1d9fb9b207ca013f02db6a1c58f90b7937`.
+Final report SHA-256:
+`1b19c573fa840e589053bcffeee9af799c88d12ca142e0209ec6eaf3cbc22380`.
+Final seal SHA-256:
+`8aa579cc54f9ac1ffac46705fc5d9d9c207e9304f15b5e02582b6a18bd6413a1`.
+All 100 generation-0002 preserved ancestral hashes and all 40 physical source
+hashes independently match. The physical-source map remains
+`56cfbc5c8484b94f28e7db2cab5383afa85c368b7812227f3bd1418b6b290569`.
+
+The [representative LF failure video](../../outputs/functional-qualification-plan-v1/renders/0003/artifacts/representative-failure.mp4)
+contains 248 frames at 30 fps, 1280x720, 1x time. Its SHA-256 is
+`79013a0baa0a71ea685ec4ef4dd0fa855101ad20861abd4961fd8993135a0d09`.
+Frames select literal native samples at or before their cursor, at most 20 ms old;
+there is no interpolation, force reconstruction or integration during rendering.
+The exact terminal state is in the separately hashed endpoint PNG, not necessarily
+the last video frame. First/final PNGs were visually inspected: the full body and
+feet fit the view. The first frame's generic **"Settled source"** caption at zero
+seconds is misleading for the unsettled seed and must not be used as readiness
+evidence. This is a failure demonstration, not naturalness or climbing certification.
+
+Every-tick counters/extrema cover all integrated intervals, but full-rate states
+are not archived; the two NPZs retain 654 literal samples. Source applied-contact
+queries cover 0/2000 intervals, and applied hand-validity samples are absent during
+actions. Endpoint contact coverage is complete. These declared gaps are not filled
+by recomputing forces. Bootstrap zero integration is supported by source/log
+ordering, not historical instrumentation. `evidence_complete=true` refers to the
+sealed publication; `physical_evidence_complete=false` and
+`functional_demo_qualified=false` remain authoritative.
+
+The local machine-readable handoff is
+`outputs/functional-climbing-completion-v1.json`, SHA-256
+`a7f0121b900a50af3257023f77020289ac7443ec75b93542373179ceac1747e4`.
+Outputs remain local ignored artifacts, not files shipped by the documentation commit.
+From this worktree, the following read-only integrity check performs no model
+compilation or integration. It verifies frozen file hashes and historical producer
+bindings without mistaking the later documentation HEAD for a native producer:
+
+```bash
+PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  /home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python -B -c \
+  'from pathlib import Path; from scripts.validate_functional_climbing import verify_manifest, verify_seal, read_receipt; p=Path("outputs/functional-qualification-plan-v1").resolve(); verify_manifest(p, check_git=False); verify_seal(p, read_receipt(p/"execution.json")); print("Frozen inputs and final seal verified; no native execution")'
+```
 
 ## Architecture Decisions
 
@@ -160,8 +312,9 @@ No longer climb is called successful from source admission or a shadow chain.
 configuration and dependency file; it does not weaken historical core-37 freezes.
 
 Execution requires both a manifest-bound approval receipt containing the user's
-explicit authorization and `--authorize-native`. Neither is created by this
-checkpoint. Config flags stay false. A command-line flag alone is not approval.
+explicit authorization and `--authorize-native`. The later approval is preserved
+at the campaign ROOT; config flags stay false. A command-line flag alone is not
+approval, and the initial engineering checkpoint did not authorize itself.
 
 The campaign has one original boot identity/start/deadline. Setup, preflight,
 imports, native source/actions, engineering revisions, collection, rendering,
@@ -176,10 +329,11 @@ core/dependencies and exact model/seed/scene/profile/goal families cannot change
 Controller witnesses must match the new source epoch; role aliases do not rewrite
 failed primary results. Refreeze cannot reset limits, time, attempts or replenish
 slots, and cannot adopt interrupted physics. Active, unconfirmed or failed-closed
-campaigns reject refreeze. Missing physical baselines cannot be invented after
-the producer changes.
+campaigns reject ordinary refreeze. The single pinned pre-model bootstrap repair
+above is an audited administrative exception, not general recovery permission.
+Missing physical baselines cannot be invented after the producer changes.
 
-Actual native evidence will include source/action/fatigue counters, exact boundary
+Actual native evidence includes source/action/fatigue counters, exact boundary
 states/references, current readiness, positive foot lifecycle events, and every-tick
 ROM/motion/forbidden-force measurements. Missing metrics are incomplete evidence.
 Raw move status, physical success, independent qualification and demonstration
@@ -203,14 +357,22 @@ green. Three resource-contract tests account for the v4 increase to 688. This
 passing selection is **not a green full repository/native regression**.
 The old unsuccessful full regression remains untouched and unresolved as such.
 
-## Consolidated Native Request
+At the final publication-only producer, all **136 pure orchestration tests** pass
+in **204.034 s**, including a new first/later-publication nested-ledger regression.
+These use fake workers/clocks and native-import traps, not new physics. The first
+quiet verification invocation hit a 120 s tool timeout; its incomplete result is
+not counted as a test pass or a native dispatch. The complete rerun above passed.
+The earlier bootstrap/guard repair also passed 54 focused checks. These selections
+do not retrospectively rerun the earlier 688-check selection or the full suite.
+
+## Approved Campaign Scope
 
 The old eight-episode/two-hour proposal remains preserved as an unapproved candidate.
 The executable macro config is `configs/functional_climbing_qualification.json`:
 
 | Primary Role | Exact Task | Release |
 | --- | --- | --- |
-| LF/RF bench, 2 ms | Complete small-step transfers, exact declared worlds | Full per-job preflight and new approval |
+| LF/RF bench, 2 ms | Complete small-step transfers, exact declared worlds | Exact per-job preflight under the manifest-bound approval |
 | LF/RF bench, 1 ms | Exact timestep counterparts | Qualified matching 2 ms parent plus exact 1 ms preflight |
 | D/C connected, 2 ms | Three connected hand/hand/foot moves, mirrored qualities | All four bench qualifications under matching controller |
 | Six outboard, 2 ms | Six actual moves, original explicit endpoint/rise | Both connected qualifications and full motion preflight |
@@ -221,7 +383,7 @@ its old deterministic local path failure remains unresolved. The macro substitut
 the explicit mirrored C task to prioritize physical contact-order/limb coverage,
 not another profile-policy comparison. Historical weak-B negatives remain intact.
 
-**Requested ceiling, not authorization:** 12 fresh native dispatches total, one
+**Approved ceiling, not a success guarantee:** 12 fresh native dispatches total, one
 four-hour (14400 s) wall ceiling, at most two workers, one BLAS thread each, 4 GiB
 sampled whole-tree RSS, 3000 s per episode, and 900 s publication/audit reserve.
 Eight primaries plus at most four constrained controller-refinement attempts are
@@ -236,7 +398,7 @@ and observation work. The former 1500 s episode ceiling could truncate a valid
 eight-transfer run; the prospective 3000 s ceiling leaves the shared four-hour cap
 unchanged and is not an extension of any approved or consumed budget.
 
-The existing eight-job estimate was 60-110 minutes. Full-discrete support, measured
+The original eight-job estimate was 60-110 minutes. Full-discrete support, measured
 feedback, 1 ms execution, versioned engineering fixes and demonstration publication
 add uncertainty; plan approximately 2-3 hours with a hard four-hour stop, not a
 promise that all conditional jobs will run or that a positive result will occur.
@@ -246,9 +408,15 @@ resume is included. No new resources are requested automatically by the software
 
 ## Next Checkpoint
 
-Freeze the committed producer and attach the plan hash to one explicit approval
-request. Then pause. After authorization, qualify actual feet, compose the actual
-connected tasks, collect stability/quality evidence and render genuine recordings.
-Only that evidence can change the macro verdict to a scoped functional success.
-If the budget ends first, report the highest native-validated capability and
-remaining alternatives without declaring this macro complete.
+This campaign is stopped by engineering decision with sealed negative evidence,
+not because twelve attempts were exhausted or a positive result was obtained.
+No worker remains active and no further dispatch is scheduled. Unspent slots are
+not a new budget or permission to change the protected source owner.
+
+A future checkpoint must explicitly address startup support compensation within
+an authorized source scope, acceleration-feasible world correction, and achieved
+stance geometry before claiming robust feet. It must independently qualify both
+2 ms benches, then 1 ms counterparts, before connected/longer tasks are released.
+Only genuine native completion plus an audited recording can change this macro's
+verdict to scoped functional success. No additional native resources, training,
+push or merge are requested here.
