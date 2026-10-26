@@ -1478,6 +1478,7 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
                 final_budget = None if errors else budget
                 try:
                     write_ledger(directory, ledger, manifest, final_budget)
+                    report["ledger"] = read_receipt(ledger_path)
                     write_json(reports / f"{ledger['invocations']:04d}.json", report, budget=final_budget)
                     if not errors:
                         seals = directory / "seals"

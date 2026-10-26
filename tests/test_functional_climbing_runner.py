@@ -523,6 +523,15 @@ class AuthorizationTests(Workspace):
 
 
 class CampaignTests(Workspace):
+    def test_report_embeds_the_exact_checksummed_ledger_on_first_and_later_publications(self):
+        self.freeze([job("A"), job("B")]); self.approve()
+        for invocation, name in enumerate(("A", "B"), 1):
+            self.assertTrue(self.run_fake([name]))
+            embedded = self.report(invocation)["ledger"]
+            self.assertEqual(embedded, self.ledger())
+            self.assertEqual(embedded["payload_sha256"], runner.value_sha(
+                {k: v for k, v in embedded.items() if k != "payload_sha256"}))
+
     def test_fresh_jobs_prerequisites_and_full_report_keep_refinement_slots_unspent(self):
         self.freeze([job("B", deps=["A"]), job("A"), job("independent")]); self.approve()
         self.assertTrue(self.run_fake())
