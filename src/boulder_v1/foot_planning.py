@@ -72,6 +72,13 @@ class FootPathSpec:
     velocity and acceleration. The reference bridge preserves incoming rates.
     retimed() changes every duration together, preserving the flight curve and
     safety limits. The state-dependent reference bridge is always revalidated.
+
+    coordinated is opt-in. Governor speed/acceleration norms are world linear
+    and angular secant bounds, not joint-feasibility promises. governor_lag_*
+    bounds generation-root pose lag, never a delayed path clock. tracking_*
+    bounds raw-root reference FK error against the original timed world knot;
+    landing_* also applies to fixed stance anchors at every tick. Neither is an
+    achieved-error certificate. No duration or native capture gate is relaxed.
     """
 
     lift_s: float = 4.
@@ -87,15 +94,35 @@ class FootPathSpec:
     root_translation_limit_m: float = .02
     root_rotation_limit_rad: float = .05
     support_coverage: str = "sampled"
+    governor_response_s: float = .1
+    governor_lag_m: float = .002
+    governor_lag_rad: float = .01
+    governor_speed_m_s: float = .05
+    governor_speed_rad_s: float = .25
+    governor_acceleration_m_s2: float = .1
+    governor_acceleration_rad_s2: float = .5
+    tracking_position_limit_m: float = .002
+    tracking_rotation_limit_rad: float = .01
+    landing_position_limit_m: float = .00025
+    landing_rotation_limit_rad: float = .001
 
     def validate(self, dt):
         _number(dt, "dt", positive=True)
-        if not isinstance(self.tracking_mode, str) or self.tracking_mode not in ("nominal", "measured_root"):
-            raise ValueError("tracking_mode must be nominal or measured_root")
+        if not isinstance(self.tracking_mode, str) or self.tracking_mode not in ("nominal", "measured_root", "coordinated"):
+            raise ValueError("tracking_mode must be nominal, measured_root or coordinated")
         if not isinstance(self.support_coverage, str) or self.support_coverage not in ("sampled", "all"):
             raise ValueError("support_coverage must be sampled or all")
         _number(self.root_translation_limit_m, "root_translation_limit_m")
         _number(self.root_rotation_limit_rad, "root_rotation_limit_rad")
+        for name in ("governor_response_s", "governor_lag_m", "governor_lag_rad", "governor_speed_m_s",
+                     "governor_speed_rad_s", "governor_acceleration_m_s2", "governor_acceleration_rad_s2",
+                     "tracking_position_limit_m", "tracking_rotation_limit_rad", "landing_position_limit_m",
+                     "landing_rotation_limit_rad"):
+            _number(getattr(self, name), name, positive=name == "governor_response_s")
+        if self.tracking_mode == "coordinated" and (
+                self.landing_position_limit_m > min(.0005, self.tracking_position_limit_m)
+                or self.landing_rotation_limit_rad > min(.001, self.tracking_rotation_limit_rad)):
+            raise ValueError("Coordinated landing/stance residuals require <=0.5 mm and <=0.001 rad, within tracking bounds")
         for name in ("lift_s", "reach_s", "separation_s", "bridge_s"):
             value = getattr(self, name)
             _number(value, name, positive=True)
@@ -333,6 +360,14 @@ class FootReferenceROMError(ValueError):
         self.metadata = _freeze(metadata)
 
 
+class FootReferenceMotorError(ValueError):
+    """Hard motor rejection, with the actual limiting joint and discrete rates."""
+
+    def __init__(self, message, metadata):
+        super().__init__(message)
+        self.metadata = _freeze(metadata)
+
+
 def foot_reference_goal(model, desired, previous, previous_velocity, dt):
     """Invert the legacy stopping-goal shaper without bypassing its hard bounds.
 
@@ -367,16 +402,27 @@ def foot_reference_goal(model, desired, previous, previous_velocity, dt):
                     raise FootReferenceROMError(str(error), {
                         "origin": origin, "joint": model.joint(joint).name,
                         "bounds_rad": (float(lo), float(hi)), "desired_rad": float(wanted[q]),
-                        "stopping_goal_rad": float(pose[q]) if origin == "braking_goal" else None,
-                        "incoming_rate_rad_s": float(previous_velocity[v])}) from error
+                         "stopping_goal_rad": float(pose[q]) if origin == "braking_goal" else None,
+                         "incoming_rate_rad_s": float(previous_velocity[v]),
+                         "rate_rad_s": float((wanted[q] - previous[q]) / dt),
+                         "acceleration_rad_s2": float(((wanted[q] - previous[q]) / dt - previous_velocity[v]) / dt)}) from error
             raise
 
     validate(wanted, "desired_pose")
     rate = (wanted[qi] - previous[qi]) / dt
     acceleration = _REFERENCE_ACCELERATION * dt
+    accel = (rate - previous_velocity[vi]) / dt
     if (np.max(np.abs(rate), initial=0.) > _REFERENCE_SPEED + 1e-10
             or np.max(np.abs(rate - previous_velocity[vi]), initial=0.) > acceleration + 1e-10):
-        raise ValueError("Planned reference exceeds fixed 0.5 rad/s or 2 rad/s^2 bounds")
+        speed_failure = np.max(np.abs(rate), initial=0.) > _REFERENCE_SPEED + 1e-10
+        index = int(np.argmax(np.abs(rate) if speed_failure else np.abs(accel)))
+        raise FootReferenceMotorError("Planned reference exceeds fixed 0.5 rad/s or 2 rad/s^2 bounds", {
+            "origin": "desired_pose", "constraint": "speed" if speed_failure else "acceleration",
+            "joint": model.joint(int(joints[index])).name, "desired_rad": float(wanted[qi[index]]),
+            "previous_rad": float(previous[qi[index]]), "rate_rad_s": float(rate[index]),
+            "incoming_rate_rad_s": float(previous_velocity[vi[index]]),
+            "acceleration_rad_s2": float(accel[index]), "speed_limit_rad_s": _REFERENCE_SPEED,
+            "acceleration_limit_rad_s2": _REFERENCE_ACCELERATION})
     ticks = np.maximum(1., np.ceil(np.abs(rate) / acceleration))
     distance = dt * (ticks * np.abs(rate) - acceleration * ticks * (ticks - 1.) / 2.)
     goal = wanted.copy()
@@ -398,12 +444,310 @@ class FootReferenceSample:
     shaped_frame: Frame | None
     failure: Mapping | None
     metadata: Mapping
+    governor_state: CoordinatedFootState | None = None
 
     def __post_init__(self):
         for name in ("q_ref", "qd_ref"):
             object.__setattr__(self, name, tuple(float(v) for v in getattr(self, name)))
         object.__setattr__(self, "failure", _freeze(self.failure))
         object.__setattr__(self, "metadata", _freeze(self.metadata))
+
+
+@dataclass(frozen=True)
+class CoordinatedFootState:
+    """Accepted value-only handoff, never a live pose or a restart checkpoint.
+
+    Carry this exact state AND q_ref/qd_ref through every phase/replan. Anchors
+    are measured once at the admitted source boundary, not recaptured in flight.
+    Velocity is the accepted generation root's world linear/angular secant rate.
+    A rejected proposal returns this same state, with no reference-history reset.
+    """
+
+    anchor_root_qpos: tuple[float, ...]
+    generation_root_qpos: tuple[float, ...]
+    root_velocity_world: tuple[float, ...]
+    foot_anchors: Mapping
+    q_ref: tuple[float, ...]
+    qd_ref: tuple[float, ...]
+    accepted_index: int = 0
+    anchor_time_s: float | None = None
+    generation_root_input_time_s: float | None = None
+    reference_target_time_s: float | None = None
+
+    def __post_init__(self):
+        for name in ("anchor_root_qpos", "generation_root_qpos", "root_velocity_world", "q_ref", "qd_ref"):
+            object.__setattr__(self, name, tuple(float(v) for v in getattr(self, name)))
+        anchors = {}
+        for limb, frame in self.foot_anchors.items():
+            _frame(frame, "foot anchor")
+            anchors[limb] = Frame(tuple(float(v) for v in frame.position),
+                                  tuple(tuple(float(v) for v in row) for row in frame.rotation))
+        object.__setattr__(self, "foot_anchors", _freeze(anchors))
+
+
+def _root_rotation(root):
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, np.asarray(root[3:7]))
+    return rotation.reshape(3, 3)
+
+
+def initialize_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, *, measured_time_s=None):
+    """Capture fixed entry anchors, NOT motor alignment or fresh readiness.
+
+    Actual source admission does not imply that incoming reference FK matches
+    measured feet. No IK, reference reset or implicit alignment bridge occurs
+    here. The first sample can reject that handoff under the unchanged bounds.
+    """
+    if measured_time_s is not None:
+        _number(measured_time_s, "measured_time_s")
+    measured, reference = (np.asarray(pose, dtype=float).copy() for pose in (measured_qpos, q_ref))
+    for pose in (measured, reference):
+        if pose.shape != (model.nq,):
+            raise ValueError("Coordinated tracking requires complete model.nq poses")
+        validate_reference_pose(model, pose)
+    velocity = np.asarray(qd_ref, dtype=float)
+    if velocity.shape != (model.nv,) or not np.isfinite(velocity).all():
+        raise ValueError("Coordinated tracking requires finite model.nv rates")
+    roots = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_FREE)
+    if len(roots) != 1:
+        raise ValueError("Coordinated tracking requires exactly one free root")
+    address = int(model.jnt_qposadr[roots[0]])
+    root = tuple(measured[address:address + 7])
+    scratch = mujoco.MjData(model)
+    scratch.qpos[:] = measured
+    scratch.eq_active[:] = False
+    mujoco.mj_kinematics(model, scratch)
+    anchors = {foot: Frame(tuple(scratch.site(f"{foot.value.lower()}_site").xpos),
+                          tuple(map(tuple, scratch.geom(f"{foot.value.lower()}_geom").xmat.reshape(3, 3))))
+               for foot in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
+    return CoordinatedFootState(root, root, (0.,) * 6, anchors, tuple(reference), tuple(velocity),
+                                anchor_time_s=measured_time_s, generation_root_input_time_s=measured_time_s)
+
+
+def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb, desired_frame,
+                                      nominal_pose, *, dt, spec, state, landing=False,
+                                      allowed_pairs=(), workspace=None, measured_time_s=None,
+                                      reference_time_s=None):
+    """Bounded SE(3) generation-root proposal plus two independent leg solves.
+
+    The clock/target is NEVER delayed. Root lag is the virtual generation-root
+    difference from raw measurement, not achieved foot error or a time offset.
+    Raw-root FK residuals compare to the ORIGINAL timed target and fixed stance
+    anchor, using position and full SO(3), not sole-normal alignment. Landing and
+    stance use the tighter envelope; native 1 mm capture remains authoritative.
+    Root acceleration bounds do not imply motor feasibility: the unchanged hard
+    stopping-goal shaper must reproduce every candidate exactly or we reject.
+    Geometry conditionally bounds the exact linear-hinge/root-geodesic segment
+    from actual input to candidate under explicitly assumed zero tracking error.
+    This is NOT achieved zero error, robust intended support or physical motion
+    certification; arbitrary interpolation and continuation are not covered.
+    """
+    metadata = {"tracking_mode": "coordinated", "native_execution": False, "continuous_certified": False,
+                "continuous_physical_certified": False, "intended_support_robust_certified": False,
+                "root_adopted": False, "measured_joints_adopted": False,
+                "generation_root_input_time_s": measured_time_s, "reference_time_s": reference_time_s,
+                "reference_target_time_s": None,
+                "geometry_scope": "actual pose and conditional actual-to-raw-root-candidate segment envelope; "
+                                  "linear root translation/unwrapped hinges and shortest SO(3) root geodesic only",
+                "geometry_error_bounds": {"root_translation_error_m": 0., "root_rotation_error_rad": 0.,
+                                          "hinge_error_bounds_rad": 0., "numeric_uncertainty_m": 1e-6},
+                "geometry_condition": "zero deviation from the specified reference interpolant is ASSUMED at every "
+                                      "parameter, NOT measured or achieved zero tracking error; numerical uncertainty "
+                                      "is declared, not proved; intended support remains uncertified",
+                "lag_semantics": "generation-root pose lag, not clock delay or achieved foot error",
+                "last_accepted_generation_root_qpos": getattr(state, "generation_root_qpos", None),
+                "last_accepted_index": getattr(state, "accepted_index", None), "proposal_accepted": False,
+                "anchor_capture_time_s": getattr(state, "anchor_time_s", None),
+                "last_accepted_generation_root_input_time_s": getattr(state, "generation_root_input_time_s", None),
+                "last_accepted_reference_target_time_s": getattr(state, "reference_target_time_s", None),
+                "last_accepted_kind": "incoming_handoff" if getattr(state, "accepted_index", None) == 0 else "coordinated_sample",
+                "ik_tolerance": MEASURED_ROOT_IK_TOLERANCE, "ik": {}}
+    stage = "input"
+    try:
+        if not isinstance(spec, FootPathSpec) or spec.tracking_mode != "coordinated":
+            raise ValueError("Require an opt-in coordinated FootPathSpec")
+        spec.validate(dt)
+        if not isinstance(state, CoordinatedFootState) or set(state.foot_anchors) != {Limb.LEFT_FOOT, Limb.RIGHT_FOOT}:
+            raise ValueError("Require the admitted source CoordinatedFootState")
+        if not isinstance(limb, Limb) or not limb.is_foot or not isinstance(landing, bool):
+            raise ValueError("Require a foot Limb and boolean landing envelope")
+        _frame(desired_frame, "desired_frame")
+        desired_frame = Frame(tuple(float(v) for v in desired_frame.position),
+                              tuple(tuple(float(v) for v in row) for row in desired_frame.rotation))
+        for value, label in ((measured_time_s, "measured_time_s"), (reference_time_s, "reference_time_s")):
+            if value is not None:
+                _number(value, label)
+        if reference_time_s is not None:
+            metadata["reference_target_time_s"] = float(reference_time_s + dt)
+            if not math.isfinite(metadata["reference_target_time_s"]):
+                raise ValueError("Reference target time must remain finite")
+        measured, previous, nominal = (np.asarray(pose, dtype=float).copy()
+                                       for pose in (measured_qpos, q_ref, nominal_pose))
+        velocity = np.asarray(qd_ref, dtype=float).copy()
+        for pose in (measured, previous, nominal):
+            if pose.shape != (model.nq,):
+                raise ValueError("Supply complete finite model.nq poses")
+            validate_reference_pose(model, pose)
+        if (velocity.shape != (model.nv,) or not np.isfinite(velocity).all()
+                or not np.array_equal(previous, state.q_ref) or not np.array_equal(velocity, state.qd_ref)):
+            raise ValueError("Coordinated handoff must preserve accepted q_ref/qd_ref history")
+        roots = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_FREE)
+        if len(roots) != 1:
+            raise ValueError("Coordinated tracking requires exactly one free root")
+        root_q = int(model.jnt_qposadr[roots[0]])
+        root = slice(root_q, root_q + 7)
+        raw, anchor, accepted = measured[root], np.array(state.anchor_root_qpos), np.array(state.generation_root_qpos)
+        for value in (anchor, accepted):
+            if (value.shape != (7,) or not np.isfinite(value).all()
+                    or not math.isclose(float(np.linalg.norm(value[3:])), 1., rel_tol=0, abs_tol=1e-8)):
+                raise ValueError("Governor roots require finite seven-value poses with unit quaternions")
+        if (len(state.root_velocity_world) != 6 or not np.isfinite(state.root_velocity_world).all()
+                or isinstance(state.accepted_index, bool) or not isinstance(state.accepted_index, Integral)
+                or state.accepted_index < 0):
+            raise ValueError("Governor state requires finite six-value rates and an accepted knot index")
+        raw_rotation, accepted_rotation = _root_rotation(raw), _root_rotation(accepted)
+        stage = "root_correction"
+        translation = float(np.linalg.norm(raw[:3] - anchor[:3]))
+        rotation = float(np.linalg.norm(_rotation_error(_root_rotation(anchor), raw_rotation, False)))
+        metadata.update(raw_root_qpos=tuple(raw), anchor_root_qpos=tuple(anchor),
+                        root_translation_m=translation, root_rotation_rad=rotation)
+        if translation > spec.root_translation_limit_m or rotation > spec.root_rotation_limit_rad:
+            raise ValueError("Raw measured root exceeds original-anchor translation/rotation limits before governance")
+        stage = "governor"
+        error = np.r_[raw[:3] - accepted[:3], _rotation_error(accepted_rotation, raw_rotation, False)]
+        incoming = np.asarray(state.root_velocity_world)
+        omega = 2. / spec.governor_response_s
+        if not math.isfinite(omega * omega):
+            raise ValueError("Governor response is outside the finite numerical domain")
+        acceleration = omega ** 2 * error - 2. * omega * incoming
+        if not np.isfinite(acceleration).all():
+            raise ValueError("Governor acceleration is outside the finite numerical domain")
+        rates = incoming.copy()
+        for part, speed, accel in ((slice(0, 3), spec.governor_speed_m_s, spec.governor_acceleration_m_s2),
+                                   (slice(3, 6), spec.governor_speed_rad_s, spec.governor_acceleration_rad_s2)):
+            if np.linalg.norm(incoming[part]) > speed + 1e-12:
+                raise ValueError("Incoming governor rate exceeds the declared speed bound")
+            a = acceleration[part]
+            a = a * min(1., accel / max(float(np.linalg.norm(a)), 1e-30))
+            v = incoming[part] + dt * a
+            rates[part] = v * min(1., speed / max(float(np.linalg.norm(v)), 1e-30))
+            if np.linalg.norm(rates[part] - incoming[part]) > accel * dt + 1e-12:
+                raise ValueError("Generation-root speed and acceleration bounds have no coherent candidate")
+        proposed = accepted.copy()
+        proposed[:3] += dt * rates[:3]
+        mujoco.mju_quatIntegrate(proposed[3:7], accepted_rotation.T @ rates[3:], dt)
+        lag_m = float(np.linalg.norm(raw[:3] - proposed[:3]))
+        lag_rad = float(np.linalg.norm(_rotation_error(_root_rotation(proposed), raw_rotation, False)))
+        metadata.update(proposed_generation_root_qpos=tuple(proposed), generation_root_qpos=tuple(proposed),
+                        proposed_root_velocity_world=tuple(rates),
+                        proposed_root_acceleration_world=tuple((rates - incoming) / dt),
+                        governor_lag_m=lag_m, governor_lag_rad=lag_rad)
+        if lag_m > spec.governor_lag_m or lag_rad > spec.governor_lag_rad:
+            raise ValueError("Generation-root lag exceeds declared pose envelope; no clock extension permitted")
+        joints = model.actuator_trnid[:, 0]
+        if np.any(model.jnt_type[joints] != mujoco.mjtJoint.mjJNT_HINGE):
+            raise ValueError("Coordinated motor references require scalar hinge actuators")
+        qi = model.jnt_qposadr[joints]
+        scratch = mujoco.MjData(model)
+        scratch.eq_active[:] = False
+
+        def frame_at(pose, foot):
+            scratch.qpos[:] = pose
+            mujoco.mj_kinematics(model, scratch)
+            prefix = foot.value.lower()
+            return Frame(tuple(scratch.site(prefix + "_site").xpos),
+                          tuple(map(tuple, scratch.geom(prefix + "_geom").xmat.reshape(3, 3))))
+
+        if state.accepted_index == 0:
+            incoming_pose = previous.copy()
+            incoming_pose[root] = raw
+            residuals = {}
+            for foot, target in state.foot_anchors.items():
+                actual = frame_at(incoming_pose, foot)
+                residuals[foot.value] = {
+                    "position_m": float(np.linalg.norm(np.asarray(actual.position) - target.position)),
+                    "rotation_rad": float(np.linalg.norm(_rotation_error(
+                        np.asarray(actual.rotation), np.asarray(target.rotation), False))),
+                    "position_limit_m": spec.landing_position_limit_m,
+                    "rotation_limit_rad": spec.landing_rotation_limit_rad}
+            metadata["initial_handoff"] = {
+                "incoming_reference_residuals": residuals, "alignment_bridge_implemented": False,
+                "scope": "incoming reference motors at raw root versus fixed measured entry anchors; "
+                         "diagnostic only, not an additional admission gate or achieved-error claim"}
+
+        targets = dict(state.foot_anchors)
+        targets[limb] = desired_frame
+        metadata["original_targets"] = targets
+        stage = "ik"
+        candidate = previous.copy()
+        candidate[qi] = nominal[qi]
+        candidate[root] = proposed
+        for foot, target in targets.items():
+            current_frame = frame_at(candidate, foot)
+            fast = (np.linalg.norm(np.asarray(current_frame.position) - target.position) <= MEASURED_ROOT_IK_TOLERANCE
+                    and np.linalg.norm(_rotation_error(np.asarray(current_frame.rotation),
+                                                        np.asarray(target.rotation), False)) <= MEASURED_ROOT_IK_TOLERANCE)
+            if fast:
+                metadata["ik"][foot.value] = {"nominal_fast_path": True, "iterations": 0}
+                continue
+            side = foot.value.lower().removesuffix("_foot")
+            leg_q = model.jnt_qposadr[[model.joint(f"{side}_{name}").id for name in
+                                      ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")]]
+            candidate[leg_q] = previous[leg_q]
+            solution = solve_foot_reference(model, candidate, foot, target, workspace=workspace,
+                                            tolerance=MEASURED_ROOT_IK_TOLERANCE)
+            metadata["ik"][foot.value] = {"nominal_fast_path": False, "iterations": int(solution.iterations),
+                "position_error_m": float(solution.position_error), "orientation_error_rad": float(solution.orientation_error)}
+            if not solution.converged:
+                raise ValueError(f"Coordinated {foot.value} IK: {solution.reason}")
+            candidate[leg_q] = np.asarray(solution.qpos)[leg_q]
+        stage = "reference"
+        candidate[root] = previous[root]
+        _, shaped, qd = foot_reference_goal(model, candidate, previous, velocity, dt)
+        stage = "residual"
+        raw_reference = measured.copy()
+        raw_reference[qi] = shaped[qi]
+        residuals = {}
+        metadata["raw_root_reference_residuals"] = residuals
+        for foot, target in targets.items():
+            actual = frame_at(raw_reference, foot)
+            position = float(np.linalg.norm(np.asarray(actual.position) - target.position))
+            orientation = float(np.linalg.norm(_rotation_error(np.asarray(actual.rotation), np.asarray(target.rotation), False)))
+            tight = landing or foot != limb
+            pos_limit = spec.landing_position_limit_m if tight else spec.tracking_position_limit_m
+            rot_limit = spec.landing_rotation_limit_rad if tight else spec.tracking_rotation_limit_rad
+            residuals[foot.value] = {"position_m": position, "rotation_rad": orientation,
+                "position_limit_m": pos_limit, "rotation_limit_rad": rot_limit,
+                "scope": "reference motors at raw input root, not achieved measured joints"}
+            if position > pos_limit or orientation > rot_limit:
+                raise ValueError(f"Raw-root {foot.value} reference exceeds original-target full-pose residual envelope")
+        stage = "geometry"
+        from .geometry_preflight import assess_segment_clearance_envelope, inspect_pose_geometry
+        allowed_pairs = tuple(allowed_pairs)
+        actual_report = inspect_pose_geometry(model, measured, allowed_pairs, clearance_m=spec.clearance_margin_m)
+        metadata["actual_geometry"] = actual_report.to_dict()
+        if not actual_report.feasible:
+            raise ValueError("Actual full-body geometry: " + actual_report.reason)
+        report = assess_segment_clearance_envelope(model, measured, raw_reference, allowed_pairs,
+                                                  clearance_m=spec.clearance_margin_m,
+                                                  **metadata["geometry_error_bounds"])
+        metadata["geometry"] = report.to_dict()
+        if not report.feasible:
+            raise ValueError("Conditional actual-to-candidate segment clearance envelope: " + report.reason)
+        generation = shaped.copy()
+        generation[root] = proposed
+        shaped_frame = frame_at(generation, limb)
+        next_state = replace(state, generation_root_qpos=tuple(proposed), root_velocity_world=tuple(rates),
+                              q_ref=tuple(shaped), qd_ref=tuple(qd), accepted_index=state.accepted_index + 1,
+                              generation_root_input_time_s=measured_time_s,
+                              reference_target_time_s=metadata["reference_target_time_s"])
+        metadata["proposal_accepted"] = True
+        return FootReferenceSample(True, "REFERENCE_TRACKING_FEASIBLE", "Bounded coordinated scratch reference only",
+                                   tuple(shaped), tuple(qd), shaped_frame, None, metadata, next_state)
+    except (ValueError, TypeError, KeyError, OverflowError, ImportError, np.linalg.LinAlgError) as error:
+        failure = {"stage": stage, "reason": str(error), **getattr(error, "metadata", {})}
+        return FootReferenceSample(False, "REFERENCE_TRACKING_INFEASIBLE", str(error), (), (), None,
+                                   failure, metadata, state if isinstance(state, CoordinatedFootState) else None)
 
 
 def sample_world_foot_reference(model, measured_qpos, q_ref, qd_ref, limb, desired_frame,
@@ -616,8 +960,9 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 or not np.allclose(canonical.xmat.reshape(3, 3), target.rotation, rtol=0, atol=1e-9)):
             raise ValueError("Target must equal the compiled canonical foot-site Frame, including its offset")
     bridge_target = knots["separated"] if phase == "flight" else begin
-    ik_tolerance = MEASURED_ROOT_IK_TOLERANCE if spec.tracking_mode == "measured_root" else 1e-7
-    ik_options = {"tolerance": ik_tolerance} if spec.tracking_mode == "measured_root" else {}
+    precise = spec.tracking_mode in ("measured_root", "coordinated")
+    ik_tolerance = MEASURED_ROOT_IK_TOLERANCE if precise else 1e-7
+    ik_options = {"tolerance": ik_tolerance} if precise else {}
     metadata = {"scope": "sampled scratch geometry and motor references only; no native validation",
                 "native_execution": False, "root_adopted": False, "phase": phase,
                 "continuous_certified": False,
@@ -798,7 +1143,7 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                         sample_counts={name: len(path) for name, path in paths.items()})
         return finish(True, "Local timed reference and sampled geometry admitted; native tracking/support remain untested")
     except (ValueError, ImportError) as error:
-        if isinstance(error, FootReferenceROMError):
+        if isinstance(error, (FootReferenceROMError, FootReferenceMotorError)):
             metadata["reference_failure"] = error.metadata
         metadata["failed_stage"] = "source_clearance" if metadata["source_reentry_failure"] is not None else stage
         return finish(False, f"{stage}: {error}. Local path failure is not global physical infeasibility")

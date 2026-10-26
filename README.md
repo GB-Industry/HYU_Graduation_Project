@@ -487,7 +487,7 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-**Macro Milestone 1 remains in progress after negative native qualification.**
+**Macro Milestone 1 remains in progress; native readiness is still blocked.**
 The approved campaign stopped with three spent dispatches: one bootstrap-unconfirmed
 attempt and two complete native negatives. No foot transfer or connected climb
 qualified; code, nominal references and test counts do not establish completion.
@@ -521,5 +521,22 @@ limits](docs/verification/functional-climbing-system.md).
 `configs/functional_climbing_qualification.json` defines eight primary roles and
 four provisioned refinement slots within the approved 12-dispatch/four-hour ceiling.
 The original approval, clock and nonrefundable bootstrap charge are preserved.
-No worker remains active, no further dispatch is scheduled, and no additional
-resources, training, push or merge are requested.
+The next engineering revision adds opt-in native-consistent startup assessment with
+a 10% initial motor reserve, bounded coordinated two-foot references, and articulated
+clearance/error envelopes. Initial scratch hinge acceleration improves from 182.4
+to 2.884 rad/s^2; that does not establish future speed safety or equilibrium.
+Both feet pass small synthetic reference perturbations at 1/2 ms without relaxing
+motor limits. All four exact nominal bench curves and all-knot support checks pass.
+
+Stronger diagnostics retain the real blockers: immediate reference-to-stance
+alignment is infeasible at the archived source, the RF retained hold lacks clearance
+under the broad error envelope, and landing continuation remains unadmitted.
+All four coordinated preflights therefore remain blocked for native dispatch.
+**793/793 selected nonphysical checks pass in 34 guarded shards**; this is not a
+green unrestricted repository/native suite. All 122 closed-campaign artifacts are
+byte-identical, and this iteration performs no native episodes or integration.
+
+`configs/functional_climbing_engineering_v2.json` contains a consolidated, separate
+campaign draft within the same Macro 1. No new native budget is requested until
+the remaining engineering contracts are admitted. No worker remains active, no
+dispatch is scheduled, and no training, paid GPU, push or merge is authorized.

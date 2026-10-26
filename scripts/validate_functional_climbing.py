@@ -62,6 +62,11 @@ LIMBS = {"LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"}
 PATH_FIELDS = {"lift_s", "reach_s", "separation_s", "bridge_s", "separation_m",
     "clearance_m", "outward_m", "airborne_pitch_rad", "clearance_margin_m",
     "tracking_mode", "support_coverage", "root_translation_limit_m", "root_rotation_limit_rad"}
+COORDINATED_PATH_FIELDS = dict(governor_response_s=.1, governor_lag_m=.002, governor_lag_rad=.01,
+    governor_speed_m_s=.05, governor_speed_rad_s=.25, governor_acceleration_m_s2=.1,
+    governor_acceleration_rad_s2=.5, tracking_position_limit_m=.002, tracking_rotation_limit_rad=.01,
+    landing_position_limit_m=.00025, landing_rotation_limit_rad=.001)
+SOURCE_STARTUP_FIELDS = dict(mode="preloaded", max_iterations=4, transition_s=.2, motor_reserve_fraction=.1)
 PROFILE_FIELDS = {"torso_length", "shoulder_width", "hip_width", "upper_arm_length",
     "forearm_length", "thigh_length", "shin_length", "mass_scale", "rom_scale",
     "strength_scale", "power_scale", "grip_capacity", "grip_fatigue_rate", "grip_recovery_rate"}
@@ -74,6 +79,8 @@ CONTROLLER_FILES = {"src/boulder_v1/" + name + ".py" for name in (
     "climbing_skills", "foot_planning", "foot_transfer", "foot_reference_candidates", "contact_ik",
     "motion_support", "support_allocation", "transfers", "transfer_feasibility", "whole_body_motion",
     "whole_body_reference", "reference_candidates", "ascending_sequence")}
+CLOSED_CAMPAIGN_MANIFESTS = frozenset({
+    "19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a"})
 BOOTSTRAP_FAILURE = dict(
     manifest_sha256="19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a",
     ledger_sha256="c01f24cd492b101c91d824039e491e20ad2daeef78bf12571974d36a20c7ce57",
@@ -210,9 +217,16 @@ def validate_config(config, *, generation=False):
     require(isinstance(jobs, list) and jobs and isinstance(slots, list), "Require concrete jobs and separate slot IDs")
     ids = []
     for job in jobs:
-        require(isinstance(job, dict) and set(job) - {"qualification_role"} == JOB_FIELDS
+        require(isinstance(job, dict) and set(job) - {"qualification_role", "source_startup"} == JOB_FIELDS
                 and (generation or "qualification_role" not in job) and identifier(job["id"]), "Malformed concrete job")
         require("qualification_role" not in job or identifier(job["qualification_role"]), "Invalid qualification role")
+        if "source_startup" in job:
+            startup = job["source_startup"]
+            require(isinstance(startup, dict) and set(startup) == set(SOURCE_STARTUP_FIELDS)
+                    and startup["mode"] == "preloaded" and type(startup["max_iterations"]) is int
+                    and startup["max_iterations"] == 4
+                    and all(number(startup[k], positive=True) and startup[k] == SOURCE_STARTUP_FIELDS[k]
+                            for k in ("transition_s", "motor_reserve_fraction")), "Invalid source_startup spec")
         ids.append(job["id"])
         require(job["fixture"] in ("bench_lf", "bench_rf", "short", "outboard_two_level")
                 and type(job["timestep"]) in (float, int) and job["timestep"] in (.001, .002), "Invalid fixture/timestep")
@@ -235,13 +249,23 @@ def validate_config(config, *, generation=False):
         require(isinstance(task, dict) and set(task) == {"left_quality", "right_quality"}
                 and all(number(v, positive=True) and v <= 1 for v in task.values()), "Invalid task qualities")
         path = job["foot_path"]
-        require(isinstance(path, dict) and set(path) == PATH_FIELDS, "Require exact FootPathSpec and tracking fields")
-        require(path["tracking_mode"] == "measured_root" and path["support_coverage"] == "all"
+        require(isinstance(path, dict) and PATH_FIELDS <= set(path)
+                and set(path) <= PATH_FIELDS | COORDINATED_PATH_FIELDS.keys()
+                and (path["tracking_mode"] == "coordinated" or set(path) == PATH_FIELDS),
+                "Require exact FootPathSpec and tracking fields; governor fields require coordinated mode")
+        require(path["tracking_mode"] in ("measured_root", "coordinated") and path["support_coverage"] == "all"
                 and type(path["root_translation_limit_m"]) in (int, float) and path["root_translation_limit_m"] == .02
                 and type(path["root_rotation_limit_rad"]) in (int, float) and path["root_rotation_limit_rad"] == .05,
                 "Do not weaken measured-root/full-support/root-drift gates")
         for name in PATH_FIELDS - {"tracking_mode", "support_coverage", "airborne_pitch_rad"}:
             require(number(path[name], positive=name.endswith("_s") or name == "separation_m"), "Invalid foot path value")
+        if path["tracking_mode"] == "coordinated":
+            coordinated = {k: path.get(k, default) for k, default in COORDINATED_PATH_FIELDS.items()}
+            require(all(number(v, positive=k == "governor_response_s") for k, v in coordinated.items()),
+                    "Invalid coordinated foot path value")
+            require(coordinated["landing_position_limit_m"] <= min(.0005, coordinated["tracking_position_limit_m"])
+                    and coordinated["landing_rotation_limit_rad"] <= min(.001, coordinated["tracking_rotation_limit_rad"]),
+                    "Coordinated landing/stance bounds exceed fixed limits or tracking bounds")
         require(type(path["airborne_pitch_rad"]) in (int, float) and number(abs(path["airborne_pitch_rad"]))
                 and abs(path["airborne_pitch_rad"]) <= math.pi / 6, "Invalid airborne pitch")
         dt = job["timestep"]
@@ -418,6 +442,8 @@ def verify_manifest(directory, budget=None, *, check_git=True):
 
 
 def validate_authorization(approval, manifest, manifest_sha):
+    require(manifest.get("root_manifest_sha256", manifest_sha) not in CLOSED_CAMPAIGN_MANIFESTS,
+            "campaign closed by user")
     fields = {"format_version", "campaign_id", "manifest_sha256", "limits", "native_authorized",
               "training_authorized", "user_authorization_text"}
     revision_fields = {"controller_revisions_authorized", "max_refinement_attempts"}
@@ -462,7 +488,8 @@ def physical_binding(job, receipt):
     return {k: inputs[k] for k in required - {"mjcf_xml"}} | {"goal_contacts": job["goal_contacts"],
         "moves": job["moves"], "min_pelvis_rise_m": job["min_pelvis_rise_m"], "task": job["task"],
         "fixture": job["fixture"], "preparation_mode": job["preparation_mode"], "preparation_s": job["preparation_s"],
-        "foot_reference_mode": job["foot_reference_mode"], "allocation_mode": job["allocation_mode"]}
+        "foot_reference_mode": job["foot_reference_mode"], "allocation_mode": job["allocation_mode"],
+        **({"source_startup": job["source_startup"]} if "source_startup" in job else {})}
 
 
 def root_binding(directory, root, role, budget=None):
@@ -591,6 +618,7 @@ def refreeze_campaign(directory, refinement_config, approval_path=None, *, clock
                       rss_sampler=None, boot=None, repair_bootstrap=False, bootstrap_audit=None, bootstrap_audit_sha256=None):
     """No native work. Only explicit audited bootstrap repair appends a recovery ledger."""
     directory = checked_output(directory)
+    require(file_sha(directory / "manifest.json") not in CLOSED_CAMPAIGN_MANIFESTS, "campaign closed by user")
     rss_sampler = proc_tree_rss if rss_sampler is None else rss_sampler
     boot = boot_id if boot is None else boot
     lock = directory / "execution.lock"
@@ -1250,7 +1278,9 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
                  cleanup=stop_worker, sleep=time.sleep, boot=boot_id, render_tool_provider=discover_render_tools):
     """Fresh attempts only, under root approval and the original campaign clock."""
     require(authorize_native is True, "--run requires --authorize-native AND explicit approval JSON")
-    directory, approval_path = checked_output(directory), canonical(approval_path)
+    directory = checked_output(directory)
+    require(file_sha(directory / "manifest.json") not in CLOSED_CAMPAIGN_MANIFESTS, "campaign closed by user")
+    approval_path = canonical(approval_path)
     manifest = verify_manifest(directory)
     manifest_sha, approval_sha = file_sha(manifest_path(directory, manifest)), file_sha(approval_path)
     root_sha = file_sha(directory / "manifest.json")

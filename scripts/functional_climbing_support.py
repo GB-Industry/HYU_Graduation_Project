@@ -309,6 +309,27 @@ def _check_nominal_support(bundle, pose, contacts, budget):
         foot_normal_min_N=min((f["normal_N"] for f in independent["feet"].values()), default=None))
 
 
+def _source_clearance_envelopes(bundle, job, pose, contacts, budget, *, incoming=None):
+    """Stress the declared root correction allowance, NOT an achieved tracking bound."""
+    from boulder_v1.foot_planning import FootPathSpec
+    from boulder_v1.geometry_preflight import (assess_pose_clearance_envelope,
+        assess_segment_clearance_envelope, contact_pairs)
+
+    spec = FootPathSpec(**job["foot_path"])
+    bounds = dict(root_translation_error_m=spec.root_translation_limit_m,
+        root_rotation_error_rad=spec.root_rotation_limit_rad, hinge_error_bounds_rad=0.)
+    pairs = contact_pairs(bundle.model, contacts)
+    with _geometry_budget(budget):
+        pose_report = assess_pose_clearance_envelope(bundle.model, pose, pairs, **bounds).to_dict()
+        segment = (None if incoming is None else assess_segment_clearance_envelope(
+            bundle.model, incoming, pose, pairs, **bounds).to_dict())
+    return dict(pose=pose_report, incoming_reference_segment=segment, declared_bounds=bounds,
+        bound_source="declared path root correction limits with explicitly assumed zero hinge error; STRESS BOUND ONLY",
+        achieved_tracking_bound=False, physical_clearance_certified=False, frozen_world_holds=True,
+        scope="conditional rigid source geometry; failed broad stress bound is insufficient local evidence, NOT global task infeasibility; "
+              "segment covers only the API's explicit interpolation, NOT a timed source handoff or landing continuation")
+
+
 def _preview_hand_reference(bundle, job, request, reference, motion, *, budget=None):
     """Execute only the maintained hand reference mathematics on a nominal root.
 
@@ -693,6 +714,9 @@ def _nominal_preview(bundle, job, budget):
                     scratch_snapshot=value(snapshot), scratch_time_s=float(scratch.time),
                     native_source_support_observed=False, requires_native_source_admission=True,
                     scope="nominal geometric/hand-bound admission; raw UNSETTLED forward-solve forces are NOT a native source guard")
+                if job["foot_path"]["tracking_mode"] == "coordinated":
+                    row["source_clearance_envelopes"] = _source_clearance_envelopes(
+                        bundle, job, reference.qpos, contacts, budget, incoming=seed)
                 row["source_static_balance"] = _check_nominal_support(bundle, reference.qpos, contacts, budget)
             except ValueError as error:
                 row["source_admission"] = dict(admitted=False, reason=str(error))
@@ -792,6 +816,7 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     started = time.monotonic()
     if type(baseline_only) is not bool:
         raise ValueError("baseline_only must be a literal bool")
+    coordinated = isinstance(job.get("foot_path"), Mapping) and job["foot_path"].get("tracking_mode") == "coordinated"
     receipt = dict(format_version="functional_climbing_preflight_v1", job=value(job), job_sha256=value_sha(job),
         request_sha256=value_sha(job),
         status="BLOCKED_PREFLIGHT", complete=False, native_validation_readiness=False, native_verified=False,
@@ -819,6 +844,34 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                     receipt["source_geometry"] = geometry.to_dict()
                     receipt["fixture_inputs"] = bundle.inputs
                     receipt.update({k: bundle.inputs.get(k) for k in ("model_xml_sha256", "model_binary_sha256")})
+                    if coordinated:
+                        receipt["source_clearance_envelopes"] = _source_clearance_envelopes(
+                            bundle, job, bundle.seed, bundle.scene.start_configuration, active)
+                    if "source_startup" in job and geometry.feasible:
+                        import mujoco
+                        from boulder_v1.static_control import StaticStartupSpec, assess_static_startup
+                        from boulder_v1.static_state import initialize_static_reference
+                        from boulder_v1.support_allocation import support_allocation_scope
+
+                        startup = StaticStartupSpec(**job["source_startup"])
+                        scratch = mujoco.MjData(bundle.model)
+                        with support_allocation_scope("constrained"):
+                            reference, manager = initialize_static_reference(bundle.model, scratch, bundle.scene,
+                                bundle.profile, bundle.seed, bundle.scene.start_configuration)
+                            active.check()
+                            receipt["startup_assessment"] = value(assess_static_startup(bundle.model, scratch,
+                                manager.scene, bundle.profile, reference, manager, spec=startup))
+                        receipt["startup_assessment_binding"] = dict(job_sha256=receipt["job_sha256"],
+                            source_startup_sha256=value_sha(job["source_startup"]), fixture_inputs_sha256=value_sha(bundle.inputs),
+                            exact_seed_qpos_sha256=value_sha(bundle.seed), initialized_reference_qpos_sha256=value_sha(reference.qpos),
+                            dt_s=job["timestep"], scratch_time_s=float(scratch.time), scratch_state_adopted=False,
+                            scope="fresh initialized scratch; instantaneous assessment only, NOT equilibrium, sustained readiness or future support")
+                        if coordinated:
+                            receipt["startup_source_clearance_envelopes"] = _source_clearance_envelopes(
+                                bundle, job, reference.qpos, bundle.scene.start_configuration, active, incoming=bundle.seed)
+                        if receipt["startup_assessment"].get("admissible") is not True:
+                            receipt["gaps"].append("Instantaneous source startup assessment rejected: "
+                                + str(receipt["startup_assessment"].get("reason")))
                     supplied = {} if released_dependencies is None else released_dependencies
                     if not isinstance(supplied, Mapping):
                         raise ValueError("released_dependencies requires runner-verified raw role witnesses, not claimed success IDs")
@@ -832,12 +885,13 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                     receipt["released_dependency_evidence_sha256"] = {key: value_sha(supplied[key]) for key in sorted(released)}
                     missing = set(job.get("requires_success", [])) - released
                     if baseline_only:
-                        receipt["baseline_scope"] = "exact factory construction and source geometry only; no nominal motion analysis"
+                        receipt["baseline_scope"] = ("exact factory construction, source geometry and instantaneous startup only; no nominal motion analysis"
+                            if "source_startup" in job else "exact factory construction and source geometry only; no nominal motion analysis")
                     elif not geometry.feasible:
                         receipt["gaps"].append("Source full-body geometry rejected before any scratch admission: " + geometry.reason)
                     elif len(job["moves"]) > 3 and missing:
-                        receipt.update(baseline_scope="exact fixture and source geometry only; nominal chain deferred",
-                            gaps=["Conditional macro nominal chain deferred until independently qualifying parent evidence: " + ", ".join(sorted(missing))])
+                        receipt["baseline_scope"] = "exact fixture and source geometry only; nominal chain deferred"
+                        receipt["gaps"].append("Conditional macro nominal chain deferred until independently qualifying parent evidence: " + ", ".join(sorted(missing)))
                     elif job["fixture"].startswith("bench_"):
                         if job["preparation_mode"] != "none" or len(job["moves"]) != 1:
                             raise ValueError("Bench must have one move and no whole-body preparation")
@@ -867,6 +921,36 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     if not receipt["sources_unchanged"]:
         receipt["complete"] = False
         receipt["gaps"].append("Producer/physical source changed during static analysis; no readiness release")
+    if "source_startup" in job or coordinated:
+        receipt["nominal_reference_feasible"] = receipt.get("path", receipt.get("nominal_preview", {})).get("feasible") is True
+    if coordinated:
+        # The current FootPathSpec declares runtime rejection limits, but contains
+        # no admitted source-handoff/achieved-tracking contract. Nominal green is
+        # not that contract; nor should first verification require its own success.
+        gaps = [
+            "Missing achieved tracking bound: governor/tracking rejection limits are not a stance-conditioned physical error envelope",
+            "Missing continuous initial handoff contract under the declared source_startup: incoming q_ref/qd_ref, captured stance anchors, "
+                "handoff envelope and timed alignment must preserve the first motor speed/acceleration gate without a history reset",
+            "Missing landing continuation contract under the declared source_startup: fixed-world stance/target clearance, "
+                "strict acquisition and continuous reference history are not certified by nominal flight endpoints",
+        ]
+        envelopes = [receipt.get("source_clearance_envelopes"), receipt.get("startup_source_clearance_envelopes"), *[
+            row.get("source_clearance_envelopes") for row in receipt.get("nominal_preview", {}).get("moves", [])]]
+        if any(envelope is not None and (envelope["pose"].get("feasible") is not True
+                or envelope["incoming_reference_segment"] is not None
+                and envelope["incoming_reference_segment"].get("feasible") is not True) for envelope in envelopes):
+            gaps.append("Current root correction allowance insufficient clearance without additional stance conditioned tracking bound; "
+                "broad stress-bound failure is NOT global task infeasibility")
+        if not any(envelope is not None for envelope in envelopes):
+            gaps.append("Source clearance envelopes not assessed")
+        receipt["coordinated_readiness"] = dict(classification="PENDING_ENGINEERING_CONTRACT", gaps=gaps,
+            achieved_tracking_bound_certified=False, handoff_continuation_certified=False,
+            landing_continuation_certified=False, nominal_reference_feasible=receipt["nominal_reference_feasible"],
+            job_sha256=receipt["job_sha256"], source_startup=value(job.get("source_startup")),
+            foot_path=value(job["foot_path"]), native_success_prerequisite=False,
+            scope="current source-handoff/robust-clearance contract not yet admitted; not permanent infeasibility, "
+                  "not a demand for native proof of itself, and not a closed-campaign parent witness")
+        receipt["gaps"].extend(gaps)
     receipt["native_validation_readiness"] = bool(receipt["complete"] and not receipt["gaps"] and not baseline_only)
     receipt["native_dispatch_ready"] = receipt["native_validation_readiness"]
     receipt["status"] = ("BASELINE_ONLY" if baseline_only and receipt["complete"] else
@@ -1502,8 +1586,13 @@ def run_episode(job, output_dir, manifest, budget=None):
     if _model_hash(bundle.model) != preflight["fixture_inputs"]["model_binary_sha256"]:
         raise ValueError("Fresh compiled model differs from admitted model binary")
     session = NativeClimbingSession.__new__(NativeClimbingSession)
+    startup_options = {}
+    if "source_startup" in job:
+        from boulder_v1.static_control import StaticStartupSpec
+        startup_options["source_startup"] = StaticStartupSpec(**job["source_startup"])
     session._bind(*bundle, foot_reference_mode="bounded", execution_mode="training", keep_samples=False,
-                  allocation_mode="constrained", foot_path=FootPathSpec(**job["foot_path"]), preparation_s=job["preparation_s"])
+                  allocation_mode="constrained", foot_path=FootPathSpec(**job["foot_path"]), preparation_s=job["preparation_s"],
+                  **startup_options)
     meter, audit, recorder = QualityMeter(session), _AuditSession(session), SparseRecorder(session)
     recorder.capture()
     result = dict(format_version="functional_climbing_evidence_v1", job=job, manifest_sha256=dispatch["manifest_sha256"],

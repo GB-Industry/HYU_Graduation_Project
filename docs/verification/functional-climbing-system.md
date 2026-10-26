@@ -2,12 +2,13 @@
 
 ## Current Verdict
 
-**IN PROGRESS: authorized native qualification stopped without a qualified foot transfer.**
+**IN PROGRESS: controller architecture improved nonphysically; native readiness remains blocked.**
 This is one macro milestone, not a completed physical-climbing milestone or a new
-milestone for each controller revision. The approved campaign spent three dispatches:
-one bootstrap-unconfirmed attempt and two complete native negatives. No training,
-checkpoint loading, paid GPU use, push or merge occurred. The historical 18 spent
-attempts under an ended 19-attempt limit remain separate and grant no permission.
+milestone for each controller revision. The previous native campaign is closed with
+three spent dispatches: one bootstrap-unconfirmed attempt and two complete native
+negatives. This engineering iteration runs no native episodes or integration,
+training, checkpoint loading, paid GPU experiments, push or merge. Neither its
+unused slots nor the older 18 attempts grant new native permission.
 
 Branch: `feat/functional-climbing-system`.
 Worktree: `/home/yuchan/Desktop/project/boulder_prototype-functional-climbing`.
@@ -15,8 +16,10 @@ Base: `ddd17bac82fafe614439a3f873f27c9112bb682e`.
 Engineering checkpoint: `2960a54c24c4e5c3c093fe58da01c7c0fc0549f3`.
 Native producer: `973b755`; final publication-only producer:
 `fd08b9c925ddc72bdb48e3936ffd938119ca7d9a`.
-All 40 physical source files remain byte-identical across those producers.
-The documentation commit is not a replacement native producer.
+All 40 physical source files were byte-identical across those historical producers.
+The current engineering iteration starts from `fa93223` and changes five controller/
+geometry modules; the 40-module inventory, compiled physical model, original
+benchmarks, limits and closed results are preserved. It is not a new native producer.
 
 The functional acceptance criteria still require a real connected hand/foot climb,
 actual contact separation/acquisition/loading, continuous state and references,
@@ -29,7 +32,7 @@ but it is not a qualified functional-climbing demonstration.
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
 | Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior recovery 0/5 successful transfers | Both 2 ms feet separate; LF tracking and RF stance collision stop execution; startup also exceeds speed bound | Valid whole-source motion, touchdown, loading and readiness |
+| Recent revised foot transfers | Prior recovery 0/5; closed campaign has two further complete negatives | Assessed source preload, coordinated two-foot references and error-envelope admission; no new physics | Continuous source handoff, valid whole-source motion, touchdown, loading and readiness |
 | Foot timestep coverage | New controller unverified | Exact 1 ms and 2 ms nominal bench paths assessed; two 2 ms native negatives | Qualified native 2 ms parents before 1 ms counterparts |
 | Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
 | Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
@@ -38,7 +41,7 @@ but it is not a qualified functional-climbing demonstration.
 Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
 
-## Authorized Native Outcome
+## Closed Native Outcome
 
 The user approved the exact ROOT manifest, twelve total dispatches, a shared
 four-hour clock, two workers, 4 GiB whole-tree RSS, 3000 s per episode, and a final
@@ -106,7 +109,7 @@ gate, with no recorded source recontact. Neither reaches qualified touchdown,
 loading or final readiness; zero moves complete. This is progress in observing
 real liftoff, not a successful transfer or proof of global physical infeasibility.
 
-The startup owner `static_control.py` is protected by the frozen refinement scope.
+The startup owner `static_control.py` was protected by that campaign's frozen refinement scope.
 Changing that owner, widening its allowlist, duplicating an owner to evade the
 scope, relaxing limits, or omitting startup samples was not attempted. A future
 repair needs deliberate source-support startup control plus dynamically feasible
@@ -175,15 +178,266 @@ The local machine-readable handoff is
 `outputs/functional-climbing-completion-v1.json`, SHA-256
 `a7f0121b900a50af3257023f77020289ac7443ec75b93542373179ceac1747e4`.
 Outputs remain local ignored artifacts, not files shipped by the documentation commit.
-From this worktree, the following read-only integrity check performs no model
-compilation or integration. It verifies frozen file hashes and historical producer
-bindings without mistaking the later documentation HEAD for a native producer:
+The following read-only check verifies the entire closed artifact inventory without
+applying its historical source freeze to the deliberately revised current sources:
 
 ```bash
 PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
   /home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python -B -c \
-  'from pathlib import Path; from scripts.validate_functional_climbing import verify_manifest, verify_seal, read_receipt; p=Path("outputs/functional-qualification-plan-v1").resolve(); verify_manifest(p, check_git=False); verify_seal(p, read_receipt(p/"execution.json")); print("Frozen inputs and final seal verified; no native execution")'
+  'from scripts.preflight_functional_architecture import OLD, OLD_ANCHOR, inventory; s=inventory(OLD); assert (s["file_count"], s["bytes"], s["aggregate_sha256"]) == OLD_ANCHOR; print("Closed native artifacts unchanged; no native execution")'
 ```
+
+## Engineering Architecture Revision
+
+This is a continuation of Macro 1, not another milestone or a continuation of the
+closed native campaign. The new authorization permits controller changes, static
+compile/FK/IK/forward/inverse/distance diagnostics and guarded tests, but no native
+integration, episodes or training. No new native budget is requested at this checkpoint.
+
+### Root Cause And Assessment
+
+The contact/physics ownership foundation is reusable: its native guards detected
+real failures, state/reference boundaries remain explicit, and no alternative
+simulator or artificial support is necessary. The current composition of geometric
+references and impedance control is **not yet a reliable climbing architecture**.
+The missing contract is dynamically feasible, contact-consistent reference
+preparation and continuation, not another high-level benchmark-specific recipe.
+
+| Pipeline Boundary | Failure Mechanism | Architectural Response |
+| --- | --- | --- |
+| Seed admission -> source control | Geometric contact admission does not establish equilibrium; zero-start support ramp leaves large initial acceleration | Assess the actual active-contact forward solve and bounded motor preload before integration |
+| Measured root -> motor reference | Exact instantaneous Cartesian correction can exceed joint acceleration despite tiny displacement/IK error | Govern a coherent generation-root trajectory, correct both legs, report raw-root residuals, retain the hard motor gate |
+| Nominal geometry -> achieved stance | A 5 mm retained-hold gap can disappear under supporting-shoe tracking error | Whole-body articulated error/segment envelopes and actual-geometry checks; reject insufficient evidence |
+| Source reference -> fixed stance task | Settled measured joints need not equal the incoming impedance reference | Explicitly diagnose the handoff; do not jump references or recapture drifting anchors |
+| Flight endpoint -> landing | A nominal endpoint does not establish a feasible lag-unwinding/capture/loading continuation | Keep continuation unresolved and native dispatch blocked until a contract is admitted |
+
+The implementation therefore adds opt-in layers to the maintained owners rather
+than replacing the simulator or weakening safety. A more substantial contact-aware
+reference-preparation/continuation design is still needed at the last two boundaries.
+Static evidence cannot decide whether the revised preload will settle to a suitably
+compatible source; that future physical behavior remains unmeasured.
+
+### Implemented Capabilities
+
+**Startup:** `StaticStartupSpec` and `assess_static_startup()` in `static_control.py`
+evaluate the unchanged admitted seed, actual hand equalities and native compliant
+contacts on disposable copies. Full support preload and bounded finite-difference
+motor optimization retain all free-root acceleration/residual rows. A **10% initial
+total-torque reserve** is stricter than the original motor caps; it is not a changed
+physical ceiling. A zero-reserve analytical comparison cannot execute a hold.
+
+`execute_static_hold(..., startup=...)` remains the only static stepping owner.
+An inadmissible assessment returns before a live command or integration. An admitted
+preload has an explicitly nonzero first command, no invented prehistory, and a
+declared 0.2 s smooth transition to the maintained feedforward with unchanged gains.
+There is no claim of global torque slew, equilibrium, future reserve or stability.
+Opt-in whole-source speed guards retain the original 0.10 m/s root-linear,
+0.50 rad/s root-angular and 1 rad/s hinge ceilings. Separate interval accounting
+retains extrema and bad intervals even when an endpoint guard aborts.
+
+**References:** `FootPathSpec(tracking_mode="coordinated")` configures the new mode;
+`CoordinatedFootState` carries its immutable accepted generation-root pose/rate and
+fixed source foot anchors. The raw measured
+root is checked against the original anchor **before** governance. A second-order
+SE(3) proposal bounds generation-root rates, accelerations and lag, then solves both
+legs at the same scratch root. It does not copy measured joints into `q_ref`, actuate
+the root, move targets, delay the phase clock or clip motor coordinates.
+
+`foot_reference_goal()` still enforces 0.5 rad/s, 2 rad/s^2, desired/braking ROM and
+exact maintained-shaper reproduction. Root-trajectory bounds alone do not imply
+motor feasibility. Original-target/raw-root position and full-SO(3) residuals remain
+separate from governed-root IK error and achieved physical error. Stance/landing
+reference envelopes are 0.25 mm / 0.001 rad; ordinary swing envelopes are 2 mm /
+0.01 rad. These are new reference-rejection contracts, not enlarged native capture
+or contact tolerances. Failures identify the limiting joint and rejected proposal.
+
+The same contract is used through SOURCE_STABILIZE, UNLOAD, flight, LOAD and SETTLE.
+Anchors are captured at admitted primitive entry, **before** local SOURCE_STABILIZE,
+and retained through its phase joins/replans; they are not refreshed to follow drift.
+There is deliberately no unverified initial-alignment bridge in this revision.
+
+**Clearance:** `assess_pose_clearance_envelope()` and
+`assess_segment_clearance_envelope()` retain all compiled eligible world/self pairs,
+including unused holds. Global articulated lever/chord bounds cover root error,
+ancestor hinges, body/joint-anchor offsets and full primitive collider radii.
+Only a proven common rigid root cancels for self pairs. Unsupported geometry/chains
+fail `UNCERTIFIED`; a failed bound is local insufficient evidence, not global impossibility.
+
+Segment bounds cover only linear root translation, shortest-SO(3) root rotation
+and unwrapped-linear hinges between the supplied endpoints. Intended contacts retain
+their strict nominal penetration checks but acquire no robust support certificate.
+The coordinated sampler checks actual geometry and this conditional reference
+segment before a command. Its zero tracking-error assumption does **not** certify
+zero achieved error or physical swept clearance.
+
+**Preflight and closure:** exact configuration/startup/request provenance now reaches
+session construction, selection, execution adapters and receipts. Coordinated
+preflight separates `nominal_reference_feasible` from `native_dispatch_ready` and
+names missing handoff/tracking/landing contracts. The original ROOT manifest is
+explicitly denied native run/refreeze/authorization by current code, before clocks,
+locks or writes. No archived approval, ledger, report or result is edited.
+
+### Static Evidence
+
+Final receipts: `outputs/functional-architecture-diagnostics-v4/summary.json`.
+The guarded diagnostics forbid public/private integration and rollout, actor and
+checkpoint access, execution-owner calls and writes outside their new directory.
+Static initialization happens only on fresh scratch data, without fatigue or clock
+advancement; it is not a native source episode or a restored checkpoint.
+
+All four exact LF/RF 1/2 ms benchmark worlds preserve their original compiled XML,
+seed, profiles, targets and contact/rise goals. The RF world retains the LF target.
+
+| Static Startup Candidate, Same Four Sources | Peak Hinge qacc, rad/s^2 | Root Linear / Angular qacc | Peak Motor Utilization |
+| --- | --- | --- | --- |
+| Original zero-command boundary | 182.405481 | 7.614341 m/s^2 / 10.211289 rad/s^2 | 0 |
+| Full support preload | 11.659347 | 0.966961 / 3.573893 | 0.468506 |
+| Selected bounded preload | 2.883981 | 0.979389 / 0.625669 | 0.900000 |
+
+The selected candidate's minimum physical motor margin is about **11 Nm**, but its
+remaining margin to the already-reduced optimization bound is near zero. It improves
+the weighted acceleration objective, not every component. These are **instantaneous
+actual-model acceleration diagnostics**, not the reference-acceleration limit,
+predicted peak speed, equilibrium or a validated repair of the 1.498 rad/s transient.
+Free-root acceleration and inverse unactuated force requirements remain nonzero.
+
+| Exact Clock, Both Sides | Nominal Reference Speed / Acceleration | Static Support Poses, Each Side | Geometry Samples, Each Side |
+| --- | --- | --- | --- |
+| 2 ms | 0.172183397 rad/s / 0.296837901 rad/s^2 | 9001/9001 | 18001 |
+| 1 ms | 0.172183587 rad/s / 0.296840342 rad/s^2 | 18001/18001 | 36001 |
+
+All four nominal curves/support assessments pass. Sampled minimum unintended
+clearance is 5 mm; maximum static support motor utilization is about 0.933942.
+Neither the nominal curves nor future fatigue/physical tracking are continuously certified.
+
+Real-geometry synthetic reference tests use a **0.1 mm** minimum-jerk root-z change
+over 0.1 s with fixed analytical fixture joints. LF/RF each accept 50/50 samples
+at 2 ms and 100/100 at 1 ms, preserving both stance anchors and motor histories.
+Maximum accepted motor speed/acceleration are approximately **0.013428 rad/s /
+0.248563 rad/s^2**; maximum original-target/raw-root position residual is
+**79.827 micrometres**. An abrupt 0.1 mm comparison rejects exact raw-root tracking
+at the motor gate while the governed version accepts. This is a synthetic reference
+stress test, **not a transfer, physical root response, or replay of missing native ticks**.
+
+The same report preserves and reproduces the harder negative witnesses:
+
+- LF's literal terminal boundary reconstructs `left_hip_roll` acceleration
+  **2.389608186 rad/s^2**. The unchanged hard gate rejects it.
+- Both literal post-source handoffs have incoming-reference/anchor mismatch about
+  **0.633409 mm / 0.00383218 rad**. Immediate two-leg alignment requires
+  `right_ankle_pitch` rate **-2.288822 rad/s**, acceleration **-1144.410770 rad/s^2**.
+  It remains rejected before a command. No history reset or hidden alignment is added.
+- The RF retained-target source gap is **5 mm**. A declared 20 mm translation-only
+  error envelope gives a **-15.001 mm** lower bound, not robust clearance. The full
+  20 mm / 0.05 rad stress allowance also fails other retained pairs. Correction
+  allowance is not an achieved-tracking bound.
+- RF's literal endpoint keeps its loaded side-contact negative. Its signed distance
+  is about **-0.910 micrometres**; the strict envelope rejects it even though it is
+  within the nominal inspector's 1 micrometre penetration tolerance. Actual archived
+  side load, approximately 20.643 N, remains the authoritative native failure evidence.
+
+The 20 ms archives are used only as literal boundary witnesses. There is no
+interpolation, integration of saved velocities, dynamics restart, inferred new
+fatigue/contact history or claim of full-rate archived measurement replay.
+
+Final diagnostics take **758.069350 s**, with **243826688 bytes** peak sampled
+current-process RSS and zero guard violations, under their 1800 s / 2 GiB caps.
+The inherited 5.09 GiB `ru_maxrss` is launcher history, not analysis RSS. Caps are
+cooperative sampled safe-point checks, not hard OS limits. All four jobs complete
+their diagnostics but remain **BLOCKED**, with `native_budget_request_ready=false`.
+
+### Regression And Preservation
+
+`outputs/functional-architecture-nonphysical-v3/report.json` passes **793/793 selected
+checks in 34 isolated sequential shards**, with no failures/errors/skips or guard
+violations. Wall time: **514.989517 s**. Peak parent-sampled worker-tree RSS:
+**1370279936 bytes**, below 2 GiB. Every shard stays below 300 s; total stays below
+1800 s. Both this run and the diagnostics retain the same complete 210-file source
+inventory before/after, canonical map SHA-256:
+`487c6b599b2c8d216a77178d30dd794f589e49c248b8f9a72c1dd769c012e4e6`.
+
+New coverage includes reserve/atomic startup rejection, interval/fatigue ownership,
+governor epochs and immutable handoffs, both feet/clocks, quaternion double cover,
+motor/braking constraints, retained-world geometry, segment interiors, conditional
+envelope arithmetic, source/request plumbing, closed-campaign denial and plan-only
+imports. Ordinary Gym construction still has nine holds, 37 actions, schema-2
+observation shapes and no new engineering options; no learned-policy equivalence
+under the new controller is asserted. Legacy startup, nominal/measured-root modes,
+gains, model, capture/load/readiness limits and high-level ABI remain unchanged by default.
+
+Earlier consolidated test runs remain failed: v1 stopped at 35/793 because a test
+compared guard classes across `__main__`/module imports; v2 stopped at 54/793 because
+a second stale class reference remained. Both guards were replaced with checks of
+the installed marker/function identity, not weakened integration guards. The final
+v3 run passes. Diagnostics v2/v3/v4 are preserved; only that test changed between
+them, and the final v4 freeze matches the final regression exactly.
+
+This remains **selected nonphysical regression**, not a newly green unrestricted
+repository/native suite. The historical full-suite failure and one explicitly
+excluded legacy core-37 plan test remain disclosed. No native test is silently
+classified as nonphysical or run to improve the count.
+
+All **122 closed-campaign files / 42175219 bytes** remain byte-identical, aggregate:
+`9f13b8fd4bef52f4f2ce39b458ec6961bbcfd1b4001fef9971ca42257ddbb97b`.
+The static diagnostic independently checks archived payloads and sealed links
+without demanding that changed current sources equal their old producer freeze.
+An independent read-only audit also recalculated 6957 stored unintended-pair lower
+bounds with no discrepancy. That verifies stored arithmetic, not new physical distances.
+
+The prior failure video was fully decoded again, its 248-frame/30-fps/1280x720
+metadata checked, and a literal 5 s frame visually inspected. It stays failure-only;
+no revised-controller video exists, and no new dynamics or forces were rendered.
+
+To reproduce only the guarded nonphysical work from this worktree, use fresh output
+directories. These commands install step/rollout fences before application imports;
+they do not invoke the native campaign runner:
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 MUJOCO_GL=egl
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
+"$PY" -B scripts/preflight_functional_architecture.py --plan
+"$PY" -B scripts/preflight_functional_architecture.py --run \
+  --output outputs/functional-architecture-diagnostics-reproduction \
+  --config configs/functional_climbing_engineering_v2.json
+"$PY" -B scripts/run_reliability_tests.py --run \
+  --output outputs/functional-architecture-nonphysical-reproduction
+```
+
+### Consolidated Native Proposal
+
+`configs/functional_climbing_engineering_v2.json` is a **new, unapproved campaign
+draft within Macro 1**, not a new milestone or use of old slots. Its separate ID is
+`functional-climbing-macro1-engineering-v2`; both authority flags remain false.
+The plan-only source/request manifest location for the committed producer is
+`outputs/functional-macro1-engineering-v2-plan/manifest.json`. It is generated only
+after committing the implementation; no approval, native start clock, attempt,
+ledger or episode is created for it.
+
+The draft preserves exact benchmark families and goals, explicitly declares the
+assessed startup/coordinated settings, and retains this staged release order:
+
+1. Independently preflight LF/RF 2 ms sources and complete foot transfers.
+2. Release each exact 1 ms counterpart only after its qualified 2 ms role.
+3. Release connected D/C hand/hand/foot tasks only after all four feet qualify.
+4. Release the original six/eight outboard tasks only after their declared native
+   predecessors and full motion/clearance/support preflights qualify.
+
+Prospective maximum ceiling: **12 total dispatches / four shared hours**, at most
+two workers, one BLAS thread each, **4 GiB whole-tree RSS**, **3000 s per episode**,
+**1800 s per preflight**, and **900 s publication reserve**. Eight primaries and at
+most four explicitly preflighted refinement slots are included, not automatic retries.
+These are proposal ceilings, **not a current budget request or authorization**.
+Controller overhead and future dynamic tracking remain uncertain; long-job
+admission must reserve their full caps rather than assume all jobs fit.
+
+Before requesting any execution budget, engineering must admit a continuous
+reference-to-stance initialization contract, a justified stance-conditioned error/
+clearance envelope and a feasible original-target landing continuation. The current
+preflight intentionally rejects readiness rather than using nominal green to skip
+these obligations. A future request must refreeze the ready producer, name a fresh
+output root, bind predecessor provenance and acceptance gates, and obtain explicit
+approval. No training, paid GPU, physics resume, push or merge is proposed.
 
 ## Architecture Decisions
 
@@ -365,7 +619,7 @@ not counted as a test pass or a native dispatch. The complete rerun above passed
 The earlier bootstrap/guard repair also passed 54 focused checks. These selections
 do not retrospectively rerun the earlier 688-check selection or the full suite.
 
-## Approved Campaign Scope
+## Historical Approved Scope
 
 The old eight-episode/two-hour proposal remains preserved as an unapproved candidate.
 The executable macro config is `configs/functional_climbing_qualification.json`:
@@ -413,10 +667,11 @@ not because twelve attempts were exhausted or a positive result was obtained.
 No worker remains active and no further dispatch is scheduled. Unspent slots are
 not a new budget or permission to change the protected source owner.
 
-A future checkpoint must explicitly address startup support compensation within
-an authorized source scope, acceleration-feasible world correction, and achieved
-stance geometry before claiming robust feet. It must independently qualify both
-2 ms benches, then 1 ms counterparts, before connected/longer tasks are released.
+A future checkpoint must resolve the explicit continuous initialization, achieved
+stance tracking/clearance and landing-continuation gaps above before requesting
+native execution. The implemented startup/reference/envelope tools improve analysis
+and local capabilities, but do not yet establish reliable feet. Independent native
+2 ms benches, then 1 ms counterparts, must qualify before connected/longer tasks.
 Only genuine native completion plus an audited recording can change this macro's
 verdict to scoped functional success. No additional native resources, training,
 push or merge are requested here.

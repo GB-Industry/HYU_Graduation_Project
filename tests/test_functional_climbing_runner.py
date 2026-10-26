@@ -225,6 +225,129 @@ class Workspace(unittest.TestCase):
 
 
 class ConfigTests(Workspace):
+    def test_legacy_configs_and_persisted_request_shapes_are_unchanged(self):
+        project = Path(runner.__file__).resolve().parents[1]
+        for name in ("functional_climbing_qualification.json", "functional_climbing_refinement1.json"):
+            raw = runner.read_json(project / "configs" / name)
+            original = copy.deepcopy(raw)
+            self.assertIs(runner.validate_config(raw, generation="refinement" in name), raw)
+            self.assertEqual(raw, original)
+            self.assertTrue(all(set(j["foot_path"]) == runner.PATH_FIELDS and "source_startup" not in j
+                                for j in raw["jobs"]))
+        self.freeze()
+        request = runner.worker_request(self.output / "preflight/legacy", "preflight", self.manifest_sha,
+                                        job=self.configuration["jobs"][0])
+        persisted = runner.read_receipt(request)
+        self.assertEqual(persisted["job"], job())
+        self.assertEqual(persisted["job_sha256"], runner.value_sha(job()))
+        self.assertNotIn("source_startup", persisted["job"])
+        self.assertNotIn("source_startup", runner.physical_binding(job(), dict(fixture_inputs=fixture_inputs(job()),
+            model_xml_sha256=XML_SHA, model_binary_sha256="b" * 64)))
+
+    def test_engineering_v2_is_a_fresh_unauthorized_macro1_clone_with_explicit_defaults(self):
+        project = Path(runner.__file__).resolve().parents[1]
+        base = runner.read_json(project / "configs/functional_climbing_qualification.json")
+        proposed = runner.read_json(project / "configs/functional_climbing_engineering_v2.json")
+        original = copy.deepcopy(proposed)
+        self.assertIs(runner.validate_config(proposed), proposed)
+        self.assertEqual(proposed, original)
+        self.assertEqual(proposed["campaign_id"], "functional-climbing-macro1-engineering-v2")
+        self.assertNotEqual(proposed["campaign_id"], base["campaign_id"])
+        self.assertFalse(proposed["native_authorized"] or proposed["training_authorized"])
+        self.assertEqual(proposed["limits"], runner.LIMIT_CEILINGS)
+        self.assertEqual(proposed["provisioned_refinement_slots"], base["provisioned_refinement_slots"])
+        self.assertEqual(len(proposed["jobs"]), 8)
+        for old, new in zip(base["jobs"], proposed["jobs"], strict=True):
+            self.assertEqual({k: v for k, v in new.items() if k not in ("foot_path", "source_startup")},
+                             {k: v for k, v in old.items() if k != "foot_path"})
+            self.assertEqual(new["source_startup"], runner.SOURCE_STARTUP_FIELDS)
+            self.assertEqual({k: new["foot_path"][k] for k in runner.PATH_FIELDS},
+                             {**old["foot_path"], "tracking_mode": "coordinated"})
+            self.assertEqual({k: new["foot_path"][k] for k in runner.COORDINATED_PATH_FIELDS},
+                             runner.COORDINATED_PATH_FIELDS)
+
+    def test_coordinated_fields_are_optional_only_in_coordinated_mode_and_never_ignored(self):
+        raw = config()
+        path = raw["jobs"][0]["foot_path"]
+        path["tracking_mode"] = "coordinated"
+        self.assertIs(runner.validate_config(raw), raw)
+        for key, default in runner.COORDINATED_PATH_FIELDS.items():
+            path[key] = default
+            self.assertIs(runner.validate_config(raw), raw)
+        for mode in ("measured_root", "nominal"):
+            path["tracking_mode"] = mode
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                runner.validate_config(raw)
+        path["tracking_mode"] = "coordinated"
+        path["unknown_governor_kwarg"] = .1
+        with self.assertRaises(ValueError):
+            runner.validate_config(raw)
+
+    def test_coordinated_values_and_landing_tracking_bounds_fail_closed(self):
+        for key in runner.COORDINATED_PATH_FIELDS:
+            for value in (True, False, None, "0.1", -.1, float("nan"), float("inf")):
+                raw = config()
+                raw["jobs"][0]["foot_path"].update(tracking_mode="coordinated", **{key: value})
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    runner.validate_config(raw)
+        for changes in (dict(governor_response_s=0.), dict(landing_position_limit_m=.000501),
+                        dict(landing_rotation_limit_rad=.001001), dict(tracking_position_limit_m=.0001),
+                        dict(tracking_rotation_limit_rad=.0001)):
+            raw = config()
+            raw["jobs"][0]["foot_path"].update(tracking_mode="coordinated", **changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                runner.validate_config(raw)
+        raw = config()
+        raw["jobs"][0]["foot_path"].update(tracking_mode="coordinated", landing_position_limit_m=.0005,
+                                            landing_rotation_limit_rad=.001)
+        self.assertIs(runner.validate_config(raw), raw)
+
+    def test_source_startup_requires_exact_declared_spec_and_binds_physical_family(self):
+        raw = config()
+        declared = raw["jobs"][0]
+        declared["source_startup"] = dict(runner.SOURCE_STARTUP_FIELDS)
+        self.assertIs(runner.validate_config(raw), raw)
+        receipt = dict(fixture_inputs=fixture_inputs(declared), model_xml_sha256=XML_SHA, model_binary_sha256="b" * 64)
+        legacy = {k: v for k, v in declared.items() if k != "source_startup"}
+        bound = runner.physical_binding(declared, receipt)
+        self.assertEqual(bound, {**runner.physical_binding(legacy, receipt), "source_startup": declared["source_startup"]})
+        self.assertNotEqual(runner.value_sha(legacy), runner.value_sha(declared))
+        for key in runner.SOURCE_STARTUP_FIELDS:
+            invalid = [True, False, None, float("nan"), float("inf"), "unknown"]
+            invalid += [4.] if key == "max_iterations" else []
+            invalid += [0, 3, 5] if key == "max_iterations" else [0., .3]
+            for value in invalid:
+                candidate = copy.deepcopy(raw)
+                candidate["jobs"][0]["source_startup"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    runner.validate_config(candidate)
+            candidate = copy.deepcopy(raw)
+            del candidate["jobs"][0]["source_startup"][key]
+            with self.assertRaises(ValueError):
+                runner.validate_config(candidate)
+        for value in (None, False, [], {**runner.SOURCE_STARTUP_FIELDS, "unknown": .1}):
+            candidate = copy.deepcopy(raw)
+            candidate["jobs"][0]["source_startup"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                runner.validate_config(candidate)
+
+    def test_new_request_and_static_binding_retain_all_declared_parameters(self):
+        declared = job()
+        declared["foot_path"].update(tracking_mode="coordinated", **runner.COORDINATED_PATH_FIELDS)
+        declared["source_startup"] = dict(runner.SOURCE_STARTUP_FIELDS)
+        self.freeze([declared])
+        arguments = self.fake.arguments(); arguments.pop("boot")
+        result = runner.static_campaign(self.output, **arguments)[0]["result"]
+        request = next(self.output.glob("preflight-*/*/worker-request.json"))
+        persisted = runner.read_receipt(request)
+        self.assertEqual(persisted["job"], declared)
+        self.assertEqual(persisted["job_sha256"], runner.value_sha(declared))
+        self.assertEqual(result["request_sha256"], runner.value_sha(declared))
+        self.assertEqual(runner.root_binding(self.output, self.manifest, declared["id"])["source_startup"],
+                         declared["source_startup"])
+        self.assertEqual(self.fake.launches, [("preflight", declared["id"])])
+        self.assertFalse((self.output / "execution.json").exists())
+
     def test_realistic_bench_short_outboard_and_one_ms_configs(self):
         jobs = [job(), job("RF", fixture="bench_rf"), job("one-ms", deps=["LF"], dt=.001),
                 job("connected", fixture="short"), job("long", fixture="outboard_two_level")]
@@ -376,6 +499,23 @@ class ConfigTests(Workspace):
 
 
 class PlanTests(Workspace):
+    def test_engineering_draft_plan_binds_complete_current_inventory_without_freezing_or_authority(self):
+        project = Path(runner.__file__).resolve().parents[1]
+        with patch.object(runner, "ROOT", project), \
+                patch.object(runner.importlib, "import_module", side_effect=AssertionError("No application/helper import")):
+            manifest = runner.build_manifest(project / "configs/functional_climbing_engineering_v2.json")
+            inventory = runner.source_hashes()
+        self.assertEqual(manifest["files_sha256"], inventory)
+        self.assertEqual(manifest["src_inventory"], sorted(p for p in inventory if p.startswith("src/")))
+        for name in ("static_control", "geometry_preflight", "foot_planning", "foot_transfer", "climbing_skills"):
+            self.assertIn(f"src/boulder_v1/{name}.py", manifest["src_inventory"])
+        for name in ("static_control", "geometry_preflight"):
+            self.assertNotIn(f"src/boulder_v1/{name}.py", runner.CONTROLLER_FILES)
+        self.assertEqual(manifest["generation_index"], 0)
+        self.assertFalse(manifest["native_authorized"] or manifest["training_authorized"])
+        self.assertIsNone(manifest["output_root"])
+        self.assertFalse(self.output.exists())
+
     def test_actual_config_plan_stays_unauthorized_under_native_import_traps(self):
         project = Path(runner.__file__).resolve().parents[1]
         path = project / "configs/functional_climbing_qualification.json"
@@ -484,6 +624,35 @@ class PlanTests(Workspace):
 
 
 class AuthorizationTests(Workspace):
+    def test_closed_campaign_run_and_refreeze_stop_before_verification_clocks_locks_or_workers(self):
+        self.freeze(); self.approve()
+        before = {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with patch.object(runner, "CLOSED_CAMPAIGN_MANIFESTS", {self.manifest_sha}), \
+                patch.object(runner, "verify_manifest", side_effect=AssertionError("Closure precedes current-source checks")), \
+                patch.object(runner, "generation_chain", side_effect=AssertionError("Closure precedes history checks")), \
+                patch.object(runner, "require_campaign_inactive", side_effect=AssertionError("No process scan")), \
+                patch.object(runner, "write_json", side_effect=AssertionError("No closed-root writes")):
+            for operation in (lambda: self.run_fake(clock=lambda: self.fail("No clock")),
+                              lambda: runner.refreeze_campaign(self.output, self.config_path,
+                                  clock=lambda: self.fail("No clock")),
+                              lambda: runner.refreeze_campaign(self.output, self.config_path, repair_bootstrap=True,
+                                  clock=lambda: self.fail("No repair clock"))):
+                with self.assertRaisesRegex(ValueError, "campaign closed by user"):
+                    operation()
+        self.assertEqual(self.fake.launches, [])
+        self.assertEqual(before, {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+        self.assertFalse((self.output / "execution.lock").exists())
+        self.assertFalse((self.output / "campaign-start.json").exists())
+
+    def test_closed_root_and_descendants_cannot_gain_authority_from_any_approval(self):
+        self.freeze(); self.approve()
+        self.assertIn(runner.BOOTSTRAP_FAILURE["manifest_sha256"], runner.CLOSED_CAMPAIGN_MANIFESTS)
+        with patch.object(runner, "CLOSED_CAMPAIGN_MANIFESTS", {self.manifest_sha}):
+            for manifest, sha in ((self.manifest, self.manifest_sha),
+                                  ({**self.manifest, "generation_index": 1, "root_manifest_sha256": self.manifest_sha}, "d" * 64)):
+                with self.assertRaisesRegex(ValueError, "campaign closed by user"):
+                    runner.validate_authorization(self.approval, manifest, sha)
+
     def test_run_requires_both_flag_and_explicit_approval_before_clock_or_launch(self):
         self.freeze(); self.approve()
         with patch.object(runner, "run_campaign", side_effect=AssertionError("No unauthorized run")), \

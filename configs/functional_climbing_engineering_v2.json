@@ -1,0 +1,90 @@
+{
+  "format_version": "functional_climbing_campaign_v1",
+  "campaign_id": "functional-climbing-macro1-engineering-v2",
+  "native_authorized": false,
+  "training_authorized": false,
+  "limits": {
+    "max_attempts": 12,
+    "max_wall_s": 14400,
+    "workers": 2,
+    "max_process_tree_rss_bytes": 4294967296,
+    "episode_timeout_s": 3000,
+    "publication_reserve_s": 900,
+    "preflight_timeout_s": 1800
+  },
+  "provisioned_refinement_slots": ["refinement-1", "refinement-2", "refinement-3", "refinement-4"],
+  "jobs": [
+    {
+      "id":"LF-bench-2ms","fixture":"bench_lf","timestep":0.002,
+      "profile":{"name":"stage2_mixed","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"none","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":0.0,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["LEFT_FOOT","foot_target"]],"goal_contacts":{"LEFT_HAND":"left_hand","RIGHT_HAND":"right_hand","LEFT_FOOT":"foot_target","RIGHT_FOOT":"right_foot"},"min_pelvis_rise_m":null,"requires_success":[],"record":true
+    },
+    {
+      "id":"RF-bench-2ms","fixture":"bench_rf","timestep":0.002,
+      "profile":{"name":"stage2_mixed","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"none","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":0.0,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["RIGHT_FOOT","right_foot_target"]],"goal_contacts":{"LEFT_HAND":"left_hand","RIGHT_HAND":"right_hand","LEFT_FOOT":"left_foot","RIGHT_FOOT":"right_foot_target"},"min_pelvis_rise_m":null,"requires_success":[],"record":true
+    },
+    {
+      "id":"LF-bench-1ms","fixture":"bench_lf","timestep":0.001,
+      "profile":{"name":"stage2_mixed","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"none","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":0.0,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["LEFT_FOOT","foot_target"]],"goal_contacts":{"LEFT_HAND":"left_hand","RIGHT_HAND":"right_hand","LEFT_FOOT":"foot_target","RIGHT_FOOT":"right_foot"},"min_pelvis_rise_m":null,"requires_success":["LF-bench-2ms"],"record":true
+    },
+    {
+      "id":"RF-bench-1ms","fixture":"bench_rf","timestep":0.001,
+      "profile":{"name":"stage2_mixed","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"none","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":0.0,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["RIGHT_FOOT","right_foot_target"]],"goal_contacts":{"LEFT_HAND":"left_hand","RIGHT_HAND":"right_hand","LEFT_FOOT":"left_foot","RIGHT_FOOT":"right_foot_target"},"min_pelvis_rise_m":null,"requires_success":["RF-bench-2ms"],"record":true
+    },
+    {
+      "id":"D-connected-2ms","fixture":"short","timestep":0.002,
+      "profile":{"name":"strong","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":0.3},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"bounded","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":-0.25,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["LEFT_HAND","left_reach_target"],["RIGHT_HAND","reach_target"],["RIGHT_FOOT","right_foot_target"]],"goal_contacts":{"LEFT_HAND":"left_reach_target","RIGHT_HAND":"reach_target","LEFT_FOOT":"left_foot","RIGHT_FOOT":"right_foot_target"},"min_pelvis_rise_m":0.07,"requires_success":["LF-bench-2ms","RF-bench-2ms","LF-bench-1ms","RF-bench-1ms"],"record":true
+    },
+    {
+      "id":"C-connected-2ms","fixture":"short","timestep":0.002,
+      "profile":{"name":"strong_mirror","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":0.3,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"bounded","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":-0.25,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["RIGHT_HAND","reach_target"],["LEFT_HAND","left_reach_target"],["LEFT_FOOT","foot_target"]],"goal_contacts":{"LEFT_HAND":"left_reach_target","RIGHT_HAND":"reach_target","LEFT_FOOT":"foot_target","RIGHT_FOOT":"right_foot"},"min_pelvis_rise_m":0.07,"requires_success":["LF-bench-2ms","RF-bench-2ms","LF-bench-1ms","RF-bench-1ms"],"record":true
+    },
+    {
+      "id":"six-outboard-2ms","fixture":"outboard_two_level","timestep":0.002,
+      "profile":{"name":"nominal","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"bounded","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":-0.25,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["RIGHT_HAND","reach_target"],["LEFT_FOOT","foot_target"],["LEFT_HAND","left_reach_target"],["RIGHT_FOOT","right_foot_target"],["RIGHT_HAND","reach_target_2"],["LEFT_HAND","left_reach_target_2"]],"goal_contacts":{"LEFT_HAND":"left_reach_target_2","RIGHT_HAND":"reach_target_2","LEFT_FOOT":"foot_target","RIGHT_FOOT":"right_foot_target"},"min_pelvis_rise_m":0.12,"requires_success":["D-connected-2ms","C-connected-2ms"],"record":true
+    },
+    {
+      "id":"eight-outboard-2ms","fixture":"outboard_two_level","timestep":0.002,
+      "profile":{"name":"nominal","grip_capacity":850.0,"grip_fatigue_rate":0.01,"grip_recovery_rate":0.05},
+      "task":{"left_quality":1.0,"right_quality":1.0},"foot_reference_mode":"bounded","allocation_mode":"constrained","preparation_mode":"bounded","preparation_s":4.0,
+      "source_startup":{"mode":"preloaded","max_iterations":4,"transition_s":0.2,"motor_reserve_fraction":0.1},
+      "foot_path":{"lift_s":8.0,"reach_s":8.0,"separation_s":2.0,"bridge_s":2.0,"separation_m":0.01,"clearance_m":0.02,"outward_m":0.01,"airborne_pitch_rad":-0.25,"clearance_margin_m":0.001,"tracking_mode":"coordinated","support_coverage":"all","root_translation_limit_m":0.02,"root_rotation_limit_rad":0.05,
+        "governor_response_s":0.1,"governor_lag_m":0.002,"governor_lag_rad":0.01,"governor_speed_m_s":0.05,"governor_speed_rad_s":0.25,"governor_acceleration_m_s2":0.1,"governor_acceleration_rad_s2":0.5,"tracking_position_limit_m":0.002,"tracking_rotation_limit_rad":0.01,"landing_position_limit_m":0.00025,"landing_rotation_limit_rad":0.001},
+      "moves":[["RIGHT_HAND","reach_target"],["LEFT_FOOT","foot_target"],["LEFT_HAND","left_reach_target"],["RIGHT_FOOT","right_foot_target"],["RIGHT_HAND","reach_target_2"],["LEFT_FOOT","foot_target_2"],["RIGHT_FOOT","right_foot_target_2"],["LEFT_HAND","left_reach_target_2"]],"goal_contacts":{"LEFT_HAND":"left_reach_target_2","RIGHT_HAND":"reach_target_2","LEFT_FOOT":"foot_target_2","RIGHT_FOOT":"right_foot_target_2"},"min_pelvis_rise_m":0.15,"requires_success":["six-outboard-2ms"],"record":true
+    }
+  ]
+}

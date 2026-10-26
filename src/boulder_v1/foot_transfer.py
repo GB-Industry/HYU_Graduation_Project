@@ -19,7 +19,8 @@ from .fatigue import bounded_capacity
 from .execution import NativeStats, canonical_geometry, execution_boundary, scratch_measurement, training
 from .contact_ik import FootReferenceWorkspace, solve_contact_pose, solve_foot_reference
 from .foot_planning import (MEASURED_ROOT_IK_TOLERANCE, FootPathSpec, assess_foot_path_support, foot_reference_goal,
-                            plan_foot_path, sample_world_foot_reference)
+                            initialize_coordinated_foot_reference, plan_foot_path,
+                            sample_coordinated_foot_reference, sample_world_foot_reference)
 from .geometry_preflight import contact_pairs
 from .hand_family import make_hand_family_fixture
 from .locomotion import get_state_summary, _supported_hold_geometry
@@ -102,6 +103,17 @@ def _lift_frame(begin, clear, time, request):
                        request.lift_s - request.separation_s, 0.)
 
 
+def _reference_values(value):
+    """Detach immutable scratch diagnostics for runtime observers/JSON records."""
+    if isinstance(value, Frame):
+        return asdict(value)
+    if isinstance(value, Mapping):
+        return {key: _reference_values(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return tuple(_reference_values(item) for item in value)
+    return value
+
+
 def make_foot_transfer_fixture(timestep=.002, *, profile=None, target_friction=.9):
     """Unchanged Stage4 body/source stance plus a separate canonical STEP box.
 
@@ -155,8 +167,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     flight_plan, reach_plan, path_plans = None, None, []
     path_samples, path_samples_dropped = [], 0
     path_trace_enabled = isinstance(request, FootRequest) and isinstance(request.path, FootPathSpec)
+    coordinated_tracking = (path_trace_enabled and isinstance(request.path.tracking_mode, str)
+                            and request.path.tracking_mode == "coordinated")
     measured_tracking = (path_trace_enabled and isinstance(request.path.tracking_mode, str)
-                         and request.path.tracking_mode == "measured_root")
+                         and request.path.tracking_mode in ("measured_root", "coordinated"))
+    coordinated_state, rejected_proposal = None, None
     reference_generation, tracking_failure, load_intent, source_phase_failure = None, None, None, None
     load_transfer_fraction, tracking_workspace = 0., None
     path_sample_stride = (max(1, round(.05 / dt)) if path_trace_enabled and math.isfinite(dt)
@@ -193,6 +208,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
 
     def row(terminal=False):
         snapshot = manager.contact_snapshot()
+        tracking_target = desired_frame
+        if coordinated_tracking and coordinated_state is not None and phase in ("SOURCE_STABILIZE", "UNLOAD"):
+            tracking_target = coordinated_state.foot_anchors[request.limb]
         actual, distance, measurement_error, source_contact = None, None, None, None
         scratch = None
         if isinstance(request, FootRequest) and isinstance(request.limb, Limb) and request.limb.is_foot:
@@ -237,9 +255,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 "hand_decisions": copy.deepcopy(hand_decisions),
                 "actual_foot_position_world_m": actual, "foot_distance_m": distance,
                 "foot_position_measurement_error": measurement_error, "source_contact": source_contact,
-                "tracking_error_m": float(np.linalg.norm(np.array(desired_frame.position) - actual))
-                                    if desired_frame is not None and actual is not None else None,
-                "desired_foot_frame": asdict(desired_frame) if desired_frame else None,
+                "tracking_error_m": float(np.linalg.norm(np.array(tracking_target.position) - actual))
+                                    if tracking_target is not None and actual is not None else None,
+                "desired_foot_frame": asdict(tracking_target) if tracking_target else None,
                 "released": released, "touchdown": copy.deepcopy(touchdown),
                 "first_support": copy.deepcopy(first_support), "acquisition": copy.deepcopy(acquisition),
                 "readiness": evidence, "pose_available": _finite_state(model, data) and measurement_error is None,
@@ -263,12 +281,12 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                     except (ValueError, KeyError, TypeError) as error:
                         shape_error = str(error)
             result["path_tracking"] = {
-                "desired_frame": asdict(desired_frame) if desired_frame else None,
+                "desired_frame": asdict(tracking_target) if tracking_target else None,
                 "shaped_frame": asdict(shaped_frame) if shaped_frame else None,
                 "measured_frame": asdict(measured_frame) if measured_frame else None,
                 "desired_to_measured_error_m": result["tracking_error_m"],
-                "desired_to_shaped_error_m": float(np.linalg.norm(np.array(desired_frame.position)
-                    - shaped_frame.position)) if desired_frame and shaped_frame else None,
+                "desired_to_shaped_error_m": float(np.linalg.norm(np.array(tracking_target.position)
+                    - shaped_frame.position)) if tracking_target and shaped_frame else None,
                 "shaped_to_measured_error_m": float(np.linalg.norm(np.array(shaped_frame.position)
                     - measured_frame.position)) if shaped_frame and measured_frame else None,
                 "shaped_frame_scope": "last motor q_ref over current measured root; scratch FK, not achieved pose",
@@ -276,10 +294,13 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             if measured_tracking:
                 generation_frame = (reference_generation or {}).get("shaped_frame")
                 generation_position = generation_frame["position"] if generation_frame else None
+                generation_target = (reference_generation or {}).get("desired_frame") if coordinated_tracking else None
+                generation_target_position = (generation_target["position"] if generation_target else
+                                              tracking_target.position if tracking_target else None)
                 result["path_tracking"].update(
                     reference_generation=copy.deepcopy(reference_generation),
-                    generation_root_tracking_error_m=(float(np.linalg.norm(np.asarray(desired_frame.position)
-                        - generation_position)) if desired_frame and generation_position is not None else None),
+                    generation_root_tracking_error_m=(float(np.linalg.norm(np.asarray(generation_target_position)
+                        - generation_position)) if generation_target_position is not None and generation_position is not None else None),
                     endpoint_root_tracking_error_m=result["path_tracking"]["desired_to_shaped_error_m"],
                     endpoint_root_input_time_s=float(data.time),
                     tracking_semantics=("timed whole-body motor preparation; virtual root only"
@@ -287,6 +308,10 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                         "joint settle; no root Cartesian servo claim" if phase == "SETTLE" else
                         "world swing reference"))
                 result["load_intent"] = copy.deepcopy(load_intent)
+                if coordinated_tracking:
+                    result["path_tracking"].update(rejected_proposal=copy.deepcopy(rejected_proposal),
+                        tracking_semantics="governed-root two-foot reference; raw-root reference error is not achieved error",
+                        governor_handoff="accepted state and motor histories persist across all phase joins/replans")
         return result
 
     def save_path_sample(sample):
@@ -358,12 +383,26 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 "dropped_samples": path_samples_dropped, "interpolation": False,
                  "scope": "literal owned rows and scratch shaped-frame FK; no replay or state adoption"}
         if measured_tracking:
-            result.update(tracking_mode="measured_root", tracking_failure=tracking_failure,
+            result.update(tracking_mode=request.path.tracking_mode, tracking_failure=tracking_failure,
                           source_phase_failure=source_phase_failure,
                           source_phase_contract={"late_unload_min_load_transfer_fraction": .95,
                               "load_transfer_fraction_scope": "minimum-jerk blend progress, not elapsed-time fraction",
                               "late_unload_approx_elapsed_fraction": .81},
                           landing_point_cache_scope="estimated torque point only; never actual support evidence")
+        if coordinated_tracking and coordinated_state is not None:
+            result["coordinated_reference"] = {
+                "anchor_root_qpos": coordinated_state.anchor_root_qpos,
+                "anchor_capture_time_s": coordinated_state.anchor_time_s,
+                "anchor_capture_scope": "admitted execution-entry boundary before local SOURCE_STABILIZE readiness; never recaptured",
+                "last_accepted_generation_root_qpos": coordinated_state.generation_root_qpos,
+                "last_accepted_generation_root_input_time_s": coordinated_state.generation_root_input_time_s,
+                "last_accepted_reference_target_time_s": coordinated_state.reference_target_time_s,
+                "last_accepted_kind": "incoming_handoff" if coordinated_state.accepted_index == 0 else "coordinated_sample",
+                "last_accepted_root_velocity_world": coordinated_state.root_velocity_world,
+                "accepted_index": coordinated_state.accepted_index,
+                "fixed_foot_anchors": {l.value: asdict(f) for l, f in coordinated_state.foot_anchors.items()},
+                "rejected_proposal": rejected_proposal, "continuous_certified": False,
+                "continuation_certified": False, "native_capture_tolerances_changed": False}
         if whole_body is not None and body_path is not None:
             result["whole_body"] = {"root_target": asdict(whole_body.root_target),
                                     "waist_target": dict(whole_body.waist_target),
@@ -518,6 +557,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             request.path.validate(dt)
             if measured_tracking:
                 tracking_workspace = FootReferenceWorkspace(model)
+            if coordinated_tracking:
+                coordinated_state = initialize_coordinated_foot_reference(
+                    model, data.qpos, qref, qdref, measured_time_s=float(data.time))
         request_summary = asdict(request)
         target = scene.region(request.target)
         if target.source_type != SourceType.HOLD or Affordance.STEP not in target.affordances:
@@ -784,7 +826,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         nonlocal hand_decisions, guard_failure, last_decisions
         nonlocal reference_generation, tracking_failure
         nonlocal preparation_failure
+        nonlocal coordinated_state, rejected_proposal
         before = float(data.time)
+        next_coordinated_state, next_generation = None, None
         event_count, source_change_count = len(events), len(source_changes)
         manager.require_session(model, data, scene)
         audit_forces()
@@ -794,9 +838,35 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             status = FootTransferStatus.CONTROL_FAILURE
             raise ValueError("Live state/session changed outside the authoritative native step")
         audit_support("pre_command_endpoint", fresh_data(model, data), manager.contact_snapshot())
-        if measured_tracking:
+        if measured_tracking and not coordinated_tracking:
             reference_generation = None
-        if world:
+        if coordinated_tracking:
+            allowed_contacts = dict(supports)
+            if not released and phase in ("SOURCE_STABILIZE", "UNLOAD", "LIFT"):
+                allowed_contacts[request.limb] = request.source
+            elif phase in ("LANDING", "LOAD", "SETTLE"):
+                allowed_contacts[request.limb] = request.target
+            target_frame = (coordinated_state.foot_anchors[request.limb]
+                            if phase in ("SOURCE_STABILIZE", "UNLOAD") else
+                            frame if phase in ("LOAD", "SETTLE") else desired_frame)
+            # Stopping targets still supply a bounded nominal knot for nonleg
+            # motors. Both legs are solved afresh, then the hard adapter decides.
+            nominal = goal if planned or world else _shape_reference(model, goal, qref, qdref, dt)[0]
+            sample = sample_coordinated_foot_reference(model, data.qpos, qref, qdref, request.limb,
+                target_frame, nominal, dt=dt, spec=request.path, state=coordinated_state,
+                landing=phase in ("LANDING", "LOAD", "SETTLE"), measured_time_s=before, reference_time_s=before,
+                allowed_pairs=contact_pairs(model, allowed_contacts), workspace=tracking_workspace)
+            if not sample.feasible:
+                status = FootTransferStatus.REFERENCE_TRACKING_INFEASIBLE
+                tracking_failure = {"phase": phase, "time_s": before, **sample.failure}
+                rejected_proposal = {"phase": phase, "time_s": before, "failure": dict(sample.failure),
+                                     "metadata": _reference_values(sample.metadata)}
+                raise ValueError(sample.reason)
+            shaped, velocity = np.asarray(sample.q_ref), np.asarray(sample.qd_ref)
+            next_coordinated_state = sample.governor_state
+            next_generation = {**_reference_values(sample.metadata), "shaped_frame": asdict(sample.shaped_frame),
+                               "desired_frame": asdict(target_frame)}
+        elif world:
             allowed_contacts = dict(supports)
             if not released and phase == "LIFT":
                 allowed_contacts[request.limb] = request.source
@@ -838,6 +908,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         command = compute_pose_control(model, data, dict(zip(names, shaped[qi])),
                                        target_velocity=dict(zip(names, velocity[vi])), feedforward=ff)
         qref, qdref = shaped.copy(), velocity.copy()
+        if coordinated_tracking:
+            coordinated_state, reference_generation = next_coordinated_state, next_generation
         decisions = manager.evaluate_and_update()
         last_decisions = decisions
         if collect_rows or any(not d.maintain for d in decisions.values()):
@@ -1085,7 +1157,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             load_nominal = qref.copy()
             # One LOAD-entry generation frame anchors every landing motor knot;
             # the virtual reference root is never interpolated into this curve.
-            load_nominal[root_q:root_q + 7] = data.qpos[root_q:root_q + 7]
+            load_nominal[root_q:root_q + 7] = (coordinated_state.generation_root_qpos if coordinated_tracking
+                                               else data.qpos[root_q:root_q + 7])
             landing = solve_foot_reference(model, load_nominal, request.limb, frame, workspace=tracking_workspace,
                                             tolerance=MEASURED_ROOT_IK_TOLERANCE)
             if not landing.converged:
@@ -1106,8 +1179,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                             + (-15 * delta + 8 * vt) * s ** 4 + (6 * delta - 3 * vt) * s ** 5)
                 alignment.qpos[:] = pose
                 mujoco.mj_kinematics(model, alignment)
-                desired_frame = Frame(tuple(alignment.site(f"{request.limb.value.lower()}_site").xpos),
-                    tuple(map(tuple, alignment.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3))))
+                desired_frame = (frame if coordinated_tracking else Frame(
+                    tuple(alignment.site(f"{request.limb.value.lower()}_site").xpos),
+                    tuple(map(tuple, alignment.geom(f"{request.limb.value.lower()}_geom").xmat.reshape(3, 3)))))
                 step(pose, transition_allocation(b, new_contacts), world=True)
             else:
                 ff3, ff4 = allocation(supports)["torques_Nm"], allocation(new_contacts)["torques_Nm"]

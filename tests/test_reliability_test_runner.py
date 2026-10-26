@@ -67,8 +67,11 @@ def toy_guard_suite(kind, state):
 
 class ReliabilityRunnerTests(unittest.TestCase):
     def test_allowlist_is_explicit_and_excludes_native_classes(self):
-        self.assertEqual(len(runner.ALLOWLIST), 28)
-        self.assertTrue({"tests.test_functional_foot_control", "tests.test_timed_preparation",
+        self.assertEqual(len(runner.ALLOWLIST), 34)
+        self.assertTrue({"tests.test_static_startup", "tests.test_coordinated_foot_reference",
+                          "tests.test_clearance_envelopes", "tests.test_functional_architecture_integration",
+                          "tests.test_functional_architecture_preflight", "tests.test_functional_architecture_diagnostics",
+                          "tests.test_functional_foot_control", "tests.test_timed_preparation",
                          "tests.test_functional_sequence", "tests.test_functional_climbing_runner",
                          "tests.test_functional_climbing_preflight", "tests.test_functional_climbing_evidence"}
                         <= set(runner.ALLOWLIST))

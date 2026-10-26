@@ -3,6 +3,8 @@
 Distances ignore force, contact activation and constraint reactions. A path pass is
 sampled evidence only: callers requiring continuous clearance must additionally
 require ``continuous_certified``, which this bounded sampler never asserts.
+The separate opt-in envelope APIs bound declared pose errors/interpolation only;
+they do not establish future physical tracking or robust intended contact support.
 """
 from __future__ import annotations
 
@@ -123,7 +125,7 @@ def contact_pairs(model, contacts):
     return tuple(pairs)
 
 
-def _inspector(model, clearance, tolerance, intended_limit):
+def _inspector(model, clearance, tolerance, intended_limit, *, pair_records=None):
     """Compile pair eligibility once and own one reusable, nonescaping scratch buffer."""
     if compiled_numerical_issues(model):
         raise ValueError("Nonfinite or invalid compiled model numerics")
@@ -166,6 +168,8 @@ def _inspector(model, clearance, tolerance, intended_limit):
             counts[category] += 1
             counts["explicit"] += int(declared)
     counts["eligible"] = len(pairs)
+    if pair_records is not None:
+        pair_records.update({(a, b): None for a, b, _, _ in pairs})
     unsupported = []
     if mujoco.get_mjcb_contactfilter() is not None:
         unsupported.append("custom contact-filter callback")
@@ -190,6 +194,8 @@ def _inspector(model, clearance, tolerance, intended_limit):
 
     def inspect(pose, allowed):
         current = dict(counts)
+        if pair_records is not None:
+            pair_records.update(dict.fromkeys(pair_records))
         if unsupported:
             return GeometryPreflightResult(False, "UNCERTIFIED", "; ".join(unsupported), (), None, current)
         scratch.qpos[:] = pose
@@ -245,12 +251,16 @@ def _inspector(model, clearance, tolerance, intended_limit):
                             classification, reason = "PENETRATION", "Unintended collidable solids penetrate"
                         elif not intended and distance + tolerance < clearance:
                             classification, reason = "CLEARANCE_VIOLATION", "Unintended pair falls below requested clearance"
-            if classification:
-                current["unsupported"] += int(classification == "UNCERTIFIED")
-                violations.append(GeometryViolation(
+            if classification or pair_records is not None:
+                record = GeometryViolation(
                     (model.geom(a).name or f"geom#{a}", model.geom(b).name or f"geom#{b}"),
                     tuple(model.body(int(bodies[g])).name or f"body#{bodies[g]}" for g in (a, b)),
-                    distance, classification, category, intended, declared, reason))
+                    distance, classification or "CLEAR", category, intended, declared, reason)
+                if pair_records is not None:
+                    pair_records[a, b] = record
+                if classification:
+                    current["unsupported"] += int(classification == "UNCERTIFIED")
+                    violations.append(record)
         if any(w.number for w in scratch.warning):
             return GeometryPreflightResult(False, "UNCERTIFIED", "Native geometry warning", violations, minimum, current,
                                            samples_checked=1)
@@ -390,3 +400,296 @@ def inspect_path_geometry(model, poses, allowed_pairs=(), *, clearance_m=0., max
                 bounds["largest_sample_joint_delta_rad"] = max(bounds["largest_sample_joint_delta_rad"], angular / 2)
                 bounds["largest_sample_root_delta_m"] = max(bounds["largest_sample_root_delta_m"], linear / 2)
     return finish("SAMPLED_CLEAR", "Bounded sampled geometry only; continuous clearance and dynamic feasibility are NOT certified")
+
+
+@dataclass(frozen=True)
+class GeomClearanceEnvelope:
+    geom: str
+    bounding_radius_m: float | None
+    root_joint: str | None
+    root_lever_m: float
+    hinge_levers_m: Mapping[str, float]
+    tracking_error_m: float
+    sample_gap_motion_m: float
+
+    def __post_init__(self):
+        object.__setattr__(self, "hinge_levers_m", MappingProxyType(dict(self.hinge_levers_m)))
+
+    def to_dict(self):
+        return dict(geom=self.geom, bounding_radius_m=self.bounding_radius_m, root_joint=self.root_joint,
+                    root_lever_m=self.root_lever_m, hinge_levers_m=dict(self.hinge_levers_m),
+                    tracking_error_m=self.tracking_error_m, sample_gap_motion_m=self.sample_gap_motion_m)
+
+
+@dataclass(frozen=True)
+class ClearanceEnvelopePair:
+    geoms: tuple[str, str]
+    category: str
+    explicit: bool
+    intended: bool
+    nominal_distances_m: tuple[float | None, ...]
+    lower_bound_m: float | None
+    common_root_cancelled: bool
+    classification: str
+
+
+@dataclass(frozen=True)
+class ClearanceEnvelopeResult:
+    feasible: bool
+    classification: str
+    reason: str
+    nominal_results: tuple[GeometryPreflightResult, ...]
+    geom_bounds: tuple[GeomClearanceEnvelope, ...]
+    pair_inventory: tuple[ClearanceEnvelopePair, ...]
+    minimum_robust_clearance_m: float | None
+    worst_pair: tuple[str, str] | None
+    bounds: Mapping[str, float]
+    reference_interpolation: str
+    assumptions: tuple[str, ...]
+    continuous_certified: bool = False
+
+    def __post_init__(self):
+        for name in ("nominal_results", "geom_bounds", "pair_inventory", "assumptions"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        object.__setattr__(self, "bounds", MappingProxyType(dict(self.bounds)))
+
+    def to_dict(self):
+        return dict(feasible=self.feasible, classification=self.classification, reason=self.reason,
+                    nominal_results=[r.to_dict() for r in self.nominal_results],
+                    geom_bounds=[g.to_dict() for g in self.geom_bounds],
+                    pair_inventory=[asdict(p) for p in self.pair_inventory],
+                    minimum_robust_clearance_m=self.minimum_robust_clearance_m, worst_pair=self.worst_pair,
+                    bounds=dict(self.bounds), reference_interpolation=self.reference_interpolation,
+                    assumptions=self.assumptions, continuous_certified=self.continuous_certified)
+
+
+def assess_pose_clearance_envelope(model, qpos, allowed_pairs=(), *, root_translation_error_m=0.,
+                                   root_rotation_error_rad=0., hinge_error_bounds_rad=0., clearance_m=0.,
+                                   numeric_uncertainty_m=1e-6, penetration_tolerance_m=1e-6,
+                                   intended_penetration_m=.001):
+    """Conditionally bound every retained unintended pair, never physical tracking.
+
+    Root bounds apply to EACH top-level free joint: Euclidean position error and
+    shortest SO(3) orientation error. Hinge bounds are absolute scalar qpos errors,
+    either one uniform scalar or an exhaustive mapping of exact hinge names.
+    Omitted bounds default to explicitly assumed zero, NOT measured zero error.
+    Only rigid primitive geoms with fixed/hinge/top-level-free chains are supported.
+
+    An unintended pair passes only if nominal distance - both point displacement
+    bounds - numeric_uncertainty_m >= clearance_m, without a roundoff waiver.
+    The declared numerical uncertainty must cover distance/FK/envelope arithmetic
+    error; this API does not prove that assumption about the native engine.
+    Intended pairs retain ONLY the original nominal strict penetration check.
+    They never certify robust penetration, support, capture or contact maintenance.
+    A failed bound is local insufficient evidence, not global infeasibility.
+    """
+    return _assess_clearance_envelope(model, (qpos,), allowed_pairs,
+        root_translation_error_m, root_rotation_error_rad, hinge_error_bounds_rad, clearance_m,
+        numeric_uncertainty_m, penetration_tolerance_m, intended_penetration_m)
+
+
+def assess_segment_clearance_envelope(model, start_qpos, end_qpos, allowed_pairs=(), *,
+                                      root_translation_error_m=0., root_rotation_error_rad=0.,
+                                      hinge_error_bounds_rad=0., clearance_m=0., numeric_uncertainty_m=1e-6,
+                                      penetration_tolerance_m=1e-6, intended_penetration_m=.001):
+    """Bound one explicitly defined reference segment using two static inspections.
+
+    Root translation is linear, root orientation follows a shortest SO(3) geodesic
+    (either geodesic at exactly pi), and hinges interpolate raw, UNWRAPPED qpos
+    linearly. Half the ACTUAL endpoint deltas bound motion to the nearest endpoint;
+    the smaller endpoint distance is reduced by both geom motion/error bounds.
+    Large hinge revolutions are never reduced modulo 2*pi. Arbitrary paths through
+    these endpoints, including unrelated sampled midpoints, are NOT covered.
+    Bounds must hold at EVERY interpolation parameter, not only at the endpoints.
+    Use the intersection of endpoint contact permissions for allowed_pairs; never
+    union source/target intentions. There is no automatic foot/target exemption.
+
+    Continuous certification is conditional geometry only and is false if any
+    intended pair exists: its strict penetration check is endpoint-only. A pass
+    still bounds continuous UNINTENDED separation in that case, not robust support.
+    No sample refinement, native step, force solve, or dynamic prediction is used.
+    """
+    return _assess_clearance_envelope(model, (start_qpos, end_qpos), allowed_pairs,
+        root_translation_error_m, root_rotation_error_rad, hinge_error_bounds_rad, clearance_m,
+        numeric_uncertainty_m, penetration_tolerance_m, intended_penetration_m)
+
+
+def _assess_clearance_envelope(model, qposes, allowed_pairs, translation, rotation, hinge_errors,
+                               clearance, uncertainty, tolerance, intended_limit):
+    translation = _number(translation, "root_translation_error_m")
+    rotation = _number(rotation, "root_rotation_error_rad")
+    clearance = _number(clearance, "clearance_m")
+    uncertainty = _number(uncertainty, "numeric_uncertainty_m")
+    tolerance = _number(tolerance, "penetration_tolerance_m")
+    intended_limit = _number(intended_limit, "intended_penetration_m", positive=True)
+    poses = tuple(_pose(model, pose) for pose in qposes)
+    allowed = _allowed_pairs(model, allowed_pairs)
+    hinges = [j for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE]
+    names = {j: model.joint(j).name or f"joint#{j}" for j in range(model.njnt)}
+    if isinstance(hinge_errors, Mapping):
+        if (any(not model.joint(j).name for j in hinges)
+                or set(hinge_errors) != {names[j] for j in hinges}):
+            raise ValueError("hinge_error_bounds_rad must map EVERY exact compiled hinge name")
+        errors = {j: _number(hinge_errors[names[j]], f"hinge error {names[j]}") for j in hinges}
+    else:
+        uniform = _number(hinge_errors, "hinge_error_bounds_rad")
+        errors = dict.fromkeys(hinges, uniform)
+    bounds = dict(root_translation_error_m=translation, root_rotation_error_rad=rotation,
+                  clearance_m=clearance, numeric_uncertainty_m=uncertainty,
+                  penetration_tolerance_m=tolerance, intended_penetration_m=intended_limit)
+    bounds.update({f"hinge_error_rad/{names[j]}": error for j, error in errors.items()})
+    segment = len(poses) == 2
+    interpolation = ("t in [0,1]: root translation linear; root rotation shortest SO(3) geodesic; "
+                     "hinges raw unwrapped linear qpos; nearest endpoint half-gap bound" if segment else "single pose")
+    assumptions = (
+        "Conditional rigid geometry for retained compiled masks/exclusions/explicit pairs only; not global infeasibility.",
+        "Declared error bounds hold simultaneously at every assessed reference parameter; future physical tracking is NOT guaranteed.",
+        "Declared numeric_uncertainty_m bounds signed-distance, FK and envelope arithmetic error; not established by this API.",
+        "Global chain levers include body offsets, joint-anchor offsets and entire geom bounding radii, valid for all hinge angles.",
+        "Intended pairs receive original strict nominal penetration checks only; NOT robust penetration/support/capture certificates.",
+        "Only a proven common free-root rigid transform cancels for self pairs; hinge effects are safely overapproximated.",
+        "Segment coverage applies ONLY to reference_interpolation, not arbitrary paths through samples or node midpoints.")
+    records = {}
+    inspect = _inspector(model, clearance, tolerance, intended_limit, pair_records=records)
+    nominal, snapshots = [], []
+    for pose in poses:
+        nominal.append(inspect(pose, allowed))
+        snapshots.append(dict(records))
+    issues = []
+    root_deltas, hinge_deltas = {}, dict.fromkeys(hinges, 0.)
+    for j in range(model.njnt):
+        kind, body = int(model.jnt_type[j]), int(model.jnt_bodyid[j])
+        address = int(model.jnt_qposadr[j])
+        if kind == mujoco.mjtJoint.mjJNT_FREE:
+            if model.body_parentid[body] != 0 or model.body_jntnum[body] != 1:
+                issues.append("Free joints must be sole joints on world-child roots")
+            linear = angular = 0.
+            if segment:
+                linear = math.hypot(*(poses[1][address:address + 3] - poses[0][address:address + 3]))
+                a, b = (pose[address + 3:address + 7] for pose in poses)
+                a, b = a / math.hypot(*a), b / math.hypot(*b)
+                b = b if np.dot(a, b) >= 0 else -b
+                angular = 4 * math.atan2(math.hypot(*(a - b)), math.hypot(*(a + b)))
+            root_deltas[j] = (linear / 2, angular / 2)
+            bounds[f"root_translation_delta_m/{names[j]}"] = linear
+            bounds[f"root_rotation_delta_rad/{names[j]}"] = angular
+        elif kind == mujoco.mjtJoint.mjJNT_HINGE:
+            if not math.isclose(math.hypot(*model.jnt_axis[j]), 1., rel_tol=0., abs_tol=1e-8):
+                issues.append("Hinge axes must be unit length")
+            if segment:
+                hinge_deltas[j] = abs(float(poses[1][address]) - float(poses[0][address])) / 2
+            bounds[f"hinge_delta_rad/{names[j]}"] = 2 * hinge_deltas[j]
+        else:
+            issues.append("Only fixed, hinge and top-level free joint chains are supported")
+    if not all(math.isfinite(value) for value in bounds.values()):
+        raise ValueError("Envelope/interval bounds are outside the finite numerical domain")
+
+    geom_bounds, contributions = {}, {}
+    relevant = sorted({g for pair in records for g in pair})
+    supported_chains = not issues
+    for g in relevant:
+        if not supported_chains:
+            continue
+        kind, size = int(model.geom_type[g]), model.geom_size[g]
+        radius = None
+        if kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+            radius = float(size[0])
+        elif kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            radius = float(size[0]) + float(size[1])
+        elif kind == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+            radius = float(max(size))
+        elif kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            radius = math.hypot(float(size[0]), float(size[1]))
+        elif kind == mujoco.mjtGeom.mjGEOM_BOX:
+            radius = math.hypot(*size)
+        body = int(model.geom_bodyid[g])
+        fixed = model.body_weldid[body] == 0
+        if radius is None and not (fixed and kind == mujoco.mjtGeom.mjGEOM_PLANE):
+            issues.append(f"Unsupported bounding geometry: {model.geom(g).name or f'geom#{g}'}")
+            continue
+        if radius is not None:
+            radius = max(radius, float(model.geom_rbound[g]))
+        root, root_lever, levers = None, 0., {}
+        reach = math.hypot(*model.geom_pos[g]) + (radius or 0.)
+        while body and not fixed:
+            start, count = int(model.body_jntadr[body]), int(model.body_jntnum[body])
+            for j in reversed(range(start, start + count)):
+                if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+                    root, root_lever = j, reach
+                elif model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE:
+                    anchor = math.hypot(*model.jnt_pos[j])
+                    # T(p) R T(-p): lever <= reach+|p|, new reach <= reach+2|p|.
+                    # Reversing joint order includes all later same-body hinges.
+                    levers[j] = reach + anchor
+                    reach += 2 * anchor
+            if root is not None:
+                break
+            reach += math.hypot(*model.body_pos[body])
+            body = int(model.body_parentid[body])
+
+        def displacement(linear, angular, angles):
+            # A rotation through any angle <= theta has chord <= 2*r*sin(min(theta,pi)/2).
+            try:
+                return math.fsum([linear, 2 * root_lever * math.sin(min(angular, math.pi) / 2),
+                    *(2 * lever * math.sin(min(angles[j], math.pi) / 2) for j, lever in levers.items())])
+            except OverflowError:
+                return math.inf
+
+        error = displacement(translation if root is not None else 0., rotation if root is not None else 0., errors)
+        linear, angular = root_deltas.get(root, (0., 0.))
+        motion = displacement(linear, angular, hinge_deltas)
+        # Compute root-free sums directly, avoiding subtraction/cancellation roundoff.
+        internal_error = displacement(0., 0., errors)
+        internal_motion = displacement(0., 0., hinge_deltas)
+        values = (reach, root_lever, error, motion, internal_error, internal_motion, *levers.values())
+        if not all(math.isfinite(value) for value in values):
+            issues.append("Nonfinite articulated displacement bound")
+            continue
+        name = model.geom(g).name or f"geom#{g}"
+        geom_bounds[g] = GeomClearanceEnvelope(name, radius, names[root] if root is not None else None,
+            root_lever, {names[j]: lever for j, lever in levers.items()}, error, motion)
+        contributions[g] = (root, internal_error + internal_motion)
+
+    inventory, minimum, worst = [], None, None
+    for a, b in records:
+        samples = [snapshot[a, b] for snapshot in snapshots]
+        distances = tuple(sample.distance_m if sample is not None else None for sample in samples)
+        record = next((sample for sample in samples if sample is not None), None)
+        intended = (a, b) in allowed
+        category = ("world" if 0 in model.body_weldid[model.geom_bodyid[[a, b]]] else "self")
+        explicit = bool(record.explicit) if record is not None else any(
+            {int(x), int(y)} == {a, b} for x, y in zip(model.pair_geom1, model.pair_geom2))
+        common = (a in contributions and b in contributions and contributions[a][0] is not None
+                  and contributions[a][0] == contributions[b][0])
+        lower = None
+        classification = "INTENDED_NOMINAL_ONLY" if intended else "UNCERTIFIED"
+        if not intended and a in geom_bounds and b in geom_bounds and all(d is not None for d in distances):
+            shrink = (contributions[a][1] + contributions[b][1] if common else
+                      sum(geom_bounds[g].tracking_error_m + geom_bounds[g].sample_gap_motion_m for g in (a, b)))
+            lower = min(distances) - shrink - uncertainty
+            if math.isfinite(lower):
+                classification = "CONDITIONALLY_CLEAR" if lower >= clearance else "INSUFFICIENT_ROBUST_CLEARANCE"
+                if minimum is None or lower < minimum:
+                    minimum, worst = lower, (model.geom(a).name or f"geom#{a}", model.geom(b).name or f"geom#{b}")
+            else:
+                lower = None
+                issues.append("Nonfinite pair clearance bound")
+        if any(sample is None or sample.classification == "UNCERTIFIED" for sample in samples):
+            classification = "UNCERTIFIED"
+        inventory.append(ClearanceEnvelopePair(
+            tuple(model.geom(g).name or f"geom#{g}" for g in (a, b)), category, explicit, intended,
+            distances, lower, bool(common), classification))
+    uncertified = (bool(issues) or any(r.classification == "UNCERTIFIED" for r in nominal)
+                   or any(p.classification == "UNCERTIFIED" for p in inventory))
+    if uncertified:
+        minimum, worst = None, None
+    clear = (not uncertified and all(r.feasible for r in nominal)
+             and all(p.intended or p.classification == "CONDITIONALLY_CLEAR" for p in inventory))
+    classification = "UNCERTIFIED" if uncertified else "CONDITIONALLY_CLEAR" if clear else "INSUFFICIENT_ROBUST_CLEARANCE"
+    reason = ("Conditional clearance of retained unintended pairs under declared errors/interpolation only; "
+              "intended checks are nominal only; no future tracking/support guarantee" if clear else
+              "; ".join(dict.fromkeys([*issues, *(r.reason for r in nominal if not r.feasible)]))
+              or "Declared error/sample-gap envelope does not establish the original clearance margin; not global infeasibility")
+    return ClearanceEnvelopeResult(clear, classification, reason, tuple(nominal), tuple(geom_bounds.values()),
+        tuple(inventory), minimum, worst, bounds, interpolation, assumptions,
+        continuous_certified=bool(segment and clear and not any(p.intended for p in inventory)))
