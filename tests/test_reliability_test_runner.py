@@ -369,6 +369,13 @@ class Leaf(Middle):
             "mujoco._functions.mj_step", "mujoco._functions.mj_step1", "mujoco._functions.mj_step2",
             "mujoco.rollout.rollout", "mujoco.rollout.Rollout.rollout", "mujoco._rollout.Rollout"})
 
+    def test_episode_import_probe_cli_is_rejected_before_runtime_or_bootstrap(self):
+        with patch.object(runner, "runtime_identity", side_effect=AssertionError("No runtime setup")), \
+                patch.object(runner, "guard_probe", side_effect=AssertionError("No bootstrap probe")), \
+                patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+            runner.main(["--guard-probe", "episode-import"])
+        self.assertEqual(error.exception.code, 2)
+
     def test_import_fence_blocks_real_actors_but_not_synthetic_modules(self):
         state = runner.GuardState()
         fence = runner.ImportFence(state)
@@ -435,6 +442,30 @@ class Leaf(Middle):
         audit("open", ("/synthetic-old-artifacts/report.json", "r", os.O_RDONLY))
         with self.assertRaises(runner.NonphysicalViolation):
             audit("ctypes.dlopen", ("libmujoco.so",))
+
+    def test_proc_fastpath_is_exact_ascii_absolute_readonly_and_other_reads_resolve(self):
+        state = runner.GuardState()
+        with patch.object(sys, "addaudithook") as install:
+            runner.install_io_fence(state)
+        audit = install.call_args.args[0]
+        for path in ("/proc/123/stat", "/proc/123/status", "/proc/123/statm", "/proc/stat", "/proc/meminfo", "/proc/self/stat"):
+            with patch.object(Path, "resolve", side_effect=AssertionError("proc metadata must not resolve")):
+                audit("open", (path, "r", os.O_RDONLY))
+        for path in ("proc/123/stat", "/proc/123/stat/", "/proc/123/../123/stat", "/proc/self/statm",
+                     "/proc/123/task/123/children", "/proc/\u0661/stat", "/proc/123/stat\n"):
+            with patch.object(Path, "resolve", return_value=Path("/canonical/read")) as resolve:
+                audit("open", (path, "r", os.O_RDONLY))
+                resolve.assert_called()
+        for mode, flags in (("r+", os.O_RDWR), (None, os.O_WRONLY), ("w", os.O_CREAT | os.O_TRUNC)):
+            with self.assertRaises(runner.NonphysicalViolation):
+                audit("open", ("/proc/123/stat", mode, flags))
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
+            target = Path(folder) / "actor.zip"
+            target.write_bytes(b"synthetic forbidden checkpoint")
+            alias = Path(folder) / "foo"
+            alias.symlink_to(target)
+            with self.assertRaises(runner.NonphysicalViolation):
+                audit("open", (alias, "r", os.O_RDONLY))
 
     def test_ctypes_fence_allows_only_none_and_denies_engine_symbols(self):
         state = runner.GuardState()
@@ -564,6 +595,11 @@ print("caught all six engine symbol lookup guards")
                 wrapped([sys.executable, "other-script.py"])
             with self.assertRaises(runner.NonphysicalViolation):
                 wrapped("native job", shell=True)
+            removed = [sys.executable, "-B", str(Path(runner.__file__).resolve()), "--guard-probe", "episode-import"]
+            with self.assertRaises(runner.NonphysicalViolation):
+                wrapped(removed)
+            with self.assertRaises(runner.NonphysicalViolation):
+                audit("subprocess.Popen", (sys.executable, removed))
 
     def test_io_fence_resolves_directory_relative_tempfile_cleanup(self):
         state = runner.GuardState()

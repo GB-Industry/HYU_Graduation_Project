@@ -30,7 +30,9 @@ helper imports, integration or ledger changes. It requires an inactive sealed
 campaign and root approval explicitly containing controller_revisions_authorized=true
 and max_refinement_attempts (at most four). Only provisioned fresh IDs can become
 refinements. Physical families/core, original clock, limits and spent IDs remain
-fixed. Unconfirmed campaigns cannot refreeze. Historical 18/19 slots grant nothing.
+fixed. --repair-bootstrap requires a separately hashed independent bootstrap audit;
+only the pinned pre-model ImportFence failure can enter administrative recovery.
+It preserves the failed ledger and spent ID, never native state or a retry.
 """
 from __future__ import annotations
 
@@ -72,6 +74,14 @@ CONTROLLER_FILES = {"src/boulder_v1/" + name + ".py" for name in (
     "climbing_skills", "foot_planning", "foot_transfer", "foot_reference_candidates", "contact_ik",
     "motion_support", "support_allocation", "transfers", "transfer_feasibility", "whole_body_motion",
     "whole_body_reference", "reference_candidates", "ascending_sequence")}
+BOOTSTRAP_FAILURE = dict(
+    manifest_sha256="19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a",
+    ledger_sha256="c01f24cd492b101c91d824039e491e20ad2daeef78bf12571974d36a20c7ce57",
+    log_sha256="f718036d55bbb10338faa9ed996cf26e6391da8402c16ba04c73433b15a2c7b9",
+    producer_git="2960a54c24c4e5c3c093fe58da01c7c0fc0549f3", job_id="LF-bench-2ms",
+    sources_sha256={"scripts/validate_functional_climbing.py": "79c8eec38b5e9758eb5fea7698a0e24b87acaf127d6a59f64ec226228f2817a9",
+        "scripts/run_reliability_tests.py": "0d211a9470f0ce9ec90f79d72644db2f17143d7bbb0767ee14220d9e6f89c87b",
+        "scripts/functional_climbing_support.py": "d25309553fd4363d20ecfd383782c2370bcef6c28e3557e24ca03250a54ee67a"})
 
 
 def require(condition, message):
@@ -493,13 +503,99 @@ def bind_preflight(directory, manifest, job, request_path, receipt, budget=None)
                 "New preflight changed root model/seed/profile/scene/gains/goal family")
 
 
+def bootstrap_failure_proof(directory, root, ledger, audit_path, audit_sha, failed_ledger_path=None):
+    """One pinned pre-model import failure, never general native crash recovery."""
+    frozen = BOOTSTRAP_FAILURE
+    require(file_sha(directory / "manifest.json") == frozen["manifest_sha256"]
+            and root["git_commit"] == frozen["producer_git"]
+            and all(root["files_sha256"].get(p) == sha for p, sha in frozen["sources_sha256"].items())
+            and file_sha(failed_ledger_path or directory / "execution.json") == frozen["ledger_sha256"], "Not the frozen bootstrap failure/source")
+    key = frozen["job_id"]
+    require(ledger["state"] == "failed_closed" and set(ledger["attempts"]) == {key}
+            and ledger["errors"] == [f"ValueError: Episode worker failed: {key}; never retry"], "Unknown native failure")
+    entry = ledger["attempts"][key]
+    folder = canonical(entry["directory"])
+    require(folder == directory / "jobs" / key and entry["state"] == "unconfirmed"
+            and entry["wall_charged_s"] == ledger["limits"]["episode_timeout_s"]
+            and entry["wall_reserved_s"] == 0
+            and {p.name for p in folder.iterdir()} == {"worker-request.json", "worker-request.log", "dispatch.json", "attempt.json"},
+            "Bootstrap repair requires no model, functional record or result")
+    log = folder / "worker-request.log"
+    require(file_sha(log) == frozen["log_sha256"], "Not the exact pre-initialization ImportFence trace")
+    request, dispatch, attempt = [read_receipt(folder / n) for n in ("worker-request.json", "dispatch.json", "attempt.json")]
+    require(request["kind"] == "episode" and request["job"] == entry["job"]
+            and dispatch["worker_request_sha256"] == file_sha(folder / "worker-request.json")
+            and all(r["manifest_sha256"] == frozen["manifest_sha256"] and r["job_sha256"] == entry["job_sha256"]
+                    for r in (request, dispatch, attempt)), "Bootstrap request/dispatch/attempt changed")
+    audit_path = canonical(audit_path)
+    require(audit_path.is_relative_to(directory) and digest(audit_sha) and file_sha(audit_path) == audit_sha,
+            "Independent bootstrap audit artifact/hash required inside campaign")
+    bindings = {str(p): file_sha(p) for p in (directory / "manifest.json",
+        directory / "campaign-start.json", canonical(ledger["approval_path"]), log,
+        folder / "worker-request.json", folder / "dispatch.json", folder / "attempt.json", canonical(entry["preflight_path"]))}
+    bindings[str(directory / "execution.json")] = frozen["ledger_sha256"]
+    proof = read_receipt(audit_path)
+    require(proof.get("format_version") == "functional_climbing_bootstrap_audit_v1"
+            and proof.get("classification") == "audited_bootstrap_class"
+            and proof.get("bindings_sha256") == bindings and proof.get("entry_sha256") == value_sha(entry)
+            and proof.get("source_sha256") == frozen["sources_sha256"]
+            and proof.get("producer_git") == frozen["producer_git"]
+            and type(proof.get("integration_steps")) is int and proof["integration_steps"] == 0
+            and proof.get("model_initialized") is False and proof.get("session_initialized") is False,
+            "Independent bootstrap audit does not prove the pinned zero-integration boundary")
+    observed = ledger["last_monotonic_s"] - entry["reserved_at_monotonic_s"]
+    require(number(observed), "Invalid original failure-close clock")
+    return dict(classification="audited_bootstrap_class", job_id=key, entry_sha256=value_sha(entry),
+        old_state=ledger["state"], old_errors=ledger["errors"], old_ledger_sha256=frozen["ledger_sha256"],
+        raw_log_path=str(log), raw_log_sha256=frozen["log_sha256"], audit_path=str(audit_path), audit_sha256=audit_sha,
+        observed_dispatch_to_failure_close_s=observed, raw_wall_charged_s=entry["wall_charged_s"],
+        nonrefundable_wall_debit_s=max(0., entry["wall_charged_s"] - observed), integration_steps=0,
+        evidence_classification="UNCONFIRMED_SPENT", physical_verdict=None, qualified_witness=False)
+
+
+def require_campaign_inactive():
+    # No PID receipt existed in the original runner. Fail closed on inaccessible proc metadata.
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        if path.parent.name == str(os.getpid()):
+            continue
+        try:
+            argv = path.read_bytes().split(b"\0")
+        except FileNotFoundError:
+            continue
+        require(not (any(b"validate_functional_climbing.py" in a for a in argv)
+                     and any(a in (b"--run", b"--worker") for a in argv)), "Campaign parent/worker still exists")
+        require(not (argv and b"ffmpeg" in argv[0] and any(str(ROOT / "outputs").encode() in a for a in argv)),
+                "Campaign encoder still exists")
+
+
+def admitted_spent(ledger, key, entry):
+    return entry["state"] == "complete" or any(r["job_id"] == key and r["entry_sha256"] == value_sha(entry)
+        and r["classification"] == "audited_bootstrap_class" for r in ledger.get("administrative_recoveries", []))
+
+
+def verify_bootstrap_recoveries(directory, ledger, chain):
+    recoveries = [m["bootstrap_recovery"] for _, m in chain if "bootstrap_recovery" in m]
+    require(ledger.get("administrative_recoveries", []) == recoveries, "Recovery history/debit removed or changed")
+    for recovery in recoveries:
+        snapshot = canonical(recovery["old_ledger_path"])
+        old = read_receipt(snapshot)
+        verified = bootstrap_failure_proof(directory, chain[0][1], old, recovery["audit_path"], recovery["audit_sha256"], snapshot)
+        require(recovery == {**verified, "old_ledger_path": str(snapshot)}
+                and all(ledger["attempts"].get(k) == e for k, e in old["attempts"].items())
+                and all(ledger[k] == old[k] for k in ("started_monotonic_s", "deadline_monotonic_s", "start_receipt_sha256")),
+                "Recovery changed failure, spent charge or original clock")
+    return recoveries
+
+
 def refreeze_campaign(directory, refinement_config, approval_path=None, *, clock=time.monotonic,
-                      rss_sampler=None, boot=None):
-    """Plan-only generation publication. Never modifies the authoritative ledger."""
+                      rss_sampler=None, boot=None, repair_bootstrap=False, bootstrap_audit=None, bootstrap_audit_sha256=None):
+    """No native work. Only explicit audited bootstrap repair appends a recovery ledger."""
     directory = checked_output(directory)
     rss_sampler = proc_tree_rss if rss_sampler is None else rss_sampler
     boot = boot_id if boot is None else boot
     lock = directory / "execution.lock"
+    if repair_bootstrap:
+        require_campaign_inactive()
     with lock.open("x"):
         pass
     home, home_created, release_lock = None, False, True
@@ -514,16 +610,29 @@ def refreeze_campaign(directory, refinement_config, approval_path=None, *, clock
                 "Root approval does not authorize controller revisions")
         validate_ledger(ledger, parent, root_sha, file_sha(approval_path), boot(), clock())
         verify_start(directory, ledger)
-        require(ledger["state"] == "sealed" and not ledger["errors"]
-                and all(e["state"] == "complete" for e in ledger["attempts"].values()),
-                "Refreeze requires an inactive sealed campaign, no supervised/unconfirmed workers")
-        verify_seal(directory, ledger)
+        recovery = None
+        if repair_bootstrap:
+            require(len(chain) == 1 and not ledger.get("administrative_recoveries"), "Bootstrap repair is one-time root-only")
+            recovery = bootstrap_failure_proof(directory, root, ledger, bootstrap_audit, bootstrap_audit_sha256)
+        else:
+            require(ledger["state"] == "sealed" and not ledger["errors"]
+                    and all(admitted_spent(ledger, k, e) for k, e in ledger["attempts"].items()),
+                    "Refreeze requires an inactive sealed campaign, no supervised/unconfirmed workers")
+            verify_seal(directory, ledger)
         budget = CampaignBudget({**ledger}, root["config"]["limits"], clock=clock, rss_sampler=rss_sampler)
+        if recovery:
+            budget.ledger["administrative_recoveries"] = [recovery]
         budget.check("refreeze start")
         commit = committed_producer()
+        require(not recovery or commit != root["git_commit"], "Repair producer must be a new clean commit")
         child = build_manifest(refinement_config, directory, generation=True)
         require(child["git_commit"] == commit, "Producer changed while refreezing")
         verify_generation_scope(root, parent, child, ledger["attempts"])
+        if recovery:
+            require(all(child["files_sha256"].get(p) == root["files_sha256"][p] for p in root["src_inventory"]),
+                    "Bootstrap recovery must preserve ALL physical sources")
+            for original in root["config"]["jobs"]:
+                root_binding(directory, root, original["id"], budget)
         require(sum("qualification_role" in j for j in child["config"]["jobs"]) <= approval["max_refinement_attempts"], "Refinement allowance exhausted")
         for job in child["config"]["jobs"]:
             # Every future dispatched job must have a root-producer physical baseline.
@@ -543,12 +652,23 @@ def refreeze_campaign(directory, refinement_config, approval_path=None, *, clock
             producer_git=commit, parent_ledger_path=str(parent_snapshot), parent_ledger_sha256=file_sha(parent_snapshot, budget),
             preserved_receipts_sha256=preserved,
             refreeze_peak_process_tree_rss_bytes=budget.ledger.get("peak_process_tree_rss_bytes", 0))
+        if recovery:
+            recovery.update(old_ledger_path=str(parent_snapshot))
+            child.update(bootstrap_recovery=recovery, start_receipt_sha256=ledger["start_receipt_sha256"],
+                started_monotonic_s=ledger["started_monotonic_s"], deadline_monotonic_s=ledger["deadline_monotonic_s"])
         require(source_hashes(budget) == child["files_sha256"] and committed_producer() == commit, "Producer changed before generation publication")
         write_json(home / "manifest.json", child, budget=budget)
         budget.check("refreeze published")
         write_json(home / "refreeze-seal.json", dict(manifest_sha256=file_sha(home / "manifest.json", budget),
             parent_ledger_sha256=child["parent_ledger_sha256"], root_approval_sha256=child["root_approval_sha256"]), budget=budget)
         budget.check("refreeze sealed")
+        if recovery:
+            continuation = {**ledger, "state": "recovered", "errors": [], "administrative_recoveries": [recovery]}
+            write_ledger(directory, continuation, child, budget)
+            write_json(home / "recovery-seal.json", dict(kind="bootstrap_recovery_not_physical_seal",
+                recovery_sha256=value_sha(recovery), manifest_sha256=file_sha(home / "manifest.json", budget),
+                old_ledger_sha256=recovery["old_ledger_sha256"], raw_log_sha256=recovery["raw_log_sha256"],
+                ledger_sha256=file_sha(directory / "execution.json", budget)), budget=budget)
         return read_receipt(home / "manifest.json")
     except BaseException as error:
         if home_created:
@@ -567,7 +687,7 @@ def role_witnesses(records, ledger, source):
     roles = {}
     for key, record in records.items():
         entry = ledger["attempts"][key]
-        if qualified(record) and entry["controller_source_sha256"] == source:
+        if entry.get("state") == "complete" and qualified(record) and entry["controller_source_sha256"] == source:
             roles.setdefault(entry["job"].get("qualification_role", key), key)
     return roles
 
@@ -579,12 +699,17 @@ def role_ready(job, records, ledger, manifest):
 def generation_audit(directory, manifest, helper):
     """Audit immutable native evidence, without asking old producers to be current."""
     ledger = read_receipt(directory / "execution.json")
-    producers = {file_sha(p): m for p, m in generation_chain(directory)}
+    chain = generation_chain(directory)
+    verify_bootstrap_recoveries(directory, ledger, chain)
+    producers = {file_sha(p): m for p, m in chain}
     rows, roles = [], {}
     for key, entry in ledger["attempts"].items():
         row = dict(id=key, state=entry["state"], complete=False, success=False)
         rows.append(row)
         if entry["state"] != "complete":
+            if admitted_spent(ledger, key, entry):
+                row.update(classification="UNCONFIRMED_SPENT", audited_bootstrap_class=True,
+                           integrity_checked=True, physical_verdict=None, qualified_witness=False)
             continue
         producer = producers[entry["generation_manifest_sha256"]]
         folder = canonical(entry["directory"])
@@ -629,8 +754,9 @@ def generation_audit(directory, manifest, helper):
             require(file_sha(entry["preflight_path"]) == entry["preflight_sha256"]
                     and physical_binding(entry["job"], pref) == root_binding(directory, root, role), "Role physical family changed")
             roles.setdefault(role, key)
-    complete = all(r["complete"] for r in rows)
+    complete = all(r["complete"] or r.get("integrity_checked") is True for r in rows)
     return dict(complete=complete, ok=complete, records=rows, qualified_roles=roles,
+                physical_evidence_complete=all(r["complete"] for r in rows),
                 controller_source_sha256=manifest["controller_source_sha256"], native_steps=0, physics_resume=False)
 
 
@@ -811,6 +937,16 @@ def tree_rss():
     return total
 
 
+def self_rss():
+    return int(Path(f"/proc/{os.getpid()}/statm").read_text(encoding="ascii").split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def effective_deadline(ledger):
+    debits = [r["nonrefundable_wall_debit_s"] for r in ledger.get("administrative_recoveries", [])]
+    require(all(number(v) for v in debits), "Invalid recovery debit")
+    return ledger["deadline_monotonic_s"] - sum(debits)
+
+
 class BudgetExceeded(RuntimeError):
     pass
 
@@ -820,8 +956,8 @@ class CampaignBudget:
     def __init__(self, ledger, limits, *, clock=time.monotonic, rss_sampler=tree_rss):
         self.ledger, self.limits, self.clock, self.rss_sampler = ledger, limits, clock, rss_sampler
         self.publishing, self.violation = False, None
-        self.publication_deadline = ledger["deadline_monotonic_s"]
-        self.phase_deadline = ledger["deadline_monotonic_s"]
+        self.publication_deadline = effective_deadline(ledger)
+        self.phase_deadline = effective_deadline(ledger)
         self.active_deadlines = {key: e["reserved_at_monotonic_s"] + limits["episode_timeout_s"]
             for key, e in ledger.get("attempts", {}).items() if e["state"] == "dispatched"}
 
@@ -835,8 +971,8 @@ class CampaignBudget:
             self.ledger["peak_process_tree_rss_bytes"] = max(self.ledger.get("peak_process_tree_rss_bytes", 0), rss)
         except Exception as error:
             self.violation = self.violation or f"RSS_SAMPLER_FAILED: {type(error).__name__}: {error}"
-        end = (min(self.publication_deadline, self.ledger["deadline_monotonic_s"]) if publication else
-               self.ledger["deadline_monotonic_s"] - self.limits["publication_reserve_s"])
+        end = (min(self.publication_deadline, effective_deadline(self.ledger)) if publication else
+               effective_deadline(self.ledger) - self.limits["publication_reserve_s"])
         end = min(end, self.phase_deadline)
         if not number(now) or now < self.ledger["started_monotonic_s"]:
             self.violation = self.violation or "Invalid/regressed monotonic clock"
@@ -854,9 +990,17 @@ class CampaignBudget:
     def can_reserve(self):
         self.check("reservation")
         pending = sum(e["wall_reserved_s"] for e in self.ledger.get("attempts", {}).values() if e["state"] == "dispatched")
-        remaining = self.ledger["deadline_monotonic_s"] - self.clock() - self.limits["publication_reserve_s"] - pending
+        remaining = effective_deadline(self.ledger) - self.clock() - self.limits["publication_reserve_s"] - pending
         return (len(self.ledger.get("attempts", {})) < self.limits["max_attempts"]
                 and remaining >= self.limits["episode_timeout_s"])
+
+
+class WorkerCampaignBudget(CampaignBudget):
+    rss_observation_scope = "worker_self;parent_authoritative_campaign_tree"
+
+    def __init__(self, ledger, limits):
+        super().__init__(ledger, limits, rss_sampler=self_rss)
+        self.ledger["rss_observation_scope"] = self.rss_observation_scope
 
 
 def launch_worker(kind, request_path):
@@ -886,7 +1030,7 @@ def worker_request(directory, kind, manifest_sha, *, job=None, approval_path=Non
         result_path=str(directory / "worker-result.json"), baseline_only=kind == "baseline", diagnostic=diagnostic,
         render_selection=render_selection, render_tools=render_tools)
     if budget is not None:
-        end = budget.publication_deadline if budget.publishing else budget.ledger["deadline_monotonic_s"] - budget.limits["publication_reserve_s"]
+        end = budget.publication_deadline if budget.publishing else effective_deadline(budget.ledger) - budget.limits["publication_reserve_s"]
         cap = RENDER_TIMEOUT_S if kind == "render" else budget.limits["episode_timeout_s"] if kind == "episode" else budget.limits["preflight_timeout_s"]
         request["phase_deadline_monotonic_s"] = min(end, budget.clock() + cap)
     roots = [p for p in directory.parents if (p / "manifest.json").is_file()]
@@ -902,7 +1046,8 @@ def worker_result(request_path, result, *, budget=None):
     request = read_receipt(request_path)
     write_json(request["result_path"], dict(request_sha256=file_sha(request_path, budget),
         manifest_sha256=request["manifest_sha256"], job_sha256=request["job_sha256"], kind=request["kind"],
-        controller_source_sha256=request["controller_source_sha256"], diagnostic=request["diagnostic"], result=result), budget=budget)
+        controller_source_sha256=request["controller_source_sha256"], diagnostic=request["diagnostic"], result=result,
+        rss_observation_scope=getattr(budget, "rss_observation_scope", None)), budget=budget)
 
 
 def load_worker_result(request_path, budget=None):
@@ -1018,6 +1163,7 @@ def validate_ledger(ledger, manifest, manifest_sha, approval_sha, current_boot, 
     for _, ancestor in chain[1:]:
         for key, old in read_receipt(ancestor["parent_ledger_path"])["attempts"].items():
             require(key in attempts and value_sha(attempts[key]) == value_sha(old), "Immutable ancestral spent attempt removed/changed")
+    recoveries = verify_bootstrap_recoveries(directory, ledger, chain)
     for key, entry in attempts.items():
         require(entry.get("job_sha256") == value_sha(jobs[key]) and entry.get("state") in ("complete", "dispatched", "unconfirmed")
                 and number(entry.get("reserved_at_monotonic_s")) and start <= entry["reserved_at_monotonic_s"] <= now
@@ -1030,7 +1176,8 @@ def validate_ledger(ledger, manifest, manifest_sha, approval_sha, current_boot, 
                 "Attempt directory differs from producer generation")
         require(isinstance(entry.get("dependency_witnesses"), dict)
                 and set(entry["dependency_witnesses"]) == set(entry["job"]["requires_success"]), "Missing explicit dependency witnesses")
-    require(ledger.get("state") in ("running", "sealed", "failed_closed"), "Invalid campaign lifecycle")
+    require(ledger.get("state") in ("running", "sealed", "failed_closed", "recovered")
+            and (ledger.get("state") != "recovered" or recoveries), "Invalid campaign lifecycle")
 
 
 def verify_start(directory, ledger):
@@ -1056,6 +1203,16 @@ def existing_campaign_ledger(directory, manifest, *, clock=time.monotonic, boot=
 
 
 def verify_seal(directory, ledger, budget=None):
+    if ledger["state"] == "recovered":
+        manifest = read_receipt(manifest_path(directory))
+        recovery = manifest.get("bootstrap_recovery")
+        require(recovery is not None and ledger.get("administrative_recoveries") == [recovery], "Missing recovery history")
+        seal = read_receipt(manifest_path(directory).parent / "recovery-seal.json")
+        require(seal == dict(kind="bootstrap_recovery_not_physical_seal", recovery_sha256=value_sha(recovery),
+            old_ledger_sha256=recovery["old_ledger_sha256"], raw_log_sha256=recovery["raw_log_sha256"],
+            manifest_sha256=file_sha(manifest_path(directory), budget), ledger_sha256=file_sha(directory / "execution.json", budget),
+            payload_sha256=seal["payload_sha256"]), "Recovery seal changed")
+        return
     invocation = ledger["invocations"]
     seal = read_receipt(directory / "seals" / f"{invocation:04d}.json")
     require(seal.get("manifest_sha256") == ledger["manifest_sha256"]
@@ -1119,7 +1276,7 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
             ledger = read_receipt(ledger_path)
             validate_ledger(ledger, manifest, root_sha, approval_sha, current_boot, now)
             verify_start(directory, ledger)
-            require(ledger["state"] == "sealed" and all(e["state"] == "complete" for e in ledger["attempts"].values()),
+            require(ledger["state"] in ("sealed", "recovered") and all(admitted_spent(ledger, k, e) for k, e in ledger["attempts"].items()),
                     "Unconfirmed/failed campaign is spent and cannot continue")
             require(ledger.get("errors") == [], "Failed campaign cannot continue")
             verify_seal(directory, ledger)
@@ -1140,6 +1297,10 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
         ledger["invocations"] += 1
         invocation = ledger["invocations"]
         for key, entry in ledger["attempts"].items():
+            if entry["state"] != "complete":
+                require(admitted_spent(ledger, key, entry), "Unaudited unconfirmed attempt")
+                blocked[key] = "UNCONFIRMED_SPENT"
+                continue
             path = canonical(entry["directory"]) / "worker-result.json"
             require(entry["result_sha256"] == file_sha(path, budget), "Completed result hash changed")
             preflight_path = canonical(entry["preflight_path"])
@@ -1166,7 +1327,7 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
                 baseline_complete(baseline, original)
                 bind_preflight(directory, manifest, original, request, baseline, budget)
                 verify_manifest(directory, budget)
-        todo = [jobs[k] for k in selected if k not in records]
+        todo = [jobs[k] for k in selected if k not in ledger["attempts"]]
 
         def collect_finished():
             for key, (process, request_path) in list(active.items()):
@@ -1269,7 +1430,7 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
                         entry.update(state="unconfirmed", wall_charged_s=entry["wall_reserved_s"], wall_reserved_s=0.)
                 ledger.update(state="failed_closed" if errors else "running", last_monotonic_s=clock(), errors=errors)
                 budget.publishing = True
-                budget.publication_deadline = min(ledger["deadline_monotonic_s"], clock() + limits["publication_reserve_s"])
+                budget.publication_deadline = min(effective_deadline(ledger), clock() + limits["publication_reserve_s"])
                 ledger["publication_deadline_monotonic_s"] = budget.publication_deadline
                 audit = rendered = None
                 publication_failed = False
@@ -1305,7 +1466,8 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
                     functional_demo_qualified=bool(not errors and chosen["qualified_connected"] is not None),
                     functional_demo_scope="representative current-controller connected task; not six/eight unless that task qualified",
                     publication_failure_class="EVIDENCE_PUBLICATION_FAILURE" if publication_failed else None,
-                    records=[dict(id=k, state=ledger["attempts"].get(k, {}).get("state", blocked.get(k, "UNATTEMPTED")),
+                     unconfirmed_spent=[k for k, e in ledger["attempts"].items() if e["state"] == "unconfirmed"],
+                     records=[dict(id=k, state=blocked.get(k, ledger["attempts"].get(k, {}).get("state", "UNATTEMPTED")),
                                   result=records.get(k)) for k in jobs],
                     provisioned_refinement_slots=config["provisioned_refinement_slots"],
                     training_authorized=False, physics_resume=False, ledger=ledger)
@@ -1341,9 +1503,13 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
     return not errors
 
 
-def install_worker_fences(kind, *, render_tools=None, render_output_dir=None):
+def install_worker_fences(kind, *, render_tools=None, render_output_dir=None, episode_authorized=False):
     # Install BEFORE importing the helper or any application module.
     from scripts import run_reliability_tests as fences
+    if kind == "episode":
+        require(episode_authorized is True, "Native bootstrap requires verified episode dispatch")
+        for name in ("mujoco", "mujoco._functions", "mujoco.rollout", "mujoco._rollout"):
+            importlib.import_module(name)
     if kind in ("preflight", "baseline", "render"):
         state = fences.install_guards()
     else:
@@ -1395,15 +1561,15 @@ def run_worker(kind, request_path):
     # not time out an unrelated worker that the parent has already confirmed.
     owned_attempts = ({job["id"]: ledger["attempts"][job["id"]]} if kind == "episode" and job["id"] in ledger["attempts"] else
                       ledger["attempts"] if started and request["approval_path"] is None and kind == "preflight" else {})
-    budget = CampaignBudget({**ledger, "attempts": owned_attempts}, limits)
+    budget = WorkerCampaignBudget({**ledger, "attempts": owned_attempts}, limits)
     budget.publishing = kind in ("render", "audit") and not request["diagnostic"]
     if budget.publishing:
         require(number(ledger.get("publication_deadline_monotonic_s"))
-                and ledger["publication_deadline_monotonic_s"] <= ledger["deadline_monotonic_s"],
+                and ledger["publication_deadline_monotonic_s"] <= effective_deadline(ledger),
                 "Publication worker requires the original bounded publication window")
         budget.publication_deadline = ledger["publication_deadline_monotonic_s"]
     if "phase_deadline_monotonic_s" in request:
-        require(number(request["phase_deadline_monotonic_s"]) and request["phase_deadline_monotonic_s"] <= ledger["deadline_monotonic_s"],
+        require(number(request["phase_deadline_monotonic_s"]) and request["phase_deadline_monotonic_s"] <= effective_deadline(ledger),
                 "Worker phase cannot extend original deadline")
         budget.phase_deadline = request["phase_deadline_monotonic_s"]
     budget.check("worker setup", publication=budget.publishing)
@@ -1458,7 +1624,7 @@ def run_worker(kind, request_path):
         os.environ["IMAGEIO_FFMPEG_EXE"] = request["render_tools"]["ffmpeg"]["path"]
         state = install_worker_fences(kind, render_tools=request["render_tools"], render_output_dir=budget.render_output_dir)
     else:
-        state = install_worker_fences(kind)
+        state = install_worker_fences(kind, episode_authorized=True) if kind == "episode" else install_worker_fences(kind)
     helper = importlib.import_module("scripts.functional_climbing_support")
     require(canonical(helper.__file__) == ROOT / "scripts/functional_climbing_support.py", "Foreign helper module")
     budget.check("before helper", publication=budget.publishing)
@@ -1553,14 +1719,21 @@ def main(argv=None):
     parser.add_argument("--authorize-native", action="store_true")
     parser.add_argument("--jobs", nargs="+")
     parser.add_argument("--refinement-config", type=Path)
+    parser.add_argument("--repair-bootstrap", action="store_true")
+    parser.add_argument("--bootstrap-audit", type=Path)
+    parser.add_argument("--bootstrap-audit-sha256")
     args = parser.parse_args(argv)
     try:
         if args.worker:
-            require(args.request is not None and not any((args.config, args.output, args.approval, args.authorize_native, args.jobs, args.refinement_config)), "Invalid internal worker arguments")
+            require(args.request is not None and not any((args.config, args.output, args.approval, args.authorize_native, args.jobs, args.refinement_config,
+                args.repair_bootstrap, args.bootstrap_audit, args.bootstrap_audit_sha256)), "Invalid internal worker arguments")
             return run_worker(args.worker, args.request)
         require(args.run or args.refreeze or not args.approval, "Only --run/--refreeze accept an approval path")
         require(args.run or not any((args.authorize_native, args.jobs)), "Only --run accepts native authorization/job selection")
         require(args.refreeze or args.refinement_config is None, "--refinement-config requires --refreeze")
+        require(not args.repair_bootstrap or args.refreeze and args.bootstrap_audit is not None and args.bootstrap_audit_sha256 is not None,
+                "--repair-bootstrap requires --refreeze and independent audit path/hash")
+        require(args.repair_bootstrap or not any((args.bootstrap_audit, args.bootstrap_audit_sha256)), "Audit proof requires --repair-bootstrap")
         if args.plan:
             manifest = build_manifest(args.config or ROOT / "configs/functional_climbing_qualification.json", args.output)
             if args.output:
@@ -1574,7 +1747,8 @@ def main(argv=None):
         output = checked_output(args.output)
         if args.refreeze:
             require(args.refinement_config is not None and args.config is None, "Refreeze requires --refinement-config, not --config")
-            result = refreeze_campaign(output, args.refinement_config, args.approval)
+            result = refreeze_campaign(output, args.refinement_config, args.approval, repair_bootstrap=args.repair_bootstrap,
+                bootstrap_audit=args.bootstrap_audit, bootstrap_audit_sha256=args.bootstrap_audit_sha256)
             print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0
         if args.config is not None:

@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import re
 import signal
 import subprocess
 import sys
@@ -303,10 +304,16 @@ def install_io_fence(state, artifact_root=None):
     def audit(event, args):
         paths = []
         if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)):
-            path = Path(os.fsdecode(args[0])).resolve()
             mode, flags = args[1:3]
             writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+            # Trusted operator-owned procfs namespace; no aliases or other reads.
+            raw = os.fsdecode(args[0])
+            if (not writing and mode in (None, "r", "rb", "rt")
+                    and flags & os.O_ACCMODE == os.O_RDONLY
+                    and re.fullmatch(r"/proc/(?:[0-9]+/(?:stat|status|statm)|stat|meminfo|self/stat)", raw, re.ASCII)):
+                return
+            path = Path(raw).resolve()
             # Metadata discovery probes this exact stdlib path even when absent.
             if not writing and path.suffix.lower() in CHECKPOINT_SUFFIXES and path != stdlib_archive:
                 state.deny(f"checkpoint read {path}")
@@ -350,7 +357,7 @@ def guard_child_processes(state):
                         "from scripts.run_reliability_tests import readonly_probe; readonly_probe("))
                          or (command[2] == str(Path(__file__).resolve()) and len(command) == 5
                              and command[3] == "--guard-probe"
-                             and command[4] in ("setup", "caught", "aliases")))):
+                              and command[4] in ("setup", "caught", "aliases")))):
                 state.deny("unguarded subprocess audit")
     sys.addaudithook(child_audit)
     def popen(command, *args, **kwargs):
@@ -364,7 +371,7 @@ def guard_child_processes(state):
                           f"readonly_probe({command[3]!r})")
         elif not (command[:3] == [sys.executable, "-B", str(Path(__file__).resolve())]
                   and len(command) == 5 and command[3] == "--guard-probe"
-                  and command[4] in ("setup", "caught", "aliases")):
+                   and command[4] in ("setup", "caught", "aliases")):
             state.deny("unguarded subprocess")
         return original(command, *args, **kwargs)
     subprocess.Popen = popen

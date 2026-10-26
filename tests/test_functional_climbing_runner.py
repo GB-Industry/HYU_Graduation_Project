@@ -808,6 +808,22 @@ class CampaignTests(Workspace):
 
 
 class ResourceTests(Workspace):
+    def test_worker_samples_self_every_check_but_parent_tree_failure_remains_fatal(self):
+        ledger = dict(started_monotonic_s=0., deadline_monotonic_s=1e20, attempts={})
+        with patch.object(runner, "self_rss", return_value=1024) as own, \
+                patch.object(runner, "tree_rss", side_effect=AssertionError("No child tree scan")):
+            budget = runner.WorkerCampaignBudget(ledger, runner.LIMIT_CEILINGS)
+            budget.check(); budget.check()
+        self.assertEqual(own.call_count, 2)
+        self.assertEqual(budget.rss_observation_scope, "worker_self;parent_authoritative_campaign_tree")
+        parent = runner.CampaignBudget(ledger, runner.LIMIT_CEILINGS, rss_sampler=lambda: 4294967297)
+        with self.assertRaisesRegex(runner.BudgetExceeded, "PROCESS_TREE_RSS_LIMIT"):
+            parent.check()
+        with patch.object(runner, "self_rss", side_effect=OSError("unreadable self RSS")):
+            child = runner.WorkerCampaignBudget(dict(started_monotonic_s=0., deadline_monotonic_s=1e20), runner.LIMIT_CEILINGS)
+            with self.assertRaisesRegex(runner.BudgetExceeded, "RSS_SAMPLER_FAILED"):
+                child.check()
+
     def test_proposed_3000_second_ceiling_keeps_other_campaign_caps_unchanged(self):
         self.assertEqual(runner.LIMIT_CEILINGS, dict(max_attempts=12, max_wall_s=14400, workers=2,
             max_process_tree_rss_bytes=4294967296, episode_timeout_s=3000,
@@ -1080,7 +1096,7 @@ class HelperBoundaryTests(Workspace):
                 patch.object(runner, "git_commit", side_effect=git), patch.object(runner, "tree_rss", return_value=1024):
             # Replace the constructor default sampler without touching psutil.
             original = runner.CampaignBudget
-            with patch.object(runner, "CampaignBudget", side_effect=lambda ledger, limits: original(ledger, limits, rss_sampler=lambda: 1024)):
+            with patch.object(runner, "WorkerCampaignBudget", side_effect=lambda ledger, limits: original(ledger, limits, rss_sampler=lambda: 1024)):
                 self.assertEqual(runner.run_worker("preflight", request), 0)
         self.assertEqual(events, ["guards", "import", "helper"])
         self.assertFalse(runner.load_worker_result(request)["native_dispatch_ready"])
@@ -1096,12 +1112,13 @@ class HelperBoundaryTests(Workspace):
         original = runner.CampaignBudget
         with patch.object(runner, "install_worker_fences", return_value=state), \
                 patch.object(runner.importlib, "import_module", return_value=helper), \
-                patch.object(runner, "CampaignBudget", side_effect=lambda ledger, limits: original(ledger, limits, rss_sampler=lambda: 1024)), \
+                patch.object(runner, "WorkerCampaignBudget", side_effect=lambda ledger, limits: original(ledger, limits, rss_sampler=lambda: 1024)), \
                 self.assertRaisesRegex(ValueError, "Sticky"):
             runner.run_worker("preflight", request)
         self.assertFalse((request.parent / "worker-result.json").exists())
 
     def test_authorized_worker_reverifies_dispatch_before_import_and_calls_only_fake_helper(self):
+        from scripts import run_reliability_tests as fences
         self.freeze(); self.approve()
         original_budget = runner.CampaignBudget
         helper = SimpleNamespace(__file__=str(self.root / "scripts/functional_climbing_support.py"))
@@ -1115,17 +1132,38 @@ class HelperBoundaryTests(Workspace):
         def finish(kind, name, path, record):
             if kind != "episode":
                 return record
+            before_fences = list(sys.meta_path)
+            def load(module):
+                self.assertTrue((path.parent / "attempt.json").is_file())
+                entry = self.ledger()["attempts"][name]
+                self.assertEqual(entry["state"], "dispatched")
+                dispatch = runner.read_receipt(path.parent / "dispatch.json")
+                self.assertEqual(dispatch["worker_request_sha256"], runner.file_sha(path))
+                self.assertEqual(dispatch["approval_sha256"], runner.file_sha(self.approval_path))
+                if module.startswith("mujoco"):
+                    self.assertEqual(sys.meta_path, before_fences)
+                    events.append(module)
+                    return SimpleNamespace()  # Never import a real native module.
+                self.assertEqual(module, "scripts.functional_climbing_support")
+                self.assertIsInstance(sys.meta_path[0], fences.ImportFence)
+                self.assertEqual(events[-2:], ["io", "children"])
+                events.append("helper-import")
+                return helper
             with patch.object(runner, "boot_id", return_value="boot-A"), \
                     patch.object(runner.time, "monotonic", side_effect=self.fake.clock), \
-                    patch.object(runner, "CampaignBudget", side_effect=lambda ledger, limits, **kw:
+                    patch.object(runner, "WorkerCampaignBudget", side_effect=lambda ledger, limits, **kw:
                         original_budget(ledger, limits, clock=self.fake.clock, rss_sampler=self.fake.sample)), \
-                    patch.object(runner, "install_worker_fences", return_value=SimpleNamespace(violations=[])), \
-                    patch.object(runner.importlib, "import_module", return_value=helper):
+                    patch.object(sys, "meta_path", list(sys.meta_path)), \
+                    patch.object(fences, "install_io_fence", side_effect=lambda state: events.append("io")), \
+                    patch.object(fences, "guard_child_processes", side_effect=lambda state: events.append("children")), \
+                    patch.object(fences, "install_guards", side_effect=AssertionError("Not a static worker")), \
+                    patch.object(runner.importlib, "import_module", side_effect=load):
                 self.assertEqual(runner.run_worker("episode", path), 0)
             return None  # The fake worker already wrote its own envelope.
         self.fake.on_finish = finish
         self.assertTrue(self.run_fake())
-        self.assertEqual(events, ["fake-helper"])
+        self.assertEqual(events, ["mujoco", "mujoco._functions", "mujoco.rollout", "mujoco._rollout",
+                                  "io", "children", "helper-import", "fake-helper"])
         self.assertFalse(self.report()["records"][0]["result"]["physical_success"])
 
     def test_worker_preflight_and_approval_checks_precede_any_helper_or_attempt(self):
@@ -1139,9 +1177,10 @@ class HelperBoundaryTests(Workspace):
             original = runner.CampaignBudget
             with patch.object(runner, "boot_id", return_value="boot-A"), \
                     patch.object(runner.time, "monotonic", side_effect=self.fake.clock), \
-                    patch.object(runner, "CampaignBudget", side_effect=lambda ledger, limits:
+                    patch.object(runner, "WorkerCampaignBudget", side_effect=lambda ledger, limits:
                         original(ledger, limits, clock=self.fake.clock, rss_sampler=self.fake.sample)), \
                     patch.object(runner, "install_worker_fences", side_effect=AssertionError("Too early")), \
+                    patch.object(runner.importlib, "import_module", side_effect=AssertionError("No unverified import")), \
                     self.assertRaisesRegex(ValueError, "write-ahead"):
                 runner.run_worker("episode", path)
             self.assertFalse((path.parent / "attempt.json").exists())
@@ -1207,7 +1246,7 @@ class GenerationTests(Workspace):
         original = runner.CampaignBudget
         with patch.object(runner, "boot_id", return_value="boot-A"), \
                 patch.object(runner.time, "monotonic", side_effect=self.fake.clock), \
-                patch.object(runner, "CampaignBudget", side_effect=lambda ledger, limits, **kw:
+                patch.object(runner, "WorkerCampaignBudget", side_effect=lambda ledger, limits, **kw:
                     original(ledger, limits, clock=self.fake.clock, rss_sampler=self.fake.sample)), \
                 patch.object(runner, "install_worker_fences", return_value=SimpleNamespace(violations=[])), \
                 patch.object(runner.importlib, "import_module", return_value=helper), \
@@ -1371,6 +1410,122 @@ class GenerationTests(Workspace):
             raw["jobs"].append(revised)
             raw["provisioned_refinement_slots"].remove("R1-2ms")
         return raw
+
+    def prepare_bootstrap_failure(self):
+        (self.root / "scripts/run_reliability_tests.py").write_text("# frozen import fence\n")
+        self.freeze([job("A"), job("B", deps=["A"])])
+        self.approve()
+        self.approval.update(controller_revisions_authorized=True, max_refinement_attempts=4)
+        self.approval_path.write_text(json.dumps(self.approval))
+        def dispatch(kind, name, path):
+            if kind == "episode":
+                request = runner.read_receipt(path)
+                runner.write_json(path.parent / "attempt.json", dict(job_sha256=request["job_sha256"], manifest_sha256=request["manifest_sha256"]))
+                path.with_suffix(".log").write_text("synthetic exact pre-model import failure\n")
+                self.fake.now += 4
+        self.fake.on_launch = dispatch
+        self.fake.on_finish = lambda kind, name, path, record: None if kind == "episode" else record
+        self.fake.exitcodes[("episode", "A")] = 1
+        self.assertFalse(self.run_fake(["A"]))
+        self.fake.on_launch, self.fake.on_finish = None, self.evidence
+        self.fake.exitcodes.clear()
+        folder = self.output / "jobs/A"
+        old = self.ledger()
+        sources = {p: self.manifest["files_sha256"][p] for p in runner.BOOTSTRAP_FAILURE["sources_sha256"]}
+        frozen = dict(manifest_sha256=self.manifest_sha, ledger_sha256=runner.file_sha(self.output / "execution.json"),
+            log_sha256=runner.file_sha(folder / "worker-request.log"), producer_git=self.commit, job_id="A", sources_sha256=sources)
+        self.enterContext(patch.object(runner, "BOOTSTRAP_FAILURE", frozen))
+        self.enterContext(patch.object(runner, "require_campaign_inactive"))
+        bindings = {str(p): runner.file_sha(p) for p in (self.output / "manifest.json", self.output / "execution.json",
+            self.output / "campaign-start.json", self.approval_path, folder / "worker-request.log", folder / "worker-request.json",
+            folder / "dispatch.json", folder / "attempt.json", Path(old["attempts"]["A"]["preflight_path"]))}
+        self.bootstrap_audit = self.output / "bootstrap-audit.json"
+        runner.write_json(self.bootstrap_audit, dict(format_version="functional_climbing_bootstrap_audit_v1",
+            classification="audited_bootstrap_class", bindings_sha256=bindings, entry_sha256=runner.value_sha(old["attempts"]["A"]),
+            source_sha256=sources, producer_git=self.commit, integration_steps=0, model_initialized=False, session_initialized=False))
+        self.repair_config = self.root / "configs/repair.json"
+        self.repair_config.write_text(json.dumps(self.child_config()))
+        (self.root / "tests/test_functional_climbing_runner.py").write_text("# committed harness repair\n")
+        self.commit = "d" * 40
+        return old
+
+    def repair_bootstrap(self):
+        return runner.refreeze_campaign(self.output, self.repair_config, repair_bootstrap=True,
+            bootstrap_audit=self.bootstrap_audit, bootstrap_audit_sha256=runner.file_sha(self.bootstrap_audit),
+            clock=self.fake.clock, rss_sampler=self.fake.sample, boot=lambda: "boot-A")
+
+    def test_bootstrap_recovery_preserves_failure_charge_clock_and_all_old_hashes(self):
+        old = self.prepare_bootstrap_failure()
+        hashes = {p: runner.file_sha(p) for p in self.output.rglob("*") if p.is_file() and p.name != "execution.json"}
+        child = self.repair_bootstrap()
+        ledger = self.ledger()
+        runner.verify_seal(self.output, ledger)
+        self.assertEqual(ledger["attempts"], old["attempts"])
+        recovery, = ledger["administrative_recoveries"]
+        self.assertEqual(recovery["nonrefundable_wall_debit_s"], 1496)
+        self.assertEqual(runner.file_sha(Path(recovery["old_ledger_path"])), recovery["old_ledger_sha256"])
+        self.assertEqual(old, runner.read_receipt(recovery["old_ledger_path"]))
+        self.assertEqual(hashes, {p: runner.file_sha(p) for p in hashes})
+        self.assertEqual(ledger["deadline_monotonic_s"], old["deadline_monotonic_s"])
+        proof = runner.generation_audit(self.output, child, self.raw_helper())
+        self.assertTrue(proof["ok"])
+        self.assertFalse(proof["physical_evidence_complete"])
+        self.assertEqual(proof["records"][0]["classification"], "UNCONFIRMED_SPENT")
+        self.assertFalse(runner.role_ready(child["config"]["jobs"][1], {}, ledger, child))
+        forged = {"A": dict(complete=True, physical_success=True, qualification_passed=True)}
+        self.assertFalse(runner.role_ready(child["config"]["jobs"][1], forged, ledger, child))
+        self.assertTrue(self.run_fake(["B"]))
+        self.assertEqual(set(self.ledger()["attempts"]), {"A"})
+        self.assertEqual(self.report(2)["records"][0]["state"], "UNCONFIRMED_SPENT")
+        self.assertTrue(self.run_fake(["R1-2ms", "B"]))
+        self.assertEqual([k for kind, k in self.fake.launches if kind == "episode"], ["A", "R1-2ms", "B"])
+        runner.verify_manifest(self.output)
+        (self.root / "src/boulder_v1/foot_planning.py").write_text("# stale producer\n")
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            runner.verify_manifest(self.output)
+
+    def test_bootstrap_recovery_rejects_wrong_log_source_proof_and_post_init_artifacts(self):
+        self.prepare_bootstrap_failure()
+        cases = [(self.output / "jobs/A/worker-request.log", b"crash after initialization\n"),
+                 (self.bootstrap_audit, b"{}\n"), (self.output / "jobs/A/worker-result.json", b"{}\n"),
+                 (self.output / "jobs/A/model.xml", b"<mujoco/>"),
+                 (self.output / "jobs/A/functional-evidence.json", b"{}\n")]
+        for path, data in cases:
+            before = path.read_bytes() if path.exists() else None
+            path.write_bytes(data)
+            with self.subTest(path=path), self.assertRaises((ValueError, KeyError)):
+                self.repair_bootstrap()
+            path.unlink() if before is None else path.write_bytes(before)
+        with patch.dict(runner.BOOTSTRAP_FAILURE, producer_git="e" * 40), self.assertRaises(ValueError):
+            self.repair_bootstrap()
+        original_proof = runner.read_receipt(self.bootstrap_audit)
+        for change in (dict(integration_steps=1), dict(integration_steps=False), dict(model_initialized=True),
+                       dict(session_initialized=True), dict(source_sha256={})):
+            runner.write_json(self.bootstrap_audit, {**original_proof, **change}, exclusive=False)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "does not prove"):
+                self.repair_bootstrap()
+        runner.write_json(self.bootstrap_audit, original_proof, exclusive=False)
+        source = self.root / "src/boulder_v1/foot_planning.py"
+        source.write_text("# controller edits prohibited during bootstrap recovery\n")
+        with self.assertRaisesRegex(ValueError, "ALL physical sources"):
+            self.repair_bootstrap()
+
+    def test_bootstrap_recovery_debit_and_spent_charge_cannot_be_refunded(self):
+        self.prepare_bootstrap_failure(); self.repair_bootstrap()
+        pristine = self.ledger()
+        for change in (lambda l: l["administrative_recoveries"][0].update(nonrefundable_wall_debit_s=0),
+                       lambda l: l.update(administrative_recoveries=[]),
+                       lambda l: l["attempts"]["A"].update(wall_charged_s=0)):
+            ledger = copy.deepcopy(pristine); change(ledger)
+            with self.assertRaises(ValueError):
+                runner.validate_ledger(ledger, runner.verify_manifest(self.output), self.manifest_sha,
+                    runner.file_sha(self.approval_path), "boot-A", self.fake.now)
+        budget = runner.CampaignBudget(pristine, self.configuration["limits"], clock=self.fake.clock, rss_sampler=self.fake.sample)
+        self.fake.now = runner.effective_deadline(pristine) - 900 - 1499
+        self.assertFalse(budget.can_reserve())
+        self.fake.now = runner.effective_deadline(pristine)
+        with self.assertRaises(runner.BudgetExceeded):
+            budget.check(publication=True)
 
     def publish(self, raw=None, *, controller=True):
         self.refinement_path = self.root / "configs/refinement.json"
@@ -1607,7 +1762,7 @@ class GenerationTests(Workspace):
                 return record
             with patch.object(runner, "boot_id", return_value="boot-A"), \
                     patch.object(runner.time, "monotonic", side_effect=self.fake.clock), \
-                    patch.object(runner, "CampaignBudget", side_effect=lambda ledger, limits, **kw:
+                    patch.object(runner, "WorkerCampaignBudget", side_effect=lambda ledger, limits, **kw:
                         original_budget(ledger, limits, clock=self.fake.clock, rss_sampler=self.fake.sample)), \
                     patch.object(runner, "install_worker_fences", return_value=SimpleNamespace(violations=[])), \
                     patch.object(runner.importlib, "import_module", return_value=helper):
@@ -1666,9 +1821,9 @@ class GenerationTests(Workspace):
         self.commit = "d" * 40
         before = (self.output / "execution.json").read_bytes()
         actual = runner.refreeze_campaign
-        def refreeze(directory, config_path, approval_path):
+        def refreeze(directory, config_path, approval_path, **repair):
             return actual(directory, config_path, approval_path, clock=self.fake.clock,
-                          rss_sampler=self.fake.sample, boot=lambda: "boot-A")
+                          rss_sampler=self.fake.sample, boot=lambda: "boot-A", **repair)
         with patch.object(runner, "refreeze_campaign", side_effect=refreeze), \
                 patch.object(runner.importlib, "import_module", side_effect=AssertionError("No refreeze helper imports")), \
                 patch.object(sys, "stdout", io.StringIO()) as stdout:
@@ -1943,7 +2098,7 @@ class RenderTests(Workspace):
         original = runner.CampaignBudget
         with patch.object(runner, "boot_id", return_value="boot-A"), \
                 patch.object(runner.time, "monotonic", side_effect=self.fake.clock), \
-                patch.object(runner, "CampaignBudget", side_effect=lambda state, limits, **kw:
+                patch.object(runner, "WorkerCampaignBudget", side_effect=lambda state, limits, **kw:
                     original(state, limits, clock=self.fake.clock, rss_sampler=self.fake.sample)), \
                 patch.object(runner, "install_worker_fences", side_effect=fences), \
                 patch.object(runner.importlib, "import_module", return_value=helper), \
