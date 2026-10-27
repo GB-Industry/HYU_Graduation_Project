@@ -44,6 +44,35 @@ but it is not a qualified functional-climbing demonstration.
 Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
 
+## Backend Architecture Decision
+
+The [backend and performance audit](macro1-backend-architecture.md) is a major
+architecture decision within this same Macro 1. Actual physics/control execution
+uses native CPU MuJoCo; historical learning uses CPU PyTorch/SB3 with native MuJoCo
+environments, not MJX, Isaac or Genesis. Dependencies and EGL are not backend-use
+evidence.
+
+Retain native MuJoCo as the validation oracle. A later device-resident learning
+fork should evaluate MJWarp, directly or through headless Isaac Lab/Newton, with
+Genesis as an alternative. The local GTX 1660 has 6 GiB / SM 7.5: Isaac Sim's
+RTX/16 GiB stack is unsuitable, but current Isaac Lab's separate Newton-only path
+must not be rejected on that basis. Software/driver compatibility and task memory
+remain to be tested. No accelerated backend was installed, simulated or trained.
+
+Guarded static profiling measured about 0.053 ms per forward solve (not a step),
+38.087 ms for interval geometry and 41.400-54.093 ms per reference proposal.
+Raw step time and cross-engine SPS remain unmeasured under the no-new-runs
+constraint. New harness timing can collect raw CPU call wall time during a later
+properly bound dispatch without extra physics calls. All 41 physical-source
+modules remain byte-identical to `2085129`; only tooling/harness/tests changed.
+
+The user-approved two dispatches remain **unspent** throughout this assessment.
+The original plan is unchanged and still has no execution clock, attempt or ledger.
+No replacement approval was manufactured. A different harness producer must be
+source-bound before execution, with the same two-dispatch budget, not a new budget.
+The current audit passes 944/944 selected nonphysical checks in 43 guarded shards;
+this does not add native validation or make the unrestricted full suite green.
+
 ## Closed Native Outcome
 
 The user approved the exact ROOT manifest, twelve total dispatches, a shared
@@ -363,10 +392,12 @@ PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
 
 ### Native Qualification Proposal
 
-`configs/functional_climbing_native_continuation_v3.json` is the single focused,
-**unapproved** request for this ready protocol: exactly LF/RF 1 ms, with the tested
-worlds, goals and controller settings. A committed plan-only manifest will be
-prepared at `outputs/functional-macro1-continuation-v3-plan/manifest.json`.
+`configs/functional_climbing_native_continuation_v3.json` defines the focused
+two-dispatch scope: exactly LF/RF 1 ms, with the tested worlds, goals and controller
+settings. The user subsequently approved these two dispatches, but the backend
+assessment keeps both unspent. The original committed plan-only manifest remains
+at `outputs/functional-macro1-continuation-v3-plan/manifest.json`; no execution
+receipt, clock, attempt or ledger was created during the assessment.
 
 | Proposed Bound | Limit |
 | --- | --- |
@@ -393,9 +424,9 @@ sufficient; incomplete work is spent and cannot be retried automatically.
 Connected/longer continuation jobs in the broader engineering draft remain
 non-executable: their full continuation preflight is not implemented/admitted.
 No mixed-sequence capability, revised-controller native foot success, physical
-tracking bound, naturalness or Macro 1 completion is claimed. The next action is
-explicit authorization for the focused two-dispatch qualification, not more
-performance investigation. Actual native outcomes must determine subsequent work.
+tracking bound, naturalness or Macro 1 completion is claimed. After the backend
+assessment, actual qualification should resume only with execution direction and
+an appropriately frozen producer. Its physical outcomes must drive subsequent work.
 
 ## Previous Architecture Checkpoint
 
@@ -884,5 +915,6 @@ The historical requirement for 2 ms parents belonged to the closed proposal; the
 new, separately authorized candidate explicitly prioritizes the valid 1 ms scope
 and does not promote old 2 ms negatives. Connected/longer tasks remain blocked.
 Only genuine native completion plus an audited recording can change this macro's
-verdict to scoped functional success. Only the bounded, as-yet-unapproved two-job
-native proposal is presented here; no training, paid GPU, push or merge is included.
+verdict to scoped functional success. The approved two-job scope remains paused
+and unspent during this backend assessment; no extra native budget, training,
+paid GPU, full simulator migration, push or merge is included.

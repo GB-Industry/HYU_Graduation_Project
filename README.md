@@ -548,7 +548,20 @@ geometry-optimization investigation; further performance work is deferred.
 
 `configs/functional_climbing_native_continuation_v3.json` proposes only two fresh
 1 ms foot dispatches under a three-hour shared ceiling, two workers, 4 GiB RSS,
-50 minutes per episode and a 15-minute publication reserve. It is **not approved**.
+50 minutes per episode and a 15-minute publication reserve. The two user-approved
+dispatches remain **unspent and paused for backend assessment**.
 Connected-climbing continuation remains blocked pending actual foot qualification
 and its own full preflight. No native episode, integration, training, paid GPU,
 push or merge occurred, and no dispatch is scheduled.
+
+The [Macro 1 backend architecture decision](docs/verification/macro1-backend-architecture.md)
+verifies native CPU MuJoCo for physics/control and CPU PyTorch/SB3 for historical
+learning. No MJX/Isaac/Genesis execution path exists. Retain native MuJoCo for
+validation; evaluate a device-resident MJWarp/Isaac Lab-Newton learning fork only
+under separate approval, with Genesis as an alternative. The local GTX 1660 is not
+suitable for Isaac Sim's RTX/16 GiB stack, but headless Isaac Lab/Newton has different
+requirements. Static profiling identifies substantial geometry/Python/NumPy work;
+physics-step and GPU simulation throughput were not measured or invented.
+The audit passes **944 selected nonphysical checks in 43 shards**, with zero guard
+violations. Physical source files and historical results are unchanged. Updated
+harness code needs a source-bound execution manifest; no budget or clock was reset.

@@ -11,6 +11,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -24,6 +25,39 @@ ROOT = Path(__file__).resolve().parents[1]
 FIELDS = ("qpos", "qvel", "ctrl", "eq_active")
 LIMBS = ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT")
 SCOPE = "DISCRETE nominal static scratch references; not continuous clearance, dynamics, native prefix or future fatigue"
+
+
+class NativeStepTiming:
+    """Time the original CPU entry below audit/recording wrappers, without extra calls."""
+
+    def __init__(self, original, *, clock=time.perf_counter_ns):
+        self.original, self.clock, self.phase = original, clock, "source"
+        self.raw_native = (inspect.isbuiltin(original) and getattr(original, "__name__", "") == "mj_step"
+                           and getattr(original, "__module__", "").startswith("mujoco"))
+        self.rows = {name: dict(entered=0, returned=0, raised=0, wall_ns=0) for name in ("source", "actions")}
+
+    def __call__(self, *args, **kwargs):
+        row = self.rows[self.phase]
+        row["entered"] += 1
+        before = self.clock()
+        try:
+            result = self.original(*args, **kwargs)
+        except BaseException:
+            row["raised"] += 1
+            raise
+        else:
+            row["returned"] += 1
+            return result
+        finally:
+            row["wall_ns"] += self.clock() - before
+
+    def snapshot(self):
+        return dict(raw_cpu_native_entry=self.raw_native,
+            measured=bool(self.raw_native and any(row["returned"] for row in self.rows.values())),
+            phases={name: {**row, "wall_s": row["wall_ns"] / 1e9} for name, row in self.rows.items()},
+            scope="Synchronous original mujoco.mj_step call wall time only when raw_cpu_native_entry=true; "
+                  "otherwise wrapped/synthetic calls, not physics timing. Excludes outer audit, fatigue, "
+                  "contact, control and recorder work. Wall includes scheduling; not CPU time or GPU timing.")
 
 
 def value(obj):
@@ -1697,8 +1731,11 @@ def run_episode(job, output_dir, manifest, budget=None):
     source = None
     initial = final = None
     owners = (session.model, session.data, session.scene, session.profile)
+    native_timing = NativeStepTiming(mujoco.mj_step)
     try:
-        with PilotEnv._audit_native(audit), patch.object(mujoco, "mj_step", recorder.tap(mujoco.mj_step)):
+        # Install first so the existing audit and recorder wrap the timer, not vice versa.
+        with patch.object(mujoco, "mj_step", native_timing), PilotEnv._audit_native(audit), \
+                patch.object(mujoco, "mj_step", recorder.tap(mujoco.mj_step)):
             if budget is not None:
                 budget.check()
             with meter.observe("source"):
@@ -1723,6 +1760,7 @@ def run_episode(job, output_dir, manifest, budget=None):
                                 reference_continuation=session.reference_continuation)
                         else:
                             kwargs["foot_request"] = FootRequest(limb, final["contacts"][limb], target, path=session.foot_path)
+                    native_timing.phase = "actions"
                     with meter.observe("actions", moving_limb=limb):
                         move = session.move(limb, target, **kwargs)
                         meter.record_completion(dict(readiness=move.get("readiness"), transfer_success=move.get("success")))
@@ -1761,6 +1799,7 @@ def run_episode(job, output_dir, manifest, budget=None):
         literal_end=value(recorder.snapshot()), quality=value(meter.summary()), native_steps=audit._native_steps,
         fatigue_updates=audit._updates, source_steps=(source or {}).get("steps", 0),
         action_steps=sum(m["steps"] for m in result["moves"]), physical_metrics=recorder.physical_summary())
+    result["performance"] = {"native_step_timing": native_timing.snapshot()}
     result["force_query_coverage"] = {phase: {epoch: result["quality"][phase].get("contacts", {}).get(epoch) or dict(
         available=False, sampled_intervals=0, unavailable_reason="No existing owned query recorded; no force refresh invented")
         for epoch in ("applied", "endpoint")} for phase in ("source", "actions")}
