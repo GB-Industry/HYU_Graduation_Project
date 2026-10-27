@@ -487,7 +487,7 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-**Macro Milestone 1 remains in progress; native readiness is still blocked.**
+**Macro Milestone 1 remains in progress; both 1 ms foot pipelines are ready for bounded native qualification.**
 The approved campaign stopped with three spent dispatches: one bootstrap-unconfirmed
 attempt and two complete native negatives. No foot transfer or connected climb
 qualified; code, nominal references and test counts do not establish completion.
@@ -498,11 +498,11 @@ release gates, and current-epoch support estimates. Contact-consistent timed
 preparation replaces independent stopping-target distortion for the declared
 four-second macro preparation. Legacy modes remain available.
 
-Exact LF/RF bench preflights pass at both 1 ms and 2 ms with complete discrete
-support coverage. Nominal connected C/D three-move previews pass without faking
-settled contact forces at shadow handoffs. These are not actual source settling,
-foot landings, native climbs, or naturalness evidence. Guarded selected regression
-passes 688 checks; the unsuccessful historical full suite is not relabeled green.
+Earlier nominal LF/RF bench preflights passed at both 1 ms and 2 ms with complete
+discrete support coverage. Nominal connected C/D three-move previews passed without faking
+settled contact forces at shadow handoffs. These were not actual source settling,
+foot landings, native climbs, or naturalness evidence. The earlier 688-check selection
+and unsuccessful historical full suite remain historical, not current qualification.
 
 Both 2 ms moving feet actually separated. LF stopped on reference acceleration;
 RF stopped on a supporting-shoe collision with a retained target. Both also exceed
@@ -521,22 +521,34 @@ limits](docs/verification/functional-climbing-system.md).
 `configs/functional_climbing_qualification.json` defines eight primary roles and
 four provisioned refinement slots within the approved 12-dispatch/four-hour ceiling.
 The original approval, clock and nonrefundable bootstrap charge are preserved.
-The next engineering revision adds opt-in native-consistent startup assessment with
+The previous engineering revision added opt-in native-consistent startup assessment with
 a 10% initial motor reserve, bounded coordinated two-foot references, and articulated
 clearance/error envelopes. Initial scratch hinge acceleration improves from 182.4
 to 2.884 rad/s^2; that does not establish future speed safety or equilibrium.
 Both feet pass small synthetic reference perturbations at 1/2 ms without relaxing
 motor limits. All four exact nominal bench curves and all-knot support checks pass.
 
-Stronger diagnostics retain the real blockers: immediate reference-to-stance
-alignment is infeasible at the archived source, the RF retained hold lacks clearance
-under the broad error envelope, and landing continuation remains unadmitted.
-All four coordinated preflights therefore remain blocked for native dispatch.
-**793/793 selected nonphysical checks pass in 34 guarded shards**; this is not a
-green unrestricted repository/native suite. All 122 closed-campaign artifacts are
-byte-identical, and this iteration performs no native episodes or integration.
+The current continuation integrates explicit source alignment and bounded event-time
+capture planning. Reference braking no longer overwrites the leg trajectory or
+shortens physical loading: each capture branch retains the original two-second LOAD.
+Both exact 1 ms benches pass the actual preflight wrapper through three capture
+windows and stopped final references. This is synthetic-input reference feasibility,
+not a new native foot transfer or observed physical contact.
 
-`configs/functional_climbing_engineering_v2.json` contains a consolidated, separate
-campaign draft within the same Macro 1. No new native budget is requested until
-the remaining engineering contracts are admitted. No worker remains active, no
-dispatch is scheduled, and no training, paid GPU, push or merge is authorized.
+One-command-interval clearance uses the original actual-speed limits, not the 20 mm
+root-correction allowance as tracking uncertainty. The 1 ms source bound passes;
+2 ms remains blocked near the retained holds. Interval guarantees are conditional,
+the source departure corridor remains uncertified/native-guarded, and support
+allocations are sampled planning estimates rather than applied forces.
+
+**933/933 selected nonphysical checks pass in 42 guarded shards**; the unrestricted
+repository/native suite is not claimed green. All 122 closed-campaign files remain
+byte-identical. Completed work was preserved without restarting the stalled
+geometry-optimization investigation; further performance work is deferred.
+
+`configs/functional_climbing_native_continuation_v3.json` proposes only two fresh
+1 ms foot dispatches under a three-hour shared ceiling, two workers, 4 GiB RSS,
+50 minutes per episode and a 15-minute publication reserve. It is **not approved**.
+Connected-climbing continuation remains blocked pending actual foot qualification
+and its own full preflight. No native episode, integration, training, paid GPU,
+push or merge occurred, and no dispatch is scheduled.

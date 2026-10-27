@@ -33,6 +33,14 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT.with_name("boulder_prototype-stage6") / ".venv/bin/python"
 # None means all locally declared TestCase classes in this explicitly named module.
 ALLOWLIST = {
+    "tests.test_contact_reference": None,
+    "tests.test_transfer_continuation": None,
+    "tests.test_source_departure_window": None,
+    "tests.test_interval_clearance": None,
+    "tests.test_startup_interval_clearance": None,
+    "tests.test_contact_pipeline": ("PipelineContractTests", "ContactPipelineCliTests"),
+    "tests.test_continuation_integration": None,
+    "tests.test_contact_pipeline_preflight": None,
     "tests.test_static_startup": None,
     "tests.test_coordinated_foot_reference": None,
     "tests.test_clearance_envelopes": None,
@@ -72,7 +80,7 @@ EXCLUDED = {
     "tests.test_skill_policy_comparison.PlanningTests."
     "test_plan_rejects_incomplete_or_stale_runner_source_and_runtime_freezes":
         "This named legacy core-37 actual-plan integration test hard-codes 37 sources; "
-        "the current tree has 40. Update that test separately, not a general source-count waiver.",
+        "the current tree has 41. Update that test separately, not a general source-count waiver.",
 }
 LIMITS = {"workers": 1, "cpu_count": 1, "rss_gib": 2,
           "shard_timeout_s": 300, "total_timeout_s": 1800, "retries": 0}

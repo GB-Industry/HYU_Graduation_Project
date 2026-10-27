@@ -67,8 +67,14 @@ def toy_guard_suite(kind, state):
 
 class ReliabilityRunnerTests(unittest.TestCase):
     def test_allowlist_is_explicit_and_excludes_native_classes(self):
-        self.assertEqual(len(runner.ALLOWLIST), 34)
-        self.assertTrue({"tests.test_static_startup", "tests.test_coordinated_foot_reference",
+        self.assertEqual(len(runner.ALLOWLIST), 42)
+        self.assertEqual(runner.ALLOWLIST["tests.test_contact_pipeline"],
+                         ("PipelineContractTests", "ContactPipelineCliTests"))
+        self.assertTrue({"tests.test_contact_reference", "tests.test_transfer_continuation",
+                          "tests.test_source_departure_window",
+                          "tests.test_interval_clearance", "tests.test_startup_interval_clearance",
+                          "tests.test_continuation_integration", "tests.test_contact_pipeline_preflight",
+                          "tests.test_static_startup", "tests.test_coordinated_foot_reference",
                           "tests.test_clearance_envelopes", "tests.test_functional_architecture_integration",
                           "tests.test_functional_architecture_preflight", "tests.test_functional_architecture_diagnostics",
                           "tests.test_functional_foot_control", "tests.test_timed_preparation",
@@ -83,7 +89,7 @@ class ReliabilityRunnerTests(unittest.TestCase):
         self.assertEqual(runner.ALLOWLIST["tests.test_training_execution"], ("ScratchTests",))
         self.assertEqual(len(runner.EXCLUDED), 1)
         self.assertIn("core-37", next(iter(runner.EXCLUDED.values())))
-        self.assertIn("40", next(iter(runner.EXCLUDED.values())))
+        self.assertIn("41", next(iter(runner.EXCLUDED.values())))
 
     def test_limits_are_bounded_sequential_and_no_retry(self):
         self.assertEqual(runner.LIMITS, dict(workers=1, cpu_count=1, rss_gib=2,

@@ -87,8 +87,8 @@ def ResourceBudget(wall_s=1800., rss_gib=2., **kwargs):
 
 
 @contextmanager
-def no_native_steps():
-    """Deny public/private C step aliases and rollout before project imports."""
+def no_native_steps(*, preserve_guards=False):
+    """Deny integration; optionally retain the installed guard identity for assessors."""
     import mujoco
     import mujoco._functions
     import mujoco.rollout
@@ -106,7 +106,9 @@ def no_native_steps():
             if isinstance(module, ModuleType) and module.__name__.startswith("mujoco"):
                 for name, member in tuple(vars(module).items()):
                     if name in ("mj_step", "mj_step1", "mj_step2") or any(member is original for original in originals):
-                        stack.enter_context(patch.object(module, name, denied))
+                        registered = getattr(module, "_nonphysical_entries", {}).get(name)
+                        stack.enter_context(patch.object(module, name,
+                            registered[0] if preserve_guards and registered else denied))
         stack.enter_context(patch.object(mujoco.rollout.Rollout, "rollout", denied))
         yield
 
@@ -817,6 +819,7 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     if type(baseline_only) is not bool:
         raise ValueError("baseline_only must be a literal bool")
     coordinated = isinstance(job.get("foot_path"), Mapping) and job["foot_path"].get("tracking_mode") == "coordinated"
+    continuation = "reference_continuation" in job
     receipt = dict(format_version="functional_climbing_preflight_v1", job=value(job), job_sha256=value_sha(job),
         request_sha256=value_sha(job),
         status="BLOCKED_PREFLIGHT", complete=False, native_validation_readiness=False, native_verified=False,
@@ -826,8 +829,15 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
         baseline_only=baseline_only, controller_source_sha256=controller_source_sha256,
         native_dispatch_ready_scope="deterministic nominal geometry/static-reference coverage only; NOT native support, capture, readiness, fatigue or authorization")
     sources = [Path(__file__).resolve(), *sorted((ROOT / "src/boulder_v1").glob("*.py"))]
+    if continuation:
+        sources.append(ROOT / "scripts/preflight_contact_pipeline.py")
+        receipt.update(native_review_readiness=False, physical_success=False, native_capture_verified=False,
+            native_readiness_verified=False, physical_continuous_certified=False,
+            scope="CONDITIONAL production command references/geometry and sampled static support; NOT native verification or physical success",
+            native_dispatch_ready_scope="NATIVE REVIEW of the exact single-foot bench reference protocol only; "
+                "conditional on continuous original ACTUAL speed caps, NOT authorization, equilibrium or physical success")
     receipt["source_sha256"] = {str(p.relative_to(ROOT)): file_sha(p) for p in sources}
-    with no_native_steps():
+    with no_native_steps(preserve_guards=continuation):
         from scripts.run_reliability_tests import NonphysicalViolation
         try:
             with _preflight_budget(budget) as active:
@@ -837,6 +847,13 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                 from boulder_v1.geometry_preflight import contact_pairs, inspect_pose_geometry
                 from boulder_v1.schema import Limb
                 FootPathSpec(**job["foot_path"]).validate(job["timestep"])
+                if continuation:
+                    from boulder_v1.contact_reference import ContactContinuationSpec
+                    spec = ContactContinuationSpec(**job["reference_continuation"])
+                    spec.validate(job["timestep"])
+                    if not coordinated:
+                        raise ValueError("reference_continuation requires coordinated foot tracking")
+                    receipt["reference_continuation"] = value(spec)
                 if float(bundle.model.opt.timestep) != job["timestep"]:
                     raise ValueError("Compiled timestep differs from exact job clock")
                 with _geometry_budget(active):
@@ -844,7 +861,19 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                     receipt["source_geometry"] = geometry.to_dict()
                     receipt["fixture_inputs"] = bundle.inputs
                     receipt.update({k: bundle.inputs.get(k) for k in ("model_xml_sha256", "model_binary_sha256")})
-                    if coordinated:
+                    if continuation:
+                        from boulder_v1.geometry_preflight import assess_interval_clearance
+                        active.check()
+                        receipt["source_interval_clearance"] = assess_interval_clearance(bundle.model, bundle.seed,
+                            job["timestep"], contact_pairs(bundle.model, bundle.scene.start_configuration),
+                            root_linear_speed_m_s=.10, root_angular_speed_rad_s=.50, hinge_speed_rad_s=1.,
+                            clearance_m=.001, numeric_uncertainty_m=spec.numeric_uncertainty_m).to_summary()
+                        receipt["source_interval_binding"] = dict(job_sha256=receipt["job_sha256"],
+                            exact_seed_qpos_sha256=value_sha(bundle.seed), fixture_inputs_sha256=value_sha(bundle.inputs),
+                            dt_s=job["timestep"], continuous_actual_speed_caps_assumed=True,
+                            physical_continuous_certified=False, runtime_source_interval_guard_required=True)
+                        active.check()
+                    elif coordinated:
                         receipt["source_clearance_envelopes"] = _source_clearance_envelopes(
                             bundle, job, bundle.seed, bundle.scene.start_configuration, active)
                     if "source_startup" in job and geometry.feasible:
@@ -866,7 +895,7 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                             exact_seed_qpos_sha256=value_sha(bundle.seed), initialized_reference_qpos_sha256=value_sha(reference.qpos),
                             dt_s=job["timestep"], scratch_time_s=float(scratch.time), scratch_state_adopted=False,
                             scope="fresh initialized scratch; instantaneous assessment only, NOT equilibrium, sustained readiness or future support")
-                        if coordinated:
+                        if coordinated and not continuation:
                             receipt["startup_source_clearance_envelopes"] = _source_clearance_envelopes(
                                 bundle, job, reference.qpos, bundle.scene.start_configuration, active, incoming=bundle.seed)
                         if receipt["startup_assessment"].get("admissible") is not True:
@@ -884,11 +913,15 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                         and qualify_episode(result)["success"] is True}
                     receipt["released_dependency_evidence_sha256"] = {key: value_sha(supplied[key]) for key in sorted(released)}
                     missing = set(job.get("requires_success", [])) - released
+                    if continuation and missing and not baseline_only:
+                        receipt["gaps"].append("Missing independently qualifying parent evidence: " + ", ".join(sorted(missing)))
                     if baseline_only:
                         receipt["baseline_scope"] = ("exact factory construction, source geometry and instantaneous startup only; no nominal motion analysis"
                             if "source_startup" in job else "exact factory construction and source geometry only; no nominal motion analysis")
                     elif not geometry.feasible:
                         receipt["gaps"].append("Source full-body geometry rejected before any scratch admission: " + geometry.reason)
+                    elif continuation and not job["fixture"].startswith("bench_"):
+                        receipt["gaps"].append("Connected continuation preflight not yet implemented/admitted")
                     elif len(job["moves"]) > 3 and missing:
                         receipt["baseline_scope"] = "exact fixture and source geometry only; nominal chain deferred"
                         receipt["gaps"].append("Conditional macro nominal chain deferred until independently qualifying parent evidence: " + ", ".join(sorted(missing)))
@@ -899,10 +932,19 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                         expected = ("LEFT_FOOT", "foot_target") if job["fixture"] == "bench_lf" else ("RIGHT_FOOT", "right_foot_target")
                         if (name, target) != expected:
                             raise ValueError("Bench move differs from exact original/mirrored target")
-                        receipt["path"] = _assess_path(bundle, job, Limb(name), target, bundle.seed, bundle.seed,
-                                                       dict(bundle.scene.start_configuration), active)
-                        if not receipt["path"]["feasible"]:
-                            receipt["gaps"].append("Declared native-grid path/geometry/all-knot support is not fully admitted")
+                        if continuation:
+                            from scripts.preflight_contact_pipeline import assess_archived_alignment, assess_contact_pipeline
+                            active.check()
+                            receipt["archived_alignment"] = assess_archived_alignment(job, budget=active)
+                            active.check()
+                            receipt["reference_pipeline"] = assess_contact_pipeline(job, budget=active)
+                            receipt["gaps"].extend(receipt["reference_pipeline"].get("gaps", []))
+                            active.check()
+                        else:
+                            receipt["path"] = _assess_path(bundle, job, Limb(name), target, bundle.seed, bundle.seed,
+                                                           dict(bundle.scene.start_configuration), active)
+                            if not receipt["path"]["feasible"]:
+                                receipt["gaps"].append("Declared native-grid path/geometry/all-knot support is not fully admitted")
                     else:
                         receipt["nominal_preview"] = _nominal_preview(bundle, job, active)
                         receipt["gaps"].extend(receipt["nominal_preview"]["gaps"])
@@ -921,9 +963,49 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     if not receipt["sources_unchanged"]:
         receipt["complete"] = False
         receipt["gaps"].append("Producer/physical source changed during static analysis; no readiness release")
-    if "source_startup" in job or coordinated:
+    if continuation:
+        pipeline = receipt.get("reference_pipeline", {})
+        archived = receipt.get("archived_alignment", {})
+        receipt["nominal_reference_feasible"] = pipeline.get("reference_pipeline_feasible") is True
+        source_interval = receipt.get("source_interval_clearance", {}).get("feasible") is True
+        startup_admissible = receipt.get("startup_assessment", {}).get("admissible") is True
+        archived_valid = all(archived.get(key) is True for key in
+            ("feasible", "initial_history_exact", "endpoint_stop_checked"))
+        gaps = []
+        if not baseline_only:
+            if job.get("fixture", "").startswith("bench_"):
+                if pipeline.get("complete") is not True:
+                    gaps.append("Full production contact pipeline assessment incomplete or absent")
+                if not receipt["nominal_reference_feasible"]:
+                    gaps.append("Full production contact reference pipeline not feasible")
+                if pipeline.get("native_review_readiness") is not True:
+                    gaps.append("Full production contact pipeline has not admitted native review")
+                if not archived_valid:
+                    gaps.append("Standalone archived source alignment/history/terminal stop not admitted: "
+                        + str(archived.get("reason", "assessment absent or history/terminal stop unchecked")))
+            if not source_interval:
+                gaps.append("Exact-seed source interval clearance rejected or absent under original continuous ACTUAL speed caps: "
+                    + str(receipt.get("source_interval_clearance", {}).get("reason", "assessment absent")))
+            if not startup_admissible:
+                gaps.append("Instantaneous source startup assessment not admitted or absent for continuation protocol")
+        if "reference_pipeline" in receipt and pipeline.get("complete") is not True:
+            receipt["complete"] = False
+        receipt["gaps"].extend(gaps)
+        receipt["coordinated_readiness"] = dict(
+            classification="CONTACT_CONTINUATION_BLOCKED" if receipt["gaps"] or baseline_only else "CONDITIONAL_REFERENCE_PIPELINE_CLEAR",
+            gaps=list(receipt["gaps"]), reference_pipeline_feasible=receipt["nominal_reference_feasible"],
+            source_interval_feasible=source_interval, startup_admissible=startup_admissible,
+            archived_alignment_feasible=archived_valid, achieved_tracking_bound_certified=False,
+            handoff_continuation_certified=False, landing_continuation_certified=False,
+            job_sha256=receipt["job_sha256"], source_startup=value(job.get("source_startup")),
+            foot_path=value(job["foot_path"]), reference_continuation=receipt.get("reference_continuation"),
+            native_success_prerequisite=False,
+            scope="exact single-foot bench production protocol only; command-interval separation is CONDITIONAL on original continuous ACTUAL speed caps; "
+                "own-source departure corridor remains UNCERTIFIED and native-guarded; support is sampled at 20 ms plus phase/event/end boundaries, "
+                "NOT all-knot support; actual contact, applied forces, tracking and future fatigue remain unverified, not circular native-success prerequisites")
+    elif "source_startup" in job or coordinated:
         receipt["nominal_reference_feasible"] = receipt.get("path", receipt.get("nominal_preview", {})).get("feasible") is True
-    if coordinated:
+    if coordinated and not continuation:
         # The current FootPathSpec declares runtime rejection limits, but contains
         # no admitted source-handoff/achieved-tracking contract. Nominal green is
         # not that contract; nor should first verification require its own success.
@@ -952,6 +1034,11 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                   "not a demand for native proof of itself, and not a closed-campaign parent witness")
         receipt["gaps"].extend(gaps)
     receipt["native_validation_readiness"] = bool(receipt["complete"] and not receipt["gaps"] and not baseline_only)
+    if continuation:
+        receipt["native_validation_readiness"] = bool(receipt["native_validation_readiness"]
+            and pipeline.get("complete") is True and pipeline.get("reference_pipeline_feasible") is True
+            and pipeline.get("native_review_readiness") is True and startup_admissible and source_interval and archived_valid)
+        receipt["native_review_readiness"] = receipt["native_validation_readiness"]
     receipt["native_dispatch_ready"] = receipt["native_validation_readiness"]
     receipt["status"] = ("BASELINE_ONLY" if baseline_only and receipt["complete"] else
         "READY_FOR_NATIVE_REVIEW" if receipt["native_validation_readiness"] else "BLOCKED_PREFLIGHT")
@@ -1590,6 +1677,9 @@ def run_episode(job, output_dir, manifest, budget=None):
     if "source_startup" in job:
         from boulder_v1.static_control import StaticStartupSpec
         startup_options["source_startup"] = StaticStartupSpec(**job["source_startup"])
+    if "reference_continuation" in job:
+        from boulder_v1.contact_reference import ContactContinuationSpec
+        startup_options["reference_continuation"] = ContactContinuationSpec(**job["reference_continuation"])
     session._bind(*bundle, foot_reference_mode="bounded", execution_mode="training", keep_samples=False,
                   allocation_mode="constrained", foot_path=FootPathSpec(**job["foot_path"]), preparation_s=job["preparation_s"],
                   **startup_options)
@@ -1628,7 +1718,11 @@ def run_episode(job, output_dir, manifest, budget=None):
                     state_before = final["integration_state"]
                     kwargs = dict(preparation_mode=job["preparation_mode"])
                     if limb.is_foot:
-                        kwargs["foot_request"] = FootRequest(limb, final["contacts"][limb], target, path=session.foot_path)
+                        if "reference_continuation" in job:
+                            kwargs["foot_request"] = FootRequest(limb, final["contacts"][limb], target, path=session.foot_path,
+                                reference_continuation=session.reference_continuation)
+                        else:
+                            kwargs["foot_request"] = FootRequest(limb, final["contacts"][limb], target, path=session.foot_path)
                     with meter.observe("actions", moving_limb=limb):
                         move = session.move(limb, target, **kwargs)
                         meter.record_completion(dict(readiness=move.get("readiness"), transfer_success=move.get("success")))

@@ -2,7 +2,7 @@
 
 ## Current Verdict
 
-**IN PROGRESS: controller architecture improved nonphysically; native readiness remains blocked.**
+**IN PROGRESS: both 1 ms foot pipelines are ready for bounded native qualification, not physically validated.**
 This is one macro milestone, not a completed physical-climbing milestone or a new
 milestone for each controller revision. The previous native campaign is closed with
 three spent dispatches: one bootstrap-unconfirmed attempt and two complete native
@@ -17,9 +17,12 @@ Engineering checkpoint: `2960a54c24c4e5c3c093fe58da01c7c0fc0549f3`.
 Native producer: `973b755`; final publication-only producer:
 `fd08b9c925ddc72bdb48e3936ffd938119ca7d9a`.
 All 40 physical source files were byte-identical across those historical producers.
-The current engineering iteration starts from `fa93223` and changes five controller/
-geometry modules; the 40-module inventory, compiled physical model, original
-benchmarks, limits and closed results are preserved. It is not a new native producer.
+The previous architecture checkpoint is `fe33256`, based on `fa93223`. This
+continuation integrates the completed work from that checkpoint, including a new
+`contact_reference.py` module: the current physical-source inventory has 41 modules.
+Compiled benchmark worlds, seeds, actuator/contact limits and closed results remain
+unchanged. Reference protocols and timing variants are explicitly declared, not
+retroactive revisions of the historical evaluation.
 
 The functional acceptance criteria still require a real connected hand/foot climb,
 actual contact separation/acquisition/loading, continuous state and references,
@@ -32,8 +35,8 @@ but it is not a qualified functional-climbing demonstration.
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
 | Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior recovery 0/5; closed campaign has two further complete negatives | Assessed source preload, coordinated two-foot references and error-envelope admission; no new physics | Continuous source handoff, valid whole-source motion, touchdown, loading and readiness |
-| Foot timestep coverage | New controller unverified | Exact 1 ms and 2 ms nominal bench paths assessed; two 2 ms native negatives | Qualified native 2 ms parents before 1 ms counterparts |
+| Recent revised foot transfers | Prior recovery 0/5; closed campaign has two further complete negatives | Full source-alignment/flight/capture/loading reference pipelines pass for both 1 ms benches | Actual native source safety, release, touchdown, loading and readiness |
+| Foot timestep coverage | Historical 2 ms negatives remain unchanged | New 1 ms protocol admitted for native review; 2 ms interval-clearance bound still rejects | Separate explicit approval and new native evidence; no promotion of old 2 ms results |
 | Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
 | Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
 | Adaptive/dynamic movement | No incremental learned capability benefit shown | No additional learning or speculative skill hierarchy | Future STATIC, DEADPOINT/DYNO and adaptive/recovery work |
@@ -187,10 +190,217 @@ PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
   'from scripts.preflight_functional_architecture import OLD, OLD_ANCHOR, inventory; s=inventory(OLD); assert (s["file_count"], s["bytes"], s["aggregate_sha256"]) == OLD_ANCHOR; print("Closed native artifacts unchanged; no native execution")'
 ```
 
-## Engineering Architecture Revision
+## Continuation Integration
 
-This is a continuation of Macro 1, not another milestone or a continuation of the
-closed native campaign. The new authorization permits controller changes, static
+This remains Macro 1. No native episode, integration, training, paid GPU experiment,
+push or merge occurred during this integration. The previous native campaign stays
+closed; none of its attempts, clock, charges or approvals is reused.
+
+### Recovery And Decision
+
+The stalled duplicate-geometry investigation was not restarted and no new subagent
+was launched. Inspection found the completed reference/capture/load changes and
+small already-written geometry-reporting changes in the worktree. All were preserved.
+The geometry optimization is not a functional prerequisite; further optimization
+and performance investigation are deferred. Existing edits were reviewed and tested,
+not treated as evidence of physical motion or a reason to weaken resource limits.
+
+Two stale assertions compared compact and full diagnostic metadata byte-for-byte.
+They now verify identical physical bounds, verdicts, reference histories and pair
+coverage while explicitly checking the diagnostic-contribution omission flag.
+A full departure-window test was moved unchanged to its own guarded shard after
+the combined module exceeded 300 seconds. Both feet, all samples, all pair checks
+and all assertions remain; neither coverage nor timeout limits were reduced.
+
+### Unified Reference Contract
+
+The selected implementation uses one shared, nonintegrating continuation planner
+and the production coordinated sampler. It does not introduce another stepping
+owner, fabricate contact forces, or replace measured physical state with a plan.
+The following alternatives were considered:
+
+| Approach | Decision |
+| --- | --- |
+| Immediate measured-anchor/endpoint IK | Rejected: reproduces the approximately -1144 rad/s^2 source discontinuity and overwrites LOAD leg continuity |
+| Constrained differential IK / whole-body reference optimization | Credible next extension for more difficult posture/contact tasks, but adds solver and task-priority work not required to resolve these demonstrated boundaries |
+| Full inverse-dynamics contact control | Deferred: substantially larger compliant-contact and force-transition validation burden; not justified before testing the admitted reference pipeline |
+| Explicit, globally checked continuation through the existing owners | Implemented: preserves incoming motor history and admits source alignment and event-time capture with exact nonlinear checks |
+
+`ContactContinuationSpec` declares a one-second source alignment and a maximum
+one-second capture-reference stopping budget. `plan_contact_alignment()` starts
+from the exact incoming `q_ref`/`qd_ref`, not measured motor coordinates. Its
+intermediate controller targets and nonincreasing reference-error envelopes are
+bound to the checked curve and fixed physical anchors. The original physical
+capture, compression, slip, support and readiness gates do not change. Both archived
+source boundaries pass full one-second alignment on the 1 ms reference grid.
+
+`plan_contact_capture()` carries incoming reference position, rate and supplied
+acceleration. It tries a finite longest-first set of reference-stop horizons within
+the declared maximum: 1, 1/2, 1/4 and 1/8, quantized to the native grid. Each
+candidate passes motor/braking ROM, the unchanged 0.5 rad/s and 2 rad/s^2 adapter,
+anchored reference envelopes, geometry and a stopped terminal hold. Rejected
+candidates retain their offending knot, residual and budget. This is bounded
+reference planning, not a guaranteed physical deceleration or a native retry.
+
+The earliest evaluated capture retains its old one-second rejection at knot 371:
+0.250164 mm exceeds the unchanged 0.25 mm reference envelope. Its selected
+0.5-second stop passes, with a maximum reference position residual about 0.056484 mm.
+Middle and late windows use a valid one-second stop. No candidate widens a physical
+gate, clips the trajectory, changes the canonical target, or extends a deadline.
+
+Crucially, **reference stopping is separate from physical loading**. LOAD always
+retains the original **two seconds** and the full two-second three-/four-contact
+feedforward blend. After the reference stops, the same accepted history holds for
+the remaining LOAD intervals; it is not snapped to endpoint IK or reset to measured
+joints. SETTLE admits the produced stopped reference instead of independently
+retargeting a measured pose. Native acquisition and fresh final readiness remain
+mandatory in any future physical execution.
+
+The new candidate explicitly declares the 0.55 timing variant of the previous
+18-second flight: 1.1 s bridge, 4.4 s lift including 1.1 s separation hold, and
+4.4 s reach. Source alignment and maximum capture-reference budgets remain one
+second; physical LOAD remains two seconds. Worlds, retained holds, seeds and final
+contact goals are unchanged. This is not a relabeling of the previous slower run.
+
+### Clearance Scope
+
+The 20 mm root-correction allowance is not used as a tracking-error tube.
+`assess_interval_clearance()` uses analytic primitive support planes, projected
+hinge displacement bounds and ancestor-axis rotation remainders for one command
+interval, retaining world/self pairs, masks, exclusions and unused holds.
+
+At the canonical RF source, the original actual-speed caps of 0.10 m/s root-linear,
+0.50 rad/s root-angular and 1 rad/s hinge produce a **2.376984 mm** minimum lower
+bound at 1 ms, exceeding the required 1 mm margin. At 2 ms the lower bound is
+**-0.250913 mm**; LF has one failing foot/hold pair and RF has two. Those negatives
+remain, rather than removing the obstructing hold or changing the limits. The
+focused proposal therefore uses the existing 1 ms benchmark worlds explicitly.
+
+This guarantee is **conditional on the actual speed caps holding at every instant**,
+pose continuity and the declared numerical allowance. Endpoint speed guards do not
+prove those continuous assumptions. Intended contact pairs receive their existing
+nominal geometry checks, not robust support certification.
+
+The own-source departure corridor remains explicitly `UNCERTIFIED`. It is not an
+intended contact/support permission: native source-recontact guards still abort,
+reference gap progress is checked, only the original numerical allowance applies,
+and the fixed bridge-end deadline requires at least 1 mm clearance. Other retained
+unintended pairs retain the full interval-clearance check. In the synthetic runs,
+both departure endpoints reach 10 mm. This does not prove physical non-recontact.
+
+### Verified Current Tree
+
+| Evidence | LF 1 ms | RF 1 ms |
+| --- | --- | --- |
+| Actual preflight wrapper | `READY_FOR_NATIVE_REVIEW` | `READY_FOR_NATIVE_REVIEW` |
+| Wrapper wall time, below 1800 s | 1344.447 s | 1414.997 s |
+| Peak sampled analysis-process RSS | 256512000 bytes | 252940288 bytes |
+| Accepted reference commands, shared prefix plus three capture branches | 24300 | 24300 |
+| Eligible pairs per interval | 358 | 379 |
+| Interval-pair checks | 8699400 | 9209700 |
+| Sampled support poses, including boundary repetitions | 1243 | 1243 |
+| Maximum reference speed / acceleration | 0.313061 rad/s / 0.981287 rad/s^2 | Same |
+| Maximum sampled support motor utilization | 0.933942 | Same |
+| Capture-reference stops, early/middle/late | 0.5 / 1 / 1 s | Same |
+| LOAD duration in every branch | 2 s | 2 s |
+| Final reference rates in every branch | Exactly zero | Exactly zero |
+| Native steps / episodes / guard violations | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Artifacts are `outputs/contact-continuation-lf-v4/` and
+`outputs/contact-continuation-rf-v4/`. They exercise the actual future campaign
+preflight wrapper, including startup assessment, source interval clearance, archived
+alignment, the production reference sampler, capture windows and final holds.
+Synthetic measured joints follow the prior accepted reference with a frozen root;
+contact events are declared inputs, not observed contacts or replayed dynamics.
+
+Support is independently assessed at **20 ms plus phase/event/end boundaries**,
+not every reference knot. Some LOAD reference poses use explicitly hypothetical
+canonical target-patch allocations inside the declared geometric tube. Those are
+not applied forces, evidence of touching, native compression or contact maintenance.
+The physical owner still requires real touchdown, admissible own-target pressure,
+friction/slip, acquisition and readiness. All physical-success and native-verification
+flags remain false in these nonphysical artifacts.
+
+`outputs/contact-continuation-nonphysical-v5/report.json` records **933/933 selected
+checks in 42 isolated sequential shards**, zero failures/errors/skips and zero guard
+violations, in **1134.760 s**. Longest shard: **214.070 s**, below the unchanged
+300 s cap. Peak sampled worker-tree RSS: **1821261824 bytes**, below 2 GiB; total
+wall is below 1800 s. This is not a green unrestricted repository/native suite.
+The named legacy core-37 integration exclusion remains disclosed.
+
+All **222 current source/config/dependency inputs** match before/after snapshots
+from both current preflights and the regression. Canonical source-map SHA-256:
+`92260de1bae7c189ee7044cd8f7483d5071fc96d435452c9d045b0aebf096701`.
+Sixteen current diagnostic payload checksums and fourteen listed artifact hashes
+verify, as do exact job/goal bindings and the original fixture identities. Regression
+JSON is source-bound but has no producer payload checksum; its raw audit-time SHA-256
+is `e914c466364989e48062c136070085351f23067748e2b4763bd93a45c7ac4dbd`.
+All 122 closed-campaign files remain byte-identical to the historical aggregate
+`9f13b8fd4bef52f4f2ce39b458ec6961bbcfd1b4001fef9971ca42257ddbb97b`.
+
+Earlier failed/incomplete reports are preserved: the slower timing's RF wall-cap
+failure, the fixed-horizon capture rejections, stale metadata expectations, and
+oversized test shards are not retroactively marked successful. The current capture
+and LOAD changes postdate the earlier 923-check pass; the 933-check run covers them.
+No further optimization or stalled investigation was restarted to obtain this result.
+
+Reproduce only the current guarded nonphysical work from this worktree with fresh
+output directories. These commands do not invoke the native campaign runner:
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 MUJOCO_GL=egl
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
+"$PY" -B scripts/run_reliability_tests.py --run \
+  --output outputs/contact-continuation-nonphysical-recheck
+"$PY" -B scripts/preflight_contact_pipeline.py --run \
+  --config configs/functional_climbing_native_continuation_v3.json \
+  --jobs RF-bench-1ms --output outputs/contact-continuation-rf-recheck
+"$PY" -B scripts/preflight_contact_pipeline.py --run \
+  --config configs/functional_climbing_native_continuation_v3.json \
+  --jobs LF-bench-1ms --output outputs/contact-continuation-lf-recheck
+```
+
+### Native Qualification Proposal
+
+`configs/functional_climbing_native_continuation_v3.json` is the single focused,
+**unapproved** request for this ready protocol: exactly LF/RF 1 ms, with the tested
+worlds, goals and controller settings. A committed plan-only manifest will be
+prepared at `outputs/functional-macro1-continuation-v3-plan/manifest.json`.
+
+| Proposed Bound | Limit |
+| --- | --- |
+| Total fresh dispatches | 2, including incomplete attempts; no refinement slots or automatic retries |
+| Shared wall ceiling | 10800 s / 3 h, including setup, preflight, execution and publication |
+| Episode / per-job preflight ceilings | 3000 s / 1800 s |
+| Concurrency / BLAS | At most two workers, one BLAS thread each |
+| Whole-process-tree RSS | 4 GiB |
+| Publication/audit reserve | 900 s |
+
+Measured preflights take about 22-24 minutes per job. Two full 50-minute episode
+reservations, startup/control overhead and publication justify the conservative
+three-hour ceiling; these are not measured simulation throughput or a success
+promise. Actual execution, native traces and rendering remain subject to that
+single future clock and explicit manifest-bound approval. No approval or native
+start clock is created by this engineering work.
+
+Acceptance must require real source safety throughout startup, actual release with
+no recontact, admissible touchdown, uninterrupted two-second loading, native
+acquisition and stable final readiness, with unchanged motor/contact/force limits
+and exactly-once fatigue ownership. A raw status or a successful video is not
+sufficient; incomplete work is spent and cannot be retried automatically.
+
+Connected/longer continuation jobs in the broader engineering draft remain
+non-executable: their full continuation preflight is not implemented/admitted.
+No mixed-sequence capability, revised-controller native foot success, physical
+tracking bound, naturalness or Macro 1 completion is claimed. The next action is
+explicit authorization for the focused two-dispatch qualification, not more
+performance investigation. Actual native outcomes must determine subsequent work.
+
+## Previous Architecture Checkpoint
+
+The `fe33256` checkpoint was a continuation of Macro 1, not another milestone or a
+continuation of the closed native campaign. Its authorization permitted controller changes, static
 compile/FK/IK/forward/inverse/distance diagnostics and guarded tests, but no native
 integration, episodes or training. No new native budget is requested at this checkpoint.
 
@@ -667,11 +877,12 @@ not because twelve attempts were exhausted or a positive result was obtained.
 No worker remains active and no further dispatch is scheduled. Unspent slots are
 not a new budget or permission to change the protected source owner.
 
-A future checkpoint must resolve the explicit continuous initialization, achieved
-stance tracking/clearance and landing-continuation gaps above before requesting
-native execution. The implemented startup/reference/envelope tools improve analysis
-and local capabilities, but do not yet establish reliable feet. Independent native
-2 ms benches, then 1 ms counterparts, must qualify before connected/longer tasks.
+The current 1 ms bench protocol has admitted conditional reference initialization,
+interval geometry and landing/loading continuation. It is ready for the focused
+native qualification proposal above, but still does not establish reliable feet.
+The historical requirement for 2 ms parents belonged to the closed proposal; the
+new, separately authorized candidate explicitly prioritizes the valid 1 ms scope
+and does not promote old 2 ms negatives. Connected/longer tasks remain blocked.
 Only genuine native completion plus an audited recording can change this macro's
-verdict to scoped functional success. No additional native resources, training,
-push or merge are requested here.
+verdict to scoped functional success. Only the bounded, as-yet-unapproved two-job
+native proposal is presented here; no training, paid GPU, push or merge is included.

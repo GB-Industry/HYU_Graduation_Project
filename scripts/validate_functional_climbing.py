@@ -67,6 +67,7 @@ COORDINATED_PATH_FIELDS = dict(governor_response_s=.1, governor_lag_m=.002, gove
     governor_acceleration_rad_s2=.5, tracking_position_limit_m=.002, tracking_rotation_limit_rad=.01,
     landing_position_limit_m=.00025, landing_rotation_limit_rad=.001)
 SOURCE_STARTUP_FIELDS = dict(mode="preloaded", max_iterations=4, transition_s=.2, motor_reserve_fraction=.1)
+REFERENCE_CONTINUATION_FIELDS = dict(alignment_s=1., capture_s=1., numeric_uncertainty_m=1e-6)
 PROFILE_FIELDS = {"torso_length", "shoulder_width", "hip_width", "upper_arm_length",
     "forearm_length", "thigh_length", "shin_length", "mass_scale", "rom_scale",
     "strength_scale", "power_scale", "grip_capacity", "grip_fatigue_rate", "grip_recovery_rate"}
@@ -217,7 +218,7 @@ def validate_config(config, *, generation=False):
     require(isinstance(jobs, list) and jobs and isinstance(slots, list), "Require concrete jobs and separate slot IDs")
     ids = []
     for job in jobs:
-        require(isinstance(job, dict) and set(job) - {"qualification_role", "source_startup"} == JOB_FIELDS
+        require(isinstance(job, dict) and set(job) - {"qualification_role", "source_startup", "reference_continuation"} == JOB_FIELDS
                 and (generation or "qualification_role" not in job) and identifier(job["id"]), "Malformed concrete job")
         require("qualification_role" not in job or identifier(job["qualification_role"]), "Invalid qualification role")
         if "source_startup" in job:
@@ -274,6 +275,16 @@ def validate_config(config, *, generation=False):
                 and ticks["lift_s"] - ticks["separation_s"] >= 2 and round(ticks["reach_s"]) % 4 == 0
                 and ticks["bridge_s"] >= 2 and sum(ticks[n] for n in ("bridge_s", "lift_s", "reach_s")) <= 20000
                 and path["separation_m"] >= path["clearance_margin_m"], "Invalid native path clock/sample budget")
+        if "reference_continuation" in job:
+            continuation = job["reference_continuation"]
+            require(isinstance(continuation, dict) and set(continuation) == set(REFERENCE_CONTINUATION_FIELDS)
+                    and all(number(v, positive=True) for v in continuation.values())
+                    and max(continuation["alignment_s"], continuation["capture_s"]) <= 60
+                    and continuation["numeric_uncertainty_m"] < .001
+                    and path["tracking_mode"] == "coordinated", "Invalid reference_continuation spec")
+            continuation_ticks = [continuation[n] / dt for n in ("alignment_s", "capture_s")]
+            require(all(math.isfinite(v) and abs(v - round(v)) <= 1e-8 and 2 <= round(v) < 20000
+                        for v in continuation_ticks), "Invalid reference_continuation native clock/sample budget")
         moves, goals = job["moves"], job["goal_contacts"]
         require(isinstance(moves, list) and 1 <= len(moves) <= 8 and all(isinstance(m, list) and len(m) == 2
             and isinstance(m[0], str) and m[0] in LIMBS and isinstance(m[1], str) and m[1].strip() for m in moves), "Declare explicit moves")
@@ -489,7 +500,8 @@ def physical_binding(job, receipt):
         "moves": job["moves"], "min_pelvis_rise_m": job["min_pelvis_rise_m"], "task": job["task"],
         "fixture": job["fixture"], "preparation_mode": job["preparation_mode"], "preparation_s": job["preparation_s"],
         "foot_reference_mode": job["foot_reference_mode"], "allocation_mode": job["allocation_mode"],
-        **({"source_startup": job["source_startup"]} if "source_startup" in job else {})}
+        **({"source_startup": job["source_startup"]} if "source_startup" in job else {}),
+        **({"reference_continuation": job["reference_continuation"]} if "reference_continuation" in job else {})}
 
 
 def root_binding(directory, root, role, budget=None):

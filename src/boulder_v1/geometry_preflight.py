@@ -5,6 +5,7 @@ sampled evidence only: callers requiring continuous clearance must additionally
 require ``continuous_certified``, which this bounded sampler never asserts.
 The separate opt-in envelope APIs bound declared pose errors/interpolation only;
 they do not establish future physical tracking or robust intended contact support.
+The interval API conditions separation on continuous, declared actual speed caps.
 """
 from __future__ import annotations
 
@@ -693,3 +694,367 @@ def _assess_clearance_envelope(model, qposes, allowed_pairs, translation, rotati
     return ClearanceEnvelopeResult(clear, classification, reason, tuple(nominal), tuple(geom_bounds.values()),
         tuple(inventory), minimum, worst, bounds, interpolation, assumptions,
         continuous_certified=bool(segment and clear and not any(p.intended for p in inventory)))
+
+
+@dataclass(frozen=True)
+class IntervalGeomBound:
+    geom: str
+    bounding_radius_m: float | None
+    root_joint: str | None
+    root_lever_m: float
+    hinge_levers_m: Mapping[str, float]
+    lever_source: str = "nominal FK anchor-to-geom-center distance + entire primitive bounding radius"
+
+    def __post_init__(self):
+        object.__setattr__(self, "hinge_levers_m", MappingProxyType(dict(self.hinge_levers_m)))
+
+    def to_dict(self):
+        return dict(geom=self.geom, bounding_radius_m=self.bounding_radius_m, root_joint=self.root_joint,
+                    root_lever_m=self.root_lever_m, hinge_levers_m=dict(self.hinge_levers_m),
+                    lever_source=self.lever_source)
+
+
+@dataclass(frozen=True)
+class IntervalHingeContribution:
+    geom: str
+    joint: str
+    lever_m: float
+    nominal_axis: tuple[float, float, float]
+    ancestor_rotation_rad: float
+    axis_rotation_remainder: float
+    projection_factor: float
+    full_vector_motion_m: float
+    projected_motion_m: float
+
+
+@dataclass(frozen=True)
+class IntervalClearancePair:
+    geoms: tuple[str, str]
+    category: str
+    explicit: bool
+    intended: bool
+    nominal_distance_m: float | None
+    normal: tuple[float, float, float] | None
+    support_gap_m: float | None
+    projected_motion_m: float | None
+    full_vector_motion_m: float | None
+    projected_lower_bound_m: float | None
+    norm_lower_bound_m: float | None
+    max_allowed_relative_velocity_m_s: float | None
+    common_root_cancelled: bool
+    bound_method: str
+    hinge_contributions: tuple[IntervalHingeContribution, ...]
+    classification: str
+
+
+@dataclass(frozen=True)
+class IntervalClearanceResult:
+    feasible: bool
+    classification: str
+    reason: str
+    nominal_result: GeometryPreflightResult
+    geom_bounds: tuple[IntervalGeomBound, ...]
+    pair_inventory: tuple[IntervalClearancePair, ...]
+    minimum_interval_clearance_m: float | None
+    worst_pair: tuple[str, str] | None
+    bounds: Mapping[str, float | bool]
+    assumptions: tuple[str, ...]
+    conditional_interval_separation: bool
+    physical_continuous_certified: bool = False
+    continuous_certified: bool = False
+    intended_support_certified: bool = False
+    guarantee_scope: str = "Whole-body retained unintended pairs: CONDITIONAL one-command-interval separation only"
+    contributions_retained: bool = True
+
+    def __post_init__(self):
+        object.__setattr__(self, "bounds", MappingProxyType(dict(self.bounds)))
+
+    def to_dict(self):
+        return dict(feasible=self.feasible, classification=self.classification, reason=self.reason,
+                    nominal_result=self.nominal_result.to_dict(), geom_bounds=[g.to_dict() for g in self.geom_bounds],
+                    pair_inventory=[asdict(p) for p in self.pair_inventory],
+                    minimum_interval_clearance_m=self.minimum_interval_clearance_m, worst_pair=self.worst_pair,
+                    bounds=dict(self.bounds), assumptions=self.assumptions,
+                    conditional_interval_separation=self.conditional_interval_separation,
+                    physical_continuous_certified=self.physical_continuous_certified,
+                    continuous_certified=self.continuous_certified,
+                    intended_support_certified=self.intended_support_certified, guarantee_scope=self.guarantee_scope)
+
+    def to_summary(self):
+        """Compact reporting only; every retained pair was still assessed in full."""
+        counts, failures = {}, []
+        nominal_failures = {v.geoms: v.classification for v in self.nominal_result.violations}
+        intended = 0
+        for pair in self.pair_inventory:
+            counts[pair.classification] = counts.get(pair.classification, 0) + 1
+            intended += int(pair.intended)
+            classification = pair.classification
+            if classification in ("CONDITIONALLY_CLEAR", "INTENDED_NOMINAL_ONLY"):
+                classification = nominal_failures.get(pair.geoms)
+            if classification is not None:
+                failures.append(dict(geoms=pair.geoms, lower_bound_m=pair.projected_lower_bound_m,
+                                     classification=classification))
+        nominal = self.nominal_result
+        return dict(feasible=self.feasible, classification=self.classification, reason=self.reason,
+                    nominal_result=dict(feasible=nominal.feasible, classification=nominal.classification,
+                        reason=nominal.reason, minimum_clearance_m=nominal.minimum_clearance_m,
+                        pair_counts=dict(nominal.pair_counts)),
+                    minimum_interval_clearance_m=self.minimum_interval_clearance_m, worst_pair=self.worst_pair,
+                    bounds=dict(self.bounds), assumptions=self.assumptions,
+                    eligible_pairs=len(self.pair_inventory), checked_pairs=nominal.pair_counts.get("checked", 0),
+                    classification_counts=counts, intended_pairs=intended,
+                    unintended_pairs=len(self.pair_inventory) - intended, failing_pairs=failures,
+                    contributions_retained=self.contributions_retained,
+                    conditional_interval_separation=self.conditional_interval_separation,
+                    physical_continuous_certified=self.physical_continuous_certified,
+                    continuous_certified=self.continuous_certified,
+                    intended_support_certified=self.intended_support_certified, guarantee_scope=self.guarantee_scope)
+
+
+def assess_interval_clearance(model, qpos, dt, allowed_pairs=(), *, root_linear_speed_m_s=.10,
+                              root_angular_speed_rad_s=.50, hinge_speed_rad_s=1., clearance_m=.001,
+                              numeric_uncertainty_m=1e-6, retain_contributions=True):
+    """Conditionally bound actual rigid movement for every t in [0, dt], from ONE pose.
+
+    The declared caps bound each free-root translational/angular velocity NORM and
+    each hinge's absolute actual speed throughout the ENTIRE interval. Neither
+    endpoint qvel measurements nor runtime speed guards prove this assumption.
+    No reference speed (including 2 rad/s) or root-correction budget is substituted
+    for an actual speed cap or numerical uncertainty. No physical stop is proved.
+
+    Telescoping changes the root, then hinges in native proximal-to-distal order.
+    Descendants are still nominal at each turn, so nominal anchor-to-center plus
+    the entire primitive radius bounds that turn's lever. Projecting its chord
+    onto a separating normal uses the nominal hinge axis plus a rigorous remainder
+    for ALL preceding ancestor rotations. A common free-root transform factors
+    out of self-pair distance AND axis remainders (the plane co-rotates with it).
+    The projected hinge chord is bounded by 2*r*sin(min(theta, pi)/2) times
+    min(1, |n cross axis_nominal| + 2*sin(min(ancestor_angle, pi)/2)).
+
+    Analytic primitive support functions validate the native witness direction;
+    distance alone is not treated as a directional support-plane certificate.
+    Unusable directions fall back to the full-vector distance bound. Intended
+    pairs retain only the existing strict 1 mm nominal penetration check, NEVER
+    robust support, penetration or contact maintenance. No departure exemption.
+
+    max_allowed_relative_velocity_m_s is the nonnegative constant closing-speed
+    BUDGET (nominal gap - uncertainty - clearance)/dt, not a measured velocity or
+    a guarantee that the actual speed stays below it. All numeric errors, including
+    native distance, FK, support and bound arithmetic, must be covered by the
+    declared numeric_uncertainty_m; this API does not establish that assumption.
+
+    retain_contributions=False omits diagnostic hinge objects only, NOT pair
+    checks or bounds. Omission is explicit in result.contributions_retained,
+    to_summary(), and bounds["retain_contributions"] in the unchanged to_dict().
+    """
+    dt = _number(dt, "dt", positive=True)
+    linear = _number(root_linear_speed_m_s, "root_linear_speed_m_s")
+    angular = _number(root_angular_speed_rad_s, "root_angular_speed_rad_s")
+    speed = _number(hinge_speed_rad_s, "hinge_speed_rad_s")
+    clearance = _number(clearance_m, "clearance_m")
+    uncertainty = _number(numeric_uncertainty_m, "numeric_uncertainty_m")
+    if not isinstance(retain_contributions, bool):
+        raise ValueError("retain_contributions must be a bool")
+    pose, allowed = _pose(model, qpos), _allowed_pairs(model, allowed_pairs)
+    translation, rotation, theta = linear * dt, angular * dt, speed * dt
+    bounds = dict(dt_s=dt, root_linear_speed_m_s=linear, root_angular_speed_rad_s=angular,
+                  hinge_speed_rad_s=speed, root_translation_bound_m=translation,
+                  root_rotation_bound_rad=rotation, hinge_rotation_bound_rad=theta,
+                  clearance_m=clearance, numeric_uncertainty_m=uncertainty)
+    if (not all(math.isfinite(v) for v in bounds.values())
+            or not math.isfinite(rotation + theta * model.njnt)):
+        raise ValueError("Interval bounds are outside the finite numerical domain")
+    assumptions = (
+        "Actual pose starts at the supplied qpos and is absolutely continuous; no teleports, resets or instantaneous root corrections.",
+        "Actual root linear/angular velocity norms and absolute hinge speeds obey the declared caps simultaneously "
+        "at EVERY instant of [0, dt]; with defaults these are the original 0.10 m/s, 0.50 rad/s and 1.0 rad/s caps.",
+        "Continuous actual speed caps are an ASSUMPTION, NOT proved by endpoint measurements or original runtime speed guards.",
+        "Declared numeric_uncertainty_m covers native distance, FK, analytic support and bound arithmetic error.",
+        "Root correction budgets are NOT numeric uncertainty; reference speed limits are NOT actual movement bounds.",
+        "Rigid fixed/hinge/top-level-free chains only; compiled masks/exclusions/explicit pairs are retained unchanged.",
+        "Root then proximal-to-distal telescoping keeps descendants nominal at each turn; nominal FK levers include entire geoms.",
+        "Hinge axis deviation includes root and all earlier ancestor hinges; a common free root cancels including its axis rotation.",
+        "Intended pairs are nominal-only, NOT robust support/penetration/capture/contact-maintenance certificates.",
+        "Whole-body guarantee is CONDITIONAL interval separation of retained unintended pairs only; "
+        "NOT physical continuous certification, dynamic feasibility, tracking, or an absolute physical stop.")
+    if not retain_contributions:
+        bounds["retain_contributions"] = False
+        assumptions += ("Diagnostic hinge contribution records omitted; all pair checks and bounds still computed in full.",)
+    records = {}
+    nominal = _inspector(model, clearance, 0., .001, pair_records=records)(pose, allowed)
+    issues = []
+    for j in range(model.njnt):
+        kind, body = int(model.jnt_type[j]), int(model.jnt_bodyid[j])
+        if kind == mujoco.mjtJoint.mjJNT_FREE:
+            if model.body_parentid[body] != 0 or model.body_jntnum[body] != 1:
+                issues.append("Free joints must be sole joints on world-child roots")
+        elif kind == mujoco.mjtJoint.mjJNT_HINGE:
+            if not math.isclose(math.hypot(*model.jnt_axis[j]), 1., rel_tol=0., abs_tol=1e-8):
+                issues.append("Hinge axes must be unit length")
+        else:
+            issues.append("Only fixed, hinge and top-level free joint chains are supported")
+
+    scratch = None
+    if not issues and all(record is not None for record in records.values()):
+        scratch = mujoco.MjData(model)
+        scratch.qpos[:] = pose
+        mujoco.mj_kinematics(model, scratch)
+        if not all(np.isfinite(v).all() for v in (scratch.geom_xpos, scratch.geom_xmat,
+                                                 scratch.xanchor, scratch.xaxis, scratch.xpos)):
+            issues.append("Nonfinite scratch kinematics")
+            scratch = None
+    names = {j: model.joint(j).name or f"joint#{j}" for j in range(model.njnt)}
+    geoms, chains = {}, {}
+    for g in sorted({g for pair in records for g in pair}):
+        if scratch is None or issues:
+            break
+        kind, size = int(model.geom_type[g]), model.geom_size[g]
+        radius = None
+        if kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+            radius = float(size[0])
+        elif kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            radius = float(size[0] + size[1])
+        elif kind == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+            radius = float(max(size))
+        elif kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            radius = math.hypot(*size[:2])
+        elif kind == mujoco.mjtGeom.mjGEOM_BOX:
+            radius = math.hypot(*size)
+        body = int(model.geom_bodyid[g])
+        if radius is None and not (kind == mujoco.mjtGeom.mjGEOM_PLANE and model.body_weldid[body] == 0):
+            issues.append(f"Unsupported interval geometry: {model.geom(g).name or f'geom#{g}'}")
+            continue
+        chain = []
+        while body:
+            start, count = int(model.body_jntadr[body]), int(model.body_jntnum[body])
+            chain[0:0] = range(start, start + count)
+            body = int(model.body_parentid[body])
+        root = next((j for j in chain if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE), None)
+        hinges = tuple(j for j in chain if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE)
+        center = scratch.geom_xpos[g]
+        # Earlier rotations rigidly carry both the current anchor and unchanged descendants.
+        levers = {j: math.hypot(*(center - scratch.xanchor[j])) + (radius or 0.) for j in hinges}
+        root_lever = (math.hypot(*(center - scratch.xpos[int(model.jnt_bodyid[root])])) + radius
+                      if root is not None else 0.)
+        if not all(math.isfinite(v) for v in (root_lever, *levers.values())):
+            issues.append("Nonfinite nominal lever")
+            continue
+        geoms[g] = IntervalGeomBound(model.geom(g).name or f"geom#{g}", radius,
+            names[root] if root is not None else None, root_lever, {names[j]: r for j, r in levers.items()})
+        chains[g] = (root, hinges, levers)
+
+    def support_radius(g, n):
+        local = scratch.geom_xmat[g].reshape(3, 3).T @ n
+        size, kind = model.geom_size[g], int(model.geom_type[g])
+        if kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+            return float(size[0]) * math.hypot(*local)
+        if kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            return float(size[0]) * math.hypot(*local) + float(size[1]) * abs(float(local[2]))
+        if kind == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+            return math.hypot(*(size * local))
+        if kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            return float(size[0]) * math.hypot(*local[:2]) + float(size[1]) * abs(float(local[2]))
+        if kind == mujoco.mjtGeom.mjGEOM_BOX:
+            return float(np.dot(size, np.abs(local)))
+        return 0.  # Fixed planes are handled only along their exact outward normal.
+
+    joint_axes = tuple(tuple(float(x) for x in axis) for axis in scratch.xaxis) if scratch is not None else ()
+    inventory, minimum, worst = [], None, None
+    for (a, b), record in records.items():
+        intended = (a, b) in allowed
+        pair_names = tuple(model.geom(g).name or f"geom#{g}" for g in (a, b))
+        category = "world" if 0 in model.body_weldid[model.geom_bodyid[[a, b]]] else "self"
+        explicit = record.explicit if record is not None else any(
+            {int(x), int(y)} == {a, b} for x, y in zip(model.pair_geom1, model.pair_geom2))
+        distance = record.distance_m if record is not None else None
+        common = (a in chains and b in chains and chains[a][0] is not None and chains[a][0] == chains[b][0])
+        normal = gap = projected = full = lower = norm_lower = budget = None
+        contributions, method, classification = [], "uncertified", "UNCERTIFIED"
+        if not issues and a in geoms and b in geoms and distance is not None:
+            kinds = (int(model.geom_type[a]), int(model.geom_type[b]))
+            n = None
+            if mujoco.mjtGeom.mjGEOM_PLANE in kinds:
+                plane = a if kinds[0] == mujoco.mjtGeom.mjGEOM_PLANE else b
+                n = scratch.geom_xmat[plane].reshape(3, 3)[:, 2].copy() * (1 if plane == a else -1)
+            elif distance > 0.:
+                witness = np.zeros(6)
+                cap = max(1., math.hypot(*(scratch.geom_xpos[b] - scratch.geom_xpos[a]))
+                          + float(model.geom_rbound[a] + model.geom_rbound[b]) + clearance)
+                queried = float(mujoco.mj_geomDistance(model, scratch, a, b, cap, witness)) if math.isfinite(cap) else math.nan
+                delta = witness[3:] - witness[:3]
+                length = math.hypot(*delta)
+                if (math.isfinite(queried) and 0. < queried < cap and np.isfinite(witness).all()
+                        and math.isfinite(length) and length > 0.):
+                    n = delta / length
+            if n is not None:
+                n = n / math.hypot(*n)
+                gap = float(np.dot(n, scratch.geom_xpos[b] - scratch.geom_xpos[a]))
+                gap -= support_radius(a, n) + support_radius(b, n)
+                if math.isfinite(gap) and gap > uncertainty and distance > 0.:
+                    normal, method = tuple(float(x) for x in n), "analytic_support_plane"
+                else:
+                    n = None
+                    if not math.isfinite(gap):
+                        gap = None
+            if n is None:
+                method = "full_vector_distance"
+            else:
+                nx, ny, nz = normal
+            full_terms, projected_terms = [], []
+            for g in (a, b):
+                root, hinges, levers = chains[g]
+                ancestor = 0. if common or root is None else rotation
+                root_motion = (translation + 2 * geoms[g].root_lever_m * math.sin(min(rotation, math.pi) / 2)
+                               if root is not None and not common else 0.)
+                full_terms.append(root_motion)
+                projected_terms.append(root_motion)
+                for j in hinges:
+                    remainder = 2 * math.sin(min(ancestor, math.pi) / 2)
+                    axis = joint_axes[j]
+                    ax, ay, az = axis
+                    factor = (min(1., math.hypot(ny * az - nz * ay, nz * ax - nx * az,
+                                                nx * ay - ny * ax) + remainder) if n is not None else 1.)
+                    motion = 2 * levers[j] * math.sin(min(theta, math.pi) / 2)
+                    full_terms.append(motion)
+                    projected_terms.append(motion * factor)
+                    if retain_contributions:
+                        contributions.append(IntervalHingeContribution(geoms[g].geom, names[j], levers[j],
+                            axis, ancestor, remainder, factor, motion, motion * factor))
+                    ancestor += theta
+            try:
+                full, projected = math.fsum(full_terms), math.fsum(projected_terms)
+            except OverflowError:
+                full = projected = math.inf
+            norm_lower = distance - full - uncertainty
+            base_gap = min(distance, gap) if normal is not None else distance
+            lower = base_gap - projected - uncertainty
+            budget = max(0., base_gap - uncertainty - clearance) / dt
+            if all(math.isfinite(v) for v in (full, projected, norm_lower, lower, budget)):
+                classification = ("INTENDED_NOMINAL_ONLY" if intended else
+                                  "CONDITIONALLY_CLEAR" if distance > 0. and lower >= clearance else
+                                  "INSUFFICIENT_INTERVAL_CLEARANCE")
+                if not intended and (minimum is None or lower < minimum):
+                    minimum, worst = lower, pair_names
+            else:
+                issues.append("Nonfinite interval pair bound")
+                full = projected = norm_lower = lower = budget = None
+                contributions = []
+        inventory.append(IntervalClearancePair(pair_names, category, bool(explicit), intended, distance,
+            normal, gap, projected, full, lower, norm_lower, budget, bool(common), method,
+            tuple(contributions), classification))
+    if scratch is not None and any(w.number for w in scratch.warning):
+        issues.append("Native geometry warning")
+    uncertified = bool(issues) or nominal.classification == "UNCERTIFIED" or any(
+        p.classification == "UNCERTIFIED" for p in inventory)
+    if uncertified:
+        minimum, worst = None, None
+    clear = not uncertified and nominal.feasible and all(
+        p.intended or p.classification == "CONDITIONALLY_CLEAR" for p in inventory)
+    classification = "UNCERTIFIED" if uncertified else "CONDITIONALLY_CLEAR" if clear else "INSUFFICIENT_INTERVAL_CLEARANCE"
+    reason = ("Conditional whole-body interval separation of retained unintended pairs under continuous actual speed caps; "
+              "intended support and physical continuous clearance are NOT certified" if clear else
+              "; ".join(dict.fromkeys([*issues, *([nominal.reason] if not nominal.feasible else [])]))
+              or "Declared continuous-speed interval bound does not establish clearance; not global infeasibility")
+    return IntervalClearanceResult(clear, classification, reason, nominal, tuple(geoms.values()), tuple(inventory),
+                                   minimum, worst, bounds, assumptions, conditional_interval_separation=bool(clear),
+                                   contributions_retained=retain_contributions)

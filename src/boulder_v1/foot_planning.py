@@ -8,10 +8,11 @@ as scratch metadata. No model, live data, contact owner or clock is modified.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import math
 from numbers import Integral, Real
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
@@ -22,6 +23,9 @@ from .runtime import compiled_numerical_issues, validate_reference_pose
 from .schema import Limb
 from .single_hand import (_REFERENCE_ACCELERATION, _REFERENCE_SPEED,
                           _shape_reference, minimum_jerk, reach_frame)
+
+if TYPE_CHECKING:
+    from .contact_reference import ReferenceContinuationPlan
 
 _MAX_PATH_SAMPLES = 20000
 MEASURED_ROOT_IK_TOLERANCE = 1e-10
@@ -171,6 +175,339 @@ class FootPathPlan:
         for name in ("bridge_frames", "lift_frames", "reach_frames"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "metadata", _freeze(self.metadata))
+
+
+@dataclass(frozen=True)
+class SourceDepartureState:
+    """Phase-owner release declaration and bounded reference cursor, NOT evidence.
+
+    Construct with initialize_source_departure after the owner verifies actual
+    release. A static driver may declare an analytical release boundary, but must
+    not describe that as native contact/force evidence. The source remains an
+    unintended pair and its continuous physical separation is NOT certified.
+    """
+
+    limb: Limb
+    source_pair: tuple[str, str]
+    plan: FootPathPlan
+    bridge_start_time_s: float
+    release_time_s: float
+    reference_index: int
+    reference_gap_high_water_m: float
+    samples_checked: int = 0
+    below_margin_samples: int = 0
+    minimum_actual_gap_m: float | None = None
+    minimum_reference_gap_m: float | None = None
+    pending_samples: int = 0
+    last_target_time_s: float | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "source_pair", tuple(self.source_pair))
+        if (not isinstance(self.limb, Limb) or not self.limb.is_foot
+                or not isinstance(self.plan, FootPathPlan) or not self.plan.feasible
+                or not isinstance(self.plan.metadata, Mapping)
+                or not isinstance(self.plan.metadata.get("source_departure"), Mapping)):
+            raise ValueError("Departure descriptor requires its admitted opt-in foot bridge")
+        info = self.plan.metadata["source_departure"]
+        if (self.source_pair != tuple(info["source_pair"]) or info["limb"] != self.limb.value
+                or not 0. < info["numeric_uncertainty_m"] <= 1e-6
+                or self.plan.metadata["durations_s"]["bridge"] != info["path_spec"]["bridge_s"]):
+            raise ValueError("Departure pair and numeric allowance are bound to the original source bridge")
+        for name in ("bridge_start_time_s", "release_time_s"):
+            _number(getattr(self, name), name)
+        _number(self.plan.metadata["durations_s"]["bridge"], "departure bridge duration", positive=True)
+        for name in ("reference_gap_high_water_m", "minimum_actual_gap_m", "minimum_reference_gap_m"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value)):
+                raise ValueError("Departure gap history requires finite scalar values")
+        for name in ("reference_index", "samples_checked", "below_margin_samples", "pending_samples"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or not 0 <= value <= 2 * len(self.plan.bridge_qpos):
+                raise ValueError("Departure counters must be bounded nonnegative native-grid indices")
+        if (self.reference_index > len(self.plan.bridge_qpos) or self.below_margin_samples > self.samples_checked
+                or self.pending_samples > self.samples_checked):
+            raise ValueError("Departure counters differ from the bounded accepted history")
+        if self.last_target_time_s is not None:
+            _number(self.last_target_time_s, "departure last_target_time_s")
+
+    @property
+    def deadline_time_s(self):
+        return self.bridge_start_time_s + self.plan.metadata["durations_s"]["bridge"]
+
+
+def _source_pair_gap(model, pose, pair, scratch=None):
+    pose = np.asarray(pose, dtype=float)
+    if pose.shape != (model.nq,):
+        raise ValueError("Source departure requires a complete model.nq pose")
+    validate_reference_pose(model, pose)
+    scratch = mujoco.MjData(model) if scratch is None else scratch
+    scratch.qpos[:] = pose
+    scratch.eq_active[:] = False
+    mujoco.mj_kinematics(model, scratch)
+    a, b = (model.geom(name).id for name in pair)
+    cap = max(1., float(np.linalg.norm(scratch.geom_xpos[a] - scratch.geom_xpos[b])
+                        + model.geom_rbound[a] + model.geom_rbound[b] + .001))
+    gap = float(mujoco.mj_geomDistance(model, scratch, a, b, cap, None))
+    if not math.isfinite(gap) or gap >= cap or any(w.number for w in scratch.warning):
+        raise ValueError("Full-shoe source distance is nonfinite, query-capped or warned")
+    return gap
+
+
+def initialize_source_departure(model, measured_qpos, q_ref, limb, plan, *, bridge_start_time_s,
+                                release_time_s, reference_index=0, time_s=None):
+    """Bind an owner-declared release to one opt-in flight bridge, on scratch only.
+
+    The owner must FIRST reject any actual source contact/recontact or force. This
+    function cannot verify that precondition. No deadline, pair or tolerance may
+    be widened independently of the immutable plan. The deadline is bridge end,
+    not release time plus a fresh bridge duration.
+    """
+    if (not isinstance(plan, FootPathPlan) or not plan.feasible or not isinstance(plan.metadata, Mapping)
+            or not isinstance(limb, Limb) or not limb.is_foot):
+        raise ValueError("Require an admitted opt-in flight plan and actual foot Limb")
+    info = plan.metadata.get("source_departure")
+    if (not isinstance(info, Mapping) or info.get("limb") != limb.value
+            or plan.metadata.get("phase") != "flight"
+            or plan.metadata.get("dt_s") != float(model.opt.timestep)):
+        raise ValueError("Source departure requires its opt-in, limb/native-grid-bound flight plan")
+    _number(bridge_start_time_s, "bridge_start_time_s")
+    _number(release_time_s, "release_time_s")
+    count, dt = len(plan.bridge_qpos), plan.metadata["dt_s"]
+    duration = count * dt
+    time_s = bridge_start_time_s + reference_index * dt if time_s is None else time_s
+    _number(time_s, "source departure time_s")
+    if (isinstance(reference_index, bool) or not isinstance(reference_index, Integral)
+            or not 0 <= reference_index < count <= _MAX_PATH_SAMPLES
+            or len(plan.bridge_frames) != count
+            or not math.isclose(count * dt, plan.metadata["durations_s"]["bridge"], rel_tol=0, abs_tol=1e-10)
+            or release_time_s > time_s + 1e-10
+            or time_s < bridge_start_time_s - duration - 1e-10
+            or time_s > bridge_start_time_s + reference_index * dt + 1e-10
+            or reference_index != 0 and not math.isclose(time_s, bridge_start_time_s + reference_index * dt,
+                                                        rel_tol=0, abs_tol=1e-9)):
+        raise ValueError("Release/cursor must precede the next native bridge knot, without extending bridge end")
+    pair = tuple(info["source_pair"])
+    shoe = f"{limb.value.lower()}_geom"
+    if len(pair) != 2 or pair[0] != shoe or not pair[1].startswith("geom_"):
+        raise ValueError("Departure is restricted to the bound moving shoe and its original source HOLD")
+    if model.body_weldid[int(model.geom(pair[1]).bodyid[0])] != 0:
+        raise ValueError("Departure source must be world-fixed")
+    uncertainty = info["numeric_uncertainty_m"]
+    if not 0. < uncertainty <= 1e-6:
+        raise ValueError("Departure cannot widen the original 1 um numerical allowance")
+    initial = np.asarray(plan.metadata["initial_reference_qpos"])
+    joints = model.actuator_trnid[:, 0]
+    qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+    velocity = np.asarray(plan.metadata["initial_motor_velocity_rad_s"])
+    if velocity.shape != (len(vi),):
+        raise ValueError("Departure plan requires its complete incoming motor rates")
+    delta, vt = np.asarray(plan.bridge_qpos[-1])[qi] - initial[qi], velocity * duration
+    scratch = mujoco.MjData(model)
+    gaps = [_source_pair_gap(model, initial, pair, scratch)]
+    for index, pose in enumerate(plan.bridge_qpos, 1):
+        s = index / count
+        wanted = (initial[qi] + vt * s + (10 * delta - 6 * vt) * s ** 3
+                  + (-15 * delta + 8 * vt) * s ** 4 + (6 * delta - 3 * vt) * s ** 5)
+        if not np.allclose(np.asarray(pose)[qi], wanted, rtol=0, atol=1e-10):
+            raise ValueError("Departure knots differ from the requested incoming-history joint quintic")
+        gaps.append(_source_pair_gap(model, pose, pair, scratch))
+    if (not -.001 < gaps[0] <= .001 or len(info["reference_gaps_m"]) != count + 1
+            or not np.allclose(gaps, info["reference_gaps_m"], rtol=0, atol=1e-12)
+            or np.any(np.asarray(gaps) < np.maximum.accumulate(gaps) - uncertainty)
+            or gaps[-1] < max(.001, info["path_spec"]["clearance_margin_m"])):
+        raise ValueError("Departure bridge must have bound monotone full-shoe FK gaps and end beyond 1 mm")
+    actual_gap = _source_pair_gap(model, measured_qpos, pair, scratch)
+    raw_reference = np.asarray(measured_qpos, dtype=float).copy()
+    reference = np.asarray(q_ref, dtype=float)
+    if reference.shape != (model.nq,):
+        raise ValueError("Departure handoff requires complete incoming motor references")
+    validate_reference_pose(model, reference)
+    raw_reference[qi] = reference[qi]
+    reference_gap = _source_pair_gap(model, raw_reference, pair, scratch)
+    if min(actual_gap, reference_gap) < -uncertainty:
+        raise ValueError("Declared release has penetrating actual/reference source geometry beyond numeric allowance")
+    return SourceDepartureState(limb, pair, plan, float(bridge_start_time_s), float(release_time_s),
+                                int(reference_index), reference_gap)
+
+
+def _departure_pose_report(report, pair, uncertainty):
+    """Remove ONLY this pair's sub-margin violation, never an unresolved query."""
+    if report.classification == "UNCERTIFIED":
+        return report
+    retained = tuple(v for v in report.violations if not (
+        frozenset(v.geoms) == frozenset(pair) and not v.intended
+        and v.classification in ("CLEARANCE_VIOLATION", "PENETRATION")
+        and v.distance_m is not None and v.distance_m >= -uncertainty))
+    return replace(report, feasible=not retained, violations=retained,
+        classification=retained[0].classification if retained else "DEPARTURE_CORRIDOR_UNCERTIFIED",
+        reason="Other pairs retain their original geometry gates; source is independently zero-gap checked, NOT intended support")
+
+
+def assess_source_departure_geometry(model, measured_qpos, reference_qpos, nominal_pose, *, dt, spec,
+                                     source_departure, time_s, allowed_pairs=(), previous_reference_qpos=None,
+                                     geometry_details=True):
+    """Partial interval admission, NOT continuous whole-body/source clearance.
+
+    No pair is added to allowed_pairs. Only the bound shoe/source pair can use
+    the temporary zero-gap boundary. Its full-speed interval bound remains in
+    inventory, explicitly UNCERTIFIED; every OTHER unintended pair must still
+    pass the unchanged full-speed 1 mm interval bound. Native contact/recontact
+    guards belong to the owner and must execute before this scratch-only query.
+    geometry_details=False summarizes admitted interval results, never rejected
+    ones, without omitting any pair assessment.
+    """
+    from .geometry_preflight import assess_interval_clearance, inspect_pose_geometry
+
+    departure = source_departure
+    if not isinstance(geometry_details, bool):
+        raise ValueError("geometry_details must be boolean")
+    if not isinstance(departure, SourceDepartureState) or not isinstance(spec, FootPathSpec):
+        raise ValueError("Require a source-departure descriptor and its bound FootPathSpec")
+    spec.validate(dt)
+    info = departure.plan.metadata["source_departure"]
+    index = departure.reference_index + 1
+    _number(time_s, "source departure time_s")
+    allowed_pairs = tuple(allowed_pairs)
+    pending = time_s + dt <= departure.bridge_start_time_s + 1e-9 and departure.reference_index == 0
+    if (info["limb"] != departure.limb.value or tuple(info["source_pair"]) != departure.source_pair
+            or info["path_spec"] != asdict(spec) or departure.plan.metadata["dt_s"] != dt
+            or dt != float(model.opt.timestep) or not 1 <= index <= len(departure.plan.bridge_qpos)
+            or not pending and not math.isclose(time_s, departure.bridge_start_time_s + (index - 1) * dt,
+                                                rel_tol=0, abs_tol=1e-9)
+            or departure.last_target_time_s is not None and not math.isclose(time_s, departure.last_target_time_s,
+                                                                            rel_tol=0, abs_tol=1e-9)
+            or pending and time_s < departure.bridge_start_time_s - departure.plan.metadata["durations_s"]["bridge"] - 1e-9
+            or departure.samples_checked >= 2 * len(departure.plan.bridge_qpos)
+            or departure.release_time_s > time_s + 1e-10
+            or time_s + dt > departure.deadline_time_s + 1e-9
+            or not pending and not np.array_equal(nominal_pose, departure.plan.bridge_qpos[index - 1])):
+        raise ValueError("Departure pair/parameters/clock must follow the next bound bridge knot before its fixed deadline")
+    if any(frozenset(pair) == frozenset(departure.source_pair) for pair in allowed_pairs):
+        raise ValueError("Released source pair must NOT be intended or allowed contact")
+    uncertainty = info["numeric_uncertainty_m"]
+    deadline_clearance = max(.001, spec.clearance_margin_m)
+    scratch = mujoco.MjData(model)
+    actual_gap = _source_pair_gap(model, measured_qpos, departure.source_pair, scratch)
+    reference_gap = _source_pair_gap(model, reference_qpos, departure.source_pair, scratch)
+    midpoint_gap = None
+    if previous_reference_qpos is not None:
+        previous = np.asarray(previous_reference_qpos, dtype=float)
+        _source_pair_gap(model, previous, departure.source_pair, scratch)
+        tangent = np.zeros(model.nv)
+        mujoco.mj_differentiatePos(model, tangent, 1., previous, np.asarray(reference_qpos, dtype=float))
+        midpoint = previous.copy()
+        mujoco.mj_integratePos(model, midpoint, tangent, .5)
+        midpoint_gap = _source_pair_gap(model, midpoint, departure.source_pair, scratch)
+    diagnostic = {"classification": "DEPARTURE_CORRIDOR_UNCERTIFIED", "intended": False,
+        "source_pair": departure.source_pair, "reference_index": 0 if pending else index,
+        "phase": "UNLOAD_TAIL" if pending else "BRIDGE",
+        "release_time_s": departure.release_time_s, "deadline_time_s": departure.deadline_time_s,
+        "actual_gap_m": actual_gap, "reference_gap_m": reference_gap,
+        "reference_midpoint_gap_m": midpoint_gap,
+        "nominal_bridge_gap_m": info["reference_gaps_m"][0 if pending else index],
+        "boundary_limit_m": 0., "required_clearance_at_deadline_m": deadline_clearance,
+        "numeric_uncertainty_m": uncertainty,
+        "actual_nonpenetration_residual_m": actual_gap + uncertainty,
+        "reference_nonpenetration_residual_m": reference_gap + uncertainty,
+        "reference_progress_residual_m": reference_gap - departure.reference_gap_high_water_m + uncertainty,
+        "midpoint_progress_residual_m": (midpoint_gap - max(0., departure.reference_gap_high_water_m) + uncertainty
+                                         if midpoint_gap is not None else None),
+        "native_release_verified": False, "physical_continuous_certified": False,
+        "reference_scope": "bound joint-quintic FK knots/midpoints and accepted-knot gap progress; NOT continuous physical proof",
+        "owner_precondition": "phase owner verifies release and rejects ANY actual source contact/recontact before sampling",
+        "guarantee_scope": "OTHER unintended pairs only: conditional full-speed interval separation; source is native-guarded and UNCERTIFIED"}
+    reason = None
+    # Near-zero geometry can round to zero; retain the fixed allowance and cumulative high-water budget.
+    if actual_gap < -uncertainty:
+        reason = "Actual released source geometry penetrates beyond original numeric allowance"
+    elif reference_gap < -uncertainty or reference_gap < departure.reference_gap_high_water_m - uncertainty:
+        reason = "Released source reference must stay within the original numeric allowance and nondecreasing gap budget"
+    elif midpoint_gap is not None and (midpoint_gap < max(0., departure.reference_gap_high_water_m) - uncertainty
+                                      or reference_gap < midpoint_gap - uncertainty):
+        reason = "Released source reference midpoint violates zero-gap/nondecreasing progress"
+    elif not pending and index == len(departure.plan.bridge_qpos) and reference_gap < deadline_clearance:
+        reason = "Source reference misses the fixed bridge-end 1 mm clearance deadline"
+    result = {"feasible": False, "reason": reason, "source_departure": diagnostic, "next_state": departure}
+    if not geometry_details:
+        result["geometry_details"] = True
+    if reason is not None:
+        return _freeze(result)
+    same_pose = np.array_equal(measured_qpos, reference_qpos)
+    candidate = None
+    for retain_contributions in (geometry_details, True):
+        interval = assess_interval_clearance(model, measured_qpos, dt, allowed_pairs,
+            root_linear_speed_m_s=.10, root_angular_speed_rad_s=.50, hinge_speed_rad_s=1.,
+            clearance_m=spec.clearance_margin_m, retain_contributions=retain_contributions)
+        actual = _departure_pose_report(interval.nominal_result, departure.source_pair, uncertainty)
+        if same_pose:
+            candidate = actual
+        elif candidate is None:
+            candidate = _departure_pose_report(inspect_pose_geometry(model, reference_qpos, allowed_pairs,
+                clearance_m=spec.clearance_margin_m), departure.source_pair, uncertainty)
+        source_rows = [row for row in interval.pair_inventory if frozenset(row.geoms) == frozenset(departure.source_pair)]
+        if len(source_rows) != 1 or source_rows[0].intended or interval.classification == "UNCERTIFIED":
+            if not retain_contributions:
+                continue
+            result.update(reason="Departure source must remain a resolved, retained unintended interval pair",
+                actual_geometry=actual.to_dict(), candidate_geometry=candidate.to_dict(), geometry=interval.to_dict())
+            return _freeze(result)
+        others = [row for row in interval.pair_inventory if row is not source_rows[0]]
+        admitted = actual.feasible and candidate.feasible and all(
+            row.intended or row.classification == "CONDITIONALLY_CLEAR" for row in others)
+        # Raw source interval failure is expected; expand diagnostics only on a scoped rejection.
+        if admitted or retain_contributions:
+            break
+    diagnostic.update(original_source_interval_classification=source_rows[0].classification,
+                      source_interval_lower_bound_m=source_rows[0].projected_lower_bound_m)
+    source_row = replace(source_rows[0], classification="DEPARTURE_CORRIDOR_UNCERTIFIED")
+    limited = [row for row in others if not row.intended and row.projected_lower_bound_m is not None]
+    worst = min(limited, key=lambda row: row.projected_lower_bound_m, default=None)
+    scope = diagnostic["guarantee_scope"]
+    interval = replace(interval, feasible=bool(admitted),
+        classification="DEPARTURE_CORRIDOR_UNCERTIFIED" if admitted else interval.classification,
+        reason=scope if admitted else "Other-pair geometry/interval clearance rejected; source exception cannot cover it",
+        nominal_result=actual,
+        pair_inventory=tuple(source_row if row is source_rows[0] else row for row in interval.pair_inventory),
+        minimum_interval_clearance_m=worst.projected_lower_bound_m if worst is not None else None,
+        worst_pair=worst.geoms if worst is not None else None,
+        assumptions=tuple(value for value in interval.assumptions if not value.startswith("Whole-body guarantee")) + (scope,),
+        conditional_interval_separation=False, guarantee_scope=scope)
+    diagnostic.update(samples_checked=departure.samples_checked + int(admitted),
+                      below_margin_samples=departure.below_margin_samples + int(admitted and actual_gap < .001),
+                      endpoint_deadline_check_required=not pending and index == len(departure.plan.bridge_qpos))
+    next_state = departure
+    if admitted:
+        next_state = replace(departure, reference_index=0 if pending else index,
+            reference_gap_high_water_m=max(reference_gap, departure.reference_gap_high_water_m),
+            samples_checked=diagnostic["samples_checked"], below_margin_samples=diagnostic["below_margin_samples"],
+            pending_samples=departure.pending_samples + int(pending), last_target_time_s=float(time_s + dt),
+            minimum_actual_gap_m=min(actual_gap, departure.minimum_actual_gap_m)
+                if departure.minimum_actual_gap_m is not None else actual_gap,
+            minimum_reference_gap_m=min(reference_gap, departure.minimum_reference_gap_m)
+                if departure.minimum_reference_gap_m is not None else reference_gap)
+    result.update(feasible=bool(admitted), reason=scope if admitted else "Other-pair geometry/interval clearance rejected",
+        actual_geometry=actual.to_dict(), candidate_geometry=candidate.to_dict(),
+        geometry=interval.to_dict() if geometry_details or not admitted else interval.to_summary(),
+        next_state=next_state)
+    if not geometry_details:
+        result["geometry_details"] = not admitted
+    return _freeze(result)
+
+
+def check_source_departure_endpoint(model, measured_qpos, source_departure, *, time_s):
+    """Measured FK boundary check only; native source-contact guards still run first."""
+    if not isinstance(source_departure, SourceDepartureState):
+        raise ValueError("Require the accepted source-departure descriptor")
+    _number(time_s, "source departure endpoint time_s")
+    uncertainty = source_departure.plan.metadata["source_departure"]["numeric_uncertainty_m"]
+    gap = _source_pair_gap(model, measured_qpos, source_departure.source_pair)
+    at_deadline = time_s >= source_departure.deadline_time_s - 1e-9
+    minimum = (max(.001, source_departure.plan.metadata["source_departure"]["path_spec"]["clearance_margin_m"])
+               if at_deadline else -uncertainty)
+    return _freeze({"feasible": gap >= minimum, "source_pair": source_departure.source_pair,
+        "actual_gap_m": gap, "minimum_gap_m": minimum, "gap_residual_m": gap - minimum,
+        "time_s": float(time_s), "at_deadline": at_deadline, "native_contact_verified": False,
+        "physical_continuous_certified": False})
 
 
 def assess_foot_path_support(plan, checker, max_samples=64, *, budget_check=None):
@@ -473,9 +810,13 @@ class CoordinatedFootState:
     anchor_time_s: float | None = None
     generation_root_input_time_s: float | None = None
     reference_target_time_s: float | None = None
+    continuation_plan: ReferenceContinuationPlan | None = None
+    continuation_index: int = 0
+    qdd_ref: tuple[float, ...] = ()
+    source_departure: SourceDepartureState | None = None
 
     def __post_init__(self):
-        for name in ("anchor_root_qpos", "generation_root_qpos", "root_velocity_world", "q_ref", "qd_ref"):
+        for name in ("anchor_root_qpos", "generation_root_qpos", "root_velocity_world", "q_ref", "qd_ref", "qdd_ref"):
             object.__setattr__(self, name, tuple(float(v) for v in getattr(self, name)))
         anchors = {}
         for limb, frame in self.foot_anchors.items():
@@ -527,7 +868,10 @@ def initialize_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, *
 def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb, desired_frame,
                                       nominal_pose, *, dt, spec, state, landing=False,
                                       allowed_pairs=(), workspace=None, measured_time_s=None,
-                                      reference_time_s=None):
+                                      reference_time_s=None, foot_tasks=None,
+                                      continuation_plan=None, continuation_index=None,
+                                      continuation_phase=None, interval_clearance=False,
+                                      preserve_nominal_legs=False, source_departure=None, geometry_details=True):
     """Bounded SE(3) generation-root proposal plus two independent leg solves.
 
     The clock/target is NEVER delayed. Root lag is the virtual generation-root
@@ -541,6 +885,13 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
     from actual input to candidate under explicitly assumed zero tracking error.
     This is NOT achieved zero error, robust intended support or physical motion
     certification; arbitrary interpolation and continuation are not covered.
+
+    Explicit two-foot tasks must be FK of the supplied nominal knot at its own
+    generation root. They preserve joint-space bridges/preparation, not arbitrary
+    Cartesian overrides. Transient anchor envelopes require an immutable contact
+    continuation plan and a bound native-grid index; raw tolerances are not inputs.
+    geometry_details=False summarizes accepted interval reports only. All pairs
+    are still checked; rejected and non-interval reports retain full diagnostics.
     """
     metadata = {"tracking_mode": "coordinated", "native_execution": False, "continuous_certified": False,
                 "continuous_physical_certified": False, "intended_support_robust_certified": False,
@@ -571,6 +922,20 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
             raise ValueError("Require the admitted source CoordinatedFootState")
         if not isinstance(limb, Limb) or not limb.is_foot or not isinstance(landing, bool):
             raise ValueError("Require a foot Limb and boolean landing envelope")
+        if not isinstance(interval_clearance, bool):
+            raise ValueError("interval_clearance must be boolean")
+        if not isinstance(geometry_details, bool):
+            raise ValueError("geometry_details must be boolean")
+        if not geometry_details:
+            metadata["geometry_details"] = False
+        if not isinstance(preserve_nominal_legs, bool) or preserve_nominal_legs and foot_tasks is None:
+            raise ValueError("Preserving nominal preparation legs requires explicit bound FK tasks")
+        if source_departure is not None and (
+                not isinstance(source_departure, SourceDepartureState) or not interval_clearance
+                or landing or continuation_plan is not None
+                or foot_tasks is None and (reference_time_s is None
+                    or reference_time_s + dt > source_departure.bridge_start_time_s + 1e-9)):
+            raise ValueError("Source departure requires its explicit bridge FK tasks and interval mode, outside capture/landing")
         _frame(desired_frame, "desired_frame")
         desired_frame = Frame(tuple(float(v) for v in desired_frame.position),
                               tuple(tuple(float(v) for v in row) for row in desired_frame.rotation))
@@ -658,6 +1023,118 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
             return Frame(tuple(scratch.site(prefix + "_site").xpos),
                           tuple(map(tuple, scratch.geom(prefix + "_geom").xmat.reshape(3, 3))))
 
+        anchor_envelopes = None
+        if continuation_plan is not None:
+            from .contact_reference import ReferenceContinuationPlan
+            stage = "continuation_binding"
+            plan = continuation_plan
+            expected_phase = {"SOURCE_ALIGNMENT": "alignment", "LOAD": "capture"}.get(continuation_phase)
+            if (not isinstance(plan, ReferenceContinuationPlan) or not plan.feasible
+                    or not isinstance(plan.metadata, Mapping)
+                    or expected_phase is None or plan.metadata.get("phase") != expected_phase
+                    or plan.metadata.get("dt_s") != dt
+                    or not isinstance(continuation_index, Integral) or isinstance(continuation_index, bool)
+                    or not 1 <= continuation_index < len(plan.qpos) <= _MAX_PATH_SAMPLES
+                    or any(len(getattr(plan, name)) != len(plan.qpos) for name in
+                           ("qd_ref", "task_frames", "residuals", "residual_envelopes"))):
+                raise ValueError("Require a feasible phase-bound continuation plan and native-grid index")
+            physical = dict(state.foot_anchors)
+            if expected_phase == "capture":
+                physical[limb] = desired_frame
+            elif desired_frame != physical[limb]:
+                raise ValueError("Source alignment must retain its fixed measured source target")
+            if dict(plan.metadata.get("foot_anchors", {})) != dict(state.foot_anchors):
+                raise ValueError("Continuation must retain the original entry anchors")
+            if dict(plan.metadata.get("original_targets", {})) != physical:
+                raise ValueError("Continuation targets differ from fixed physical anchors/canonical target")
+            if not isinstance(plan.metadata.get("geometry"), Mapping):
+                raise ValueError("Continuation requires its bound geometry parameters")
+            if (plan.metadata.get("final_position_limit_m") != spec.landing_position_limit_m
+                    or plan.metadata.get("final_rotation_limit_rad") != spec.landing_rotation_limit_rad
+                    or plan.metadata.get("geometry", {}).get("clearance_m") != spec.clearance_margin_m):
+                raise ValueError("Continuation engineering limits/clearance differ from the bound path parameters")
+            if expected_phase == "capture":
+                entry = plan.metadata.get("capture_entry")
+                if (not isinstance(entry, Mapping)
+                        or entry.get("reference_position_tube_m") != spec.tracking_position_limit_m
+                        or entry.get("reference_rotation_tube_rad") != spec.tracking_rotation_limit_rad):
+                    raise ValueError("Continuation capture tube differs from the bound path parameters")
+            if continuation_index == 1:
+                if (not np.array_equal(previous, plan.qpos[0])
+                        or not np.array_equal(velocity, plan.qd_ref[0])):
+                    raise ValueError("Continuation entry must preserve exact incoming reference history")
+                # Recompute the curve binding once, then carry its immutable identity
+                # and bounded index. Neither raw envelopes nor edited metadata confer permission.
+                derived = []
+                prior, prior_rate = previous, velocity
+                for index, pose in enumerate(plan.qpos):
+                    generation = np.asarray(pose, dtype=float).copy()
+                    validate_reference_pose(model, generation)
+                    generation[root] = plan.metadata["raw_root_qpos"]
+                    validate_reference_pose(model, generation)
+                    if index:
+                        _, shaped, checked_rate = foot_reference_goal(model, pose, prior, prior_rate, dt)
+                        if not np.allclose(checked_rate, plan.qd_ref[index], rtol=0, atol=1e-10):
+                            raise ValueError("Continuation rates differ from the hard-adapter history")
+                        prior, prior_rate = shaped, checked_rate
+                    row = {}
+                    for foot, target in physical.items():
+                        actual = frame_at(generation, foot)
+                        task = plan.task_frames[index][foot]
+                        _frame(task, "continuation foot task")
+                        if (np.linalg.norm(np.asarray(actual.position) - task.position) > MEASURED_ROOT_IK_TOLERANCE
+                                or np.linalg.norm(_rotation_error(np.asarray(actual.rotation),
+                                    np.asarray(task.rotation), False)) > MEASURED_ROOT_IK_TOLERANCE):
+                            raise ValueError("Continuation tasks differ from FK at the frozen plan root")
+                        local = np.asarray(target.rotation).T @ (np.asarray(actual.position) - target.position)
+                        row[foot] = np.array((np.linalg.norm(local), np.linalg.norm(_rotation_error(
+                            np.asarray(actual.rotation), np.asarray(target.rotation), False)),
+                            abs(local[2]), np.linalg.norm(local[:2])))
+                        if expected_phase == "capture" and foot == limb and local[2] <= -.001:
+                            raise ValueError("Capture reference violates the original strict 1 mm normal bound")
+                    derived.append(row)
+                if (not np.array_equal(plan.qpos[-1], plan.qpos[-2])
+                        or np.any(np.asarray(plan.qd_ref[-1]) != 0.)):
+                    raise ValueError("Continuation must include its budgeted final stopped reference")
+                final_limits = np.array((spec.landing_position_limit_m, spec.landing_rotation_limit_rad,
+                                         spec.landing_position_limit_m, spec.landing_position_limit_m))
+                if final_limits[0] > .00025 or final_limits[1] > .001:
+                    raise ValueError("Continuation final envelope requires <=0.25 mm/0.001 rad")
+                for foot in physical:
+                    initial = np.maximum(final_limits, derived[0][foot])
+                    if expected_phase == "capture" and foot == limb and (
+                            initial[0] > spec.tracking_position_limit_m or initial[1] > spec.tracking_rotation_limit_rad):
+                        raise ValueError("Capture source reference exceeds the declared tracking tube")
+                    remaining = final_limits.copy()
+                    for index in reversed(range(len(derived))):
+                        if np.any(derived[index][foot] > initial + 1e-12):
+                            raise ValueError("Continuation leaves its initial fixed-anchor reference envelope")
+                        remaining = np.maximum(remaining, derived[index][foot])
+                        envelope = plan.residual_envelopes[index][foot]
+                        supplied = [envelope[key] for key in ("position_limit_m", "rotation_limit_rad",
+                                                               "normal_limit_m", "tangential_limit_m")]
+                        if (envelope["anchor"] != physical[foot]
+                                or not np.allclose(supplied, remaining, rtol=0, atol=1e-12)):
+                            raise ValueError("Continuation envelopes must be derived monotone FK suffix bounds")
+                    if np.any(derived[-1][foot] > final_limits + 1e-12):
+                        raise ValueError("Continuation endpoint misses the ordinary final envelope")
+            elif (state.continuation_plan is not plan or state.continuation_index + 1 != continuation_index):
+                raise ValueError("Continuation index must follow the exact last accepted plan knot")
+            if not np.array_equal(nominal, plan.qpos[continuation_index]):
+                raise ValueError("Nominal knot differs from the bound continuation index")
+            nominal[root] = plan.metadata["raw_root_qpos"]
+            if foot_tasks is not None and dict(foot_tasks) != dict(plan.task_frames[continuation_index]):
+                raise ValueError("Continuation tasks cannot override the bound plan FK")
+            foot_tasks = plan.task_frames[continuation_index]
+            anchor_envelopes = plan.residual_envelopes[continuation_index]
+            metadata["reference_continuation"] = {
+                "phase": continuation_phase, "plan_phase": expected_phase, "reference_index": int(continuation_index),
+                "native_intervals": len(plan.qpos) - 1, "frozen_generation_root_qpos": plan.metadata["raw_root_qpos"],
+                "provenance": "immutable joint quintic; FK tasks and monotone fixed-anchor envelopes revalidated at entry",
+                "physical_capture_tolerances_changed": False}
+        elif continuation_index is not None or continuation_phase is not None:
+            raise ValueError("Continuation phase/index require their immutable plan")
+
         if state.accepted_index == 0:
             incoming_pose = previous.copy()
             incoming_pose[root] = raw
@@ -671,13 +1148,27 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
                     "position_limit_m": spec.landing_position_limit_m,
                     "rotation_limit_rad": spec.landing_rotation_limit_rad}
             metadata["initial_handoff"] = {
-                "incoming_reference_residuals": residuals, "alignment_bridge_implemented": False,
+                "incoming_reference_residuals": residuals,
+                "alignment_bridge_implemented": continuation_phase == "SOURCE_ALIGNMENT",
                 "scope": "incoming reference motors at raw root versus fixed measured entry anchors; "
                          "diagnostic only, not an additional admission gate or achieved-error claim"}
 
         targets = dict(state.foot_anchors)
         targets[limb] = desired_frame
         metadata["original_targets"] = targets
+        physical_targets = dict(targets)
+        if foot_tasks is not None:
+            if not isinstance(foot_tasks, Mapping) or set(foot_tasks) != set(state.foot_anchors):
+                raise ValueError("Explicit nominal tasks require both foot Limb keys")
+            for foot, target in foot_tasks.items():
+                _frame(target, "nominal foot task")
+                nominal_frame = frame_at(nominal, foot)
+                if (np.linalg.norm(np.asarray(nominal_frame.position) - target.position) > MEASURED_ROOT_IK_TOLERANCE
+                        or np.linalg.norm(_rotation_error(np.asarray(nominal_frame.rotation),
+                            np.asarray(target.rotation), False)) > MEASURED_ROOT_IK_TOLERANCE):
+                    raise ValueError("Explicit foot tasks must match FK at the nominal plan root")
+            targets = dict(foot_tasks)
+            metadata["controller_targets"] = targets
         stage = "ik"
         candidate = previous.copy()
         candidate[qi] = nominal[qi]
@@ -689,6 +1180,11 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
                                                         np.asarray(target.rotation), False)) <= MEASURED_ROOT_IK_TOLERANCE)
             if fast:
                 metadata["ik"][foot.value] = {"nominal_fast_path": True, "iterations": 0}
+                continue
+            if preserve_nominal_legs:
+                metadata["ik"][foot.value] = {"nominal_fast_path": False, "iterations": 0,
+                    "nominal_legs_preserved": True,
+                    "scope": "timed preparation motors retained; raw-root task/contact residual gates still apply"}
                 continue
             side = foot.value.lower().removesuffix("_foot")
             leg_q = model.jnt_qposadr[[model.joint(f"{side}_{name}").id for name in
@@ -720,31 +1216,148 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
                 "position_limit_m": pos_limit, "rotation_limit_rad": rot_limit,
                 "scope": "reference motors at raw input root, not achieved measured joints"}
             if position > pos_limit or orientation > rot_limit:
-                raise ValueError(f"Raw-root {foot.value} reference exceeds original-target full-pose residual envelope")
+                raise ValueError(("Timed nominal preparation is unsupported at this raw root: "
+                                  if preserve_nominal_legs else "")
+                                 + f"Raw-root {foot.value} reference exceeds original-target full-pose residual envelope")
+        if foot_tasks is not None:
+            anchor_residuals = {}
+            metadata["fixed_contact_reference_residuals"] = anchor_residuals
+            for foot, target in physical_targets.items():
+                actual = frame_at(raw_reference, foot)
+                position = float(np.linalg.norm(np.asarray(actual.position) - target.position))
+                orientation = float(np.linalg.norm(_rotation_error(
+                    np.asarray(actual.rotation), np.asarray(target.rotation), False)))
+                tight = landing or foot != limb
+                pos_limit = spec.landing_position_limit_m if tight else spec.tracking_position_limit_m
+                rot_limit = spec.landing_rotation_limit_rad if tight else spec.tracking_rotation_limit_rad
+                if anchor_envelopes is not None:
+                    pos_limit = anchor_envelopes[foot]["position_limit_m"]
+                    rot_limit = anchor_envelopes[foot]["rotation_limit_rad"]
+                anchor_residuals[foot.value] = {"position_m": position, "rotation_rad": orientation,
+                    "position_limit_m": pos_limit, "rotation_limit_rad": rot_limit,
+                    "scope": "reference motors at raw root versus fixed physical contact; not achieved contact evidence"}
+                tolerance = 1e-12 if anchor_envelopes is not None else 0.
+                if position > pos_limit + tolerance or orientation > rot_limit + tolerance:
+                    raise ValueError(f"Raw-root {foot.value} reference exceeds fixed-contact residual envelope")
+                if anchor_envelopes is not None:
+                    local = np.asarray(target.rotation).T @ (np.asarray(actual.position) - target.position)
+                    anchor_residuals[foot.value].update(normal_m=float(local[2]),
+                        tangential_m=float(np.linalg.norm(local[:2])),
+                        normal_limit_m=anchor_envelopes[foot]["normal_limit_m"],
+                        tangential_limit_m=anchor_envelopes[foot]["tangential_limit_m"])
+                    if (abs(local[2]) > anchor_envelopes[foot]["normal_limit_m"] + 1e-12
+                            or np.linalg.norm(local[:2]) > anchor_envelopes[foot]["tangential_limit_m"] + 1e-12
+                            or continuation_phase == "LOAD" and foot == limb and local[2] <= -.001):
+                        raise ValueError("Raw-root reference exceeds the bound normal/tangential capture envelope")
         stage = "geometry"
         from .geometry_preflight import assess_segment_clearance_envelope, inspect_pose_geometry
         allowed_pairs = tuple(allowed_pairs)
-        actual_report = inspect_pose_geometry(model, measured, allowed_pairs, clearance_m=spec.clearance_margin_m)
-        metadata["actual_geometry"] = actual_report.to_dict()
-        if not actual_report.feasible:
-            raise ValueError("Actual full-body geometry: " + actual_report.reason)
-        report = assess_segment_clearance_envelope(model, measured, raw_reference, allowed_pairs,
-                                                  clearance_m=spec.clearance_margin_m,
-                                                  **metadata["geometry_error_bounds"])
-        metadata["geometry"] = report.to_dict()
-        if not report.feasible:
-            raise ValueError("Conditional actual-to-candidate segment clearance envelope: " + report.reason)
+        next_departure = state.source_departure
+        if source_departure is not None:
+            stage = "source_departure"
+            prior_departure = state.source_departure
+            rebound = (prior_departure is not None and prior_departure.reference_index == 0
+                and prior_departure.pending_samples > 0 and source_departure.plan is not prior_departure.plan
+                and replace(source_departure, plan=prior_departure.plan) == prior_departure
+                and source_departure.plan.metadata["source_departure"]["path_spec"]
+                    == prior_departure.plan.metadata["source_departure"]["path_spec"]
+                and source_departure.plan.metadata["source_departure"]["numeric_uncertainty_m"]
+                    == prior_departure.plan.metadata["source_departure"]["numeric_uncertainty_m"]
+                and reference_time_s is not None
+                and math.isclose(reference_time_s, source_departure.bridge_start_time_s, rel_tol=0, abs_tol=1e-9)
+                and np.array_equal(np.asarray(source_departure.plan.metadata["initial_reference_qpos"])[qi], previous[qi])
+                and np.array_equal(source_departure.plan.metadata["initial_motor_velocity_rad_s"], velocity[model.jnt_dofadr[joints]]))
+            if (source_departure.limb != limb or reference_time_s is None
+                    or prior_departure is not None and prior_departure is not source_departure and not rebound
+                    or prior_departure is None and source_departure.samples_checked != 0):
+                raise ValueError("Source departure must preserve the accepted descriptor/history and explicit clock")
+            if rebound:
+                initialize_source_departure(model, measured, previous, limb, source_departure.plan,
+                    bridge_start_time_s=source_departure.bridge_start_time_s,
+                    release_time_s=source_departure.release_time_s, reference_index=0, time_s=reference_time_s)
+            pending = reference_time_s + dt <= source_departure.bridge_start_time_s + 1e-9
+            if not pending:
+                if not 0 <= source_departure.reference_index < len(source_departure.plan.bridge_frames):
+                    raise ValueError("Source departure corridor expired at the fixed bridge deadline")
+                expected = source_departure.plan.bridge_frames[source_departure.reference_index]
+                if (np.linalg.norm(np.asarray(expected.position) - desired_frame.position) > MEASURED_ROOT_IK_TOLERANCE
+                        or np.linalg.norm(_rotation_error(np.asarray(expected.rotation),
+                            np.asarray(desired_frame.rotation), False)) > MEASURED_ROOT_IK_TOLERANCE):
+                    raise ValueError("Departure target must remain the requested joint-bridge FK task")
+            raw_previous = measured.copy()
+            raw_previous[qi] = previous[qi]
+            assessment = assess_source_departure_geometry(model, measured, raw_reference, nominal,
+                dt=dt, spec=spec, source_departure=source_departure, time_s=reference_time_s,
+                allowed_pairs=allowed_pairs, previous_reference_qpos=raw_previous, geometry_details=geometry_details)
+            metadata.update({key: value for key, value in assessment.items() if key not in
+                             ("feasible", "reason", "next_state")})
+            metadata.update(geometry_scope=assessment["source_departure"]["guarantee_scope"],
+                geometry_condition="OTHER unintended pairs obey the unchanged continuous actual speed assumptions; "
+                "released source interval separation is UNCERTIFIED, with sampled reference progress and native guards only")
+            metadata.pop("geometry_error_bounds")
+            if not assessment["feasible"]:
+                raise ValueError(assessment["reason"])
+            next_departure = assessment["next_state"]
+        elif interval_clearance:
+            from .geometry_preflight import assess_interval_clearance
+            same_pose = np.array_equal(measured, raw_reference)
+            candidate_report = None
+            for retain_contributions in (geometry_details, True):
+                report = assess_interval_clearance(model, measured, dt, allowed_pairs,
+                    root_linear_speed_m_s=.10, root_angular_speed_rad_s=.50, hinge_speed_rad_s=1.,
+                    clearance_m=spec.clearance_margin_m, retain_contributions=retain_contributions)
+                actual_report = report.nominal_result
+                if same_pose:
+                    candidate_report = actual_report
+                elif candidate_report is None:
+                    candidate_report = inspect_pose_geometry(model, raw_reference, allowed_pairs,
+                                                              clearance_m=spec.clearance_margin_m)
+                if retain_contributions or actual_report.feasible and candidate_report.feasible and report.feasible:
+                    break
+            metadata["actual_geometry"] = actual_report.to_dict()
+            metadata["candidate_geometry"] = candidate_report.to_dict()
+            metadata.update(geometry_scope="conditional actual-pose native interval under continuous actual speed caps; "
+                            "separate instantaneous raw-root reference geometry, not actual-to-reference interpolation",
+                            geometry_condition="Actual root linear/angular and hinge speeds obey 0.10 m/s, 0.50 rad/s "
+                            "and 1.0 rad/s at EVERY instant of the interval. These are ASSUMED, NOT proved by endpoint "
+                            "guards. Numerical uncertainty is declared, not proved; intended support remains uncertified.")
+            metadata.pop("geometry_error_bounds")
+            if not actual_report.feasible or not candidate_report.feasible:
+                metadata["geometry"] = report.to_dict()
+                if not actual_report.feasible:
+                    raise ValueError("Actual full-body geometry: " + actual_report.reason)
+                raise ValueError("Raw-root reference geometry: " + candidate_report.reason)
+            metadata["geometry"] = report.to_dict() if geometry_details or not report.feasible else report.to_summary()
+            if not report.feasible:
+                raise ValueError("Conditional actual-pose interval clearance: " + report.reason)
+        else:
+            if not geometry_details:
+                metadata["geometry_details"] = True
+            actual_report = inspect_pose_geometry(model, measured, allowed_pairs, clearance_m=spec.clearance_margin_m)
+            metadata["actual_geometry"] = actual_report.to_dict()
+            if not actual_report.feasible:
+                raise ValueError("Actual full-body geometry: " + actual_report.reason)
+            report = assess_segment_clearance_envelope(model, measured, raw_reference, allowed_pairs,
+                                                       clearance_m=spec.clearance_margin_m,
+                                                       **metadata["geometry_error_bounds"])
+            metadata["geometry"] = report.to_dict()
+            if not report.feasible:
+                raise ValueError("Conditional actual-to-candidate segment clearance envelope: " + report.reason)
         generation = shaped.copy()
         generation[root] = proposed
         shaped_frame = frame_at(generation, limb)
         next_state = replace(state, generation_root_qpos=tuple(proposed), root_velocity_world=tuple(rates),
-                              q_ref=tuple(shaped), qd_ref=tuple(qd), accepted_index=state.accepted_index + 1,
-                              generation_root_input_time_s=measured_time_s,
-                              reference_target_time_s=metadata["reference_target_time_s"])
+                               q_ref=tuple(shaped), qd_ref=tuple(qd), accepted_index=state.accepted_index + 1,
+                               generation_root_input_time_s=measured_time_s,
+                               reference_target_time_s=metadata["reference_target_time_s"],
+                               continuation_plan=continuation_plan, continuation_index=continuation_index or 0,
+                               qdd_ref=tuple((qd - velocity) / dt), source_departure=next_departure)
         metadata["proposal_accepted"] = True
         return FootReferenceSample(True, "REFERENCE_TRACKING_FEASIBLE", "Bounded coordinated scratch reference only",
                                    tuple(shaped), tuple(qd), shaped_frame, None, metadata, next_state)
     except (ValueError, TypeError, KeyError, OverflowError, ImportError, np.linalg.LinAlgError) as error:
+        if geometry_details is False:
+            metadata["geometry_details"] = True
         failure = {"stage": stage, "reason": str(error), **getattr(error, "metadata", {})}
         return FootReferenceSample(False, "REFERENCE_TRACKING_INFEASIBLE", str(error), (), (), None,
                                    failure, metadata, state if isinstance(state, CoordinatedFootState) else None)
@@ -875,7 +1488,7 @@ def sample_world_foot_reference(model, measured_qpos, q_ref, qd_ref, limb, desir
 
 def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_velocity=None,
                    measured_qpos=None, allowed_pairs=(), source_pair=None, target_pair=None,
-                   phase="flight"):
+                   phase="flight", reference_continuation=None):
     """Sample and admit a LOCAL reference, never an episode or physical outcome.
 
     seed is the existing q_ref, initial_velocity the existing qd_ref. Optional
@@ -894,6 +1507,11 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
     if issues:
         raise ValueError("Invalid compiled path model: " + ", ".join(issues))
     lift_frames, reach_frames, knots = foot_path_frames(begin, target, spec, dt=dt, phase=phase)
+    if reference_continuation is not None:
+        from .contact_reference import ContactContinuationSpec
+        if not isinstance(reference_continuation, ContactContinuationSpec) or spec.tracking_mode != "coordinated":
+            raise ValueError("Departure planning requires ContactContinuationSpec and coordinated tracking")
+        reference_continuation.validate(dt)
     seed = np.asarray(seed, dtype=float).copy()
     measured = seed.copy() if measured_qpos is None else np.asarray(measured_qpos, dtype=float).copy()
     if seed.shape != (model.nq,) or measured.shape != (model.nq,):
@@ -995,14 +1613,23 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 "source_reentry_scope": "SAMPLED full-shoe distance at reference knots and position-space midpoints; "
                                         "no continuous or native release certificate; unassessed without source_pair",
                 "knots": knots, "geometry": None}
+    if reference_continuation is not None and phase == "flight" and source_pair is not None:
+        metadata["source_departure"] = {
+            "limb": limb.value, "source_pair": (model.geom(shoe).name, model.geom(source_geom).name),
+            "path_spec": asdict(spec), "numeric_uncertainty_m": min(1e-6, reference_continuation.numeric_uncertainty_m),
+            "reference_gaps_m": [], "monotone_knots_and_midpoints": True,
+            "continuous_physical_certified": False, "physical_contact_permission": False,
+            "scope": "bound native bridge curve only; runtime source is unintended after owner-verified release; "
+                     "nominal pre-release path policies do NOT confer post-release contact permission"}
     paths, displays = {"bridge": [], "lift": [], "reach": []}, {"bridge": [], "lift": [], "reach": []}
     stage = "bridge"
     previous, velocity = start.copy(), initial.copy()
     max_speed = max_acceleration = 0.
     source_departed = False
+    bridge_gap_high_water = -math.inf
 
     def check_source(pose, parameter, name, index):
-        nonlocal source_departed
+        nonlocal source_departed, bridge_gap_high_water
         if source_geom is None:
             return
         metadata["source_reentry_checked"] = True
@@ -1029,6 +1656,15 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 metadata["source_min_gap_after_departure_m"] = min(previous_gap if previous_gap is not None else gap, gap)
             if at_bridge_end and phase == "flight" and gap < spec.clearance_margin_m:
                 failure = "Flight bridge ends below the declared full-shoe source clearance margin"
+        corridor = metadata.get("source_departure")
+        if corridor is not None and name in ("initial", "bridge"):
+            if gap < bridge_gap_high_water - corridor["numeric_uncertainty_m"]:
+                failure = "Departure bridge full-shoe gap is not monotone at its knots/midpoints"
+            bridge_gap_high_water = max(bridge_gap_high_water, gap)
+            if float(parameter).is_integer():
+                corridor["reference_gaps_m"].append(gap)
+            if at_bridge_end and gap < max(.001, spec.clearance_margin_m):
+                failure = "Departure bridge ends below its fixed minimum 1 mm clearance deadline"
         if failure is not None:
             metadata["source_reentry_failure"] = {"phase": name, "phase_index": index,
                 "path_parameter": parameter, "distance_m": gap, "reason": failure}

@@ -30,7 +30,7 @@ class FootLiftPathTests(unittest.TestCase):
             "unload_s": 2., "lift_s": 1.5, "support_s": .5, "reach_s": 3.,
             "contact_timeout_s": 3., "load_s": 2., "settle_timeout_s": 5.,
             "lift_m": .03, "clearance_m": .02, "airborne_pitch_rad": 0.,
-            "separation_m": 0., "separation_s": 0., "path": None,
+            "separation_m": 0., "separation_s": 0., "path": None, "reference_continuation": None,
         })
 
     def test_disabled_staging_is_byte_exact_original_reach_frame(self):

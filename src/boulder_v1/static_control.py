@@ -13,6 +13,7 @@ from .contact import effective_grip_capacity
 from .fatigue import bounded_capacity
 from .contact_geometry import ContactMode
 from .execution import NativeStats, canonical_geometry, execution_boundary, training
+from .geometry_preflight import assess_interval_clearance, contact_pairs
 from .grasp import AttachmentStateError, MAX_HELD_SURFACE_DISTANCE
 from .locomotion import get_state_summary
 from .runtime import compiled_numerical_issues, compute_pose_control, validate_reference_pose
@@ -372,7 +373,7 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
 @execution_boundary
 def execute_static_hold(model, data, scene, profile, reference, manager, *, duration=11., settle=1.,
                         score_window=2., disturbance=None, observer=None, keep_samples=True, execution_mode=None,
-                        startup: StaticStartupSpec | None = None):
+                        startup: StaticStartupSpec | None = None, interval_clearance: bool = False):
     """Continue one explicit episode: native stepping, bounded grasps, isolated observers.
 
     Default protocol is 1s settling + 10s hold, final 2s scored. Feedforward ramps
@@ -383,7 +384,12 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
     their exceptions propagate after declared external forces are restored.
     startup=None preserves that legacy ramp. Explicit startup is assessed before
     live control writes, and adds whole-source motion-safety guards throughout.
+    interval_clearance opts into a pre-command actual-pose interval geometry gate
+    and the same endpoint guards. Continuous actual speed caps remain assumptions,
+    NOT established by those guards; intended support is not certified.
     """
+    if type(interval_clearance) is not bool:
+        raise ValueError("interval_clearance must be boolean")
     manager.require_session(model, data, scene)
     if manager.mode != ContactMode.PHYSICAL or manager.profile != profile:
         raise AttachmentStateError("Static physical execution requires its bound physical profile")
@@ -394,15 +400,27 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
         raise ValueError("Invalid static integration/settling/scoring budgets")
     total_steps = round(duration / dt)
     startup_assessment = None
+    clearance = None
+    if interval_clearance:
+        clearance = {"enabled": True, "assessed_intervals": 0, "admitted_intervals": 0, "rejected_intervals": 0,
+                     "minimum_interval_clearance_m": None, "worst_pair": None, "worst_assessment": None,
+                     "current_assessment": None, "assumptions": (),
+                     "bounds": {"dt_s": dt, "root_linear_speed_m_s": .10, "root_angular_speed_rad_s": .50,
+                                "hinge_speed_rad_s": 1., "clearance_m": .001, "numeric_uncertainty_m": 1e-6},
+                     "conditional_interval_separation": False, "physical_continuous_certified": False,
+                     "continuous_certified": False, "intended_support_certified": False,
+                     "guarantee_scope": "CONDITIONAL retained unintended-pair interval separation; NOT physical continuous certification",
+                     "count_scope": "prospective intervals including rejected attempts; initial gate reused for first command/interval"}
     whole_source_motion = None
-    if startup is not None:
-        if not isinstance(startup, StaticStartupSpec) or startup.transition_s > settle:
-            raise ValueError("Static startup requires a StaticStartupSpec with transition_s <= settle")
+    if startup is not None and (not isinstance(startup, StaticStartupSpec) or startup.transition_s > settle):
+        raise ValueError("Static startup requires a StaticStartupSpec with transition_s <= settle")
+    if startup is not None or interval_clearance:
         whole_source_motion = {"integrated_intervals": 0, "nonfinite_intervals": 0,
                                "speed_limit_exceedance_intervals": 0,
                                "root_linear_max_m_s": None, "root_angular_max_rad_s": None,
                                "joint_max_rad_s": None, "normalized_speed_peak": None,
                                "scope": "all returned integration endpoints, including rejected intervals; finite sampled extrema, NOT continuous-time bounds"}
+    if startup is not None:
         startup_assessment = assess_static_startup(model, data, scene, profile, reference, manager, spec=startup)
     initial = get_state_summary(model, data, manager)
     if startup_assessment is not None and (not startup_assessment["admissible"] or startup.mode == "assess"
@@ -420,6 +438,8 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                   "disturbance_realization": None}
         if keep_samples:
             result["samples"] = []
+        if clearance is not None:
+            result["interval_clearance"] = clearance
         return result
     start = float(data.time)
     tracker = ReadinessTracker(model, data, manager)
@@ -458,9 +478,44 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
         realization = {"applied_steps": 0, "integrated_impulse_world_Ns": [0., 0., 0.],
                        "realized_start_elapsed_s": None, "realized_end_elapsed_s": None,
                        "time_basis": "native integration intervals relative to episode start"}
+
+    def assess_source_interval():
+        clearance["assessed_intervals"] += 1
+        current = {"interval_index": steps, "command_interval_start_s": float(data.time)}
+        try:
+            assessment = assess_interval_clearance(
+                model, data.qpos, dt, contact_pairs(model, reference.contact_intent),
+                root_linear_speed_m_s=.10, root_angular_speed_rad_s=.50, hinge_speed_rad_s=1., clearance_m=.001)
+        except (ValueError, FloatingPointError) as exc:
+            clearance["rejected_intervals"] += 1
+            clearance["conditional_interval_separation"] = False
+            clearance["current_assessment"] = {**current, "feasible": False, "classification": "UNCERTIFIED",
+                                               "reason": str(exc)}
+            raise ValueError("Conditional source interval clearance: " + str(exc)) from exc
+        admitted = assessment.feasible and assessment.conditional_interval_separation
+        clearance["admitted_intervals" if admitted else "rejected_intervals"] += 1
+        clearance.update(bounds=dict(assessment.bounds), assumptions=assessment.assumptions,
+                         guarantee_scope=assessment.guarantee_scope,
+                         conditional_interval_separation=bool(admitted and not clearance["rejected_intervals"]))
+        minimum = assessment.minimum_interval_clearance_m
+        if minimum is not None and (clearance["minimum_interval_clearance_m"] is None
+                                    or minimum < clearance["minimum_interval_clearance_m"]):
+            clearance.update(minimum_interval_clearance_m=minimum, worst_pair=assessment.worst_pair,
+                             worst_assessment={**current, "classification": assessment.classification,
+                                 "minimum_interval_clearance_m": minimum, "worst_pair": assessment.worst_pair,
+                                 "pair_counts": dict(assessment.nominal_result.pair_counts),
+                                 "worst_pair_summary": next((asdict(p) for p in assessment.pair_inventory
+                                                             if p.geoms == assessment.worst_pair), None)})
+        if not admitted:
+            # Retain the full current inventory only on rejection, never per row.
+            clearance["current_assessment"] = {**current, **assessment.to_dict()}
+            raise ValueError("Conditional source interval clearance: " + assessment.reason)
+
     try:
         if dict(reference.contact_intent) != dict(scene.start_configuration):
             raise ValueError("Reference contact intent differs from initialized episode")
+        if interval_clearance:
+            assess_source_interval()
         allocation = estimate_static_feedforward(model, scene, profile, reference,
                                                 **manager._capacity_kwargs(reference.contact_intent))
         command = compute_pose_control(model, data, reference.target_pose,
@@ -472,7 +527,10 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                   "disturbance_realization": realization}
         if startup_assessment is not None:
             result["startup"] = startup_assessment
+        if whole_source_motion is not None:
             result["whole_source_motion"] = whole_source_motion
+        if clearance is not None:
+            result["interval_clearance"] = clearance
         if not collect_rows:
             result.pop("samples")
             result["diagnostics"] = {"mode": "training", "per_tick_rows": False, "chatter_collected": False}
@@ -480,7 +538,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
 
     joints = model.actuator_trnid[:, 0]
     qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
-    hinges = model.jnt_dofadr[model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE] if startup_assessment is not None else None
+    hinges = model.jnt_dofadr[model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE] if whole_source_motion is not None else None
     before, pulse_active = start, False
 
     def measure_row(hands, feet, evidence, unintended, *, terminal=False):
@@ -525,6 +583,12 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
     try:
         for step in range(total_steps):
             before = float(data.time)
+            if interval_clearance and step:
+                try:
+                    assess_source_interval()
+                except ValueError as exc:
+                    status, reason = StaticStatus.REFERENCE_INVALID, str(exc)
+                    break
             elapsed = before - start
             scale = min(1., elapsed / .2)
             feedforward = {name: scale * value for name, value in allocation["torques_Nm"].items()}
@@ -542,7 +606,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                 if any(not d.maintain for d in decisions.values()) or any(not manager.is_attached(limb) for limb in HANDS):
                     status, reason = StaticStatus.GRASP_OVERLOAD, "Hand capacity/geometry failed before integration"
                     break
-                if startup_assessment is not None and (source_error := _static_source_error(model, data)):
+                if whole_source_motion is not None and (source_error := _static_source_error(model, data)):
                     status, reason = StaticStatus.STABILIZATION_TIMEOUT, source_error
                     break
                 mujoco.mj_step(model, data)
@@ -593,7 +657,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                         or any(not f.supporting or f.slipping for f in snapshot.feet.values())):
                     status, reason = StaticStatus.CONTACT_LOSS, "Native support/slip/hand geometry or unintended body contact failed"
                     break
-                if startup_assessment is not None and (source_error := _static_source_error(model, data)):
+                if whole_source_motion is not None and (source_error := _static_source_error(model, data)):
                     status, reason = StaticStatus.STABILIZATION_TIMEOUT, source_error
                     break
                 evidence = tracker.sample_after_step(before)
@@ -726,7 +790,10 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
         result["samples"] = samples
     if startup_assessment is not None:
         result["startup"] = startup_assessment
+    if whole_source_motion is not None:
         result["whole_source_motion"] = whole_source_motion
+    if clearance is not None:
+        result["interval_clearance"] = clearance
     return result
 
 
