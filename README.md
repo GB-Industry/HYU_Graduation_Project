@@ -487,8 +487,8 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-**Macro Milestone 1 remains in progress; both 1 ms foot pipelines are ready for bounded native qualification.**
-The approved campaign stopped with three spent dispatches: one bootstrap-unconfirmed
+**Macro Milestone 1 remains in progress: both approved 1 ms cases failed alignment, with successful native startup.**
+The earlier campaign stopped with three spent dispatches: one bootstrap-unconfirmed
 attempt and two complete native negatives. No foot transfer or connected climb
 qualified; code, nominal references and test counts do not establish completion.
 
@@ -510,7 +510,7 @@ the unchanged source-startup joint-speed ceiling. No limits were relaxed, failed
 IDs retried, dependent jobs released, or physical source files changed during the
 campaign. Six other concrete jobs remained unattempted.
 
-The final publication is sealed at
+That historical publication is sealed at
 `outputs/functional-qualification-plan-v1/reports/0003.json`.
 Its [literal failure video](outputs/functional-qualification-plan-v1/renders/0003/artifacts/representative-failure.mp4)
 is not a functional-climbing demonstration. The publication checksum repair passes
@@ -528,11 +528,11 @@ to 2.884 rad/s^2; that does not establish future speed safety or equilibrium.
 Both feet pass small synthetic reference perturbations at 1/2 ms without relaxing
 motor limits. All four exact nominal bench curves and all-knot support checks pass.
 
-The current continuation integrates explicit source alignment and bounded event-time
+The previous continuation checkpoint integrated explicit source alignment and bounded event-time
 capture planning. Reference braking no longer overwrites the leg trajectory or
 shortens physical loading: each capture branch retains the original two-second LOAD.
-Both exact 1 ms benches pass the actual preflight wrapper through three capture
-windows and stopped final references. This is synthetic-input reference feasibility,
+Both exact 1 ms benches passed the preflight wrapper through three capture
+windows and stopped final references. This was synthetic-input reference feasibility,
 not a new native foot transfer or observed physical contact.
 
 One-command-interval clearance uses the original actual-speed limits, not the 20 mm
@@ -541,18 +541,29 @@ root-correction allowance as tracking uncertainty. The 1 ms source bound passes;
 the source departure corridor remains uncertified/native-guarded, and support
 allocations are sampled planning estimates rather than applied forces.
 
-**933/933 selected nonphysical checks pass in 42 guarded shards**; the unrestricted
-repository/native suite is not claimed green. All 122 closed-campaign files remain
-byte-identical. Completed work was preserved without restarting the stalled
-geometry-optimization investigation; further performance work is deferred.
+The latest source-bound execution spent **2/2 approved dispatches**, with no retry.
+Each native source hold passes at **0.095 rad/s** peak hinge speed, below 1 rad/s;
+each move then stops after one SOURCE_ALIGNMENT interval. Neither foot releases,
+lands or completes a transfer. An independent audit confirms complete negatives.
+The sealed report is `outputs/functional-macro1-continuation-native-v1/reports/0001.json`.
+
+The immediate issue is zero online-error reserve in a nominal anchor envelope.
+The post-run correction composes nominal alignment error with bounded task-tracking
+error, preserving terminal limits, capture envelopes and physical gates. It admits
+both recorded rejected proposals in static regression, without another physics
+step or reference-history reset. It is **not native validated**.
+Current selected regression passes **948/948 checks in 44 guarded shards**; the
+unrestricted native suite is not claimed green. All 53 new campaign files and all
+122 older campaign files remain byte-identical. See the
+[native results, timing, audit and correction](docs/verification/macro1-native-continuation.md).
 
 `configs/functional_climbing_native_continuation_v3.json` proposes only two fresh
 1 ms foot dispatches under a three-hour shared ceiling, two workers, 4 GiB RSS,
-50 minutes per episode and a 15-minute publication reserve. The two user-approved
-dispatches remain **unspent and paused for backend assessment**.
+50 minutes per episode and a 15-minute publication reserve. Both dispatches are now
+**spent**; any retest needs new explicit authorization, not leftover clock time.
 Connected-climbing continuation remains blocked pending actual foot qualification
-and its own full preflight. No native episode, integration, training, paid GPU,
-push or merge occurred, and no dispatch is scheduled.
+and its own full preflight. No additional native episode, training, paid GPU,
+push, merge or migration occurred, and no dispatch is scheduled.
 
 The [Macro 1 backend architecture decision](docs/verification/macro1-backend-architecture.md)
 verifies native CPU MuJoCo for physics/control and CPU PyTorch/SB3 for historical
@@ -561,7 +572,8 @@ validation; evaluate a device-resident MJWarp/Isaac Lab-Newton learning fork onl
 under separate approval, with Genesis as an alternative. The local GTX 1660 is not
 suitable for Isaac Sim's RTX/16 GiB stack, but headless Isaac Lab/Newton has different
 requirements. Static profiling identifies substantial geometry/Python/NumPy work;
-physics-step and GPU simulation throughput were not measured or invented.
-The audit passes **944 selected nonphysical checks in 43 shards**, with zero guard
-violations. Physical source files and historical results are unchanged. Updated
-harness code needs a source-bound execution manifest; no budget or clock was reset.
+physics-step time was then unmeasured. The authorized native run now records
+**0.258480 s** raw physics-call wall versus **591.250 s** charged worker wall;
+the remainder includes planning/control/contact/audit work, not exclusive PD time.
+GPU throughput remains unmeasured. The backend audit's 944-check result remains
+historical; no budget or clock was reset.

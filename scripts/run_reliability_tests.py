@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT.with_name("boulder_prototype-stage6") / ".venv/bin/python"
 # None means all locally declared TestCase classes in this explicitly named module.
 ALLOWLIST = {
+    "tests.test_alignment_feedback_budget": None,
     "tests.test_backend_profile": None,
     "tests.test_contact_reference": None,
     "tests.test_transfer_continuation": None,

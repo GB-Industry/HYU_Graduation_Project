@@ -7,6 +7,13 @@ Audited baseline: `208512955a9a4b980b7aa7d331ea5f01495eee8f`.
 Upstream requirements were checked on **2026-10-27**; rolling documentation is not
 a tested or installed backend version.
 
+**Subsequent authorized execution:** the two native cases have now been executed
+at `c4fbbd6`; both are complete alignment negatives with successful source holds.
+Raw native-call wall totals 0.258480032 s versus 591.249576 s charged worker wall.
+Both slots are spent. See [native results and the static-only alignment
+correction](macro1-native-continuation.md). The no-new-runs statements below describe
+this earlier backend assessment, not unused authority or a current execution request.
+
 **Retain native MuJoCo as the physics-validation oracle. Do not migrate the current
 climbing executor or start training during this assessment.** For a later batched
 learning implementation, evaluate **MJWarp**, directly or through headless
@@ -224,7 +231,7 @@ It makes no extra native call and forwards arguments, return values and exceptio
 Wrapped/synthetic functions are labeled as such, not raw physics measurements.
 No timing sample was collected from a real step in this assessment.
 
-All **41 physical-source modules remain byte-identical to `2085129`**, with unchanged
+At audit/executed producer `c4fbbd6`, all **41 physical-source modules match `2085129`**, with
 controller-source hash `f2d1e2788db534c3bf199c3aa55a7b9dd58cb14467bd72e985684321807d0c21`.
 No backend abstraction, migration, automatic GPU selection, dependency installation,
 training change or speculative hot-loop rewrite was introduced. This prioritizes
@@ -256,7 +263,7 @@ an explicitly source-bound manifest/approval with the **same remaining two-dispa
 budget**, not another budget or implicit approval. This assessment does not create
 that receipt, a campaign clock, ledger, attempt or replacement plan.
 
-## Next Actions Within Macro 1
+## Original Audit Next Actions
 
 1. Keep the approved two native dispatches unspent for this assessment. Resume
    their actual LF/RF qualification only on explicit execution direction with the

@@ -1025,7 +1025,7 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
 
         anchor_envelopes = None
         if continuation_plan is not None:
-            from .contact_reference import ReferenceContinuationPlan
+            from .contact_reference import ReferenceContinuationPlan, _continuation_bounds
             stage = "continuation_binding"
             plan = continuation_plan
             expected_phase = {"SOURCE_ALIGNMENT": "alignment", "LOAD": "capture"}.get(continuation_phase)
@@ -1105,17 +1105,22 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
                     if expected_phase == "capture" and foot == limb and (
                             initial[0] > spec.tracking_position_limit_m or initial[1] > spec.tracking_rotation_limit_rad):
                         raise ValueError("Capture source reference exceeds the declared tracking tube")
-                    remaining = final_limits.copy()
+                    nominal_bounds, total_bounds, reserve = _continuation_bounds(
+                        [row[foot] for row in derived], final_limits, expected_phase)
                     for index in reversed(range(len(derived))):
                         if np.any(derived[index][foot] > initial + 1e-12):
                             raise ValueError("Continuation leaves its initial fixed-anchor reference envelope")
-                        remaining = np.maximum(remaining, derived[index][foot])
                         envelope = plan.residual_envelopes[index][foot]
                         supplied = [envelope[key] for key in ("position_limit_m", "rotation_limit_rad",
                                                                "normal_limit_m", "tangential_limit_m")]
                         if (envelope["anchor"] != physical[foot]
-                                or not np.allclose(supplied, remaining, rtol=0, atol=1e-12)):
-                            raise ValueError("Continuation envelopes must be derived monotone FK suffix bounds")
+                                or not np.allclose(supplied, total_bounds[index], rtol=0, atol=1e-12)):
+                            raise ValueError("Continuation envelopes must match their nominal/error-reserve composition")
+                        if expected_phase == "alignment" and (
+                                not np.array_equal(envelope.get("nominal_bounds"), nominal_bounds[index])
+                                or envelope.get("position_tracking_reserve_m") != min(reserve[0], reserve[2], reserve[3])
+                                or envelope.get("rotation_tracking_reserve_rad") != reserve[1]):
+                            raise ValueError("Alignment tracking reserve must be derived from the unchanged terminal budget")
                     if np.any(derived[-1][foot] > final_limits + 1e-12):
                         raise ValueError("Continuation endpoint misses the ordinary final envelope")
             elif (state.continuation_plan is not plan or state.continuation_index + 1 != continuation_index):
@@ -1209,9 +1214,12 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
             actual = frame_at(raw_reference, foot)
             position = float(np.linalg.norm(np.asarray(actual.position) - target.position))
             orientation = float(np.linalg.norm(_rotation_error(np.asarray(actual.rotation), np.asarray(target.rotation), False)))
-            tight = landing or foot != limb
+            tight = landing or foot != limb or continuation_phase == "SOURCE_ALIGNMENT"
             pos_limit = spec.landing_position_limit_m if tight else spec.tracking_position_limit_m
             rot_limit = spec.landing_rotation_limit_rad if tight else spec.tracking_rotation_limit_rad
+            if anchor_envelopes is not None and continuation_phase == "SOURCE_ALIGNMENT":
+                pos_limit = min(pos_limit, anchor_envelopes[foot]["position_tracking_reserve_m"])
+                rot_limit = min(rot_limit, anchor_envelopes[foot]["rotation_tracking_reserve_rad"])
             residuals[foot.value] = {"position_m": position, "rotation_rad": orientation,
                 "position_limit_m": pos_limit, "rotation_limit_rad": rot_limit,
                 "scope": "reference motors at raw input root, not achieved measured joints"}

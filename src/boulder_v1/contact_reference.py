@@ -119,6 +119,26 @@ def foot_reference_frames(model, pose):
     return _freeze(_frames_at(model, scratch, pose))
 
 
+def _continuation_bounds(values, final_limits, phase):
+    """Compose source alignment's nominal error and bounded online FK error.
+
+    The SO(3) distance and position/projection norms obey the triangle inequality.
+    Subtract terminal nominal error from the reserve so final limits do not grow.
+    Capture retains its previous envelope rather than gaining unverified slack.
+    """
+    values, limits = np.abs(np.asarray(values, dtype=float)), np.asarray(final_limits, dtype=float)
+    if (phase not in ("alignment", "capture") or values.ndim != 2 or values.shape[1] != 4
+            or len(values) < 2 or limits.shape != (4,) or not np.isfinite(values).all()
+            or not np.isfinite(limits).all() or np.any(limits < 0.) or np.any(values[-1] > limits)):
+        raise ValueError("Continuation bounds require finite nominal errors ending inside the original limits")
+    nominal = np.maximum.accumulate(values[::-1], axis=0)[::-1].copy()
+    reserve = limits - values[-1] if phase == "alignment" else np.zeros(4)
+    total = nominal + reserve if phase == "alignment" else np.maximum(nominal, limits)
+    if phase == "alignment":
+        total[-1] = limits
+    return nominal, total, reserve
+
+
 def plan_contact_alignment(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
                            foot_anchors=None, allowed_pairs=(), clearance_m=.001,
                            workspace=None, path_spec=None, incoming_qdd_ref=None):
@@ -422,17 +442,19 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
                     or residuals[-1][foot]["rotation_rad"] > rot_limit):
                 index = ticks
                 raise ValueError(f"{foot.value} endpoint misses the ordinary final engineering envelope")
-            # Reverse running maxima are the tight nonincreasing native-grid
-            # envelopes of THIS globally checked curve, not physical gate relaxations.
-            remaining = {"position_m": pos_limit, "rotation_rad": rot_limit,
-                         "normal_m": pos_limit, "tangential_m": pos_limit}
-            for index in reversed(range(ticks + 1)):
-                for key in remaining:
-                    remaining[key] = max(remaining[key], abs(residuals[index][foot][key]))
-                envelopes[index][foot] = {"position_limit_m": remaining["position_m"],
-                    "rotation_limit_rad": remaining["rotation_rad"],
-                    "normal_limit_m": remaining["normal_m"], "tangential_limit_m": remaining["tangential_m"],
+            values = [[row[foot][key] for key in ("position_m", "rotation_rad", "normal_m", "tangential_m")]
+                      for row in residuals]
+            nominal, total, reserve = _continuation_bounds(values, (pos_limit, rot_limit, pos_limit, pos_limit), phase)
+            for index, remaining in enumerate(total):
+                envelopes[index][foot] = {"position_limit_m": float(remaining[0]),
+                    "rotation_limit_rad": float(remaining[1]),
+                    "normal_limit_m": float(remaining[2]), "tangential_limit_m": float(remaining[3]),
                     "anchor": targets[foot], "scope": "fixed-target reference error only; physical gates unchanged"}
+                if phase == "alignment":
+                    envelopes[index][foot].update(nominal_bounds=tuple(float(v) for v in nominal[index]),
+                        position_tracking_reserve_m=float(min(reserve[0], reserve[2], reserve[3])),
+                        rotation_tracking_reserve_rad=float(reserve[1]),
+                        composition="nominal suffix bound + bounded task tracking error; terminal limits unchanged")
         metadata["initial_reference_residuals"] = residuals[0]
         metadata["endpoint_reference_residuals"] = residuals[-1]
         diagnostic = {}

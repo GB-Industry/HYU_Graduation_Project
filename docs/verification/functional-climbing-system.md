@@ -2,13 +2,15 @@
 
 ## Current Verdict
 
-**IN PROGRESS: both 1 ms foot pipelines are ready for bounded native qualification, not physically validated.**
+**IN PROGRESS: both approved 1 ms native cases are complete negatives; startup passes, foot transfers remain blocked.**
 This is one macro milestone, not a completed physical-climbing milestone or a new
 milestone for each controller revision. The previous native campaign is closed with
 three spent dispatches: one bootstrap-unconfirmed attempt and two complete native
-negatives. This engineering iteration runs no native episodes or integration,
-training, checkpoint loading, paid GPU experiments, push or merge. Neither its
-unused slots nor the older 18 attempts grant new native permission.
+negatives. The subsequent two-dispatch scope has now been executed exactly once
+per case at `c4fbbd6`, with complete negative evidence and successful source holds.
+Both slots are spent. Subsequent engineering is nonphysical only; no additional
+episode, training, checkpoint loading, paid GPU, push, merge or migration occurred.
+Neither unused wall nor any historical attempt count grants new native permission.
 
 Branch: `feat/functional-climbing-system`.
 Worktree: `/home/yuchan/Desktop/project/boulder_prototype-functional-climbing`.
@@ -35,14 +37,48 @@ but it is not a qualified functional-climbing demonstration.
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
 | Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior recovery 0/5; closed campaign has two further complete negatives | Full source-alignment/flight/capture/loading reference pipelines pass for both 1 ms benches | Actual native source safety, release, touchdown, loading and readiness |
-| Foot timestep coverage | Historical 2 ms negatives remain unchanged | New 1 ms protocol admitted for native review; 2 ms interval-clearance bound still rejects | Separate explicit approval and new native evidence; no promotion of old 2 ms results |
+| Recent revised foot transfers | Prior foot negatives remain preserved | Both 1 ms sources pass physical safety; both moves fail SOURCE_ALIGNMENT after one interval | Authorized native retest of revised alignment, then actual release/touchdown/loading/readiness |
+| Foot timestep coverage | Historical 2 ms negatives remain unchanged | Both approved 1 ms cases are complete control negatives; 2 ms clearance remains blocked | New authorization for any native retest; no promotion/refund of earlier negatives |
 | Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
 | Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
 | Adaptive/dynamic movement | No incremental learned capability benefit shown | No additional learning or speculative skill hierarchy | Future STATIC, DEADPOINT/DYNO and adaptive/recovery work |
 
 Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
+
+## Latest Native Outcome
+
+The [two-case physical result and feedback-budget report](macro1-native-continuation.md)
+records source-bound execution, independent audit, timing, preserved evidence and
+the subsequent static-only controller correction within this same Macro 1.
+
+Both LF/RF source holds complete 2000 native intervals with peak hinge speed
+**0.094991 rad/s**, below the unchanged 1 rad/s ceiling. Each move then integrates
+one SOURCE_ALIGNMENT interval and rejects the next reference proposal. Neither
+foot releases or lands. Total native/fatigue ownership is **4002/4002**, with no
+recorded ROM/motor/external-force/root-actuation/warning/clock violations.
+
+The immediate blocker is a nominal-only anchor rotation envelope with zero online
+reserve. A **2.407514 microradian** governor lag exceeds that frozen-root envelope
+despite passing ordinary task tracking. The post-run fix composes nominal alignment
+error with a bounded tracking reserve and retains the same terminal 0.25 mm /
+0.001 rad limits. Both actual rejected boundaries admit static proposals under the
+revised contract; excess errors and forged reserves still reject. Capture envelopes
+and physical success gates are unchanged. This is **not native validation of the
+revised controller**.
+
+The native campaign is sealed at `outputs/functional-macro1-continuation-native-v1/`:
+**2/2 attempts spent**, one invocation, no retries or unconfirmed attempts, no
+qualified transfer and no functional demonstration. Shared wall is **3409.780 s**,
+below 10800 s. Its 53-file evidence tree and the older 122-file tree are byte-preserved.
+No native worker remains active.
+
+Raw physics-call wall totals **0.258480032 s** versus **591.249576 s** of charged
+episode-worker wall; the non-step remainder includes planning, control, contacts,
+audit, imports and serialization, not exclusive PD control. The new correction
+passes **948/948 selected nonphysical checks in 44 guarded shards**, not a newly
+green unrestricted native suite. Any native retest, including the same LF/RF cases,
+requires fresh explicit authorization; remaining time does not replenish slots.
 
 ## Backend Architecture Decision
 
@@ -59,21 +95,21 @@ RTX/16 GiB stack is unsuitable, but current Isaac Lab's separate Newton-only pat
 must not be rejected on that basis. Software/driver compatibility and task memory
 remain to be tested. No accelerated backend was installed, simulated or trained.
 
-Guarded static profiling measured about 0.053 ms per forward solve (not a step),
+The earlier guarded static audit measured about 0.053 ms per forward solve (not a step),
 38.087 ms for interval geometry and 41.400-54.093 ms per reference proposal.
-Raw step time and cross-engine SPS remain unmeasured under the no-new-runs
-constraint. New harness timing can collect raw CPU call wall time during a later
-properly bound dispatch without extra physics calls. All 41 physical-source
-modules remain byte-identical to `2085129`; only tooling/harness/tests changed.
+Raw step time was unmeasured during that no-new-runs assessment. The subsequent
+authorized execution collected it without extra physics calls, as reported above.
+Cross-engine SPS remains unmeasured. All 41 source modules matched `2085129` at
+executed producer `c4fbbd6`; the post-run static-only patch changes the reference
+budget, not the benchmark model or actuator/contact limits.
 
-The user-approved two dispatches remain **unspent** throughout this assessment.
-The original plan is unchanged and still has no execution clock, attempt or ledger.
-No replacement approval was manufactured. A different harness producer must be
-source-bound before execution, with the same two-dispatch budget, not a new budget.
-The current audit passes 944/944 selected nonphysical checks in 43 guarded shards;
-this does not add native validation or make the unrestricted full suite green.
+The two dispatches stayed unspent during the audit, then were explicitly rebound
+to the harness and executed under the latest user authorization. They are now
+exhausted; no extra authorization or replacement episode is implied. The audit's
+944-check result remains historical. Current post-run regression is the 948-check
+selection above and still does not make the unrestricted full suite green.
 
-## Closed Native Outcome
+## Historical Native Outcome
 
 The user approved the exact ROOT manifest, twelve total dispatches, a shared
 four-hour clock, two workers, 4 GiB whole-tree RSS, 3000 s per episode, and a final
@@ -219,7 +255,7 @@ PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
   'from scripts.preflight_functional_architecture import OLD, OLD_ANCHOR, inventory; s=inventory(OLD); assert (s["file_count"], s["bytes"], s["aggregate_sha256"]) == OLD_ANCHOR; print("Closed native artifacts unchanged; no native execution")'
 ```
 
-## Continuation Integration
+## Previous Continuation Checkpoint
 
 This remains Macro 1. No native episode, integration, training, paid GPU experiment,
 push or merge occurred during this integration. The previous native campaign stays
@@ -394,8 +430,9 @@ PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
 
 `configs/functional_climbing_native_continuation_v3.json` defines the focused
 two-dispatch scope: exactly LF/RF 1 ms, with the tested worlds, goals and controller
-settings. The user subsequently approved these two dispatches, but the backend
-assessment keeps both unspent. The original committed plan-only manifest remains
+settings. The user approved these two dispatches; they remained unspent during the
+backend audit, then were executed under the separate binding reported above. The
+original committed plan-only manifest remains
 at `outputs/functional-macro1-continuation-v3-plan/manifest.json`; no execution
 receipt, clock, attempt or ledger was created during the assessment.
 
@@ -903,18 +940,18 @@ resume is included. No new resources are requested automatically by the software
 
 ## Next Checkpoint
 
-This campaign is stopped by engineering decision with sealed negative evidence,
-not because twelve attempts were exhausted or a positive result was obtained.
-No worker remains active and no further dispatch is scheduled. Unspent slots are
-not a new budget or permission to change the protected source owner.
+The latest native campaign is sealed with exactly two complete negatives and both
+approved slots spent. No worker remains active or further dispatch is scheduled.
+Unused wall, incomplete movement and identical case names do not refund attempts.
 
-The current 1 ms bench protocol has admitted conditional reference initialization,
-interval geometry and landing/loading continuation. It is ready for the focused
-native qualification proposal above, but still does not establish reliable feet.
+The 1 ms condition passes native source safety but fails alignment continuation.
+Its frozen-root preflight did not establish feedback robustness. The post-run
+reserve correction admits the observed boundary statically, not physically, and
+requires new explicit native authorization for any retest.
 The historical requirement for 2 ms parents belonged to the closed proposal; the
 new, separately authorized candidate explicitly prioritizes the valid 1 ms scope
 and does not promote old 2 ms negatives. Connected/longer tasks remain blocked.
 Only genuine native completion plus an audited recording can change this macro's
-verdict to scoped functional success. The approved two-job scope remains paused
-and unspent during this backend assessment; no extra native budget, training,
-paid GPU, full simulator migration, push or merge is included.
+verdict to scoped functional success. No extra episode, training, paid GPU, full
+simulator migration, push or merge is authorized. Connected and longer continuation
+still require admitted preflights and actual physical qualification.
