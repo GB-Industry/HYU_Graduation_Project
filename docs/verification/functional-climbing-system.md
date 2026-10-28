@@ -2,15 +2,24 @@
 
 ## Current Verdict
 
-**IN PROGRESS: both approved 1 ms native cases are complete negatives; startup passes, foot transfers remain blocked.**
+**IN PROGRESS: both fresh 1 ms retests are complete negatives; startup passes, alignment stops before liftoff.**
 This is one macro milestone, not a completed physical-climbing milestone or a new
 milestone for each controller revision. The previous native campaign is closed with
 three spent dispatches: one bootstrap-unconfirmed attempt and two complete native
 negatives. The subsequent two-dispatch scope has now been executed exactly once
 per case at `c4fbbd6`, with complete negative evidence and successful source holds.
-Both slots are spent. Subsequent engineering is nonphysical only; no additional
-episode, training, checkpoint loading, paid GPU, push, merge or migration occurred.
+Both slots were spent; only nonphysical engineering followed that campaign until
+the fresh explicit approval below. No unapproved episode, training, checkpoint
+loading, paid GPU, push, merge or migration occurred.
 Neither unused wall nor any historical attempt count grants new native permission.
+
+After disclosure that those two slots were already spent, the user explicitly
+approved two additional fresh attempts on a new shared three-hour clock. Those
+LF/RF retests execute at `ef10278`, each reaching 75 alignment intervals before
+command 76 rejects the coupled task-position error. Both new slots are also spent;
+the previous campaign and its accounting remain unchanged. No controller refinement
+or extra native job was performed. See the [latest qualification and engineering
+report](macro1-alignment-qualification.md).
 
 Branch: `feat/functional-climbing-system`.
 Worktree: `/home/yuchan/Desktop/project/boulder_prototype-functional-climbing`.
@@ -37,7 +46,7 @@ but it is not a qualified functional-climbing demonstration.
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
 | Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior foot negatives remain preserved | Both 1 ms sources pass physical safety; both moves fail SOURCE_ALIGNMENT after one interval | Authorized native retest of revised alignment, then actual release/touchdown/loading/readiness |
+| Recent revised foot transfers | Prior foot negatives remain preserved | Both fresh 1 ms sources pass physical safety; both moves fail SOURCE_ALIGNMENT after 75 intervals | Coupled governor/task feasibility, fresh authorization, then actual release/touchdown/loading/readiness |
 | Foot timestep coverage | Historical 2 ms negatives remain unchanged | Both approved 1 ms cases are complete control negatives; 2 ms clearance remains blocked | New authorization for any native retest; no promotion/refund of earlier negatives |
 | Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
 | Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
@@ -47,6 +56,36 @@ Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
 
 ## Latest Native Outcome
+
+The [fresh alignment qualification](macro1-alignment-qualification.md) at `ef10278`
+is the latest physical result. Both exact preflights pass under 1800 s; both native
+sources pass, then both moves reject command 76 after 75 accepted alignment intervals.
+No release or later phase occurs. Native/fatigue ownership totals **4150/4150**.
+The limiting LEFT_FOOT reference error is **0.253544 mm** against the unchanged
+approximately **0.250000 mm** task budget, including RF's stance foot. Translation
+lag of 0.117734 mm and rotation-induced displacement of 0.139871 mm combine beyond
+the task budget despite each being individually smaller. This is not measured
+foot error or lost support. No controller change is made after the run.
+
+The campaign is sealed at `outputs/functional-macro1-alignment-native-v1/`, with
+two complete negatives and no unconfirmed attempts. Its 54-file tree is preserved,
+as are the prior 53-file and older 122-file trees. Independent auditing confirms
+startup safety, retained source support, fatigue ownership, absent liftoff/landing/
+loading/readiness and the final publication chains. Remaining work is a coupled
+task/motor-admissible governor contract, then separately authorized full foot
+qualification and connected execution, not another milestone or automatic retry.
+
+Post-publication negative regressions reproduce both exact command-76 rejections
+and the coupled rigid-root error without native stepping. The current selection
+passes **950/950 checks across 45 guarded shards**, zero failures/errors/skips/guard
+violations, in 1283.167 s under unchanged limits. All 226 current inputs match the
+before/after freeze; all 41 controller modules remain identical to the native
+producer. An earlier static run stopped on the inventory assertion still expecting
+44 modules after adding the 45th; its failed receipt remains preserved, and the
+inventory test explicitly includes the new module. Neither run is a native retry
+or a green unrestricted-suite claim.
+
+## Prior Native Outcome
 
 The [two-case physical result and feedback-budget report](macro1-native-continuation.md)
 records source-bound execution, independent audit, timing, preserved evidence and
@@ -67,7 +106,7 @@ revised contract; excess errors and forged reserves still reject. Capture envelo
 and physical success gates are unchanged. This is **not native validation of the
 revised controller**.
 
-The native campaign is sealed at `outputs/functional-macro1-continuation-native-v1/`:
+That native campaign is sealed at `outputs/functional-macro1-continuation-native-v1/`:
 **2/2 attempts spent**, one invocation, no retries or unconfirmed attempts, no
 qualified transfer and no functional demonstration. Shared wall is **3409.780 s**,
 below 10800 s. Its 53-file evidence tree and the older 122-file tree are byte-preserved.

@@ -67,10 +67,10 @@ def toy_guard_suite(kind, state):
 
 class ReliabilityRunnerTests(unittest.TestCase):
     def test_allowlist_is_explicit_and_excludes_native_classes(self):
-        self.assertEqual(len(runner.ALLOWLIST), 44)
+        self.assertEqual(len(runner.ALLOWLIST), 45)
         self.assertEqual(runner.ALLOWLIST["tests.test_contact_pipeline"],
                          ("PipelineContractTests", "ContactPipelineCliTests"))
-        self.assertTrue({"tests.test_alignment_feedback_budget", "tests.test_backend_profile",
+        self.assertTrue({"tests.test_alignment_native_rejection", "tests.test_alignment_feedback_budget", "tests.test_backend_profile",
                           "tests.test_contact_reference", "tests.test_transfer_continuation",
                           "tests.test_source_departure_window",
                           "tests.test_interval_clearance", "tests.test_startup_interval_clearance",

@@ -487,7 +487,7 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-**Macro Milestone 1 remains in progress: both approved 1 ms cases failed alignment, with successful native startup.**
+**Macro Milestone 1 remains in progress: both fresh 1 ms retests stop during alignment, with successful native startup.**
 The earlier campaign stopped with three spent dispatches: one bootstrap-unconfirmed
 attempt and two complete native negatives. No foot transfer or connected climb
 qualified; code, nominal references and test counts do not establish completion.
@@ -541,7 +541,7 @@ root-correction allowance as tracking uncertainty. The 1 ms source bound passes;
 the source departure corridor remains uncertified/native-guarded, and support
 allocations are sampled planning estimates rather than applied forces.
 
-The latest source-bound execution spent **2/2 approved dispatches**, with no retry.
+The prior source-bound execution spent **2/2 approved dispatches**, with no retry.
 Each native source hold passes at **0.095 rad/s** peak hinge speed, below 1 rad/s;
 each move then stops after one SOURCE_ALIGNMENT interval. Neither foot releases,
 lands or completes a transfer. An independent audit confirms complete negatives.
@@ -551,16 +551,37 @@ The immediate issue is zero online-error reserve in a nominal anchor envelope.
 The post-run correction composes nominal alignment error with bounded task-tracking
 error, preserving terminal limits, capture envelopes and physical gates. It admits
 both recorded rejected proposals in static regression, without another physics
-step or reference-history reset. It is **not native validated**.
-Current selected regression passes **948/948 checks in 44 guarded shards**; the
+step or reference-history reset. At that checkpoint it had only static validation;
+its subsequent native negatives are recorded below.
+That checkpoint's selected regression passes **948/948 checks in 44 guarded shards**; the
 unrestricted native suite is not claimed green. All 53 new campaign files and all
 122 older campaign files remain byte-identical. See the
 [native results, timing, audit and correction](docs/verification/macro1-native-continuation.md).
 
+After disclosure that those slots were already spent, the user explicitly approved
+exactly two additional LF/RF attempts on a new shared three-hour clock. The new
+`ef10278` execution is sealed at
+`outputs/functional-macro1-alignment-native-v1/reports/0001.json`: both startup holds
+pass; both moves execute 75 alignment intervals, then reject command 76. The
+0.253544 mm reference-to-task error exceeds the unchanged approximately 0.250000 mm
+budget because root translation and rotational lever-arm effects combine. Neither
+foot releases, lands, loads its target or completes a transfer. Both new slots are
+spent; the earlier two are not refunded. No controller refinement was performed.
+See [fresh physical results, independent audit and coupled-budget diagnosis](docs/verification/macro1-alignment-qualification.md).
+The 54-file new native tree and prior 53-file and 122-file trees are preserved.
+Post-publication work adds guarded negative regressions, not a changed controller.
+The current selection passes **950/950 checks across 45 guarded shards**, zero
+failures/errors/skips/guard violations. Its first static run stopped on a module
+inventory assertion; that failed report is preserved and the inventory test is
+updated explicitly, without removing checks or changing physical gates. All 41
+controller modules remain byte-identical to the native producer. This is not a
+green unrestricted/native suite or a successful transfer.
+
 `configs/functional_climbing_native_continuation_v3.json` proposes only two fresh
 1 ms foot dispatches under a three-hour shared ceiling, two workers, 4 GiB RSS,
 50 minutes per episode and a 15-minute publication reserve. Both dispatches are now
-**spent**; any retest needs new explicit authorization, not leftover clock time.
+**spent** in each explicitly authorized campaign; any further retest needs new
+explicit authorization, not leftover clock time.
 Connected-climbing continuation remains blocked pending actual foot qualification
 and its own full preflight. No additional native episode, training, paid GPU,
 push, merge or migration occurred, and no dispatch is scheduled.
@@ -572,8 +593,9 @@ validation; evaluate a device-resident MJWarp/Isaac Lab-Newton learning fork onl
 under separate approval, with Genesis as an alternative. The local GTX 1660 is not
 suitable for Isaac Sim's RTX/16 GiB stack, but headless Isaac Lab/Newton has different
 requirements. Static profiling identifies substantial geometry/Python/NumPy work;
-physics-step time was then unmeasured. The authorized native run now records
-**0.258480 s** raw physics-call wall versus **591.250 s** charged worker wall;
+physics-step time was then unmeasured. The latest authorized native pair records
+**0.254754 s** raw physics-call wall versus **581.391 s** charged worker wall;
 the remainder includes planning/control/contact/audit work, not exclusive PD time.
 GPU throughput remains unmeasured. The backend audit's 944-check result remains
-historical; no budget or clock was reset.
+historical. The fresh clock was explicitly authorized after accounting clarification;
+neither historical clock nor spent ledger was reset.

@@ -1,5 +1,10 @@
 # Macro 1: Native Continuation Results And Feedback Budget
 
+The [subsequent explicitly authorized retest](macro1-alignment-qualification.md)
+at `ef10278` is the latest native result: both moves reach 75 alignment intervals,
+then reject coupled task-position error before liftoff. The campaign below and
+its sealed negative evidence remain historical and unchanged.
+
 ## Verdict
 
 **Macro 1 remains IN PROGRESS.** Both approved LF/RF 1 ms native dispatches were
