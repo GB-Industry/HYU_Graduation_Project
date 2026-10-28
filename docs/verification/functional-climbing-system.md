@@ -2,6 +2,14 @@
 
 ## Current Verdict
 
+**Current engineering:** the [contact-consistent controller redesign](macro1-contact-consistent-control.md)
+implements coupled raw-root motor/task projection, all-limb world-task planning,
+persistent hand/foot reference state, contact-aware unloading and explicit stopped
+holds. Full changing-root foot protocols and both hand/foot replay orders pass,
+as do **997 selected guarded checks with no exclusions**. No new physics was run;
+synthetic lifecycle/force assumptions do not qualify native transfers or climbing.
+One future three-dispatch prerequisite campaign is proposed, not authorized.
+
 **IN PROGRESS: both fresh 1 ms retests are complete negatives; startup passes, alignment stops before liftoff.**
 This is one macro milestone, not a completed physical-climbing milestone or a new
 milestone for each controller revision. The previous native campaign is closed with
@@ -56,6 +64,9 @@ Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
 
 ## Latest Native Outcome
+
+This is the latest **physical** result; the subsequent controller redesign has only
+nonphysical evidence. Historical native failures and spent accounting remain unchanged.
 
 The [fresh alignment qualification](macro1-alignment-qualification.md) at `ef10278`
 is the latest physical result. Both exact preflights pass under 1800 s; both native

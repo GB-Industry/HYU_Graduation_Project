@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 from numbers import Real
 from types import MappingProxyType
 
+import numpy as np
+
 from . import foot_transfer, single_hand
 from .contact import CAPTURE_DISTANCE, CAPTURE_ORIENTATION, CAPTURE_SPEED
-from .contact_geometry import ContactMode
+from .contact_geometry import ContactMode, canonical_geometry
 from .execution import execution_boundary
 from .contact_ik import solve_contact_pose
 from .locomotion import get_state_summary
@@ -127,9 +129,35 @@ def _request_error(scene, request, dt):
     return None
 
 
+def _contact_handoff_error(model, state, reference, contacts, incoming, moving, time_s, target_frame):
+    """Value-only successful owner handoff checks; never creates history/anchors."""
+    from .contact_motion import ContactReferenceState
+
+    if (not isinstance(state, ContactReferenceState) or len(state.q_ref) != model.nq
+            or len(state.qd_ref) != model.nv or len(state.qdd_ref) != model.nv
+            or set(state.anchors) != set(Limb)):
+        return "Contact primitive omitted its completed reference history"
+    qi = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+    if (not isinstance(incoming, ContactReferenceState) or reference is None
+            or not state.locked or any(state.qd_ref)
+            or state.continuation_plan is not None or state.continuation_index != 0 or state.source_departure is not None
+            or time_s <= incoming.time_s
+            or not math.isclose(state.time_s, time_s, rel_tol=0, abs_tol=1e-9)
+            or state.accepted_index != incoming.accepted_index + round((time_s - incoming.time_s) / model.opt.timestep)
+            or dict(state.contact_ids) != dict(contacts)
+            or dict(reference.contact_intent) != dict(contacts)
+            or any(contacts.get(l) != hold for l, hold in incoming.contact_ids.items() if l != moving)
+            or state.anchors.get(moving) != target_frame
+            or not np.array_equal(np.asarray(state.q_ref)[qi], np.asarray(reference.qpos)[qi])
+            or any(state.anchors.get(l) != frame for l, frame in incoming.anchors.items() if l != moving)):
+        return "Contact handoff changed stopped motor history, persistent anchors, identity or clock"
+    return None
+
+
 @execution_boundary
 def execute_transfer(model, data, scene, profile, reference, manager, request, *, observer=None,
-                     keep_samples=True, execution_mode=None) -> dict:
+                     keep_samples=True, execution_mode=None, reference_state=None,
+                     contact_path=None, reference_continuation=None) -> dict:
     """Execute one declared transfer without resetting or adopting live state.
 
     Bad generic requests are rejected without callbacks, commands or scratch
@@ -143,6 +171,10 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
     error = _request_error(scene, request, dt)
     limb = request.limb if isinstance(request, TransferRequest) else None
     contacts = request.source_contacts if isinstance(request, TransferRequest) else None
+    explicit_path = (getattr(request.foot_request, "path", None) if isinstance(request, TransferRequest)
+                     and request.foot_request is not None else None)
+    effective_path = explicit_path if isinstance(limb, Limb) and limb.is_foot and request.foot_request is not None else contact_path
+    contact_tracking = getattr(effective_path, "tracking_mode", None) == "contact"
     supports = ({l: h for l, h in contacts.items() if l != limb}
                 if isinstance(contacts, Mapping) and isinstance(limb, Limb) else {})
     if error is None and dict(contacts) != initial.contact_configuration:
@@ -164,6 +196,8 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
                   "terminal_observation": None, "support_admission": None}
         if keep_samples:
             result["samples"] = []
+        if contact_tracking:
+            result["final_reference_state"] = reference_state
     else:
         if limb.is_hand:
             primitive_request = single_hand.SingleHandRequest(
@@ -173,16 +207,32 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
         else:
             primitive_request = (foot_transfer.FootRequest(limb, request.source, request.target)
                                  if request.foot_request is None else request.foot_request)
+            if contact_tracking and request.foot_request is None:
+                primitive_request = replace(primitive_request, path=effective_path,
+                                            reference_continuation=reference_continuation)
             executor = foot_transfer.execute_foot_transfer
         options = {"whole_body": request.whole_body} if request.whole_body is not None else {}
+        if contact_tracking:
+            options["reference_state"] = reference_state
+            if limb.is_hand:
+                options.update(contact_path=effective_path, reference_continuation=reference_continuation)
         underlying = executor(model, data, scene, profile, reference, manager, primitive_request,
                                observer=observer, keep_samples=keep_samples, **options)
         # Shallow wrapping preserves the exact immutable final reference.
         result = dict(underlying)
+        handoff_error = None
+        if contact_tracking:
+            result.setdefault("final_reference_state", reference_state if result["steps"] == 0 else None)
+            if result["success"]:
+                handoff_error = _contact_handoff_error(model, result["final_reference_state"],
+                    result["final_reference"], result["new_contacts"], reference_state, limb, float(data.time),
+                    getattr(canonical_geometry(scene.region(request.target)),
+                            "hand_frame" if limb.is_hand else "foot_frame"))
         actual = get_state_summary(model, data, manager)
-        if actual != result["final_state"] or (result["success"] and result["final_reference"] is None):
+        if (actual != result["final_state"] or (result["success"] and result["final_reference"] is None)
+                or handoff_error is not None):
             result.update(success=False, status="CONTROL_FAILURE",
-                          reason="Primitive did not deliver an unchanged terminal state and admitted final reference",
+                          reason=handoff_error or "Primitive did not deliver an unchanged terminal state and admitted final reference",
                           final_state=actual, new_contacts=dict(actual.contact_configuration), final_reference=None)
             hinges = data.qvel[model.jnt_dofadr[model.actuator_trnid[:, 0]]]
             linear, angular = math.hypot(*actual.qvel[:3]), math.hypot(*actual.qvel[3:6])
@@ -257,12 +307,15 @@ def execute_transfer(model, data, scene, profile, reference, manager, request, *
 
 @execution_boundary
 def execute_transfer_sequence(model, data, scene, profile, requests, reference, manager, *, observer=None,
-                              keep_samples=True, execution_mode=None) -> dict:
+                              keep_samples=True, execution_mode=None, reference_state=None,
+                              contact_path=None, reference_continuation=None) -> dict:
     """Execute a nonempty declared chain on one episode, stopping at first failure.
 
     Each next move uses precisely the previous success's final_reference. Contact
     identities are checked against native state just before each move. Observer
     metadata is added only to a row copy; primitive display data is already detached.
+    An explicit contact path carries one persistent state across every move. If
+    omitted at this explicit sequence source, that state is initialized once.
     """
     manager.require_session(model, data, scene)
     initial = get_state_summary(model, data, manager)
@@ -274,19 +327,38 @@ def execute_transfer_sequence(model, data, scene, profile, requests, reference, 
         requests = tuple(requests)
         for index, request in enumerate(requests):
             error = _request_error(scene, request, float(model.opt.timestep))
+            if (error is None and getattr(contact_path, "tracking_mode", None) == "contact"
+                    and request.foot_request is not None
+                    and getattr(request.foot_request.path, "tracking_mode", None) != "contact"):
+                error = "INVALID_REQUEST", "A persistent contact sequence requires contact mode for every move"
             if error is not None:
                 status, reason = error
                 failed, valid = index, False
                 break
     if valid:
+        contact_tracking = getattr(contact_path, "tracking_mode", None) == "contact"
+        if contact_tracking and reference_state is None:
+            from .contact_motion import initialize_contact_reference
+            reference_state = initialize_contact_reference(model, data.qpos, reference.qpos,
+                np.zeros(model.nv), initial.contact_configuration, time_s=float(data.time))
         for index, request in enumerate(requests):
             def bridge(row, display_model, display_data):
                 tagged = copy.deepcopy(row)
                 tagged.update(move_index=index, move_count=len(requests))
                 observer(tagged, display_model, display_data)
 
+            options = {}
+            if contact_tracking:
+                from .contact_motion import begin_contact_move
+                boundary = begin_contact_move(model, reference_state, data.qpos, reference,
+                    manager.contact_configuration(), time_s=float(data.time))
+                options.update(reference_state=boundary, contact_path=contact_path,
+                               reference_continuation=reference_continuation)
             move = execute_transfer(model, data, scene, profile, reference, manager, request,
-                                    observer=bridge if observer is not None else None, keep_samples=keep_samples)
+                                    observer=bridge if observer is not None else None, keep_samples=keep_samples,
+                                    **options)
+            if contact_tracking:
+                reference_state = move.get("final_reference_state", reference_state)
             moves.append(move)
             trace.append(dict(move["final_contacts"]))
             status, reason = move["status"], move["reason"]
@@ -301,7 +373,7 @@ def execute_transfer_sequence(model, data, scene, profile, requests, reference, 
     steps = sum(move["steps"] for move in moves)
     duration = sum(move["duration_s"] for move in moves)
     success = bool(valid and failed is None and completed == len(requests))
-    return {"success": success, "status": status, "reason": reason, "completed_moves": completed,
+    result = {"success": success, "status": status, "reason": reason, "completed_moves": completed,
             "failed_index": failed, "total_steps": steps, "steps": steps, "duration_s": duration,
             "total_time_s": duration, "initial_time_s": initial.time, "final_time_s": final.time,
             "dt_s": float(model.opt.timestep), "initial_state": initial, "final_state": final,
@@ -309,6 +381,9 @@ def execute_transfer_sequence(model, data, scene, profile, requests, reference, 
             "final_integration_state": tuple(float(v) for v in _integration_state(model, data)),
             "current_contacts": dict(final.contact_configuration), "final_contacts": dict(final.contact_configuration),
             "contact_trace": trace, "moves": moves, "final_reference": reference if success else None}
+    if getattr(contact_path, "tracking_mode", None) == "contact":
+        result["final_reference_state"] = reference_state
+    return result
 
 
 def make_transfer_fixture(timestep=.002, *, profile=None):

@@ -112,8 +112,8 @@ class FootPathSpec:
 
     def validate(self, dt):
         _number(dt, "dt", positive=True)
-        if not isinstance(self.tracking_mode, str) or self.tracking_mode not in ("nominal", "measured_root", "coordinated"):
-            raise ValueError("tracking_mode must be nominal, measured_root or coordinated")
+        if not isinstance(self.tracking_mode, str) or self.tracking_mode not in ("nominal", "measured_root", "coordinated", "contact"):
+            raise ValueError("tracking_mode must be nominal, measured_root, coordinated or contact")
         if not isinstance(self.support_coverage, str) or self.support_coverage not in ("sampled", "all"):
             raise ValueError("support_coverage must be sampled or all")
         _number(self.root_translation_limit_m, "root_translation_limit_m")
@@ -123,10 +123,16 @@ class FootPathSpec:
                      "tracking_position_limit_m", "tracking_rotation_limit_rad", "landing_position_limit_m",
                      "landing_rotation_limit_rad"):
             _number(getattr(self, name), name, positive=name == "governor_response_s")
-        if self.tracking_mode == "coordinated" and (
+        if self.tracking_mode in ("coordinated", "contact") and (
                 self.landing_position_limit_m > min(.0005, self.tracking_position_limit_m)
                 or self.landing_rotation_limit_rad > min(.001, self.tracking_rotation_limit_rad)):
             raise ValueError("Coordinated landing/stance residuals require <=0.5 mm and <=0.001 rad, within tracking bounds")
+        if self.tracking_mode == "contact" and (
+                self.landing_position_limit_m > .00025 or self.landing_rotation_limit_rad > .001
+                or self.tracking_position_limit_m > .002 or self.tracking_rotation_limit_rad > .01
+                or self.root_translation_limit_m > .02 or self.root_rotation_limit_rad > .05
+                or self.clearance_margin_m < .001):
+            raise ValueError("Contact mode preserves the original task, root correction and 1 mm clearance bounds")
         for name in ("lift_s", "reach_s", "separation_s", "bridge_s"):
             value = getattr(self, name)
             _number(value, name, positive=True)
@@ -305,11 +311,20 @@ def initialize_source_departure(model, measured_qpos, q_ref, limb, plan, *, brid
     scratch = mujoco.MjData(model)
     gaps = [_source_pair_gap(model, initial, pair, scratch)]
     for index, pose in enumerate(plan.bridge_qpos, 1):
-        s = index / count
-        wanted = (initial[qi] + vt * s + (10 * delta - 6 * vt) * s ** 3
-                  + (-15 * delta + 8 * vt) * s ** 4 + (6 * delta - 3 * vt) * s ** 5)
-        if not np.allclose(np.asarray(pose)[qi], wanted, rtol=0, atol=1e-10):
-            raise ValueError("Departure knots differ from the requested incoming-history joint quintic")
+        if info.get("representation") == "world_task_curve":
+            scratch.qpos[:] = pose
+            mujoco.mj_kinematics(model, scratch)
+            task = plan.bridge_frames[index - 1]
+            if (np.linalg.norm(scratch.site(limb.value.lower() + "_site").xpos - task.position) > 1e-10
+                    or np.linalg.norm(_rotation_error(scratch.geom(limb.value.lower() + "_geom").xmat.reshape(3, 3),
+                        np.asarray(task.rotation), False)) > 1e-10):
+                raise ValueError("Departure guide differs from the bound world-task curve")
+        else:
+            s = index / count
+            wanted = (initial[qi] + vt * s + (10 * delta - 6 * vt) * s ** 3
+                      + (-15 * delta + 8 * vt) * s ** 4 + (6 * delta - 3 * vt) * s ** 5)
+            if not np.allclose(np.asarray(pose)[qi], wanted, rtol=0, atol=1e-10):
+                raise ValueError("Departure knots differ from the requested incoming-history joint quintic")
         gaps.append(_source_pair_gap(model, pose, pair, scratch))
     if (not -.001 < gaps[0] <= .001 or len(info["reference_gaps_m"]) != count + 1
             or not np.allclose(gaps, info["reference_gaps_m"], rtol=0, atol=1e-12)
@@ -871,7 +886,8 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
                                       reference_time_s=None, foot_tasks=None,
                                       continuation_plan=None, continuation_index=None,
                                       continuation_phase=None, interval_clearance=False,
-                                      preserve_nominal_legs=False, source_departure=None, geometry_details=True):
+                                      preserve_nominal_legs=False, source_departure=None, geometry_details=True,
+                                      contact_phase=None, lock_reference=False, root_guide=None):
     """Bounded SE(3) generation-root proposal plus two independent leg solves.
 
     The clock/target is NEVER delayed. Root lag is the virtual generation-root
@@ -893,6 +909,21 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
     geometry_details=False summarizes accepted interval reports only. All pairs
     are still checked; rejected and non-interval reports retain full diagnostics.
     """
+    if isinstance(spec, FootPathSpec) and spec.tracking_mode == "contact":
+        from .contact_motion import ContactReferenceState, sample_contact_reference
+        if (not isinstance(state, ContactReferenceState) or not np.array_equal(q_ref, state.q_ref)
+                or not np.array_equal(qd_ref, state.qd_ref) or not interval_clearance
+                or foot_tasks is not None or preserve_nominal_legs
+                or reference_time_s is not None and not math.isclose(reference_time_s, state.time_s, rel_tol=0, abs_tol=1e-9)
+                or contact_phase is None and continuation_phase is None):
+            return FootReferenceSample(False, "REFERENCE_TRACKING_INFEASIBLE", "Contact mode requires exact history, phase and interval geometry",
+                (), (), None, {"stage": "input"}, {}, state)
+        return sample_contact_reference(model, measured_qpos, state, limb, desired_frame, nominal_pose,
+            dt=dt, spec=spec, phase=contact_phase or continuation_phase,
+            time_s=state.time_s if measured_time_s is None else measured_time_s,
+            allowed_pairs=allowed_pairs, plan=continuation_plan, index=continuation_index,
+            landing=landing, locked=lock_reference, workspace=workspace,
+            source_departure=source_departure, geometry_details=geometry_details, root_guide=root_guide)
     metadata = {"tracking_mode": "coordinated", "native_execution": False, "continuous_certified": False,
                 "continuous_physical_certified": False, "intended_support_robust_certified": False,
                 "root_adopted": False, "measured_joints_adopted": False,
@@ -1496,7 +1527,7 @@ def sample_world_foot_reference(model, measured_qpos, q_ref, qd_ref, limb, desir
 
 def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_velocity=None,
                    measured_qpos=None, allowed_pairs=(), source_pair=None, target_pair=None,
-                   phase="flight", reference_continuation=None):
+                   phase="flight", reference_continuation=None, reference_world_velocity=None):
     """Sample and admit a LOCAL reference, never an episode or physical outcome.
 
     seed is the existing q_ref, initial_velocity the existing qd_ref. Optional
@@ -1515,9 +1546,11 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
     if issues:
         raise ValueError("Invalid compiled path model: " + ", ".join(issues))
     lift_frames, reach_frames, knots = foot_path_frames(begin, target, spec, dt=dt, phase=phase)
+    if reference_world_velocity is not None and spec.tracking_mode != "contact":
+        raise ValueError("World-reference twist is supported only by the explicit contact planner")
     if reference_continuation is not None:
         from .contact_reference import ContactContinuationSpec
-        if not isinstance(reference_continuation, ContactContinuationSpec) or spec.tracking_mode != "coordinated":
+        if not isinstance(reference_continuation, ContactContinuationSpec) or spec.tracking_mode not in ("coordinated", "contact"):
             raise ValueError("Departure planning requires ContactContinuationSpec and coordinated tracking")
         reference_continuation.validate(dt)
     seed = np.asarray(seed, dtype=float).copy()
@@ -1586,7 +1619,8 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 or not np.allclose(canonical.xmat.reshape(3, 3), target.rotation, rtol=0, atol=1e-9)):
             raise ValueError("Target must equal the compiled canonical foot-site Frame, including its offset")
     bridge_target = knots["separated"] if phase == "flight" else begin
-    precise = spec.tracking_mode in ("measured_root", "coordinated")
+    precise = spec.tracking_mode in ("measured_root", "coordinated", "contact")
+    contact_mode = spec.tracking_mode == "contact"
     ik_tolerance = MEASURED_ROOT_IK_TOLERANCE if precise else 1e-7
     ik_options = {"tolerance": ik_tolerance} if precise else {}
     metadata = {"scope": "sampled scratch geometry and motor references only; no native validation",
@@ -1620,7 +1654,10 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                 "source_reentry_failure": None,
                 "source_reentry_scope": "SAMPLED full-shoe distance at reference knots and position-space midpoints; "
                                         "no continuous or native release certificate; unassessed without source_pair",
-                "knots": knots, "geometry": None}
+                 "knots": knots, "geometry": None}
+    if contact_mode:
+        metadata.update(nominal_motor_guides_only=True, executable_motor_constraints_verified=False,
+            representation="world_task_curve", initial_world_velocity_assumption="supplied composed twist" if reference_world_velocity is not None else "zero base velocity with supplied motor rates")
     if reference_continuation is not None and phase == "flight" and source_pair is not None:
         metadata["source_departure"] = {
             "limb": limb.value, "source_pair": (model.geom(shoe).name, model.geom(source_geom).name),
@@ -1628,7 +1665,10 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
             "reference_gaps_m": [], "monotone_knots_and_midpoints": True,
             "continuous_physical_certified": False, "physical_contact_permission": False,
             "scope": "bound native bridge curve only; runtime source is unintended after owner-verified release; "
-                     "nominal pre-release path policies do NOT confer post-release contact permission"}
+                      "nominal pre-release path policies do NOT confer post-release contact permission"}
+        if contact_mode:
+            metadata["source_departure"].update(representation="world_task_curve",
+                scope="immutable world-task guide and nominal FK gap provenance; emitted references checked independently, NOT a fixed joint quintic")
     paths, displays = {"bridge": [], "lift": [], "reach": []}, {"bridge": [], "lift": [], "reach": []}
     stage = "bridge"
     previous, velocity = start.copy(), initial.copy()
@@ -1691,7 +1731,12 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
             metadata["limiting_acceleration_joint"] = model.joint(int(joints[np.argmax(np.abs(acceleration))])).name
         metadata.update(max_speed_rad_s=max_speed, max_acceleration_rad_s2=max_acceleration,
                         sample_index=len(paths[name]), failed_stage=name)
-        _, shaped, rates = foot_reference_goal(model, pose, previous, velocity, dt)
+        if contact_mode:
+            shaped = pose.copy()
+            rates = np.zeros(model.nv)
+            rates[vi] = rate
+        else:
+            _, shaped, rates = foot_reference_goal(model, pose, previous, velocity, dt)
         parameter = 1 + sum(len(path) for path in paths.values())
         if source_geom is not None:
             tangent = np.zeros(model.nv)
@@ -1705,7 +1750,7 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
         displays[name].append(frame)
 
     def finish(feasible, reason):
-        return FootPathPlan(feasible, "KINEMATICALLY_FEASIBLE" if feasible else "PATH_PLAN_INFEASIBLE", reason,
+        return FootPathPlan(feasible, ("WORLD_TASK_GUIDE_FEASIBLE" if contact_mode else "KINEMATICALLY_FEASIBLE") if feasible else "PATH_PLAN_INFEASIBLE", reason,
                             *(tuple(paths[name]) for name in ("bridge", "lift", "reach")),
                              *(tuple(displays[name]) for name in ("bridge", "lift", "reach")), metadata)
 
@@ -1729,13 +1774,50 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
             raise ValueError("Reference-start bridge IK: " + solution.reason)
         end = np.array(solution.qpos)
         delta, vt = end[qi] - start[qi], initial[vi] * spec.bridge_s
+        if contact_mode:
+            from .contact_motion import reference_twist
+            world_velocity = (reference_twist(model, measured, start, initial, limb, np.zeros(6))
+                              if reference_world_velocity is None else np.asarray(reference_world_velocity, dtype=float))
+            if world_velocity.shape != (6,) or not np.isfinite(world_velocity).all():
+                raise ValueError("Require a complete finite world reference twist")
+            metadata["initial_world_reference_twist"] = tuple(world_velocity)
+            start_frame = frame_at(start)
+            q0, q1, relative, rotation_delta = np.empty(4), np.empty(4), np.empty(4), np.empty(3)
+            mujoco.mju_mat2Quat(q0, np.asarray(start_frame.rotation).ravel())
+            mujoco.mju_mat2Quat(q1, np.asarray(bridge_target.rotation).ravel())
+            if q0 @ q1 < 0.:
+                q1 *= -1
+            conjugate = q0.copy()
+            conjugate[1:] *= -1
+            mujoco.mju_mulQuat(relative, conjugate, q1)
+            mujoco.mju_quat2Vel(rotation_delta, relative, 1.)
+            origin = np.r_[start_frame.position, np.zeros(3)]
+            displacement = np.r_[np.asarray(bridge_target.position) - start_frame.position, rotation_delta]
+            incoming_world = np.r_[world_velocity[:3], np.asarray(start_frame.rotation).T @ world_velocity[3:]] * spec.bridge_s
+            coefficients = np.array((origin, incoming_world, np.zeros(6),
+                10. * displacement - 6. * incoming_world,
+                -15. * displacement + 8. * incoming_world, 6. * displacement - 3. * incoming_world))
+            current = start.copy()
         for tick in range(1, round(spec.bridge_s / dt) + 1):
             s = tick * dt / spec.bridge_s
-            pose = start.copy()
-            pose[qi] += vt * s + (10 * delta - 6 * vt) * s ** 3 + (-15 * delta + 8 * vt) * s ** 4 + (6 * delta - 3 * vt) * s ** 5
+            if contact_mode:
+                task = np.polynomial.polynomial.polyval(s, coefficients)
+                quaternion = q0.copy()
+                mujoco.mju_quatIntegrate(quaternion, task[3:], 1.)
+                rotation = np.empty(9)
+                mujoco.mju_quat2Mat(rotation, quaternion)
+                frame = Frame(tuple(task[:3]), tuple(map(tuple, rotation.reshape(3, 3))))
+                solution = solve_at(current, frame, "bridge", tick)
+                if not solution.converged:
+                    raise ValueError("World-task bridge IK: " + solution.reason)
+                pose = np.asarray(solution.qpos).copy()
+                current = pose
+            else:
+                pose = start.copy()
+                pose[qi] += vt * s + (10 * delta - 6 * vt) * s ** 3 + (-15 * delta + 8 * vt) * s ** 4 + (6 * delta - 3 * vt) * s ** 5
             validate_reference_pose(model, pose)
-            append_pose("bridge", pose, frame_at(pose))
-        current = end
+            append_pose("bridge", pose, frame if contact_mode else frame_at(pose))
+        current = current if contact_mode else end
         for stage, frames in (("lift", lift_frames), ("reach", reach_frames)):
             for index, frame in enumerate(frames):
                 solution = solve_at(current, frame, stage, index)
@@ -1743,7 +1825,7 @@ def plan_foot_path(model, seed, limb, begin, target, spec, *, dt, initial_veloci
                     raise ValueError(f"{stage} sample {index}: " + solution.reason)
                 current = np.array(solution.qpos)
                 append_pose(stage, current, frame)
-        for stage in ("bridge", "lift", "reach"):
+        for stage in (() if contact_mode else ("bridge", "lift", "reach")):
             if paths[stage]:
                 end_pose = paths[stage][-1]
                 before = start if len(paths[stage]) == 1 and stage == "bridge" else None

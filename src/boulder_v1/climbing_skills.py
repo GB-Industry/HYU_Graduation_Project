@@ -36,7 +36,7 @@ from .static_state import _integration_state, initialize_static_reference
 from .support import FORCE_TOLERANCE, MAX_SLIP_SPEED, MIN_FOOT_LOAD, fresh_data
 from .support_allocation import support_allocation_scope
 from .foot_transfer import FootRequest
-from .transfers import TransferRequest, _request_error, execute_transfer
+from .transfers import TransferRequest, _contact_handoff_error, _request_error, execute_transfer
 from .whole_body_motion import plan_timed_preparation, reference_frames
 
 
@@ -321,11 +321,11 @@ class NativeClimbingSession:
     limb metadata when collecting action quality. There is no reset or Gym done.
     ``last_transfer`` is the raw native mapping with continuation audit fields;
     ``last_selection`` is the hand/bounded-foot selection object, or None.
-    preparation_s=None retains hand 2 s / foot 4 s guides. Measured-root/coordinated paths
+    preparation_s=None retains hand 2 s / foot 4 s guides. Measured-root/coordinated/contact paths
     opt into timed preparation; explicit foot requests own their effective path.
     Opt-in foot_path also requires selected nominal preparation evidence; stock
     feet without a bounded assessment reject locally instead of inventing poses.
-    reference_continuation requires coordinated tracking; an explicit foot request
+    reference_continuation requires coordinated/contact tracking; an explicit foot request
     owns its continuation as well as its path, without inheriting session defaults.
     """
 
@@ -372,8 +372,10 @@ class NativeClimbingSession:
             if not isinstance(reference_continuation, ContactContinuationSpec):
                 raise ValueError("reference_continuation must be an immutable ContactContinuationSpec or None")
             reference_continuation.validate(float(model.opt.timestep))
-            if foot_path is not None and foot_path.tracking_mode != "coordinated":
-                raise ValueError("reference_continuation requires a coordinated foot_path when a session path is supplied")
+            if foot_path is not None and foot_path.tracking_mode not in ("coordinated", "contact"):
+                raise ValueError("reference_continuation requires a coordinated/contact foot_path when a session path is supplied")
+        if getattr(foot_path, "tracking_mode", None) == "contact" and reference_continuation is None:
+            raise ValueError("Contact mode requires explicit alignment and capture deadlines")
         if source_startup is not None:
             if not isinstance(source_startup, StaticStartupSpec):
                 raise ValueError("source_startup must be an immutable StaticStartupSpec or None")
@@ -390,6 +392,7 @@ class NativeClimbingSession:
         self.source_startup = source_startup
         self.reference_continuation = reference_continuation
         self.reference = self.manager = None
+        self.reference_state = None
         self.last_transfer = self.last_selection = self.initial_static = None
         self.source_geometry_preflight = None
         self.initialized = self._initialization_attempted = self._stopped = False
@@ -433,6 +436,13 @@ class NativeClimbingSession:
         self.initial_static.update(_planning_config(self.foot_path, self.allocation_mode, self.preparation_s,
                                                    self.source_startup, self.reference_continuation))
         self._stopped = not self.initial_static["success"]
+        if not self._stopped and getattr(self.foot_path, "tracking_mode", None) == "contact":
+            from .contact_motion import initialize_contact_reference
+            self._stopped = True
+            self.reference_state = initialize_contact_reference(self.model, self.data.qpos,
+                self.reference.qpos, np.zeros(self.model.nv), self.manager.contact_configuration(),
+                time_s=float(self.data.time))
+            self._stopped = False
         return self.initial_static
 
     def measure(self):
@@ -471,7 +481,8 @@ class NativeClimbingSession:
                 tuple(getattr(self.data, name).tobytes() for name in
                       ("qacc", "qfrc_actuator", "qfrc_constraint", "efc_force", "qfrc_applied", "xfrc_applied")),
                 repr(getattr(gm, "_constraints", None)), gm.mode, id(gm), id(getattr(gm, "_constraints", None)),
-                tuple((int(w.number), int(w.lastinfo)) for w in self.data.warning))
+                tuple((int(w.number), int(w.lastinfo)) for w in self.data.warning),
+                *((id(self.reference_state), repr(self.reference_state)) if self.reference_state is not None else ()))
 
     def _admit_functional_candidate(self, request, path, assessment):
         """Nominal prepared-end admission only; no measured future source is invented."""
@@ -485,9 +496,12 @@ class NativeClimbingSession:
         stage = "PREPARATION_REFERENCE_INFEASIBLE"
         try:
             duration = self.preparation_s if self.preparation_s is not None else assessment.motion.prepare_s
+            contact = path.tracking_mode == "contact"
             timed = plan_timed_preparation(self.model, assessment.preparation_qpos, duration,
-                float(self.model.opt.timestep), initial_qref=self.reference.qpos,
-                initial_qdref=np.zeros(self.model.nv))
+                float(self.model.opt.timestep),
+                initial_qref=self.reference_state.q_ref if contact else self.reference.qpos,
+                initial_qdref=self.reference_state.qd_ref if contact else np.zeros(self.model.nv),
+                **({"history_join": True} if contact else {}))
             metadata["preparation"] = {"feasible": timed.feasible, "classification": timed.classification,
                 "reason": timed.reason, "failure": timed.failure, "metadata": timed.metadata}
             if not timed.feasible:
@@ -579,11 +593,14 @@ class NativeClimbingSession:
                 # pose. Only that boundary/first pose retain source permission.
                 policies = (target_pairs + source_touch,) * 2 + (target_pairs,) * (len(reach) - 1)
                 paths.append(("hand_reach", (preparation[-1], *reach), policies))
-            timed = effective_path is not None and effective_path.tracking_mode in ("measured_root", "coordinated")
+            timed = effective_path is not None and effective_path.tracking_mode in ("measured_root", "coordinated", "contact")
             if timed:
+                contact = effective_path.tracking_mode == "contact"
                 plan = plan_timed_preparation(self.model, preparation, selection.motion.prepare_s,
-                    float(self.model.opt.timestep), initial_qref=self.reference.qpos,
-                    initial_qdref=np.zeros(self.model.nv))
+                    float(self.model.opt.timestep),
+                    initial_qref=self.reference_state.q_ref if contact else self.reference.qpos,
+                    initial_qdref=self.reference_state.qd_ref if contact else np.zeros(self.model.nv),
+                    **({"history_join": True} if contact else {}))
                 evidence["timed_preparation"] = {"feasible": plan.feasible, "classification": plan.classification,
                     "reason": plan.reason, "failure": plan.failure, "metadata": plan.metadata}
                 if not plan.feasible:
@@ -608,7 +625,7 @@ class NativeClimbingSession:
 
     @execution_boundary
     def move(self, limb, target, *, observer=None, foot_request=None, preparation_mode="auto"):
-        """Continue the owned source; none skips only an explicit foot's guide, not admission."""
+        """Continue the owned source; none omits a guide, never primitive admission."""
         if not self.initialized or self._stopped:
             raise RuntimeError("A move requires an initialized, nonfailed climbing session")
         if not isinstance(limb, Limb):
@@ -617,7 +634,9 @@ class NativeClimbingSession:
             raise ValueError("preparation_mode must be auto, bounded or none")
         if preparation_mode == "bounded" and self.foot_reference_mode != "bounded":
             raise ValueError("Bounded preparation requires foot_reference_mode='bounded'")
-        if preparation_mode == "none" and (not limb.is_foot or foot_request is None):
+        stationary_contact_hand = (limb.is_hand and getattr(self.foot_path, "tracking_mode", None) == "contact"
+                                   and self.reference_state is not None)
+        if preparation_mode == "none" and not stationary_contact_hand and (not limb.is_foot or foot_request is None):
             raise ValueError("No preparation requires an explicit matching foot FootRequest")
         model, data, scene, profile, manager = self.model, self.data, self.scene, self.profile, self.manager
         manager.require_session(model, data, scene)
@@ -626,7 +645,8 @@ class NativeClimbingSession:
         incoming = self.reference
         previous = self.last_transfer
         if previous is not None and (previous["final_state"] != before
-                or previous["final_integration_state"] != integration or incoming is not previous["final_reference"]):
+                or previous["final_integration_state"] != integration or incoming is not previous["final_reference"]
+                or self.reference_state is not None and previous.get("final_reference_state") is not self.reference_state):
             self._stopped = True
             raise RuntimeError("Climbing boundary changed the exact previous native state/reference")
         contacts = dict(before.contact_configuration)
@@ -655,7 +675,11 @@ class NativeClimbingSession:
         if explicit_foot and (error := _request_error(scene, request, float(model.opt.timestep))) is not None:
             raise ValueError("Invalid explicit FootRequest: " + error[1])
         effective_path = (foot_request.path if foot_request is not None else None) if limb.is_foot else self.foot_path
-        timed = effective_path is not None and effective_path.tracking_mode in ("measured_root", "coordinated")
+        contact_tracking = getattr(effective_path, "tracking_mode", None) == "contact"
+        if (contact_tracking and self.reference_state is None
+                or self.reference_state is not None and not contact_tracking):
+            raise ValueError("Persistent contact history must start at the explicit session source and continue on every move")
+        timed = effective_path is not None and effective_path.tracking_mode in ("measured_root", "coordinated", "contact")
         prepare_s = self.preparation_s if self.preparation_s is not None else (2. if limb.is_hand else 4.)
         self.last_selection = None
         query_before = self._query_state()
@@ -668,7 +692,7 @@ class NativeClimbingSession:
                         source = inspect_pose_geometry(model, data.qpos, contact_pairs(model, contacts))
                         geometry_check = {"feasible": source.feasible,
                             "classification": "NO_PREPARATION_REQUIRED" if source.feasible else "GEOMETRY_PREFLIGHT_FAILED",
-                            "reason": "Explicit foot primitive owns full flight admission; no preparation guide requested"
+                             "reason": "Explicit contact primitive owns full reference admission; no preparation guide requested"
                                       if source.feasible else source.reason,
                             "source": source.to_dict(), "preparation": {"classification": "NO_PREPARATION_REQUIRED",
                             "samples_checked": 0, "coverage": "not_applicable"}, "hand_reach": None,
@@ -723,11 +747,21 @@ class NativeClimbingSession:
                     "initial_integration_state": integration, "final_integration_state": integration,
                     "final_contacts": contacts, "final_reference": None,
                     "readiness": {"ready": False, "duration": 0., "reason": failure["reason"]}}
+            if contact_tracking:
+                move["final_reference_state"] = self.reference_state
         else:
             try:
+                options = {}
+                if contact_tracking:
+                    from .contact_motion import begin_contact_move
+                    options.update(reference_state=begin_contact_move(model, self.reference_state,
+                        data.qpos, incoming, contacts, time_s=float(data.time)), contact_path=effective_path,
+                        reference_continuation=(foot_request.reference_continuation if foot_request is not None else
+                                                self.reference_continuation))
                 with support_allocation_scope(self.allocation_mode):
                     move = execute_transfer(model, data, scene, profile, incoming, manager,
-                                            replace(request, whole_body=motion), observer=observer, keep_samples=self.keep_samples)
+                                            replace(request, whole_body=motion), observer=observer,
+                                            keep_samples=self.keep_samples, **options)
             except Exception:
                 self._stopped = True
                 raise
@@ -770,6 +804,17 @@ class NativeClimbingSession:
                 or dict(move["final_contacts"]) != endpoint["contacts"]
                 or dict(move["final_reference"].contact_intent) != endpoint["contacts"]):
             move.update(success=False, status="CONTROL_FAILURE", reason="Native success lacked current sustained readiness/valid contacts")
+        if contact_tracking:
+            if move["success"]:
+                target_frame = getattr(canonical_geometry(scene.region(target)), "hand_frame" if limb.is_hand else "foot_frame")
+                error = _contact_handoff_error(model, move.get("final_reference_state"), move["final_reference"],
+                    endpoint["contacts"], self.reference_state, limb, float(data.time), target_frame)
+                if error is not None:
+                    move.update(success=False, status="CONTROL_FAILURE", reason=error)
+            # Only owner output can advance the session's reference history,
+            # including the last completed interval on a failed native move.
+            if move.get("final_reference_state") is not None:
+                self.reference_state = move["final_reference_state"]
         if move["success"]:
             self.reference = move["final_reference"]
         else:
@@ -834,6 +879,7 @@ class NativeClimbingSession:
                 "final_reference": self.reference if success else None, "moves": moves, "candidates": selections,
                  "sequence_boundaries": boundaries, "macro_rows": rows,
                  "contact_trace": [initial["contacts"], *[dict(m["final_contacts"]) for m in moves]],
+                  **({"final_reference_state": self.reference_state} if self.reference_state is not None else {}),
                  **_planning_config(self.foot_path, self.allocation_mode, self.preparation_s,
                                     self.source_startup, self.reference_continuation)}
 
@@ -843,7 +889,7 @@ def execute_skill_sequence(model, data, scene, profile, reference, manager, spec
                            keep_samples=False, execution_mode="training", observer=None, allocation_mode="legacy",
                            foot_path: FootPathSpec | None = None, preparation_s=None,
                            source_startup: StaticStartupSpec | None = None,
-                           reference_continuation: ContactContinuationSpec | None = None):
+                            reference_continuation: ContactContinuationSpec | None = None, reference_state=None):
     """Continue an already initialized source; never admit/reset a live episode."""
     manager.require_session(model, data, scene)
     session = NativeClimbingSession.__new__(NativeClimbingSession)
@@ -854,6 +900,11 @@ def execute_skill_sequence(model, data, scene, profile, reference, manager, spec
                   **({"source_startup": source_startup} if source_startup is not None else {}),
                   **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}))
     session.reference, session.manager, session.initialized = reference, manager, True
+    if getattr(foot_path, "tracking_mode", None) == "contact":
+        from .contact_motion import initialize_contact_reference
+        session.reference_state = (reference_state if reference_state is not None else
+            initialize_contact_reference(model, data.qpos, reference.qpos, np.zeros(model.nv),
+                                         manager.contact_configuration(), time_s=float(data.time)))
     return session.execute(spec, observer=observer)
 
 

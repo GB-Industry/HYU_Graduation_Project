@@ -67,10 +67,11 @@ def toy_guard_suite(kind, state):
 
 class ReliabilityRunnerTests(unittest.TestCase):
     def test_allowlist_is_explicit_and_excludes_native_classes(self):
-        self.assertEqual(len(runner.ALLOWLIST), 45)
+        self.assertEqual(len(runner.ALLOWLIST), 48)
         self.assertEqual(runner.ALLOWLIST["tests.test_contact_pipeline"],
                          ("PipelineContractTests", "ContactPipelineCliTests"))
-        self.assertTrue({"tests.test_alignment_native_rejection", "tests.test_alignment_feedback_budget", "tests.test_backend_profile",
+        self.assertTrue({"tests.test_reference_control", "tests.test_contact_motion", "tests.test_contact_handoffs",
+                          "tests.test_alignment_native_rejection", "tests.test_alignment_feedback_budget", "tests.test_backend_profile",
                           "tests.test_contact_reference", "tests.test_transfer_continuation",
                           "tests.test_source_departure_window",
                           "tests.test_interval_clearance", "tests.test_startup_interval_clearance",
@@ -88,9 +89,7 @@ class ReliabilityRunnerTests(unittest.TestCase):
                      "tests.test_foot_transfer", "tests.test_single_hand", "tests.test_static_control"):
             self.assertNotIn(name, runner.ALLOWLIST)
         self.assertEqual(runner.ALLOWLIST["tests.test_training_execution"], ("ScratchTests",))
-        self.assertEqual(len(runner.EXCLUDED), 1)
-        self.assertIn("core-37", next(iter(runner.EXCLUDED.values())))
-        self.assertIn("41", next(iter(runner.EXCLUDED.values())))
+        self.assertEqual(runner.EXCLUDED, {})
 
     def test_limits_are_bounded_sequential_and_no_retry(self):
         self.assertEqual(runner.LIMITS, dict(workers=1, cpu_count=1, rss_gib=2,
@@ -250,11 +249,23 @@ class Leaf(Middle):
         self.assertEqual(len(result["skips"]), 1)
         self.assertEqual(setups, ["Leaf"])
 
-    def test_old_core37_plan_method_is_not_selected(self):
+    def test_complete_source_freeze_method_is_selected(self):
         rows = runner.selected_shards(allowlist={"tests.test_skill_policy_comparison": ("ComparisonTests", "PlanningTests")})
         self.assertFalse(rows[0]["errors"])
         self.assertGreater(len(rows[0]["selected_ids"]), 10)
         self.assertFalse(set(rows[0]["selected_ids"]) & runner.EXCLUDED.keys())
+        self.assertIn("tests.test_skill_policy_comparison.PlanningTests."
+            "test_plan_rejects_incomplete_or_stale_runner_source_and_runtime_freezes", rows[0]["selected_ids"])
+
+    def test_large_campaign_module_class_shards_keep_every_original_test_id(self):
+        module = "tests.test_functional_climbing_runner"
+        original, = runner.selected_shards(allowlist={module: None})
+        split = [row for row in runner.selected_shards() if row["module"] == module]
+        self.assertGreater(len(split), 1)
+        self.assertTrue(all(len(row["classes"]) == 1 and not row["errors"] for row in split))
+        ids = [test for row in split for test in row["selected_ids"]]
+        self.assertEqual(sorted(ids), sorted(original["selected_ids"]))
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_source_hashes_cover_new_and_unselected_current_code(self):
         hashes = runner.source_hashes()
@@ -718,7 +729,7 @@ print("caught all six engine symbol lookup guards")
         self.assertEqual(manifest["native_episodes"], 0)
         self.assertFalse(manifest["native_validation_authorized"])
         self.assertFalse(manifest["full_suite_claimed"])
-        self.assertEqual(len(manifest["shards"]), len(runner.ALLOWLIST))
+        self.assertEqual(manifest["shards"], runner.selected_shards())
 
     def test_coordinator_reports_counts_and_stops_without_retry_on_any_failure(self):
         for mode in ("success", "failure", "rss", "missing", "launch_error", "corrupt_receipt", "source_change"):

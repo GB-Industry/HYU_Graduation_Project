@@ -1,5 +1,9 @@
 # Macro 1: Native Alignment Retest And Coupled Task Budget
 
+The [subsequent contact-consistent control redesign](macro1-contact-consistent-control.md)
+has full changing-root reference evidence but **no new native qualification**.
+The physical campaign below remains the latest native result and is immutable.
+
 ## Verdict
 
 **Macro 1 remains IN PROGRESS.** Exactly two fresh LF/RF 1 ms attempts were

@@ -86,14 +86,25 @@ def assess_archived_alignment(job, *, budget=None):
     from boulder_v1.geometry_preflight import assess_interval_clearance, contact_pairs
     from scripts.functional_climbing_support import _geometry_budget, build_exact_fixture, value, value_sha
 
-    boundary, bundle = archived_source_boundary(job), build_exact_fixture(job)
-    state = initialize_coordinated_foot_reference(bundle.model, boundary["qpos"], boundary["q_ref"], boundary["qd_ref"])
+    bundle = build_exact_fixture(job)
+    contact_mode = job["foot_path"]["tracking_mode"] == "contact"
+    if contact_mode:
+        from scripts.preflight_contact_control import recorded_boundary
+        from boulder_v1.contact_motion import initialize_contact_reference
+        side = "LF" if job["fixture"] == "bench_lf" else "RF"
+        boundary, _ = recorded_boundary(side)
+        state = initialize_contact_reference(bundle.model, boundary["qpos"], boundary["q_ref"], boundary["qd_ref"],
+            bundle.scene.start_configuration, time_s=0.)
+    else:
+        boundary = archived_source_boundary(job)
+        state = initialize_coordinated_foot_reference(bundle.model, boundary["qpos"], boundary["q_ref"], boundary["qd_ref"])
     pairs = contact_pairs(bundle.model, bundle.scene.start_configuration)
     planning_started = time.monotonic()
     with _geometry_budget(budget):
         planned = plan_contact_alignment(bundle.model, boundary["qpos"], state.q_ref, state.qd_ref,
             dt=job["timestep"], spec=ContactContinuationSpec(**job["reference_continuation"]),
-            foot_anchors=state.foot_anchors, allowed_pairs=pairs, path_spec=FootPathSpec(**job["foot_path"]))
+            foot_anchors=state.foot_anchors, allowed_pairs=pairs, path_spec=FootPathSpec(**job["foot_path"]),
+            **({"contact_anchors": state.anchors} if contact_mode else {}))
     planning_wall = time.monotonic() - planning_started
     interval = assess_interval_clearance(bundle.model, boundary["qpos"], job["timestep"], pairs)
     return value(dict(feasible=planned.feasible, classification=planned.classification, reason=planned.reason,
@@ -171,10 +182,84 @@ def _load_reference_commands(capture, load_s, dt):
     if not capture.feasible or not 1 <= stop <= count or abs(count * dt - load_s) > 1e-10:
         raise ValueError("Selected capture stop must fit the original integral LOAD duration")
     return ((capture.qpos[min(index, stop)], index if index <= stop else None)
-            for index in range(1, count + 1))
+             for index in range(1, count + 1))
 
 
-def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_fractions=(0., .5, 1.)):
+def _check_reference_support(bundle, pose, contacts, *, budget=None):
+    """Conditional force-point allocation, NEVER observed contact or applied force.
+
+    A reference tube can be slightly off-face. Every proposed foot point still
+    passes the original 1 mm point API, own sole interior and normal gates.
+    Physical support/compression/slip remains unverified and native-owned.
+    """
+    _require_guards()
+    import mujoco
+    import numpy as np
+    from boulder_v1.contact import effective_grip_capacity
+    from boulder_v1.contact_geometry import FOOT_SITE_OFFSET, canonical_geometry
+    from boulder_v1.motion_support import estimate_support_torques
+    from boulder_v1.support import MIN_NORMAL_ALIGNMENT
+    from scripts.preflight_physical_reliability import balance_problem, force_metrics
+
+    if budget is not None:
+        budget.check()
+    model, _, scene, profile, _, _ = bundle
+    scratch = mujoco.MjData(model)
+    scratch.eq_active[:] = False
+    scratch.qpos[:] = pose
+    mujoco.mj_forward(model, scratch)
+    points = {}
+    for limb, hold in contacts.items():
+        if not limb.is_foot:
+            continue
+        geometry = canonical_geometry(scene.region(hold))
+        shoe = model.geom(limb.value.lower() + "_geom")
+        rotation = scratch.geom_xmat[shoe.id].reshape(3, 3)
+        face = geometry.foot_surface_frame
+        axes = np.asarray(face.rotation)
+        center = scratch.geom_xpos[shoe.id] - shoe.size[2] * rotation[:, 2]
+        corners = np.asarray([center + x * shoe.size[0] * rotation[:, 0] + y * shoe.size[1] * rotation[:, 1]
+                              for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        local = (corners - face.position) @ axes
+        site = axes.T @ (scratch.site(limb.value.lower() + "_site").xpos - face.position)
+        gap = float(mujoco.mj_geomDistance(model, scratch, shoe.id, model.geom("geom_" + hold).id, 1., None))
+        if geometry.shape != "box":
+            raise ValueError("Conditional reference support currently requires an explicit box face")
+        polygon = list(local[:, :2])
+        for axis, bound in enumerate(geometry.size[:2]):
+            for sign in (-1, 1):
+                clipped = []
+                for k, current in enumerate(polygon):
+                    previous = polygon[k - 1]
+                    a, b = bound - sign * previous[axis], bound - sign * current[axis]
+                    if (a >= 0) != (b >= 0):
+                        clipped.append(previous + a / (a - b) * (current - previous))
+                    if b >= 0:
+                        clipped.append(current)
+                polygon = clipped
+        area = abs(sum(float(polygon[k - 1][0] * p[1] - polygon[k - 1][1] * p[0])
+                       for k, p in enumerate(polygon))) / 2
+        if (not -.001 < gap <= .001 or abs(site[2] - FOOT_SITE_OFFSET) > .001
+                or rotation[:, 2] @ geometry.foot_frame.normal < MIN_NORMAL_ALIGNMENT
+                or np.any(np.abs(site[:2]) > np.asarray(geometry.size[:2]) + 1e-6) or area <= 1e-12):
+            raise ValueError("Conditional support point violates original own-sole/1 mm reference geometry")
+        point = np.asarray(face.position) + axes[:, :2] @ np.mean(polygon, axis=0)
+        points[limb] = point
+    capacities = {l: effective_grip_capacity(profile, scene.region(h), scene.region(h).normal)
+                  for l, h in contacts.items() if l.is_hand}
+    estimate = estimate_support_torques(model, scene, profile, pose, contacts,
+        foot_points=points, grip_capacities=capacities, allocation_mode="constrained")
+    independent = force_metrics(balance_problem(model, scene, profile, pose, contacts, points, capacities),
+                                estimate["forces_world_N"])
+    if not independent["statically_admissible"]:
+        raise ValueError("Conditional reference support balance/friction/capacity/motor check failed")
+    return dict(root_balance_residual=independent["root_balance_residual"],
+        motor_utilization_max=independent["motor_utilization_max"], native_contact_verified=False,
+        applied_force_verified=False)
+
+
+def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_fractions=(0., .5, 1.), root_motion=None,
+                            fixture=None, reference_state=None, handoffs=None):
     """Return detached evidence using production plans/sampling and an external clock.
 
     The initial boundary is literal; subsequent synthetic motor measurements equal
@@ -199,6 +284,7 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
     from boulder_v1.static_state import TOUCH_TOLERANCE, _foot_residual
     from scripts.functional_climbing_support import (_check_nominal_support, _geometry_budget,
         build_exact_fixture, value, value_sha)
+    contact_mode = job.get("foot_path", {}).get("tracking_mode") == "contact"
 
     report = dict(format_version="contact_pipeline_assessment_v1", job_id=job.get("id"), job_sha256=value_sha(job),
         complete=False, reference_pipeline_feasible=False, native_review_readiness=False, native_dispatch_ready=False,
@@ -215,6 +301,7 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
         geometry_scope="all accepted command intervals under original continuous ACTUAL speed caps; intended pairs/corridors explicitly scoped, NOT robust support")
     phase, index, state, current, digest = "INPUT", 0, None, report, hashlib.sha256()
     active_phase, phase_started = None, None
+    phase_root_guide = None
 
     def finish_phase():
         nonlocal active_phase, phase_started
@@ -282,14 +369,19 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
         if (not job.get("fixture", "").startswith("bench_") or len(job["moves"]) != 1
                 or job.get("preparation_mode") != "none"):
             raise ValueError("Frozen-root full pipeline currently covers single-foot stationary-UNLOAD benches only")
-        bundle = build_exact_fixture(job)
+        bundle = build_exact_fixture(job) if fixture is None else fixture
         model, _, scene, _, seed, inputs = bundle
+        if reference_state is not None:
+            if not contact_mode:
+                raise ValueError("Persistent handoff requires the contact controller")
+            scene = replace(scene, start_configuration=dict(reference_state.contact_ids))
+            bundle = replace(bundle, scene=scene)
         dt, limb = job["timestep"], Limb(job["moves"][0][0])
         path = p.FootPathSpec(**job["foot_path"])
         spec = ContactContinuationSpec(**job["reference_continuation"])
         path.validate(dt)
         spec.validate(dt)
-        if path.tracking_mode != "coordinated" or path.clearance_margin_m != .001:
+        if path.tracking_mode not in ("coordinated", "contact") or path.clearance_margin_m != .001:
             raise ValueError("Require coordinated references and the unchanged 1 mm clearance")
         request = FootRequest(limb, scene.start_configuration[limb], job["moves"][0][1], path=path,
                               reference_continuation=spec)
@@ -305,8 +397,23 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
         boundary = source_boundary or dict(qpos=value(seed), q_ref=value(seed), qd_ref=[0.] * model.nv,
                                            provenance={"interpretation": "exact fixture seed; declared zero reference rates"})
         initial = np.asarray(boundary["qpos"], dtype=float).copy()
-        state = p.initialize_coordinated_foot_reference(model, initial, boundary["q_ref"], boundary["qd_ref"], measured_time_s=0.)
-        state = replace(state, qdd_ref=tuple(boundary.get("qdd_ref", [0.] * model.nv)))
+        if contact_mode:
+            from boulder_v1.contact_motion import initialize_contact_reference
+            from boulder_v1.reference_control import ProjectionWorkspace
+            state = (initialize_contact_reference(model, initial, boundary["q_ref"], boundary["qd_ref"], contacts, time_s=0.)
+                     if reference_state is None else reference_state)
+            if (not np.array_equal(state.q_ref, boundary["q_ref"]) or not np.array_equal(state.qd_ref, boundary["qd_ref"])
+                    or dict(state.contact_ids) != contacts):
+                raise ValueError("Pipeline entry cannot replace a preceding handoff")
+            projection_workspace = ProjectionWorkspace(model)
+            report.update(measurement_law="initial literal pose; then previous accepted reference motors with declared changing root; pure FK, NOT dynamics",
+                support_scope="SAME-pose conditional own-sole point allocations under original 1 mm API, NOT observed contacts/compression/applied forces",
+                root_motion_supplied=root_motion is not None, reference_backend="raw_root_constrained_motor_projection")
+        else:
+            if root_motion is not None:
+                raise ValueError("Changing-root protocol requires the explicit contact controller")
+            state = p.initialize_coordinated_foot_reference(model, initial, boundary["q_ref"], boundary["qd_ref"], measured_time_s=0.)
+        state = replace(state, qdd_ref=tuple(boundary.get("qdd_ref", state.qdd_ref if reference_state is not None else [0.] * model.nv)))
         anchors, root = state.foot_anchors, initial[:7].copy()
         workspace = FootReferenceWorkspace(model)
         report.update(model_xml_sha256=inputs["model_xml_sha256"], fixture_inputs_sha256=value_sha(inputs),
@@ -325,7 +432,8 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             with _geometry_budget(budget):
                 alignment = plan_contact_alignment(model, initial, state.q_ref, state.qd_ref, dt=dt, spec=spec,
                     foot_anchors=anchors, allowed_pairs=source_pairs, path_spec=path,
-                    incoming_qdd_ref=state.qdd_ref, workspace=workspace, clearance_m=path.clearance_margin_m)
+                    incoming_qdd_ref=state.qdd_ref, workspace=workspace, clearance_m=path.clearance_margin_m,
+                    **({"contact_anchors": state.anchors} if contact_mode else {}))
         finally:
             current["planning_wall_s"]["alignment"] = time.monotonic() - planning_started
         record_plan("alignment", alignment)
@@ -337,8 +445,23 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             return value(report)
         def measured():
             pose = initial.copy() if state.accepted_index == 0 else np.asarray(state.q_ref).copy()
-            pose[:7] = root
+            capture_start = current.get("event", {}).get("tick")
+            capture_start = None if capture_start is None else capture_start * dt
+            pose[:7] = (root if root_motion is None else root_motion(state.accepted_index * dt,
+                phase=phase, capture_start_s=capture_start))
             return pose
+
+        def world_reference_velocity():
+            from boulder_v1.contact_motion import reference_twist
+            pose = measured()
+            previous = pose.copy()
+            if root_motion is not None:
+                capture_start = current.get("event", {}).get("tick")
+                previous[:7] = root_motion(max(0., state.time_s - dt), phase=phase,
+                    capture_start_s=None if capture_start is None else capture_start * dt)
+            velocity = np.zeros(model.nv)
+            mujoco.mj_differentiatePos(model, velocity, dt, previous, pose)
+            return reference_twist(model, pose, state.q_ref, state.qd_ref, limb, velocity[:6])
 
         def support_check(force=False):
             summary = current["phases"][phase]
@@ -348,11 +471,14 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             intents = [contacts] if phase in ("SOURCE_ALIGNMENT", "SOURCE_STABILIZE") else [supports]
             if phase in ("UNLOAD", "LOAD"):
                 intents.append(contacts if phase == "UNLOAD" else final_contacts)
+            if contact_mode and phase == "UNLOAD" and state.source_departure is not None:
+                intents = [supports]
             if phase in ("SETTLE", "FINAL_HOLD"):
                 intents = [final_contacts]
             for intent in intents:
                 try:
-                    metrics = _check_nominal_support(bundle, measured(), intent, budget)
+                    metrics = (_check_reference_support(bundle, measured(), intent, budget=budget) if contact_mode else
+                               _check_nominal_support(bundle, measured(), intent, budget))
                 except InitialContactError:
                     if phase != "LOAD" or intent != final_contacts:
                         raise
@@ -367,7 +493,7 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             summary["last_support_tick"] = tick
 
         def enter(name):
-            nonlocal phase, active_phase, phase_started
+            nonlocal phase, active_phase, phase_started, phase_root_guide
             if phase in current["phases"]:
                 support_check(True)
             finish_phase()
@@ -375,13 +501,19 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             current["phases"][phase] = dict(intervals=0, begin_tick=state.accepted_index,
                 wall_s=0., reference_commands=0, reference_command_attempts=0, wall_us_per_reference_command=None,
                 incoming_history_sha256=value_sha((state.q_ref, state.qd_ref, state.qdd_ref)),
-                incoming_governor_sha256=value_sha((state.generation_root_qpos, state.root_velocity_world, state.foot_anchors)),
+                incoming_governor_sha256=(None if contact_mode else value_sha(
+                    (state.generation_root_qpos, state.root_velocity_world, state.foot_anchors))),
                 support_poses=0, support_allocations=0, motor_utilization_max=0., root_balance_residual_max=0.,
                 conditional_target_patch_allocations=0, conditional_target_site_gap_max_m=0.,
                 rate_max_rad_s=0., acceleration_max_rad_s2=0., interval_clearance_min_m=None,
                 interval_worst_pair=None, interval_worst_tick=None, eligible_pairs=None,
                 interval_checks=0, interval_pair_checks=0, whole_body_conditional_intervals=0, corridor_intervals=0)
             active_phase, phase_started = current["phases"][phase], time.monotonic()
+            if contact_mode:
+                from boulder_v1.contact_motion import RootReferenceGuide
+                phase_root_guide = RootReferenceGuide((tuple(measured()[:7]),), dt, state.time_s)
+                active_phase["incoming_contact_state_sha256"] = value_sha((state.q_ref, state.qd_ref, state.qdd_ref,
+                    state.anchors, state.contact_ids, state.time_s, state.accepted_index))
             support_check(True)
 
         def advance(pose, desired, allowed, *, continuation=None, knot=None, departure=None):
@@ -389,15 +521,20 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             safe()
             index = current["phases"][phase]["intervals"] + 1
             options = dict(interval_clearance=True, geometry_details=False)
+            if contact_mode:
+                options.update(contact_phase=phase,
+                    lock_reference=phase in ("SETTLE", "FINAL_HOLD") or phase == "LOAD" and continuation is None,
+                    root_guide=phase_root_guide)
             if continuation is not None:
                 options.update(continuation_plan=continuation, continuation_index=knot, continuation_phase=phase)
-            else:
+            elif not contact_mode:
                 options["foot_tasks"] = foot_reference_frames(model, pose)
             if departure is not None:
                 options["source_departure"] = departure
             current["phases"][phase]["reference_command_attempts"] += 1
             sample = p.sample_coordinated_foot_reference(model, measured(), state.q_ref, state.qd_ref, limb,
-                desired, pose, dt=dt, spec=path, state=state, allowed_pairs=allowed, workspace=workspace,
+                desired, pose, dt=dt, spec=path, state=state, allowed_pairs=allowed,
+                workspace=projection_workspace if contact_mode else workspace,
                 landing=phase in ("LANDING", "LOAD", "SETTLE", "FINAL_HOLD"),
                 measured_time_s=state.accepted_index * dt, reference_time_s=state.accepted_index * dt, **options)
             if not sample.feasible:
@@ -416,7 +553,7 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             if (sample.governor_state.foot_anchors != anchors
                     or sample.governor_state.anchor_root_qpos != tuple(root)):
                 raise ValueError("A phase join recaptured contact/root anchors")
-            if not np.allclose(np.asarray(sample.q_ref)[qi], np.asarray(pose)[qi], atol=1e-10, rtol=0):
+            if not contact_mode and not np.allclose(np.asarray(sample.q_ref)[qi], np.asarray(pose)[qi], atol=1e-10, rtol=0):
                 raise ValueError("Production sampler changed the declared frozen-root motor curve")
             summary = current["phases"][phase]
             summary["intervals"] += 1
@@ -457,27 +594,6 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
                 advance(pose, desired, allowed)
             support_check(True)
 
-        enter("SOURCE_ALIGNMENT")
-        for knot, pose in enumerate(alignment.qpos[1:], 1):
-            advance(pose, anchors[limb], source_pairs, continuation=alignment, knot=knot)
-        hold("SOURCE_STABILIZE", 2., anchors[limb], source_pairs)
-        hold("UNLOAD", request.unload_s, anchors[limb], source_pairs)
-        report["events"].append(dict(kind="SYNTHETIC_UNLOAD", tick=state.accepted_index,
-            own_source_force_N=0., observed=False, scope="externally declared flag only; no force owner advanced"))
-        support_check(True)
-        finish_phase()
-        phase = "FLIGHT_PLAN"
-        safe()
-        planning_started = time.monotonic()
-        try:
-            with _geometry_budget(budget):
-                flight = p.plan_foot_path(model, state.q_ref, limb, foot_reference_frames(model, measured())[limb],
-                    target, path, dt=dt, initial_velocity=state.qd_ref, measured_qpos=measured(),
-                    allowed_pairs=support_pairs, source_pair=source_pair, target_pair=target_pair,
-                    reference_continuation=spec)
-        finally:
-            current["planning_wall_s"]["flight"] = time.monotonic() - planning_started
-        record_plan("flight", flight)
         gap_scratch = mujoco.MjData(model)
         gap_scratch.eq_active[:] = False
         source_ids = tuple(model.geom(name).id for name in source_pair)
@@ -490,8 +606,63 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
                 raise ValueError("Synthetic full-shoe source FK distance is unresolved")
             return gap
 
-        bridge_start = state.accepted_index * dt
+        enter("SOURCE_ALIGNMENT")
+        for knot, pose in enumerate(alignment.qpos[1:], 1):
+            advance(pose, anchors[limb], source_pairs, continuation=alignment, knot=knot)
+        hold("SOURCE_STABILIZE", 2., anchors[limb], source_pairs)
         departure = None
+        if contact_mode:
+            from boulder_v1.contact_motion import unloading_source_frame
+            enter("UNLOAD")
+            guide = np.asarray(state.q_ref).copy()
+            bridge_start = state.accepted_index * dt + request.unload_s
+            planning_started = time.monotonic()
+            with _geometry_budget(budget):
+                departure_plan = p.plan_foot_path(model, state.q_ref, limb, foot_reference_frames(model, measured())[limb],
+                    target, path, dt=dt, initial_velocity=state.qd_ref, measured_qpos=measured(),
+                    allowed_pairs=support_pairs, source_pair=source_pair, target_pair=target_pair, reference_continuation=spec,
+                    reference_world_velocity=world_reference_velocity())
+            current["planning_wall_s"]["unload_departure"] = time.monotonic() - planning_started
+            record_plan("unload_departure", departure_plan)
+            for k in range(round(request.unload_s / dt)):
+                desired = unloading_source_frame(model, limb, state.anchors[limb],
+                    canonical_geometry(scene.region(request.source)), (k + 1) * dt, request.unload_s)
+                progress = min(1., (k + 1) * dt / request.unload_s)
+                blend = progress ** 3 * (10. - 15. * progress + 6. * progress * progress)
+                if departure is None and blend >= .95 and source_gap() > 0.:
+                    departure = p.initialize_source_departure(model, measured(), state.q_ref, limb, departure_plan,
+                        bridge_start_time_s=bridge_start, release_time_s=state.accepted_index * dt,
+                        reference_index=0, time_s=state.accepted_index * dt)
+                    report["events"].append(dict(kind="SYNTHETIC_SEPARATION", phase="UNLOAD", tick=state.accepted_index,
+                        observed=False, load_transfer_fraction=blend, native_actual_source_contact_guard_required=True))
+                advance(guide, desired, source_pairs if departure is None else support_pairs, departure=departure)
+                if departure is not None:
+                    departure = state.source_departure
+                    endpoint = p.check_source_departure_endpoint(model, measured(), departure, time_s=state.accepted_index * dt)
+                    if not endpoint["feasible"]:
+                        raise ValueError("Declared UNLOAD release violates actual-source nonpenetration")
+        else:
+            hold("UNLOAD", request.unload_s, anchors[limb], source_pairs)
+        report["events"].append(dict(kind="SYNTHETIC_UNLOAD", tick=state.accepted_index,
+            own_source_force_N=0., observed=False, scope="externally declared flag only; no force owner advanced"))
+        support_check(True)
+        finish_phase()
+        phase = "FLIGHT_PLAN"
+        safe()
+        planning_started = time.monotonic()
+        try:
+            with _geometry_budget(budget):
+                flight = p.plan_foot_path(model, state.q_ref, limb, foot_reference_frames(model, measured())[limb],
+                    target, path, dt=dt, initial_velocity=state.qd_ref, measured_qpos=measured(),
+                    allowed_pairs=support_pairs, source_pair=source_pair, target_pair=target_pair,
+                    reference_continuation=spec,
+                    **({"reference_world_velocity": world_reference_velocity()} if contact_mode else {}))
+        finally:
+            current["planning_wall_s"]["flight"] = time.monotonic() - planning_started
+        record_plan("flight", flight)
+        bridge_start = state.accepted_index * dt
+        if departure is not None:
+            departure = replace(departure, plan=flight)
         enter("LIFT")
         for knot, (pose, desired) in enumerate(zip(flight.bridge_qpos, flight.bridge_frames)):
             if departure is None and source_gap() > 0.:
@@ -513,6 +684,7 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
         if departure is None:
             raise ValueError("Analytical bridge never reaches a positive full-shoe source gap")
         report["source_departure"] = dict(samples_checked=departure.samples_checked,
+            pending_unload_samples=departure.pending_samples,
             below_margin_samples=departure.below_margin_samples, reference_index=departure.reference_index,
             minimum_actual_gap_m=departure.minimum_actual_gap_m, minimum_reference_gap_m=departure.minimum_reference_gap_m,
             release_time_s=departure.release_time_s, deadline_time_s=departure.deadline_time_s,
@@ -531,7 +703,8 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
                 reach = p.plan_foot_path(model, state.q_ref, limb, foot_reference_frames(model, measured())[limb],
                     target, path, dt=dt, initial_velocity=state.qd_ref, measured_qpos=measured(),
                     allowed_pairs=support_pairs, source_pair=source_pair, target_pair=target_pair, phase="reach",
-                    reference_continuation=spec)
+                    reference_continuation=spec,
+                    **({"reference_world_velocity": world_reference_velocity()} if contact_mode else {}))
         finally:
             current["planning_wall_s"]["reach_replan"] = time.monotonic() - planning_started
         record_plan("reach_replan", reach)
@@ -576,7 +749,8 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
         unsafe_rate = np.zeros(model.nv)
         unsafe_rate[vi] = (incoming[qi] - prior[qi]) / dt
         rejected = plan_contact_capture(model, incoming, incoming, unsafe_rate, limb, target, dt=dt, spec=spec,
-            foot_anchors=anchors, allowed_pairs=target_pairs, path_spec=path, workspace=workspace)
+            foot_anchors=anchors, allowed_pairs=target_pairs, path_spec=path, workspace=workspace,
+            **({"contact_anchors": state.anchors} if contact_mode else {}))
         report["unsafe_earlier_capture"] = dict(knot=unsafe, gap_m=gaps[unsafe], feasible=rejected.feasible,
             failure=value(rejected.failure), rejected_at_site_gate=not rejected.feasible and rejected.failure["stage"] == "capture_entry")
         if not report["unsafe_earlier_capture"]["rejected_at_site_gate"]:
@@ -605,7 +779,8 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
                 with _geometry_budget(budget):
                     capture = plan_contact_capture(model, measured(), state.q_ref, state.qd_ref, limb, target,
                         dt=dt, spec=spec, foot_anchors=anchors, allowed_pairs=target_pairs, path_spec=path,
-                        incoming_qdd_ref=state.qdd_ref, workspace=workspace, clearance_m=path.clearance_margin_m)
+                        incoming_qdd_ref=state.qdd_ref, workspace=workspace, clearance_m=path.clearance_margin_m,
+                        **({"contact_anchors": state.anchors} if contact_mode else {}))
             finally:
                 current["planning_wall_s"]["capture"] = time.monotonic() - planning_started
             record_plan("capture", capture)
@@ -636,10 +811,26 @@ def assess_contact_pipeline(job, *, budget=None, source_boundary=None, capture_f
             finish_phase()
             if np.any(np.asarray(state.qd_ref) != 0.):
                 raise ValueError("Final reference is not exactly stopped")
+            if contact_mode:
+                from boulder_v1.static_state import initialize_static_reference
+                from boulder_v1.support_allocation import support_allocation_scope
+                from boulder_v1.contact_motion import finish_contact_move
+                produced = np.asarray(state.q_ref).copy()
+                produced[:7] = measured()[:7]
+                with support_allocation_scope("constrained"):
+                    admitted, _ = initialize_static_reference(model, mujoco.MjData(model),
+                        replace(scene, start_configuration=final_contacts), bundle.profile,
+                        produced, final_contacts)
+                state = finish_contact_move(model, state, admitted, limb, target, final_contacts)
+                branch.update(produced_static_reference_admitted=True, persistent_anchor_handoff=True)
+                if handoffs is not None:
+                    handoffs[selected[knot]] = (state, admitted, produced.copy())
             branch.update(feasible=True, final_q_ref=value(state.q_ref), final_qd_ref=value(state.qd_ref),
                 reference_sha256=digest.hexdigest(), reference_intervals=state.accepted_index,
                 final_contacts=value(final_contacts), reference_clock_s=state.accepted_index * dt)
             state, current, digest, phase = prefix_state, prefix_log, prefix_digest, "LANDING"
+            if contact_mode:
+                phase_root_guide = state.root_guide
             active_phase, phase_started = current["phases"][phase], time.monotonic()
             if knot == max(selected):
                 break

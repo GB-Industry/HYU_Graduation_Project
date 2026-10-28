@@ -21,6 +21,9 @@ from scripts import validate_functional_climbing as runner
 
 XML = "<mujoco/>"
 XML_SHA = hashlib.sha256(XML.encode()).hexdigest()
+LEGACY_LIMITS = dict(max_attempts=12, max_wall_s=14400, workers=2,
+    max_process_tree_rss_bytes=4294967296, episode_timeout_s=3000,
+    publication_reserve_s=900, preflight_timeout_s=1800)
 
 
 def fixture_inputs(declared):
@@ -52,7 +55,7 @@ def job(name="LF", *, deps=(), dt=.002, fixture="bench_lf"):
 def config(jobs=None):
     return dict(format_version=runner.FORMAT, campaign_id="pure-qualification-test", native_authorized=False,
         # Existing fake clocks stay fixed; the new proposal ceiling is tested separately.
-        training_authorized=False, limits={**runner.LIMIT_CEILINGS, "episode_timeout_s": 1500}, jobs=jobs or [job()],
+        training_authorized=False, limits={**LEGACY_LIMITS, "episode_timeout_s": 1500}, jobs=jobs or [job()],
         provisioned_refinement_slots=["R1-2ms", "R1-1ms", "R2-2ms", "R2-1ms"])
 
 
@@ -225,6 +228,25 @@ class Workspace(unittest.TestCase):
 
 
 class ConfigTests(Workspace):
+    def test_contact_proposal_is_three_bounded_unauthorized_prerequisites(self):
+        project = Path(runner.__file__).resolve().parents[1]
+        raw = runner.read_json(project / "configs/functional_climbing_contact_control_v1.json")
+        self.assertIs(runner.validate_config(raw), raw)
+        self.assertFalse(raw["native_authorized"] or raw["training_authorized"])
+        self.assertEqual(raw["limits"], {**runner.LIMIT_CEILINGS, "max_attempts": 3})
+        self.assertEqual(raw["provisioned_refinement_slots"], [])
+        self.assertEqual([j["id"] for j in raw["jobs"]],
+                         ["LF-contact-1ms", "RF-contact-1ms", "RH-LF-contact-chain-1ms"])
+        self.assertTrue(all(j["qualification_scope"] == "prerequisite" and j["foot_path"]["tracking_mode"] == "contact"
+                            and j["preparation_mode"] == "none" for j in raw["jobs"]))
+        self.assertEqual(raw["jobs"][-1]["requires_success"], ["LF-contact-1ms", "RF-contact-1ms"])
+        for field, value in (("landing_position_limit_m", .000251), ("tracking_position_limit_m", .0021),
+                             ("clearance_margin_m", .0009)):
+            edited = copy.deepcopy(raw)
+            edited["jobs"][0]["foot_path"][field] = value
+            with self.assertRaises(ValueError):
+                runner.validate_config(edited)
+
     def test_legacy_configs_and_persisted_request_shapes_are_unchanged(self):
         project = Path(runner.__file__).resolve().parents[1]
         for name in ("functional_climbing_qualification.json", "functional_climbing_refinement1.json"):
@@ -254,7 +276,7 @@ class ConfigTests(Workspace):
         self.assertEqual(proposed["campaign_id"], "functional-climbing-macro1-engineering-v2")
         self.assertNotEqual(proposed["campaign_id"], base["campaign_id"])
         self.assertFalse(proposed["native_authorized"] or proposed["training_authorized"])
-        self.assertEqual(proposed["limits"], runner.LIMIT_CEILINGS)
+        self.assertEqual(proposed["limits"], base["limits"])
         self.assertEqual(proposed["provisioned_refinement_slots"], base["provisioned_refinement_slots"])
         self.assertEqual(len(proposed["jobs"]), 8)
         for old, new in zip(base["jobs"], proposed["jobs"], strict=True):
@@ -392,7 +414,7 @@ class ConfigTests(Workspace):
         benches = ["LF-bench-2ms", "RF-bench-2ms", "LF-bench-1ms", "RF-bench-1ms"]
         self.assertEqual(set(jobs), {*benches, "D-connected-2ms", "C-connected-2ms", "six-outboard-2ms", "eight-outboard-2ms"})
         self.assertEqual(len(actual["provisioned_refinement_slots"]), 4)
-        self.assertEqual(actual["limits"], runner.LIMIT_CEILINGS)
+        self.assertEqual(actual["limits"], LEGACY_LIMITS)
         self.assertIs(actual["native_authorized"], False)
         self.assertIs(actual["training_authorized"], False)
         self.assertEqual({j["preparation_s"] for j in jobs.values()}, {4.})
@@ -1002,19 +1024,21 @@ class ResourceTests(Workspace):
             with self.assertRaisesRegex(runner.BudgetExceeded, "RSS_SAMPLER_FAILED"):
                 child.check()
 
-    def test_proposed_3000_second_ceiling_keeps_other_campaign_caps_unchanged(self):
-        self.assertEqual(runner.LIMIT_CEILINGS, dict(max_attempts=12, max_wall_s=14400, workers=2,
-            max_process_tree_rss_bytes=4294967296, episode_timeout_s=3000,
-            publication_reserve_s=900, preflight_timeout_s=1800))
+    def test_future_contact_proposal_ceilings_do_not_modify_legacy_approval_limits(self):
+        self.assertEqual(runner.LIMIT_CEILINGS, dict(max_attempts=12, max_wall_s=21600, workers=2,
+            max_process_tree_rss_bytes=4294967296, episode_timeout_s=5400,
+            publication_reserve_s=900, preflight_timeout_s=3600))
+        self.assertEqual(runner.read_json(Path(runner.__file__).resolve().parents[1] /
+            "configs/functional_climbing_qualification.json")["limits"], LEGACY_LIMITS)
         raw = config()
-        raw["limits"]["episode_timeout_s"] = 3000
+        raw["limits"]["episode_timeout_s"] = 5400
         self.assertIs(runner.validate_config(raw), raw)
-        raw["limits"]["episode_timeout_s"] = 3001
+        raw["limits"]["episode_timeout_s"] = 5401
         with self.assertRaisesRegex(ValueError, "episode_timeout_s"):
             runner.validate_config(raw)
 
     def test_new_episode_reservation_requires_3000_plus_original_publication_reserve(self):
-        limits = dict(runner.LIMIT_CEILINGS)
+        limits = dict(LEGACY_LIMITS)
         ledger = dict(started_monotonic_s=100., deadline_monotonic_s=14500., attempts={})
         budget = runner.CampaignBudget(ledger, limits, clock=self.fake.clock, rss_sampler=self.fake.sample)
         self.fake.now = 10600.
@@ -2071,6 +2095,20 @@ class GenerationTests(Workspace):
 
 
 class RenderTests(Workspace):
+    def test_prerequisite_chain_success_never_becomes_a_climbing_demonstration(self):
+        prerequisite = job("contact-prerequisite", fixture="short")
+        prerequisite.update(qualification_scope="prerequisite",
+            moves=[["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]])
+        prerequisite["goal_contacts"]["RIGHT_HAND"] = "reach_target"
+        self.freeze([prerequisite]); self.approve()
+        self.assertTrue(self.run_fake())
+        report = self.report()
+        self.assertTrue(report["records"][0]["result"]["qualification_passed"])
+        self.assertIsNotNone(report["render"]["selection"]["qualified_connected"])
+        self.assertFalse(report["functional_demo_qualified"])
+        self.assertIn("prerequisite", report["functional_demo_scope"])
+        runner.verify_seal(self.output, self.ledger())
+
     def setup_campaign(self):
         connected = job("connected", fixture="short")
         connected["moves"] = [["LEFT_HAND", "left_reach_target"], ["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]]

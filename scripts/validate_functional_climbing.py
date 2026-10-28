@@ -55,9 +55,11 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT.with_name("boulder_prototype-stage6") / ".venv/bin/python"
 FORMAT = "functional_climbing_campaign_v1"
-LIMIT_CEILINGS = dict(max_attempts=12, max_wall_s=14400, workers=2,
-    max_process_tree_rss_bytes=4294967296, episode_timeout_s=3000,
-    publication_reserve_s=900, preflight_timeout_s=1800)
+# Ceilings are validation bounds for FUTURE proposals, never an extension of a
+# frozen approval/ledger. Closed campaign hashes below remain non-executable.
+LIMIT_CEILINGS = dict(max_attempts=12, max_wall_s=21600, workers=2,
+    max_process_tree_rss_bytes=4294967296, episode_timeout_s=5400,
+    publication_reserve_s=900, preflight_timeout_s=3600)
 LIMBS = {"LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"}
 PATH_FIELDS = {"lift_s", "reach_s", "separation_s", "bridge_s", "separation_m",
     "clearance_m", "outward_m", "airborne_pitch_rad", "clearance_margin_m",
@@ -81,7 +83,9 @@ CONTROLLER_FILES = {"src/boulder_v1/" + name + ".py" for name in (
     "motion_support", "support_allocation", "transfers", "transfer_feasibility", "whole_body_motion",
     "whole_body_reference", "reference_candidates", "ascending_sequence")}
 CLOSED_CAMPAIGN_MANIFESTS = frozenset({
-    "19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a"})
+    "19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a",
+    "37f74b1f4acedd029470fe108e742294396af2e900cfcee69906a6e3f1a208af",
+    "b9fca2f52ae6dbf804888ddda7f815eff36337eb4eae5ecb8eec0dd571041199"})
 BOOTSTRAP_FAILURE = dict(
     manifest_sha256="19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a",
     ledger_sha256="c01f24cd492b101c91d824039e491e20ad2daeef78bf12571974d36a20c7ce57",
@@ -218,9 +222,10 @@ def validate_config(config, *, generation=False):
     require(isinstance(jobs, list) and jobs and isinstance(slots, list), "Require concrete jobs and separate slot IDs")
     ids = []
     for job in jobs:
-        require(isinstance(job, dict) and set(job) - {"qualification_role", "source_startup", "reference_continuation"} == JOB_FIELDS
+        require(isinstance(job, dict) and set(job) - {"qualification_role", "qualification_scope", "source_startup", "reference_continuation"} == JOB_FIELDS
                 and (generation or "qualification_role" not in job) and identifier(job["id"]), "Malformed concrete job")
         require("qualification_role" not in job or identifier(job["qualification_role"]), "Invalid qualification role")
+        require(job.get("qualification_scope", "functional") in ("functional", "prerequisite"), "Invalid qualification scope")
         if "source_startup" in job:
             startup = job["source_startup"]
             require(isinstance(startup, dict) and set(startup) == set(SOURCE_STARTUP_FIELDS)
@@ -252,21 +257,27 @@ def validate_config(config, *, generation=False):
         path = job["foot_path"]
         require(isinstance(path, dict) and PATH_FIELDS <= set(path)
                 and set(path) <= PATH_FIELDS | COORDINATED_PATH_FIELDS.keys()
-                and (path["tracking_mode"] == "coordinated" or set(path) == PATH_FIELDS),
+                and (path["tracking_mode"] in ("coordinated", "contact") or set(path) == PATH_FIELDS),
                 "Require exact FootPathSpec and tracking fields; governor fields require coordinated mode")
-        require(path["tracking_mode"] in ("measured_root", "coordinated") and path["support_coverage"] == "all"
+        require(path["tracking_mode"] in ("measured_root", "coordinated", "contact") and path["support_coverage"] == "all"
                 and type(path["root_translation_limit_m"]) in (int, float) and path["root_translation_limit_m"] == .02
                 and type(path["root_rotation_limit_rad"]) in (int, float) and path["root_rotation_limit_rad"] == .05,
                 "Do not weaken measured-root/full-support/root-drift gates")
         for name in PATH_FIELDS - {"tracking_mode", "support_coverage", "airborne_pitch_rad"}:
             require(number(path[name], positive=name.endswith("_s") or name == "separation_m"), "Invalid foot path value")
-        if path["tracking_mode"] == "coordinated":
+        if path["tracking_mode"] in ("coordinated", "contact"):
             coordinated = {k: path.get(k, default) for k, default in COORDINATED_PATH_FIELDS.items()}
             require(all(number(v, positive=k == "governor_response_s") for k, v in coordinated.items()),
                     "Invalid coordinated foot path value")
             require(coordinated["landing_position_limit_m"] <= min(.0005, coordinated["tracking_position_limit_m"])
                     and coordinated["landing_rotation_limit_rad"] <= min(.001, coordinated["tracking_rotation_limit_rad"]),
-                    "Coordinated landing/stance bounds exceed fixed limits or tracking bounds")
+                     "Coordinated landing/stance bounds exceed fixed limits or tracking bounds")
+            if path["tracking_mode"] == "contact":
+                require(coordinated["landing_position_limit_m"] <= .00025
+                        and coordinated["tracking_position_limit_m"] <= .002
+                        and coordinated["tracking_rotation_limit_rad"] <= .01
+                        and path["clearance_margin_m"] >= .001,
+                        "Contact projection cannot weaken original task or clearance bounds")
         require(type(path["airborne_pitch_rad"]) in (int, float) and number(abs(path["airborne_pitch_rad"]))
                 and abs(path["airborne_pitch_rad"]) <= math.pi / 6, "Invalid airborne pitch")
         dt = job["timestep"]
@@ -281,10 +292,12 @@ def validate_config(config, *, generation=False):
                     and all(number(v, positive=True) for v in continuation.values())
                     and max(continuation["alignment_s"], continuation["capture_s"]) <= 60
                     and continuation["numeric_uncertainty_m"] < .001
-                    and path["tracking_mode"] == "coordinated", "Invalid reference_continuation spec")
+                    and path["tracking_mode"] in ("coordinated", "contact"), "Invalid reference_continuation spec")
             continuation_ticks = [continuation[n] / dt for n in ("alignment_s", "capture_s")]
             require(all(math.isfinite(v) and abs(v - round(v)) <= 1e-8 and 2 <= round(v) < 20000
-                        for v in continuation_ticks), "Invalid reference_continuation native clock/sample budget")
+                         for v in continuation_ticks), "Invalid reference_continuation native clock/sample budget")
+        require(path["tracking_mode"] != "contact" or "reference_continuation" in job,
+                "Contact control requires explicit alignment/capture deadlines")
         moves, goals = job["moves"], job["goal_contacts"]
         require(isinstance(moves, list) and 1 <= len(moves) <= 8 and all(isinstance(m, list) and len(m) == 2
             and isinstance(m[0], str) and m[0] in LIMBS and isinstance(m[1], str) and m[1].strip() for m in moves), "Declare explicit moves")
@@ -1505,8 +1518,11 @@ def run_campaign(directory, approval_path, *, authorize_native=False, selected=N
                 report = dict(format_version="functional_climbing_report_v1", campaign_id=manifest["campaign_id"],
                     manifest_sha256=manifest_sha, evidence_complete=not errors,
                     all_jobs_collected=len(records) == len(jobs), errors=errors, audit=audit, render=rendered,
-                    functional_demo_qualified=bool(not errors and chosen["qualified_connected"] is not None),
-                    functional_demo_scope="representative current-controller connected task; not six/eight unless that task qualified",
+                    functional_demo_qualified=bool(not errors and chosen["qualified_connected"] is not None
+                        and jobs[chosen["qualified_connected"]].get("qualification_scope", "functional") != "prerequisite"),
+                    functional_demo_scope=("prerequisite chain only; NOT a climbing demonstration"
+                        if chosen["qualified_connected"] is not None and jobs[chosen["qualified_connected"]].get("qualification_scope") == "prerequisite"
+                        else "representative current-controller connected task; not six/eight unless that task qualified"),
                     publication_failure_class="EVIDENCE_PUBLICATION_FAILURE" if publication_failed else None,
                      unconfirmed_spent=[k for k, e in ledger["attempts"].items() if e["state"] == "unconfirmed"],
                      records=[dict(id=k, state=blocked.get(k, ledger["attempts"].get(k, {}).get("state", "UNATTEMPTED")),

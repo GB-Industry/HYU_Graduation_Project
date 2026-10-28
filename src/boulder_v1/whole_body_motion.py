@@ -148,7 +148,7 @@ class TimedPreparationPlan:
         object.__setattr__(self, "metadata", _freeze(self.metadata))
 
 
-def plan_timed_preparation(model, path, duration, dt, initial_qref=None, initial_qdref=None):
+def plan_timed_preparation(model, path, duration, dt, initial_qref=None, initial_qdref=None, *, history_join=False):
     """C2 local quintics in one mj_differentiatePos chart anchored at path[0].
 
     Uniform geometric nodes retain their poses, with central-difference interior
@@ -234,25 +234,38 @@ def plan_timed_preparation(model, path, duration, dt, initial_qref=None, initial
         if previous.shape != (model.nq,) or not np.isfinite(previous).all():
             raise ValueError("initial_qref requires a complete finite model.nq pose")
         validate(previous, "initial_qref")
-        if not np.allclose(previous, nodes[0], rtol=0, atol=1e-10):
+        if not history_join and not np.allclose(previous, nodes[0], rtol=0, atol=1e-10):
             diagnostic = {"qpos_index": int(np.argmax(np.abs(previous - nodes[0])))}
             raise ValueError("initial_qref must match the first path pose; no reset or value adoption")
         origin = "initial_qdref"
         velocity = np.zeros(model.nv) if initial_qdref is None else np.asarray(initial_qdref, dtype=float).copy()
         if velocity.shape != (model.nv,) or not np.isfinite(velocity).all():
             raise ValueError("initial_qdref requires complete finite model.nv rates")
-        if np.max(np.abs(velocity), initial=0.) > 1e-10:
+        if not history_join and np.max(np.abs(velocity), initial=0.) > 1e-10:
             dof = int(np.argmax(np.abs(velocity)))
             diagnostic = {"joint": model.joint(int(model.dof_jntid[dof])).name,
                           "incoming_rate_rad_s": float(velocity[dof])}
             raise ValueError("initial_qdref must match the stopped first pose; no rate reset")
+        if history_join:
+            if ticks < 3 or np.max(np.abs(velocity[vi]), initial=0.) > _REFERENCE_SPEED:
+                raise ValueError("History join requires bounded incoming rates and motion plus a budgeted terminal hold")
+            nodes[0] = previous
+            metadata.update(history_join=True, initial_history_exact=True,
+                source_hash_scope="original geometric guide and timing; executable first node is accepted reference history",
+                terminal_hold_intervals=1)
         chart = np.empty((len(nodes), model.nv))
         for i, pose in enumerate(nodes):
             mujoco.mj_differentiatePos(model, chart[i], 1., nodes[0], pose)
-        h = duration / (len(nodes) - 1)
+        curve_ticks = ticks - 1 if history_join else ticks
+        h = curve_ticks * dt / (len(nodes) - 1)
+        if history_join:
+            metadata.update(node_times_s=tuple(np.linspace(0., curve_ticks * dt, len(nodes))),
+                            curve_duration_s=curve_ticks * dt)
         node_v, node_a = np.zeros_like(chart), np.zeros_like(chart)
         node_v[1:-1] = (chart[2:] - chart[:-2]) / (2. * h)
         node_a[1:-1] = (chart[2:] - 2. * chart[1:-1] + chart[:-2]) / h ** 2
+        if history_join:
+            node_v[0] = velocity
         delta = chart[1:] - chart[:-1]
         v0, v1, a0, a1 = node_v[:-1] * h, node_v[1:] * h, node_a[:-1] * h ** 2, node_a[1:] * h ** 2
         c0, c1, c2 = chart[:-1], v0, .5 * a0
@@ -262,14 +275,14 @@ def plan_timed_preparation(model, path, duration, dt, initial_qref=None, initial
         metadata.update(max_speed_rad_s=0., max_acceleration_rad_s2=0.,
                         endpoint_derivatives="zero chart velocity and acceleration; discrete hold junction checked")
         stage = "reference"
-        for index in range(ticks + 2):
+        for index in range(ticks + (1 if history_join else 2)):
             # The extra final hold is validated but is not a duration extension.
             if index == 0:
                 pose = nodes[0].copy()
-            elif index >= ticks:
+            elif index >= curve_ticks:
                 pose = nodes[-1].copy()
             else:
-                fraction = index / ticks * (len(nodes) - 1)
+                fraction = index / curve_ticks * (len(nodes) - 1)
                 segment = min(len(nodes) - 2, int(fraction))
                 s = fraction - segment
                 tangent = (c0[segment] + s * (c1[segment] + s * (c2[segment] + s * (
@@ -281,6 +294,15 @@ def plan_timed_preparation(model, path, duration, dt, initial_qref=None, initial
                 if abs(fraction - nearest) <= 1e-10:
                     pose = nodes[nearest].copy()
             validate(pose, "desired_pose")
+            if index == 0 and history_join:
+                poses.append(tuple(previous))
+                rates.append(tuple(velocity))
+                if len(roots):
+                    q = int(model.jnt_qposadr[roots[0]])
+                    rotation = np.empty(9)
+                    mujoco.mju_quat2Mat(rotation, pose[q + 3:q + 7])
+                    frames.append(Frame(tuple(pose[q:q + 3]), tuple(map(tuple, rotation.reshape(3, 3)))))
+                continue
             rate = (pose[qi] - previous[qi]) / dt
             acceleration = (rate - velocity[vi]) / dt
             origin = "endpoint_stop" if index > ticks else "native_knot"

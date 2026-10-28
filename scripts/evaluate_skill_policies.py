@@ -118,7 +118,7 @@ def build_manifest(config_path, study, baseline, output):
     native = physical.build_manifest(reference_manifest["config_path"], study)
     files = {str(checked_path(ROOT / p, ROOT)): sha for p, sha in native["files_sha256"].items()}
     if {k: v for k, v in reference_manifest.items() if k != "payload_sha256"} != native:
-        raise RuntimeError("Physical reference producers/config/runtime changed; refreeze with the current runner and all 37 sources")
+        raise RuntimeError("Physical reference producers/config/runtime changed; refreeze with the current runner and complete source inventory")
     ledger = read_json(study / "execution.json")
     if ledger["manifest_sha256"] != file_sha(study / "manifest.json"):
         raise ValueError("Physical study ledger belongs to another frozen plan")

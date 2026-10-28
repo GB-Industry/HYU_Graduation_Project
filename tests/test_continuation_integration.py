@@ -441,7 +441,9 @@ class ContinuationDraftConfigTests(unittest.TestCase):
         self.assertNotEqual(self.draft["campaign_id"], self.old["campaign_id"])
         self.assertIs(self.draft["native_authorized"], False)
         self.assertIs(self.draft["training_authorized"], False)
-        self.assertEqual(self.draft["limits"], runner.LIMIT_CEILINGS)
+        self.assertEqual(self.draft["limits"], dict(max_attempts=12, max_wall_s=14400, workers=2,
+            max_process_tree_rss_bytes=4294967296, episode_timeout_s=3000,
+            publication_reserve_s=900, preflight_timeout_s=1800))
         self.assertEqual(self.draft["limits"], self.old["limits"])
         self.assertEqual(self.draft["provisioned_refinement_slots"], self.old["provisioned_refinement_slots"])
         self.assertEqual(len(self.draft["provisioned_refinement_slots"]), 4)

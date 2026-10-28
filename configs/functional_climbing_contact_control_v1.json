@@ -1,0 +1,60 @@
+{
+  "format_version": "functional_climbing_campaign_v1",
+  "campaign_id": "macro1-contact-consistent-qualification-v1",
+  "native_authorized": false,
+  "training_authorized": false,
+  "limits": {
+    "max_attempts": 3,
+    "max_wall_s": 21600,
+    "workers": 2,
+    "max_process_tree_rss_bytes": 4294967296,
+    "episode_timeout_s": 5400,
+    "publication_reserve_s": 900,
+    "preflight_timeout_s": 3600
+  },
+  "provisioned_refinement_slots": [],
+  "jobs": [
+    {
+      "id": "LF-contact-1ms", "qualification_scope": "prerequisite", "fixture": "bench_lf", "timestep": 0.001,
+      "profile": {"name": "stage2_mixed", "grip_capacity": 850.0, "grip_fatigue_rate": 0.01, "grip_recovery_rate": 0.05},
+      "task": {"left_quality": 1.0, "right_quality": 1.0},
+      "foot_reference_mode": "bounded", "allocation_mode": "constrained", "preparation_mode": "none", "preparation_s": 4.0,
+      "source_startup": {"mode": "preloaded", "max_iterations": 4, "transition_s": 0.2, "motor_reserve_fraction": 0.1},
+      "reference_continuation": {"alignment_s": 1.0, "capture_s": 1.0, "numeric_uncertainty_m": 0.000001},
+      "foot_path": {"lift_s": 4.4, "reach_s": 4.4, "separation_s": 1.1, "bridge_s": 1.1, "separation_m": 0.01,
+        "clearance_m": 0.02, "outward_m": 0.01, "airborne_pitch_rad": 0.0, "clearance_margin_m": 0.001,
+        "tracking_mode": "contact", "support_coverage": "all", "root_translation_limit_m": 0.02, "root_rotation_limit_rad": 0.05},
+      "moves": [["LEFT_FOOT", "foot_target"]],
+      "goal_contacts": {"LEFT_HAND": "left_hand", "RIGHT_HAND": "right_hand", "LEFT_FOOT": "foot_target", "RIGHT_FOOT": "right_foot"},
+      "min_pelvis_rise_m": null, "requires_success": [], "record": true
+    },
+    {
+      "id": "RF-contact-1ms", "qualification_scope": "prerequisite", "fixture": "bench_rf", "timestep": 0.001,
+      "profile": {"name": "stage2_mixed", "grip_capacity": 850.0, "grip_fatigue_rate": 0.01, "grip_recovery_rate": 0.05},
+      "task": {"left_quality": 1.0, "right_quality": 1.0},
+      "foot_reference_mode": "bounded", "allocation_mode": "constrained", "preparation_mode": "none", "preparation_s": 4.0,
+      "source_startup": {"mode": "preloaded", "max_iterations": 4, "transition_s": 0.2, "motor_reserve_fraction": 0.1},
+      "reference_continuation": {"alignment_s": 1.0, "capture_s": 1.0, "numeric_uncertainty_m": 0.000001},
+      "foot_path": {"lift_s": 4.4, "reach_s": 4.4, "separation_s": 1.1, "bridge_s": 1.1, "separation_m": 0.01,
+        "clearance_m": 0.02, "outward_m": 0.01, "airborne_pitch_rad": 0.0, "clearance_margin_m": 0.001,
+        "tracking_mode": "contact", "support_coverage": "all", "root_translation_limit_m": 0.02, "root_rotation_limit_rad": 0.05},
+      "moves": [["RIGHT_FOOT", "right_foot_target"]],
+      "goal_contacts": {"LEFT_HAND": "left_hand", "RIGHT_HAND": "right_hand", "LEFT_FOOT": "left_foot", "RIGHT_FOOT": "right_foot_target"},
+      "min_pelvis_rise_m": null, "requires_success": [], "record": true
+    },
+    {
+      "id": "RH-LF-contact-chain-1ms", "qualification_scope": "prerequisite", "fixture": "bench_lf", "timestep": 0.001,
+      "profile": {"name": "stage2_mixed", "grip_capacity": 850.0, "grip_fatigue_rate": 0.01, "grip_recovery_rate": 0.05},
+      "task": {"left_quality": 1.0, "right_quality": 1.0},
+      "foot_reference_mode": "bounded", "allocation_mode": "constrained", "preparation_mode": "none", "preparation_s": 4.0,
+      "source_startup": {"mode": "preloaded", "max_iterations": 4, "transition_s": 0.2, "motor_reserve_fraction": 0.1},
+      "reference_continuation": {"alignment_s": 1.0, "capture_s": 1.0, "numeric_uncertainty_m": 0.000001},
+      "foot_path": {"lift_s": 4.4, "reach_s": 4.4, "separation_s": 1.1, "bridge_s": 1.1, "separation_m": 0.01,
+        "clearance_m": 0.02, "outward_m": 0.01, "airborne_pitch_rad": 0.0, "clearance_margin_m": 0.001,
+        "tracking_mode": "contact", "support_coverage": "all", "root_translation_limit_m": 0.02, "root_rotation_limit_rad": 0.05},
+      "moves": [["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]],
+      "goal_contacts": {"LEFT_HAND": "left_hand", "RIGHT_HAND": "reach_target", "LEFT_FOOT": "foot_target", "RIGHT_FOOT": "right_foot"},
+      "min_pelvis_rise_m": null, "requires_success": ["LF-contact-1ms", "RF-contact-1ms"], "record": true
+    }
+  ]
+}

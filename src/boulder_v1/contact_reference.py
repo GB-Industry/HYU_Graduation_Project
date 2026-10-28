@@ -15,7 +15,7 @@ import mujoco
 import numpy as np
 
 from .contact_geometry import Frame
-from .contact_ik import _rotation_error, solve_foot_reference
+from .contact_ik import _rotation_error, solve_foot_reference, solve_hand_reference
 from .foot_planning import (MEASURED_ROOT_IK_TOLERANCE, FootPathSpec, _frame,
                             _freeze, _number, foot_reference_goal)
 from .runtime import compiled_numerical_issues, validate_reference_pose
@@ -99,13 +99,14 @@ class ReferenceContinuationPlan:
         return self.metadata["endpoint_status"]
 
 
-def _frames_at(model, scratch, pose):
+def _frames_at(model, scratch, pose, limbs=_FEET):
     scratch.qpos[:] = pose
     mujoco.mj_kinematics(model, scratch)
     return {foot: Frame(tuple(float(v) for v in scratch.site(foot.value.lower() + "_site").xpos),
-                        tuple(tuple(float(v) for v in row) for row in
-                              scratch.geom(foot.value.lower() + "_geom").xmat.reshape(3, 3)))
-            for foot in _FEET}
+                         tuple(tuple(float(v) for v in row) for row in
+                              (scratch.site(foot.value.lower() + "_site").xmat if foot.is_hand else
+                               scratch.geom(foot.value.lower() + "_geom").xmat).reshape(3, 3)))
+            for foot in limbs}
 
 
 def foot_reference_frames(model, pose):
@@ -140,8 +141,8 @@ def _continuation_bounds(values, final_limits, phase):
 
 
 def plan_contact_alignment(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
-                           foot_anchors=None, allowed_pairs=(), clearance_m=.001,
-                           workspace=None, path_spec=None, incoming_qdd_ref=None):
+                            foot_anchors=None, allowed_pairs=(), clearance_m=.001,
+                            workspace=None, path_spec=None, incoming_qdd_ref=None, contact_anchors=None):
     """Align BOTH legs from incoming motors/rates to once-admitted anchors.
 
     Default anchors are measured FK captured once by this call. For subsequent
@@ -152,12 +153,12 @@ def plan_contact_alignment(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
     return _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, dt=dt, spec=spec,
         phase="alignment", foot_anchors=foot_anchors, allowed_pairs=allowed_pairs,
         clearance_m=clearance_m, workspace=workspace, path_spec=path_spec,
-        incoming_qdd_ref=incoming_qdd_ref)
+        incoming_qdd_ref=incoming_qdd_ref, contact_anchors=contact_anchors)
 
 
 def plan_contact_capture(model, measured_qpos, q_ref, qd_ref, limb, target_frame, *, dt, spec,
-                         foot_anchors, allowed_pairs=(), clearance_m=.001, workspace=None,
-                         path_spec=None, incoming_qdd_ref=None):
+                          foot_anchors, allowed_pairs=(), clearance_m=.001, workspace=None,
+                          path_spec=None, incoming_qdd_ref=None, contact_anchors=None):
     """Stop at the ORIGINAL canonical swing target within spec.capture_s.
 
     Try maximum * (1, 1/2, 1/4, 1/8), longest first. Quantize DOWN to native
@@ -175,7 +176,7 @@ def plan_contact_capture(model, measured_qpos, q_ref, qd_ref, limb, target_frame
     arguments = dict(dt=dt, spec=spec,
         phase="capture", foot_anchors=foot_anchors, allowed_pairs=allowed_pairs,
         clearance_m=clearance_m, workspace=workspace, path_spec=path_spec,
-        incoming_qdd_ref=incoming_qdd_ref, limb=limb, target_frame=target_frame)
+        incoming_qdd_ref=incoming_qdd_ref, limb=limb, target_frame=target_frame, contact_anchors=contact_anchors)
     candidate = _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, **arguments)
     if "allowed_pairs" not in candidate.metadata:
         return candidate  # Malformed input/deadline: never shorten it into validity.
@@ -217,8 +218,8 @@ def plan_contact_capture(model, measured_qpos, q_ref, qd_ref, limb, target_frame
 
 
 def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec, phase,
-                               foot_anchors, allowed_pairs, clearance_m, workspace,
-                               path_spec, incoming_qdd_ref, limb=None, target_frame=None):
+                                foot_anchors, allowed_pairs, clearance_m, workspace,
+                                path_spec, incoming_qdd_ref, limb=None, target_frame=None, contact_anchors=None):
     metadata = {"phase": phase, "native_execution": False, "continuous_certified": False,
         "continuous_physical_certified": False, "intended_support_robust_certified": False,
         "support_checked": False, "root_adopted": False, "measured_joints_adopted": False,
@@ -247,6 +248,9 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
             path_spec = FootPathSpec(tracking_mode="coordinated")
         if not isinstance(path_spec, FootPathSpec):
             raise ValueError("path_spec must be a FootPathSpec")
+        contact_mode = path_spec.tracking_mode == "contact"
+        if contact_mode and (not isinstance(contact_anchors, Mapping) or set(contact_anchors) != set(Limb)):
+            raise ValueError("Contact projection requires all four persistent limb anchors")
         for name in ("landing_position_limit_m", "landing_rotation_limit_rad",
                      "tracking_position_limit_m", "tracking_rotation_limit_rad"):
             _number(getattr(path_spec, name), name)
@@ -306,7 +310,7 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
         metadata["allowed_pairs"] = allowed_pairs
         scratch = mujoco.MjData(model)
         scratch.eq_active[:] = False
-        measured_frames = _frames_at(model, scratch, measured)
+        measured_frames = _frames_at(model, scratch, measured, tuple(Limb) if contact_mode else _FEET)
         if foot_anchors is None and phase == "alignment":
             foot_anchors = measured_frames
         if not isinstance(foot_anchors, Mapping) or set(foot_anchors) != set(_FEET):
@@ -315,9 +319,16 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
         for foot, frame in foot_anchors.items():
             _frame(frame, "foot anchor")
             anchors[foot] = Frame(tuple(float(v) for v in frame.position), tuple(tuple(float(v) for v in row) for row in frame.rotation))
+        if contact_mode:
+            if any(contact_anchors[l] != anchors[l] for l in _FEET):
+                raise ValueError("Persistent feet differ from the declared foot anchors")
+            for hand in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
+                _frame(contact_anchors[hand], "persistent hand anchor")
+                anchors[hand] = contact_anchors[hand]
+            metadata.update(contact_anchors=anchors, reference_backend="raw_root_constrained_motor_projection")
         targets = dict(anchors)
         if phase == "capture":
-            if not isinstance(limb, Limb) or not limb.is_foot:
+            if not isinstance(limb, Limb) or not (limb.is_foot or contact_mode and limb.is_hand):
                 raise ValueError("Capture requires an actual foot Limb")
             _frame(target_frame, "canonical target_frame")
             targets[limb] = Frame(tuple(float(v) for v in target_frame.position),
@@ -331,33 +342,35 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
                 "strict_reference_normal_min_m": -.001}
             if distance > .001:
                 raise ValueError("Measured capture entry is outside the original canonical 1 mm site gate")
-        metadata.update(foot_anchors=anchors, original_targets=targets)
+        metadata.update(foot_anchors={l: f for l, f in anchors.items() if l.is_foot}, original_targets=targets)
         generation = previous.copy()
         generation[root] = measured[root]
         if phase == "capture":
             stage = "residual"
-            incoming_frame = _frames_at(model, scratch, generation)[limb]
+            incoming_frame = _frames_at(model, scratch, generation, targets)[limb]
             local = np.asarray(targets[limb].rotation).T @ (np.asarray(incoming_frame.position) - targets[limb].position)
             incoming_rotation = float(np.linalg.norm(_rotation_error(
-                np.asarray(incoming_frame.rotation), np.asarray(targets[limb].rotation), False)))
+                np.asarray(incoming_frame.rotation), np.asarray(targets[limb].rotation), limb.is_hand)))
             diagnostic = {"limb": limb.value, "incoming_position_m": float(np.linalg.norm(local)),
                           "incoming_normal_m": float(local[2]), "incoming_rotation_rad": incoming_rotation}
             if (np.linalg.norm(local) > path_spec.tracking_position_limit_m
                     or incoming_rotation > path_spec.tracking_rotation_limit_rad):
                 raise ValueError("Incoming capture reference exceeds the explicit canonical capture tube")
-            if local[2] <= -.001:
+            if limb.is_foot and local[2] <= -.001:
                 raise ValueError("Capture reference goes below original target beyond the strict 1 mm allowance")
             diagnostic = {}
         stage = "ik"
         endpoint = generation.copy()
         for foot, target in targets.items():
-            side = foot.value.lower().removesuffix("_foot")
-            leg_q = model.jnt_qposadr[[model.joint(f"{side}_{name}").id for name in
-                ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")]]
+            side = foot.value.lower().rsplit("_", 1)[0]
+            names = (("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll") if foot.is_foot else
+                     ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist"))
+            leg_q = model.jnt_qposadr[[model.joint(f"{side}_{name}").id for name in names]]
             if not set(leg_q).issubset(set(qi)):
                 raise ValueError("Both six-hinge legs must be motor-actuated")
-            solution = solve_foot_reference(model, endpoint, foot, target,
-                tolerance=MEASURED_ROOT_IK_TOLERANCE, workspace=workspace)
+            solution = (solve_foot_reference(model, endpoint, foot, target,
+                tolerance=MEASURED_ROOT_IK_TOLERANCE, workspace=workspace) if foot.is_foot else
+                solve_hand_reference(model, endpoint, foot, target, tolerance=MEASURED_ROOT_IK_TOLERANCE))
             metadata["ik"][foot.value] = {"iterations": int(solution.iterations),
                 "position_error_m": float(solution.position_error), "rotation_error_rad": float(solution.orientation_error)}
             if not solution.converged:
@@ -377,7 +390,16 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
             "initial_motor_acceleration_rad_s2": tuple(acceleration[vi]),
             "terminal_motor_velocity_rad_s": (0.,) * len(qi),
             "terminal_motor_acceleration_rad_s2": (0.,) * len(qi),
-            "scope": "analytic quintic endpoint conditions only; NOT discrete qd_ref or an exact C2 history claim"}
+             "scope": "analytic quintic endpoint conditions only; NOT discrete qd_ref or an exact C2 history claim"}
+        if contact_mode:
+            from .single_hand import reach_frame
+            initial_tasks = _frames_at(model, scratch, generation, targets)
+            metadata.pop("quintic_coefficients_motor")
+            metadata.pop("polynomial_derivatives")
+            metadata.update(representation="world_task_curve", nominal_motor_guides_only=True,
+                executable_motor_constraints_verified=False,
+                world_task_interpolation="minimum jerk between fixed world frames; motor history is constrained online, never reset",
+                rate_semantics="incoming executable history at index 0; later guide secants are NOT emitted reference rates")
         poses, rates, frames, residuals, records = [previous.copy()], [velocity.copy()], [], [], []
         stage = "reference"
         for index in range(ticks + 1):
@@ -385,13 +407,30 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
                 desired = previous.copy()
                 if index == ticks:
                     desired = poses[-1].copy()
+                elif contact_mode:
+                    desired = np.asarray(poses[-1]).copy()
+                    desired[root] = measured[root]
+                    for effector, target in targets.items():
+                        frame = reach_frame(initial_tasks[effector], target, index * dt, motion_duration, 0.)
+                        solution = (solve_foot_reference(model, desired, effector, frame,
+                            tolerance=MEASURED_ROOT_IK_TOLERANCE, workspace=workspace) if effector.is_foot else
+                            solve_hand_reference(model, desired, effector, frame, tolerance=MEASURED_ROOT_IK_TOLERANCE))
+                        if not solution.converged:
+                            raise ValueError(f"World contact task IK: {effector.value}: {solution.reason}")
+                        desired = np.asarray(solution.qpos).copy()
+                    desired[root] = previous[root]
                 elif index == ticks - 1:
                     desired[qi] = endpoint[qi]
                 else:
                     s = index / (ticks - 1)
                     desired[qi] = np.polynomial.polynomial.polyval(s, coefficients)
-                _, shaped, rate = foot_reference_goal(model, desired, poses[-1], rates[-1], dt)
-                if not np.array_equal(shaped, desired):
+                if contact_mode:
+                    shaped = desired.copy()
+                    rate = np.zeros(model.nv)
+                    rate[vi] = (desired[qi] - poses[-1][qi]) / dt
+                else:
+                    _, shaped, rate = foot_reference_goal(model, desired, poses[-1], rates[-1], dt)
+                if not contact_mode and not np.array_equal(shaped, desired):
                     # The adapter may differ by roundoff, never by a clipped motor path.
                     if not np.allclose(shaped, desired, rtol=0, atol=1e-10):
                         raise ValueError("Hard adapter distorted the common joint polynomial")
@@ -402,13 +441,13 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
                 rates.append(rate.copy())
             raw_reference = poses[index].copy()
             raw_reference[root] = measured[root]
-            task = _frames_at(model, scratch, raw_reference)
+            task = _frames_at(model, scratch, raw_reference, targets)
             frames.append(task)
             residual = {}
             for foot, target in targets.items():
                 local = np.asarray(target.rotation).T @ (np.asarray(task[foot].position) - target.position)
                 residual[foot] = {"position_m": float(np.linalg.norm(local)),
-                    "rotation_rad": float(np.linalg.norm(_rotation_error(np.asarray(task[foot].rotation), np.asarray(target.rotation), False))),
+                    "rotation_rad": float(np.linalg.norm(_rotation_error(np.asarray(task[foot].rotation), np.asarray(target.rotation), foot.is_hand))),
                     "normal_m": float(local[2]), "tangential_m": float(np.linalg.norm(local[:2])),
                     "position_offset_world_m": tuple(np.asarray(task[foot].position) - target.position)}
             residuals.append(residual)
@@ -418,9 +457,11 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
         if not np.array_equal(poses[-1], poses[-2]) or np.any(rates[-1] != 0.):
             raise ValueError("Final budgeted native hold must stop the complete reference exactly")
         metadata.update(endpoint_stop_checked=True, endpoint_status="STOPPED_REFERENCE")
+        if contact_mode:
+            metadata.update(endpoint_status="STOPPED_NOMINAL_GUIDE", online_stop_required=True)
         stage = "residual"
         envelopes = [{} for _ in poses]
-        for foot in _FEET:
+        for foot in targets:
             initial = residuals[0][foot]
             budget = {"position_m": max(pos_limit, initial["position_m"]),
                 "rotation_rad": max(rot_limit, initial["rotation_rad"]),
@@ -436,7 +477,7 @@ def _plan_contact_continuation(model, measured_qpos, q_ref, qd_ref, *, dt, spec,
                 for key, limit in budget.items():
                     if abs(row[foot][key]) > limit + 1e-12:
                         raise ValueError(f"{foot.value} polynomial FK leaves the initial anchored {key} envelope")
-                if phase == "capture" and foot == limb and row[foot]["normal_m"] <= -.001:
+                if phase == "capture" and foot == limb and foot.is_foot and row[foot]["normal_m"] <= -.001:
                     raise ValueError("Capture reference goes below original target beyond the strict 1 mm allowance")
             if (residuals[-1][foot]["position_m"] > pos_limit
                     or residuals[-1][foot]["rotation_rad"] > rot_limit):

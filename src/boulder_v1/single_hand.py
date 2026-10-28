@@ -38,6 +38,7 @@ class SingleHandStatus(str, Enum):
     THREE_POINT_SUPPORT_FAILURE = "THREE_POINT_SUPPORT_FAILURE"
     REACH_INFEASIBLE = "REACH_INFEASIBLE"
     PREPARATION_REFERENCE_INFEASIBLE = "PREPARATION_REFERENCE_INFEASIBLE"
+    REFERENCE_TRACKING_INFEASIBLE = "REFERENCE_TRACKING_INFEASIBLE"
     ROM_FAILURE = "ROM_FAILURE"
     CONTACT_LOSS = "CONTACT_LOSS"
     CAPTURE_FAILURE = "CAPTURE_FAILURE"
@@ -129,9 +130,25 @@ def _shape_reference(model, goal, previous, previous_velocity, dt):
     return candidate, qd
 
 
+def _plan_contact_hand(model, measured_qpos, state, moving, target, contacts, *, dt, path, spec, capture=False):
+    """Plan only, retaining all anchors and exact accepted derivative history."""
+    from .contact_reference import plan_contact_alignment, plan_contact_capture
+    from .geometry_preflight import contact_pairs
+
+    options = dict(dt=dt, spec=spec, foot_anchors=state.foot_anchors, contact_anchors=state.anchors,
+                   path_spec=path, incoming_qdd_ref=state.qdd_ref or None,
+                   allowed_pairs=contact_pairs(model, contacts), clearance_m=path.clearance_margin_m)
+    # Planner endpoint IK owns fresh scratch. ProjectionWorkspace belongs only
+    # to the online constrained sampler, not the legacy leg endpoint IK API.
+    if capture:
+        return plan_contact_capture(model, measured_qpos, state.q_ref, state.qd_ref, moving, target, **options)
+    return plan_contact_alignment(model, measured_qpos, state.q_ref, state.qd_ref, **options)
+
+
 @execution_boundary
 def execute_single_hand(model, data, scene, profile, reference, manager, request, *, observer=None,
-                        fault=None, keep_samples=True, whole_body=None, execution_mode=None):
+                        fault=None, keep_samples=True, whole_body=None, execution_mode=None,
+                        reference_state=None, contact_path=None, reference_continuation=None):
     """Continue a ready physical episode using unchanged Stage3 torque impedance.
 
     Safety bounds during motion are 0.10m/s root translation, 0.50rad/s root
@@ -146,6 +163,9 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     Opt-in whole-body preparation coordinates all motor hinge references using
     scratch root/waist goals; root is never commanded. Reach IK compensates the
     actual measured body pose. Dynamic support uses real native foot points.
+    Only an explicit contact_path with tracking_mode='contact' enables all-limb
+    constrained references. Its persistent reference_state must come from the
+    sequence/session source and begin_contact_move, never a per-hand recapture.
     """
     manager.require_session(model, data, scene)
     initial = get_state_summary(model, data, manager)
@@ -177,6 +197,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     observer_error = None
     body_frames, body_path = None, None
     preparation_plan = None
+    contact_tracking = getattr(contact_path, "tracking_mode", None) == "contact"
+    contact_state = reference_state
+    contact_workspace = continuation_spec = None
+    contact_root_guide = None
+    contact_records = []
 
     def observe(row):
         nonlocal observer_error
@@ -299,6 +324,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                    for l, f in native_stats.feet.items()}
         if keep_samples:
             result["samples"] = samples
+        if contact_tracking:
+            from .contact_motion import ContactReferenceState
+            result["final_reference_state"] = contact_state if isinstance(contact_state, ContactReferenceState) else None
+            result["contact_reference"] = {"tracking_mode": "contact", "plans": contact_records,
+                                           "locked": bool(getattr(contact_state, "locked", False))}
         if whole_body is not None and body_path is not None:
             result["whole_body"] = {"root_target": asdict(whole_body.root_target),
                                     "waist_target": dict(whole_body.waist_target),
@@ -316,8 +346,14 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         return result
 
     def enter(value):
-        nonlocal phase
+        nonlocal phase, contact_root_guide
         phase = value
+        if contact_tracking:
+            from .contact_motion import RootReferenceGuide
+            roots = (tuple(data.qpos[:7]),)
+            if value == "LOAD_TRANSFER" and preparation_plan is not None:
+                roots = tuple(tuple(p[:7]) for p in preparation_plan.qpos)
+            contact_root_guide = RootReferenceGuide(roots, dt, float(data.time))
         phases.append(value)
         events.append({"phase": value, "time_s": float(data.time), "step": steps})
 
@@ -361,6 +397,27 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=proposed_intent),
                                     profile, seed, proposed_intent, **manager._capacity_kwargs(proposed_intent))
         intent, last_qref, source_admitted = proposed_intent, seed, True
+        if contact_tracking:
+            from .contact_motion import ContactReferenceState
+            from .contact_reference import ContactContinuationSpec
+            from .foot_planning import FootPathSpec
+            from .reference_control import ProjectionWorkspace
+            if not isinstance(contact_path, FootPathSpec):
+                raise ValueError("Contact hand execution requires a contact FootPathSpec")
+            contact_path.validate(dt)
+            if (not isinstance(contact_state, ContactReferenceState) or contact_state.locked
+                    or len(contact_state.q_ref) != model.nq or len(contact_state.qd_ref) != model.nv
+                    or set(contact_state.anchors) != set(Limb)
+                    or dict(contact_state.contact_ids) != intent
+                    or not math.isclose(contact_state.time_s, float(data.time), rel_tol=0, abs_tol=1e-9)
+                    or not np.array_equal(np.asarray(contact_state.q_ref)[qi], seed[qi])):
+                raise ValueError("Contact hand execution requires matching persistent history from begin_contact_move")
+            continuation_spec = ContactContinuationSpec() if reference_continuation is None else reference_continuation
+            if not isinstance(continuation_spec, ContactContinuationSpec):
+                raise ValueError("reference_continuation requires a ContactContinuationSpec")
+            continuation_spec.validate(dt)
+            last_qref, last_qdref = np.array(contact_state.q_ref), np.array(contact_state.qd_ref)
+            contact_workspace = ProjectionWorkspace(model)
         tracker = ReadinessTracker(model, data, manager)
     except Exception as error:
         reason = str(error)
@@ -408,10 +465,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             body_frames, body_path, endpoint = prepare_whole_body(
                 model, scene, profile, reference, whole_body, hand_target=frame,
                 limb=request.limb, target=request.target)
-            if whole_body.reference_mode == "timed":
+            if whole_body.reference_mode == "timed" or contact_tracking:
                 from .whole_body_motion import plan_timed_preparation
                 preparation_plan = plan_timed_preparation(
-                    model, body_path, whole_body.prepare_s, dt, last_qref, last_qdref)
+                    model, body_path, whole_body.prepare_s, dt, last_qref, last_qdref,
+                    **({"history_join": True} if contact_tracking else {}))
                 if not preparation_plan.feasible:
                     status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, preparation_plan.reason
                     status_failure = dict(preparation_plan.failure)
@@ -424,7 +482,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         if not endpoint.converged:
             status, reason = SingleHandStatus.REACH_INFEASIBLE, endpoint.reason
             return finish()
-        scratch = mujoco.MjData(model); scratch.qpos[:] = endpoint.qpos; mujoco.mj_forward(model, scratch)
+        scratch = mujoco.MjData(model)
+        scratch.qpos[:] = endpoint.qpos
+        if contact_tracking:
+            scratch.eq_active[:] = False
+        mujoco.mj_forward(model, scratch)
         proposed = manager._capture_measurement(request.limb, target, scratch)
         preflight = proposed
         if proposed["orientation"] < CAPTURE_ORIENTATION:
@@ -510,11 +572,29 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                                        **manager._capacity_kwargs(contacts))["torques_Nm"]
 
     @scratch_measurement
-    def step(qref, ff, *, timed=False):
+    def step(qref, ff, *, timed=False, continuation=None, reference_index=None, locked=False):
         nonlocal steps, status, reason, command, last_qref, last_qdref, status_failure
+        nonlocal contact_state
         before = float(data.time)
         audit_forces()
-        if timed:
+        proposal = None
+        if contact_tracking:
+            from .contact_motion import sample_contact_reference
+            from .geometry_preflight import contact_pairs
+            contacts = (intent if not released else {**supports, request.limb: request.target}
+                        if phase in ("REACH", "CAPTURE", "SETTLE") else supports)
+            proposal = sample_contact_reference(model, data.qpos, contact_state, request.limb,
+                desired_frame if desired_frame is not None else contact_state.anchors[request.limb], qref,
+                dt=dt, spec=contact_path, phase=phase, time_s=before,
+                allowed_pairs=contact_pairs(model, contacts), plan=continuation, index=reference_index,
+                landing=phase in ("CAPTURE", "SETTLE"), locked=locked, workspace=contact_workspace,
+                root_guide=contact_root_guide)
+            if not proposal.feasible:
+                status, reason = SingleHandStatus.REFERENCE_TRACKING_INFEASIBLE, proposal.reason
+                status_failure = {"phase": phase, **dict(proposal.failure or {})}
+                return False
+            qref, qd = np.array(proposal.q_ref), np.array(proposal.qd_ref)
+        elif timed:
             from .foot_planning import foot_reference_goal
             wanted = np.asarray(qref).copy()
             try:
@@ -531,18 +611,30 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             qref, qd = _shape_reference(model, qref, last_qref, last_qdref, dt)
         command = compute_pose_control(model, data, dict(zip(names, qref[qi])),
                                        target_velocity=dict(zip(names, qd[vi])), feedforward=ff)
-        last_qref, last_qdref = qref.copy(), qd.copy()
+        if not contact_tracking:
+            last_qref, last_qdref = qref.copy(), qd.copy()
         decisions = manager.evaluate_and_update()
         if any(not d.maintain for d in decisions.values()):
             status, reason = SingleHandStatus.GRIP_FAILURE, "Bounded grasp failed before native integration"
             return False
         audit_forces()
         mujoco.mj_step(model, data); steps += 1
-        if abs(data.time - before - dt) > 1e-12 or tuple(int(w.number) for w in data.warning) != flags:
-            manager.synchronize_from_live()
-            status, reason = SingleHandStatus.CONTROL_FAILURE, "Numerical recovery or discontinuous clock"
-            return False
-        manager.completed_native_step(before, applied_data=data)
+        time_advanced = abs(data.time - before - dt) <= 1e-12
+        try:
+            if not time_advanced or tuple(int(w.number) for w in data.warning) != flags:
+                status, reason = SingleHandStatus.CONTROL_FAILURE, "Numerical recovery or discontinuous clock"
+                status_failure = dict(stage="native_endpoint", reference_interval_completed=time_advanced,
+                    issued_q_ref=tuple(qref), issued_qd_ref=tuple(qd), expected_time_s=before + dt,
+                    actual_time_s=float(data.time))
+                manager.synchronize_from_live()
+                return False
+            manager.completed_native_step(before, applied_data=data)
+        finally:
+            if contact_tracking and time_advanced:
+                # The command interval has completed even if post-step physical
+                # bookkeeping rejects it. A failed move must retain that history.
+                contact_state = proposal.governor_state
+                last_qref, last_qdref = qref.copy(), qd.copy()
         audit_forces()
         decisions = manager.evaluate_and_update(applied_data=data)
         if any(not d.maintain for d in decisions.values()):
@@ -579,12 +671,27 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
 
     def run():
         nonlocal status, reason, released, captures, eligible, tracker, desired_frame, owned_force, status_failure, final_reference
-        nonlocal preparation_plan
+        nonlocal preparation_plan, contact_state
+        if contact_tracking:
+            desired_frame = contact_state.anchors[request.limb]
+            alignment = _plan_contact_hand(model, data.qpos, contact_state, request.limb, desired_frame,
+                                           intent, dt=dt, path=contact_path, spec=continuation_spec)
+            contact_records.append({"phase": "SOURCE_ALIGNMENT", "feasible": alignment.feasible,
+                                    "reason": alignment.reason, "duration_s": alignment.duration_s})
+            if not alignment.feasible:
+                status, reason = SingleHandStatus.REFERENCE_TRACKING_INFEASIBLE, alignment.reason
+                status_failure = dict(alignment.failure or {})
+                return
+            enter("SOURCE_ALIGNMENT")
+            for index, pose in enumerate(alignment.qpos[1:], 1):
+                if not step(np.asarray(pose), allocation(intent), continuation=alignment, reference_index=index):
+                    return
+            tracker = ReadinessTracker(model, data, manager)
         if not tracker.check()[0]:
             # A fresh owner must sample sustained native history; queries cannot inherit it.
             enter("SOURCE_STABILIZE")
         for _ in range(round(2. / dt)):
-            if not step(np.array(reference.qpos), allocation(intent)):
+            if not step(last_qref if contact_tracking else np.array(reference.qpos), allocation(intent)):
                 return
             if tracker.evidence.ready:
                 events.append({"event": "SOURCE_READY", "time_s": float(data.time), "step": steps})
@@ -597,7 +704,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 or not np.array_equal(last_qdref, preparation_plan.qd_ref[0])):
             from .whole_body_motion import plan_timed_preparation
             preparation_plan = plan_timed_preparation(
-                model, body_path, whole_body.prepare_s, dt, last_qref, last_qdref)
+                model, body_path, whole_body.prepare_s, dt, last_qref, last_qdref,
+                **({"history_join": True} if contact_tracking else {}))
             if not preparation_plan.feasible:
                 status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, preparation_plan.reason
                 status_failure = dict(preparation_plan.failure)
@@ -611,7 +719,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 # Both estimates use this tick's measured pose, contacts and capacities.
                 ff4 = allocation(intent)
             ff3 = allocation(supports)
-            qref = np.array(reference.qpos)
+            qref = last_qref.copy() if contact_tracking else np.array(reference.qpos)
             if preparation_plan is not None:
                 qref = np.array(preparation_plan.qpos[i + 1])
             elif whole_body is not None:
@@ -625,20 +733,43 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         side = "left" if request.limb == Limb.LEFT_HAND else "right"
         arm_joints = [model.joint(f"{side}_{n}").id for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist")]
         arm_q = model.jnt_qposadr[arm_joints]
-        source_frame = canonical_geometry(scene.region(request.source)).hand_frame
+        source_frame = (contact_state.anchors[request.limb] if contact_tracking else
+                        canonical_geometry(scene.region(request.source)).hand_frame)
         clearance_frame = Frame(tuple(np.array(source_frame.position) + .01 * np.array(source_frame.normal)), source_frame.rotation)
         base_q = last_qref.copy()
+        if contact_tracking:
+            guide_seed = base_q.copy()
+            guide_seed[:7] = data.qpos[:7]
+            clear_guide = solve_hand_reference(model, guide_seed, request.limb, clearance_frame)
+            if not clear_guide.converged:
+                status, reason = SingleHandStatus.REACH_INFEASIBLE, clear_guide.reason
+                return
         for i in range(round(.5 / dt)):
             goal_clear = reach_frame(source_frame, clearance_frame, (i + 1) * dt, .5, 0.)
             desired_frame = goal_clear
-            solution = solve_hand_reference(model, data.qpos, request.limb, goal_clear)
-            if not solution.converged:
-                status, reason = SingleHandStatus.REACH_INFEASIBLE, solution.reason
-                return
-            qref = base_q.copy(); qref[arm_q] = np.array(solution.qpos)[arm_q]
+            if contact_tracking:
+                b, _ = minimum_jerk((i + 1) * dt, .5)
+                qref = base_q.copy()
+                qref[arm_q] = (1. - b) * base_q[arm_q] + b * np.asarray(clear_guide.qpos)[arm_q]
+            else:
+                solution = solve_hand_reference(model, data.qpos, request.limb, goal_clear)
+                if not solution.converged:
+                    status, reason = SingleHandStatus.REACH_INFEASIBLE, solution.reason
+                    return
+                qref = base_q.copy(); qref[arm_q] = np.array(solution.qpos)[arm_q]
             if not step(qref, allocation(supports)):
                 return
         enter("RELEASE")
+        if contact_tracking:
+            from .contact_motion import assess_reference_interval
+            from .geometry_preflight import contact_pairs
+            clearance = assess_reference_interval(model, data.qpos, last_qref, dt=dt,
+                allowed_pairs=contact_pairs(model, supports), clearance_m=contact_path.clearance_margin_m)
+            contact_records.append({"phase": "PRE_DETACH_CLEARANCE", **clearance})
+            if not clearance["feasible"]:
+                status, reason = SingleHandStatus.REFERENCE_TRACKING_INFEASIBLE, "Actual full-palm/source interval clearance is not admitted before detach"
+                status_failure = dict(stage="pre_detach_clearance", reason=reason, geometry=clearance)
+                return
         if not manager.detach(request.limb):
             status, reason = SingleHandStatus.CONTACT_LOSS, "Requested source grasp was not released"
             return
@@ -646,27 +777,47 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         events.append({"event": "RELEASED", "limb": request.limb.value, "source": request.source,
                        "time_s": float(data.time), "step": steps})
         enter("THREE_POINT")
+        if contact_tracking:
+            desired_frame = clearance_frame
         support_ref = last_qref.copy()
         for _ in range(round(request.support_s / dt)):
             if not step(support_ref, allocation(supports)):
                 return
-        scratch = fresh_data(model, data)
-        arm_joints = [model.joint(f"{'left' if request.limb == Limb.LEFT_HAND else 'right'}_{n}").id
-                      for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist")]
-        arm_q = model.jnt_qposadr[arm_joints]
-        scratch.qpos[arm_q] = last_qref[arm_q]; mujoco.mj_forward(model, scratch)
-        site = scratch.site(f"{request.limb.value.lower()}_site")
-        begin_frame = Frame(tuple(site.xpos), tuple(tuple(v for v in row) for row in site.xmat.reshape(3, 3)))
+        if contact_tracking:
+            # Retain the authored world endpoint, not compensated motors viewed
+            # through a newer measured root or waist pose.
+            begin_frame = clearance_frame
+            reach_initial = last_qref.copy()
+            guide_seed = last_qref.copy()
+            guide_seed[:7] = data.qpos[:7]
+            endpoint = solve_hand_reference(model, guide_seed, request.limb, frame)
+            if not endpoint.converged:
+                status, reason = SingleHandStatus.REACH_INFEASIBLE, endpoint.reason
+                return
+        else:
+            scratch = fresh_data(model, data)
+            arm_joints = [model.joint(f"{'left' if request.limb == Limb.LEFT_HAND else 'right'}_{n}").id
+                          for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist")]
+            arm_q = model.jnt_qposadr[arm_joints]
+            scratch.qpos[arm_q] = last_qref[arm_q]; mujoco.mj_forward(model, scratch)
+            site = scratch.site(f"{request.limb.value.lower()}_site")
+            begin_frame = Frame(tuple(site.xpos), tuple(tuple(v for v in row) for row in site.xmat.reshape(3, 3)))
         enter("REACH")
         reach_start = float(data.time)
         preceding = manager._capture_measurement(request.limb, target)
         for i in range(round((request.reach_s + request.capture_timeout_s) / dt)):
-            desired_frame = reach_frame(begin_frame, frame, i * dt, request.reach_s, request.clearance_m)
-            solution = solve_hand_reference(model, data.qpos, request.limb, desired_frame)
-            if not solution.converged:
-                status, reason = SingleHandStatus.REACH_INFEASIBLE, solution.reason
-                return
-            qref = last_qref.copy(); qref[arm_q] = np.array(solution.qpos)[arm_q]
+            reference_time = (i + 1) * dt if contact_tracking else i * dt
+            desired_frame = reach_frame(begin_frame, frame, reference_time, request.reach_s, request.clearance_m)
+            if contact_tracking:
+                b, _ = minimum_jerk(reference_time, request.reach_s)
+                qref = last_qref.copy()
+                qref[arm_q] = (1. - b) * reach_initial[arm_q] + b * np.asarray(endpoint.qpos)[arm_q]
+            else:
+                solution = solve_hand_reference(model, data.qpos, request.limb, desired_frame)
+                if not solution.converged:
+                    status, reason = SingleHandStatus.REACH_INFEASIBLE, solution.reason
+                    return
+                qref = last_qref.copy(); qref[arm_q] = np.array(solution.qpos)[arm_q]
             if fault == "support_loss" and i == round(.3 / dt):
                 body = model.body("left_foot").id
                 owned_force = (body, data.xfrc_applied[body, :3].copy(), np.array([1500., 0., 0.]))
@@ -678,15 +829,15 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             if manager.can_attach(request.limb, target):
                 if eligible is None:
                     eligible = {"time_s": float(data.time), **measurement, "reach_elapsed_s": float(data.time - reach_start),
-                                "reference_time_s": i * dt, "preceding_measurement": dict(preceding)}
+                                "reference_time_s": reference_time, "preceding_measurement": dict(preceding)}
                 preferred = (request.acquisition_policy == "first_eligible"
-                             or i * dt >= request.reach_s + .1 - 1e-12
+                             or reference_time >= request.reach_s + .1 - 1e-12
                              and measurement["relative_speed_m_s"] <= preceding["relative_speed_m_s"]
                              and measurement["gap_m"] <= preceding["gap_m"])
                 if preferred and manager.attach(request.limb, target):
                     captures = {"time_s": float(data.time), "step": steps, **measurement,
                                  "preceding_measurement": dict(preceding), "first_eligible_time_s": eligible["time_s"],
-                                 "reach_elapsed_s": float(data.time - reach_start), "reference_time_s": i * dt,
+                                 "reach_elapsed_s": float(data.time - reach_start), "reference_time_s": reference_time,
                                  "reference_endpoint_error_m": float(np.linalg.norm(np.array(desired_frame.position) - frame.position)),
                                  "acquisition_policy": request.acquisition_policy,
                                  "initial_reaction_N": manager.capture_events[-1]["initial_reaction_N"]}
@@ -702,6 +853,57 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             preceding = measurement
         if captures is None:
             status, reason = SingleHandStatus.CAPTURE_FAILURE, "No physical acquisition before declared capture timeout"
+            return
+        if contact_tracking:
+            from .contact_motion import finish_contact_move
+            desired_frame = canonical_geometry(target).hand_frame
+            new_contacts = {**intent, request.limb: request.target}
+            capture_plan = _plan_contact_hand(model, data.qpos, contact_state, request.limb, desired_frame,
+                new_contacts, dt=dt, path=contact_path, spec=continuation_spec, capture=True)
+            contact_records.append({"phase": "CAPTURE", "feasible": capture_plan.feasible,
+                                    "reason": capture_plan.reason, "duration_s": capture_plan.duration_s})
+            capture_ticks = len(capture_plan.qpos) - 1
+            settle_ticks = round(request.settle_timeout_s / dt)
+            if not capture_plan.feasible or capture_ticks + math.ceil(.5 / dt) + 1 > settle_ticks:
+                status = SingleHandStatus.REFERENCE_TRACKING_INFEASIBLE
+                reason = capture_plan.reason if not capture_plan.feasible else "Capture stop and fresh readiness exceed original settle timeout"
+                status_failure = dict(capture_plan.failure or {"stage": "capture_duration", "reason": reason})
+                return
+            enter("CAPTURE")
+            for i in range(settle_ticks):
+                if fault == "grip_after_capture" and i == 2:
+                    body = model.body(request.limb.value.lower()).id
+                    owned_force = (body, data.xfrc_applied[body, :3].copy(), np.array([0., -2000., 0.]))
+                    data.xfrc_applied[body, :3] = owned_force[2]
+                if i < capture_ticks:
+                    if not step(np.asarray(capture_plan.qpos[i + 1]), allocation(new_contacts),
+                                continuation=capture_plan, reference_index=i + 1):
+                        return
+                    if i + 1 == capture_ticks:
+                        if np.any(last_qdref != 0.):
+                            status, reason = SingleHandStatus.REFERENCE_TRACKING_INFEASIBLE, "Capture reference did not stop exactly"
+                            return
+                        contact_state = replace(contact_state, locked=True)
+                        tracker = ReadinessTracker(model, data, manager)
+                        enter("SETTLE")
+                    continue
+                if not step(last_qref, allocation(new_contacts), locked=True):
+                    return
+                if tracker.evidence.ready:
+                    # Admit the PRODUCED motors at the current raw root. Never
+                    # solve a new measured-hinge posture to manufacture a stop.
+                    pose = last_qref.copy()
+                    pose[:7] = data.qpos[:7]
+                    admitted, _ = initialize_static_reference(model, mujoco.MjData(model),
+                        replace(scene, start_configuration=new_contacts), profile, pose, new_contacts,
+                        **manager._capacity_kwargs(new_contacts))
+                    contact_state = finish_contact_move(model, contact_state, admitted,
+                        request.limb, desired_frame, new_contacts)
+                    final_reference = admitted
+                    status, reason = SingleHandStatus.SUCCESS, "Physically captured, exactly locked reference and sustained fresh Stage3 readiness"
+                    events.append({"event": "FINAL_READY", "time_s": float(data.time), "step": steps})
+                    return
+            status, reason = SingleHandStatus.TIMEOUT, "Locked post-capture sustained readiness timeout"
             return
         enter("SETTLE")
         desired_frame = canonical_geometry(target).hand_frame

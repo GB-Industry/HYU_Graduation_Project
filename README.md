@@ -487,6 +487,17 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
+The current [contact-consistent controller architecture](docs/verification/macro1-contact-consistent-control.md)
+replaces independent root filtering with coupled raw-root motor/task projection,
+world-task continuations, persistent all-limb reference history, geometry-aware
+unloading and exact motor locks. Complete changing-root LF/RF and both hand/foot
+replay orders pass; **997/997 selected guarded checks pass with no exclusions**.
+These are conditional reference/geometry results, not observed native contacts,
+support, readiness or a climbing demonstration. No new physical episode was run.
+`configs/functional_climbing_contact_control_v1.json` proposes one staged
+three-dispatch qualification campaign; it does not authorize execution. Macro 1
+remains open, and the physical outcomes below remain historical and unchanged.
+
 **Macro Milestone 1 remains in progress: both fresh 1 ms retests stop during alignment, with successful native startup.**
 The earlier campaign stopped with three spent dispatches: one bootstrap-unconfirmed
 attempt and two complete native negatives. No foot transfer or connected climb

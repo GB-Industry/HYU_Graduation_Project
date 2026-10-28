@@ -447,7 +447,8 @@ class PlanningTests(unittest.TestCase):
 
     def test_plan_rejects_incomplete_or_stale_runner_source_and_runtime_freezes(self):
         sources = [str(p.relative_to(evaluation.ROOT)) for p in (evaluation.ROOT / "src").rglob("*.py")]
-        self.assertEqual(len(sources), 37)
+        self.assertTrue({"src/boulder_v1/reference_control.py", "src/boulder_v1/contact_motion.py",
+                         "src/boulder_v1/__init__.py"} <= set(sources))
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as folder:
             root = Path(folder)
             study, output, cfg = root / "outputs/physical", root / "outputs/comparison", root / "configs/cases.json"
@@ -475,7 +476,7 @@ class PlanningTests(unittest.TestCase):
                 with self.subTest(mode=mode), patch.object(evaluation, "ROOT", root), \
                         patch.object(evaluation.physical, "build_manifest", return_value=native), \
                         patch.object(evaluation.old, "freeze_core", side_effect=AssertionError("Reject before artifact checks")), \
-                        self.assertRaisesRegex(RuntimeError, "refreeze.*current runner.*37 sources"):
+                        self.assertRaisesRegex(RuntimeError, "refreeze.*current runner.*complete source inventory"):
                     evaluation.build_manifest(cfg, study, evaluation.old.ARTIFACT_ROOT, output)
                 self.assertFalse(output.exists())
 

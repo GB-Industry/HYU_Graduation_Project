@@ -852,7 +852,9 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     started = time.monotonic()
     if type(baseline_only) is not bool:
         raise ValueError("baseline_only must be a literal bool")
-    coordinated = isinstance(job.get("foot_path"), Mapping) and job["foot_path"].get("tracking_mode") == "coordinated"
+    contact_mode = isinstance(job.get("foot_path"), Mapping) and job["foot_path"].get("tracking_mode") == "contact"
+    coordinated = isinstance(job.get("foot_path"), Mapping) and job["foot_path"].get("tracking_mode") in ("coordinated", "contact")
+    contact_pair = contact_mode and len(job.get("moves", ())) == 2 and job.get("fixture") == "bench_lf"
     continuation = "reference_continuation" in job
     receipt = dict(format_version="functional_climbing_preflight_v1", job=value(job), job_sha256=value_sha(job),
         request_sha256=value_sha(job),
@@ -865,6 +867,8 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     sources = [Path(__file__).resolve(), *sorted((ROOT / "src/boulder_v1").glob("*.py"))]
     if continuation:
         sources.append(ROOT / "scripts/preflight_contact_pipeline.py")
+        if contact_mode:
+            sources.append(ROOT / "scripts/preflight_contact_control.py")
         receipt.update(native_review_readiness=False, physical_success=False, native_capture_verified=False,
             native_readiness_verified=False, physical_continuous_certified=False,
             scope="CONDITIONAL production command references/geometry and sampled static support; NOT native verification or physical success",
@@ -874,7 +878,7 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
     with no_native_steps(preserve_guards=continuation):
         from scripts.run_reliability_tests import NonphysicalViolation
         try:
-            with _preflight_budget(budget) as active:
+            with _preflight_budget(budget, **({"wall_s": 3600.} if contact_mode else {})) as active:
                 active.check()
                 bundle = build_exact_fixture(job)
                 from boulder_v1.foot_planning import FootPathSpec
@@ -960,9 +964,12 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                         receipt["baseline_scope"] = "exact fixture and source geometry only; nominal chain deferred"
                         receipt["gaps"].append("Conditional macro nominal chain deferred until independently qualifying parent evidence: " + ", ".join(sorted(missing)))
                     elif job["fixture"].startswith("bench_"):
-                        if job["preparation_mode"] != "none" or len(job["moves"]) != 1:
+                        if job["preparation_mode"] != "none" or len(job["moves"]) != 1 and not contact_pair:
                             raise ValueError("Bench must have one move and no whole-body preparation")
-                        name, target = job["moves"][0]
+                        if contact_pair and (job["moves"] != [["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]]
+                                or job.get("qualification_scope") != "prerequisite"):
+                            raise ValueError("Contact pair must declare the exact stationary hand/foot prerequisite protocol")
+                        name, target = job["moves"][-1] if contact_pair else job["moves"][0]
                         expected = ("LEFT_FOOT", "foot_target") if job["fixture"] == "bench_lf" else ("RIGHT_FOOT", "right_foot_target")
                         if (name, target) != expected:
                             raise ValueError("Bench move differs from exact original/mirrored target")
@@ -971,7 +978,17 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                             active.check()
                             receipt["archived_alignment"] = assess_archived_alignment(job, budget=active)
                             active.check()
-                            receipt["reference_pipeline"] = assess_contact_pipeline(job, budget=active)
+                            if contact_mode:
+                                from scripts.preflight_contact_control import changing_root, assess_connected_protocol
+                                side = "LF" if job["fixture"] == "bench_lf" else "RF"
+                                boundary, motion, declaration = changing_root(side, "coupled")
+                                receipt["changing_root_inputs"] = declaration
+                                receipt["reference_pipeline"] = (assess_connected_protocol(job, boundary=boundary,
+                                    motion=motion, declaration=declaration, budget=active,
+                                    order="hand-foot", moving_hand=Limb.RIGHT_HAND) if contact_pair else
+                                    assess_contact_pipeline(job, budget=active, source_boundary=boundary, root_motion=motion))
+                            else:
+                                receipt["reference_pipeline"] = assess_contact_pipeline(job, budget=active)
                             receipt["gaps"].extend(receipt["reference_pipeline"].get("gaps", []))
                             active.check()
                         else:
@@ -1036,7 +1053,12 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
             native_success_prerequisite=False,
             scope="exact single-foot bench production protocol only; command-interval separation is CONDITIONAL on original continuous ACTUAL speed caps; "
                 "own-source departure corridor remains UNCERTIFIED and native-guarded; support is sampled at 20 ms plus phase/event/end boundaries, "
-                "NOT all-knot support; actual contact, applied forces, tracking and future fatigue remain unverified, not circular native-success prerequisites")
+                 "NOT all-knot support; actual contact, applied forces, tracking and future fatigue remain unverified, not circular native-success prerequisites")
+        if contact_pair:
+            receipt["coordinated_readiness"]["scope"] = (
+                "stationary hand-foot REFERENCE prerequisite, including exact handoff; NOT a climbing demonstration; "
+                "conditional interval geometry and hypothetical support allocations, not native contacts, forces or readiness")
+            receipt["native_dispatch_ready_scope"] = "Review of the stationary contact prerequisite only; native parent roles and explicit authorization still required"
     elif "source_startup" in job or coordinated:
         receipt["nominal_reference_feasible"] = receipt.get("path", receipt.get("nominal_preview", {})).get("feasible") is True
     if coordinated and not continuation:
@@ -1082,8 +1104,8 @@ def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
 
 
 @contextmanager
-def _preflight_budget(budget):
-    with ResourceBudget() as active:
+def _preflight_budget(budget, *, wall_s=1800.):
+    with ResourceBudget(wall_s=wall_s) as active:
         check = active.check
 
         def combined():

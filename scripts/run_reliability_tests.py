@@ -33,6 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT.with_name("boulder_prototype-stage6") / ".venv/bin/python"
 # None means all locally declared TestCase classes in this explicitly named module.
 ALLOWLIST = {
+    "tests.test_reference_control": None,
+    "tests.test_contact_motion": None,
+    "tests.test_contact_handoffs": None,
     "tests.test_alignment_native_rejection": None,
     "tests.test_alignment_feedback_budget": None,
     "tests.test_backend_profile": None,
@@ -79,12 +82,8 @@ ALLOWLIST = {
     "tests.test_fatigue": None,
     "tests.test_skill_policy_comparison": ("ComparisonTests", "PlanningTests"),
 }
-EXCLUDED = {
-    "tests.test_skill_policy_comparison.PlanningTests."
-    "test_plan_rejects_incomplete_or_stale_runner_source_and_runtime_freezes":
-        "This named legacy core-37 actual-plan integration test hard-codes 37 sources; "
-        "the current tree has 41. Update that test separately, not a general source-count waiver.",
-}
+EXCLUDED = {}
+CLASS_SHARDS = {"tests.test_functional_climbing_runner"}
 LIMITS = {"workers": 1, "cpu_count": 1, "rss_gib": 2,
           "shard_timeout_s": 300, "total_timeout_s": 1800, "retries": 0}
 BLOCKED_IMPORTS = ("torch", "stable_baselines3", "sb3_contrib", "tensorflow", "jax")
@@ -193,6 +192,17 @@ def selected_shards(root=ROOT, allowlist=None):
         if not row["selected_ids"]:
             row["errors"].append("No explicitly selected tests")
         shards.append(row)
+    if allowlist is None:
+        split = []
+        for row in shards:
+            if row["module"] not in CLASS_SHARDS or row["errors"]:
+                split.append(row)
+                continue
+            for name in row["classes"]:
+                ids = [test for test in row["selected_ids"] if test.startswith(row["module"] + "." + name + ".")]
+                if ids:
+                    split.append({**row, "classes": [name], "selected_ids": ids})
+        return split
     return shards
 
 
@@ -484,7 +494,7 @@ def checked_output(path):
     return path
 
 
-def worker(manifest_path, module, result_path):
+def worker(manifest_path, module, result_path, class_name=None):
     runtime_identity()
     manifest_path, result_path = Path(manifest_path), Path(result_path)
     checked_output(result_path.parent)
@@ -496,7 +506,8 @@ def worker(manifest_path, module, result_path):
         raise ValueError("Invalid worker limits")
     if module not in ALLOWLIST or source_hashes() != manifest["all_source_sha256_before"]:
         raise RuntimeError("Unregistered module or changed frozen source")
-    shard = next(row for row in selected_shards() if row["module"] == module)
+    shard = next(row for row in selected_shards() if row["module"] == module
+                 and (row["classes"] == [class_name] if class_name is not None else module not in CLASS_SHARDS))
     if shard["errors"] or shard not in manifest["shards"]:
         raise RuntimeError("Missing or changed allowlisted tests")
     cpu = min(os.sched_getaffinity(0))
@@ -580,14 +591,17 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--manifest", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--class-name", help=argparse.SUPPRESS)
     parser.add_argument("--rss-gib", type=int, choices=(2, 4), default=2)
     parser.add_argument("--artifact-root", type=Path, help="Optional historical root, read-only; no model loads")
     args = parser.parse_args(argv)
     runtime = runtime_identity()
+    if args.class_name is not None and not args.worker:
+        parser.error("--class-name is an internal worker argument")
     if args.guard_probe:
         return guard_probe(args.guard_probe)
     if args.worker:
-        return worker(args.manifest, args.worker, args.result)
+        return worker(args.manifest, args.worker, args.result, args.class_name)
     started = time.monotonic()
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     limits = {**LIMITS, "rss_gib": args.rss_gib}
@@ -627,6 +641,8 @@ def main(argv=None):
         log = output / f"{index:02d}-{shard['module']}.log"
         command = [str(RUNTIME), "-B", str(Path(__file__).resolve()), "--worker", shard["module"],
                    "--manifest", str(output / "manifest.json"), "--result", str(result_path)]
+        if shard["module"] in CLASS_SHARDS:
+            command += ["--class-name", shard["classes"][0]]
         process = None
         try:
             with log.open("x", encoding="utf-8") as stream:
