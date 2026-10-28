@@ -80,6 +80,14 @@ passes **948/948 selected nonphysical checks in 44 guarded shards**, not a newly
 green unrestricted native suite. Any native retest, including the same LF/RF cases,
 requires fresh explicit authorization; remaining time does not replenish slots.
 
+An additional guarded diagnostic at unchanged controller `9c56e70` passes all
+1000 alignment commands and 20 source-stabilization commands per LF/RF case,
+including exact stopped-reference handoffs. After the two literal boundaries it
+uses previous-reference motors and a frozen last-observed root, not native motion
+or support/readiness evidence. The 225-input regression binding and both sealed
+native trees remain unchanged; no extra episode or approval was created. See the
+full report's [synthetic alignment follow-up](macro1-native-continuation.md#follow-up-full-synthetic-alignment).
+
 ## Backend Architecture Decision
 
 The [backend and performance audit](macro1-backend-architecture.md) is a major

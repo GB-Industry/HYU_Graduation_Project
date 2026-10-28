@@ -216,6 +216,55 @@ The executed producer remains `c4fbbd6`; the revised controller is **not native
 validated**. No old failure is promoted, no current campaign is refrozen or resumed,
 and no extra native step is authorized by this fix.
 
+## Follow-Up: Full Synthetic Alignment
+
+A subsequent guarded diagnostic at unchanged controller `9c56e70` extends the
+two-command regression through **all 1000 SOURCE_ALIGNMENT commands and the first
+20 SOURCE_STABILIZE commands per case**. Both LF and RF pass. The first accepted
+reference and rate reproduce the sealed native boundary exactly; all subsequent
+commands carry the accepted governor, fixed anchors, motor history and clock.
+Both alignment endpoints and final handoffs have exactly zero reference velocity.
+
+This diagnostic uses the literal source at command 1 and literal first native
+endpoint at command 2. Thereafter, motor measurements equal the previous accepted
+reference, with the last observed root frozen. This is an explicitly **synthetic
+measurement law**, not a native replay, measured future motion, force/contact
+evidence or readiness window. No native owner or fatigue clock advances. It does
+not assess the complete transfer or establish native dispatch readiness.
+
+| Diagnostic Measure | LF | RF |
+| --- | --- | --- |
+| Accepted alignment / stabilization commands | 1000 / 20 | 1000 / 20 |
+| Peak reference speed | 0.0099182635 rad/s | Same |
+| Peak reference acceleration | 0.0309886857 rad/s^2 | Same |
+| Retained geometry pairs per command | 358 | 379 |
+| Conditional interval pair checks | 365160 | 386580 |
+| Case wall | 80.493 s | 89.421 s |
+
+The original 0.5 rad/s / 2 rad/s^2 reference limits, terminal 0.25 mm / 0.001 rad
+anchor limits and all retained geometry pairs remain enforced. Peak sampled
+current-process RSS is **195661824 bytes**, below the shared diagnostic's 2 GiB
+cap; both cases complete inside its **600 s** wall budget, one worker, no retries.
+Integration/split-step/rollout, actor/checkpoint, child-process and sealed-artifact
+write guards are installed before application or test imports, with zero guard
+violations. The original actual-speed assumptions still condition interval geometry.
+
+Artifacts are local ignored files at `outputs/alignment-continuation-followup-v1/`:
+`run.py`, `inputs.json`, `LF.json`, `RF.json` and `report.json`. Diagnostic source
+SHA-256 is `1b152b211200ffa185dfd8c19e9d92dd359c26abf9b1081174f930caa0a52aa8`;
+raw report SHA-256 is
+`380316098de411b726cff4791da81e4d43511f3b99adcfa620fe48708f061204`.
+To reproduce, preserve the original artifact directory and place the diagnostic
+script in a new sibling output directory before running it with the canonical
+Stage6 runtime and environment; existing receipts are exclusive and never overwritten.
+
+All **225** source/config/dependency hashes still match the prior 948-check
+regression; that test selection was not rerun or enlarged. Both sealed native
+trees were rehashed before and after and match the 53-file and 122-file anchors
+above. No controller/config/test change, extra native step, approval or training
+was made. This closes the static alignment-duration and phase-handoff check, not
+the physical-continuation gap or the full revised-transfer preflight.
+
 ## Remaining Work And Authorization
 
 - Native retesting of the modified alignment contract requires **new explicit,
