@@ -322,6 +322,43 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
     def step_length(value, delta):
         negative = delta < 0
         return min(1., float(np.min(-value[negative] / delta[negative]))) if np.any(negative) else 1.
+    def polish(feasible):
+        # Feasible primal active-set method in whitened (identity Hessian)
+        # coordinates. Unlike the barrier path it tolerates contact-boundary
+        # degeneracy; every step is clipped by the ORIGINAL inequalities.
+        point, working = feasible.copy(), []
+        for count in range(4 * len(point) + 10):
+            if working:
+                active = rows[working]
+                _, singular, vh = np.linalg.svd(active, full_matrices=True)
+                rank = int(np.count_nonzero(singular > 1e-10))
+                null = vh[rank:].T
+                direction = -null @ (null.T @ point)
+            else:
+                direction = -point
+            if np.linalg.norm(direction) <= 1e-9 * (1. + np.linalg.norm(point)):
+                multipliers = np.linalg.lstsq(rows[working].T, -point, rcond=1e-12)[0] if working else np.zeros(0)
+                if np.min(multipliers, initial=0.) >= -1e-8:
+                    answer = free + transform @ point
+                    residual = float(np.max(a @ answer - b, initial=0.))
+                    if residual <= 1e-8:
+                        stationarity = point + (rows[working].T @ multipliers if working else 0.)
+                        return answer, dict(iterations=count + 1, primal_residual=residual,
+                            dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)),
+                            duality_gap=0., optimality_converged=True, relative_objective_gap_bound=0.,
+                            method="feasible_primal_active_set")
+                    return None
+                working.pop(int(np.argmin(multipliers)))
+                continue
+            derivative = rows @ direction
+            candidates = [i for i in range(len(rows)) if i not in working and derivative[i] > 1e-12]
+            ratios = [(max(0., float(rhs[i] - rows[i] @ point)) / derivative[i], i) for i in candidates]
+            step, hit = min(ratios, default=(1., None))
+            step = min(1., step)
+            point += step * direction
+            if hit is not None and step < 1. - 1e-10:
+                working.append(hit)
+        return None
     for iteration in range(max_iterations):
         primal, stationarity = rows @ z + slack - rhs, z + rows.T @ dual
         mu = float(slack @ dual / max(1, len(rows)))
@@ -333,6 +370,9 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
                 dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu,
                 optimality_converged=True, relative_objective_gap_bound=0.)
         if iteration + 1 == max_iterations and violation <= 1e-8 and np.min(dual, initial=0.) >= 0.:
+            polished = polish(z)
+            if polished is not None:
+                return polished
             # Realtime control needs a feasible command, not an arbitrarily tiny
             # barrier parameter. This is a primal/dual objective-gap certificate,
             # not a relaxation of ANY actuator/contact/state inequality.

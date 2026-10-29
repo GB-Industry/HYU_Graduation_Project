@@ -43,6 +43,18 @@ class WholeBodyQPTests(unittest.TestCase):
         self.assertLessEqual(info["relative_objective_gap_bound"], .01)
         self.assertTrue(np.all(np.asarray(problem["inequalities"]) @ x <= np.asarray(problem["bounds"]) + 1e-8))
 
+    def test_next_saved_native_qp_is_polished_on_original_feasible_faces(self):
+        from scripts.validate_functional_climbing import read_receipt
+        path = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0006-certified-control/jobs/LF-support-1ms/worker-result.json"
+        if not path.exists():
+            self.skipTest("Next native QP is not installed")
+        result = read_receipt(path)["result"]
+        problem = result["moves"][0]["terminal_observation"]["path_tracking"]["rejected_proposal"]["metadata"]["dynamics"]["qp_failure_diagnostics"]
+        x, info = solve_qp(problem["matrix"], problem["target"], problem["inequalities"], problem["bounds"], max_iterations=80)
+        self.assertTrue(info["optimality_converged"])
+        self.assertEqual(info["method"], "feasible_primal_active_set")
+        self.assertTrue(np.all(np.asarray(problem["inequalities"]) @ x <= np.asarray(problem["bounds"]) + 1e-8))
+
     def test_consolidated_proposal_is_non_authorizing_and_requires_actual_same_controller_parents(self):
         from pathlib import Path
         from dataclasses import asdict

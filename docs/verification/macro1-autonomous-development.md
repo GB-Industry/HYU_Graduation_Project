@@ -68,6 +68,7 @@ goal readiness and measured body progression.
 | 3, LF | Original-settings refined oracle, producer `8d7608c` | Full UNLOAD gate passes at 1.434 N; nominal flight-entry contract rejects before LIFT | 5501 / 5501 |
 | 4, LF | Correct nominal planner interface, producer `5648f79` | Nominal flight program succeeds; optimizer does not converge at first LIFT command | 5501 / 5501 |
 | 5, LF | Common-step QP, producer `9e73793` | Actual separation at 5.588 s; later optimization barrier criterion rejects after six more intervals | 5594 / 5594 |
+| 6, LF | Certified realtime iterate, producer `93722a5` | Separation repeats without recontact; next barrier problem exceeds the objective-gap bound | 5600 / 5600 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -200,3 +201,14 @@ suboptimality from full convergence, and nonlinear native physical checks remain
 mandatory before any torque is issued. The saved QP is a regression alongside
 the earlier native first-LIFT case. All 29 focused checks pass; native continuation
 is still needed rather than interpreting the mathematical certificate as success.
+
+Dispatch 6 extends the released prefix to 5.600 s but encounters another
+stationary, primal-feasible barrier iterate outside the allowed objective-gap
+certificate. The solution is not to keep raising a threshold. A feasible primal
+active-set polishing backend now starts from the barrier's feasible point, uses
+SVD nullspaces of active faces, and clips every move against the original
+inequalities. It avoids requiring a strictly interior barrier path when contact
+modes become degenerate. Both saved post-separation problems and the original
+first-LIFT problem pass under the same physical constraints; all 30 focused
+checks pass. A new frozen controller must still validate the resulting physical
+continuation.
