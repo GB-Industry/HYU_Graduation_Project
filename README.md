@@ -487,16 +487,23 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-The current [contact-consistent controller architecture](docs/verification/macro1-contact-consistent-control.md)
-replaces independent root filtering with coupled raw-root motor/task projection,
-world-task continuations, persistent all-limb reference history, geometry-aware
-unloading and exact motor locks. Complete changing-root LF/RF and both hand/foot
-replay orders pass; **997/997 selected guarded checks pass with no exclusions**.
-These are conditional reference/geometry results, not observed native contacts,
-support, readiness or a climbing demonstration. No new physical episode was run.
-`configs/functional_climbing_contact_control_v1.json` proposes one staged
-three-dispatch qualification campaign; it does not authorize execution. Macro 1
-remains open, and the physical outcomes below remain historical and unchanged.
+The [contact-control native qualification](docs/verification/macro1-contact-control-qualification.md)
+at `10245cf` is now sealed: exactly two fresh LF/RF dispatches, both complete
+negatives at alignment command 974 after 973 accepted intervals. Startup passes;
+neither foot lifts off, and the conditional hand-to-foot chain is not dispatched.
+**Macro 1 remains open; no further native authority remains in this campaign.**
+
+The [integrated reference architecture](docs/verification/macro1-contact-consistent-control.md)
+and its 997-check pre-qualification snapshot remain preserved. A guarded endpoint
+assessment now excludes the next reference knot under the original motor/task/
+deadline bounds at the recorded root, while finding instantaneous rigid-model
+braking witnesses. This supports investigating dynamics-aware whole-body momentum
+and contact-force control, not wider tolerances or another local filter fix.
+The witnesses are not a stopping trajectory or a validated replacement controller.
+Post-publication verification passes **1002/1002 selected guarded checks** with
+zero failures/errors/skips/exclusions/guard violations; all four native campaign
+trees and seals verify, and all 43 executed controller modules remain unchanged.
+All earlier physical outcomes below remain historical and unchanged.
 
 **Macro Milestone 1 remains in progress: both fresh 1 ms retests stop during alignment, with successful native startup.**
 The earlier campaign stopped with three spent dispatches: one bootstrap-unconfirmed

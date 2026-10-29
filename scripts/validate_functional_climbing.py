@@ -85,7 +85,8 @@ CONTROLLER_FILES = {"src/boulder_v1/" + name + ".py" for name in (
 CLOSED_CAMPAIGN_MANIFESTS = frozenset({
     "19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a",
     "37f74b1f4acedd029470fe108e742294396af2e900cfcee69906a6e3f1a208af",
-    "b9fca2f52ae6dbf804888ddda7f815eff36337eb4eae5ecb8eec0dd571041199"})
+    "b9fca2f52ae6dbf804888ddda7f815eff36337eb4eae5ecb8eec0dd571041199",
+    "dfefea530264c29b358cc1f39e820477c06a10a6bb0ec7a05a55515d3876f5d6"})
 BOOTSTRAP_FAILURE = dict(
     manifest_sha256="19069720f26375cfa008a922b9471454cb6a056d039bce931b8354ed1609254a",
     ledger_sha256="c01f24cd492b101c91d824039e491e20ad2daeef78bf12571974d36a20c7ce57",

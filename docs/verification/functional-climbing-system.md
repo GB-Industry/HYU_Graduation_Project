@@ -2,15 +2,27 @@
 
 ## Current Verdict
 
-**Current engineering:** the [contact-consistent controller redesign](macro1-contact-consistent-control.md)
-implements coupled raw-root motor/task projection, all-limb world-task planning,
-persistent hand/foot reference state, contact-aware unloading and explicit stopped
-holds. Full changing-root foot protocols and both hand/foot replay orders pass,
-as do **997 selected guarded checks with no exclusions**. No new physics was run;
-synthetic lifecycle/force assumptions do not qualify native transfers or climbing.
-One future three-dispatch prerequisite campaign is proposed, not authorized.
+**Latest physical outcome:** the [contact-control campaign at `10245cf`](macro1-contact-control-qualification.md)
+is sealed with exactly two spent dispatches and two complete LF/RF negatives.
+Startup passes; alignment rejects command 974 after 973 intervals, before liftoff.
+The conditional hand-to-foot sequence is blocked and not reassignable. There is
+no qualifying transfer, connected climb or remaining native authority here.
 
-**IN PROGRESS: both fresh 1 ms retests are complete negatives; startup passes, alignment stops before liftoff.**
+**Current engineering:** the integrated raw-root reference architecture remains
+unchanged. Guarded endpoint analysis now excludes the next reference knot under
+the original motor/task/deadline box and finds separate instantaneous rigid-model
+braking witnesses. This supports a fundamental dynamics-aware whole-body momentum
+and contact-force formulation, not another local filter/tolerance fix.
+It is an assessment, not an implemented or native-validated replacement controller.
+The [997-check pre-qualification architecture snapshot](macro1-contact-consistent-control.md)
+and its explicitly conditional full-protocol replays remain historical evidence.
+The post-publication selection passes **1002/1002 guarded checks**, 56 shards /
+49 modules, with no failures, errors, skips, exclusions or guard violations.
+All 235 current inputs match the source freeze; the 43 controller modules and
+all four native campaign inventories/seals are unchanged. This is not a new
+native-suite pass or a physical controller refinement.
+
+**Historical campaign context:**
 This is one macro milestone, not a completed physical-climbing milestone or a new
 milestone for each controller revision. The previous native campaign is closed with
 three spent dispatches: one bootstrap-unconfirmed attempt and two complete native
@@ -26,7 +38,7 @@ approved two additional fresh attempts on a new shared three-hour clock. Those
 LF/RF retests execute at `ef10278`, each reaching 75 alignment intervals before
 command 76 rejects the coupled task-position error. Both new slots are also spent;
 the previous campaign and its accounting remain unchanged. No controller refinement
-or extra native job was performed. See the [latest qualification and engineering
+or extra native job was performed. See the [prior qualification and engineering
 report](macro1-alignment-qualification.md).
 
 Branch: `feat/functional-climbing-system`.
@@ -36,9 +48,9 @@ Engineering checkpoint: `2960a54c24c4e5c3c093fe58da01c7c0fc0549f3`.
 Native producer: `973b755`; final publication-only producer:
 `fd08b9c925ddc72bdb48e3936ffd938119ca7d9a`.
 All 40 physical source files were byte-identical across those historical producers.
-The previous architecture checkpoint is `fe33256`, based on `fa93223`. This
-continuation integrates the completed work from that checkpoint, including a new
-`contact_reference.py` module: the current physical-source inventory has 41 modules.
+The earlier architecture checkpoint is `fe33256`, based on `fa93223`. That
+continuation integrated a new `contact_reference.py` module, bringing its physical
+source inventory to 41 modules. The latest contact-controller inventory has 43.
 Compiled benchmark worlds, seeds, actuator/contact limits and closed results remain
 unchanged. Reference protocols and timing variants are explicitly declared, not
 retroactive revisions of the historical evaluation.
@@ -54,7 +66,7 @@ but it is not a qualified functional-climbing demonstration.
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
 | Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior foot negatives remain preserved | Both fresh 1 ms sources pass physical safety; both moves fail SOURCE_ALIGNMENT after 75 intervals | Coupled governor/task feasibility, fresh authorization, then actual release/touchdown/loading/readiness |
+| Recent revised foot transfers | Prior foot negatives remain preserved | Contact-controller LF/RF sources pass; both fail SOURCE_ALIGNMENT after 973 intervals | Dynamics-aware body/reference stopping, then newly authorized native release/touchdown/loading/readiness |
 | Foot timestep coverage | Historical 2 ms negatives remain unchanged | Both approved 1 ms cases are complete control negatives; 2 ms clearance remains blocked | New authorization for any native retest; no promotion/refund of earlier negatives |
 | Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
 | Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
@@ -65,11 +77,37 @@ do not validate measured-root tracking, timed preparation or a new route.
 
 ## Latest Native Outcome
 
-This is the latest **physical** result; the subsequent controller redesign has only
-nonphysical evidence. Historical native failures and spent accounting remain unchanged.
+The [contact-control qualification and formulation report](macro1-contact-control-qualification.md)
+records the latest actual physics at unchanged producer `10245cf`, not synthetic
+continuation. Each source owns 2000 native intervals and each action 973; total
+native/fatigue ownership is **5946/5946**. Both return complete negatives before
+issuing command 974, with 27 ms left in the immutable alignment horizon. Both feet
+retain source contacts; no unloading, liftoff, target acquisition or transfer
+readiness occurs. Neither safety-compliant motion nor a reference proposal is a
+completed alignment or climb.
 
-The [fresh alignment qualification](macro1-alignment-qualification.md) at `ef10278`
-is the latest physical result. Both exact preflights pass under 1800 s; both native
+The campaign's 58-file / 188540707-byte tree is sealed, independently audited and
+byte-preserved alongside all three historical native trees. Exactly two slots
+were spent; the conditional third role is blocked, not permission for a retry or
+another physical job. Original native calls cost 0.388572452 s versus 788.077101 s
+of charged episode wall; runner-to-seal elapsed is 4316.400841 s, sampled whole-tree
+peak RSS 763916288 bytes. No controller refinement occurred.
+
+The post-publication directional FK bound excludes the original next-knot task
+tube at the actual measured root by about 11.662 micrometres. Holding only the
+previous input root admits the same motor/task/deadline contract. Instantaneous
+force/torque braking witnesses suggest model-level body-control authority, but
+do not establish compliant stopping or an executable future reference trajectory.
+Investigate contact-consistent acceleration/force control with body-momentum
+feedback and prospective stopping; do not relax limits or extend deadlines.
+
+## Earlier Alignment Outcome
+
+This physical result predates the subsequently approved contact-control campaign;
+its failure artifacts and spent accounting remain unchanged.
+
+The [earlier alignment qualification](macro1-alignment-qualification.md) at `ef10278`
+remains preserved. Both exact preflights pass under 1800 s; both native
 sources pass, then both moves reject command 76 after 75 accepted alignment intervals.
 No release or later phase occurs. Native/fatigue ownership totals **4150/4150**.
 The limiting LEFT_FOOT reference error is **0.253544 mm** against the unchanged
@@ -87,7 +125,7 @@ task/motor-admissible governor contract, then separately authorized full foot
 qualification and connected execution, not another milestone or automatic retry.
 
 Post-publication negative regressions reproduce both exact command-76 rejections
-and the coupled rigid-root error without native stepping. The current selection
+and the coupled rigid-root error without native stepping. That checkpoint's selection
 passes **950/950 checks across 45 guarded shards**, zero failures/errors/skips/guard
 violations, in 1283.167 s under unchanged limits. All 226 current inputs match the
 before/after freeze; all 41 controller modules remain identical to the native

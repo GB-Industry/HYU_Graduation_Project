@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT.with_name("boulder_prototype-stage6") / ".venv/bin/python"
 # None means all locally declared TestCase classes in this explicitly named module.
 ALLOWLIST = {
+    "tests.test_contact_formulation": None,
     "tests.test_reference_control": None,
     "tests.test_contact_motion": None,
     "tests.test_contact_handoffs": None,
@@ -321,6 +322,11 @@ def install_guards():
 
 def install_io_fence(state, artifact_root=None):
     writable = (ROOT / "outputs", Path("/tmp/opencode"))
+    protected = tuple(ROOT / "outputs" / name for name in (
+        "macro1-contact-control-qualification-plan-v1", "functional-macro1-alignment-native-v1",
+        "functional-macro1-continuation-native-v1", "functional-qualification-plan-v1"))
+    if artifact_root:
+        protected += (Path(artifact_root),)
     stdlib_archive = (Path(sys.base_prefix).resolve() / "lib"
                       / f"python{sys.version_info.major}{sys.version_info.minor}.zip")
     def resolved(value, dir_fd=None):
@@ -367,7 +373,7 @@ def install_io_fence(state, artifact_root=None):
         for value, dir_fd in paths:
             if isinstance(value, (str, bytes, os.PathLike)):
                 path = resolved(value, dir_fd)
-                if ((artifact_root and path.is_relative_to(artifact_root))
+                if (any(path.is_relative_to(root) for root in protected)
                         or not any(path.is_relative_to(root) for root in writable)):
                     state.deny(f"write outside active outputs/scratch {path}")
     sys.addaudithook(audit)

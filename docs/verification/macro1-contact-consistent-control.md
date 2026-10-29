@@ -1,6 +1,16 @@
 # Macro 1: Continuous Contact-Consistent Control
 
-## Verdict And Authority
+## Subsequent Native Outcome
+
+The exact `10245cf` proposal below was subsequently approved and executed. Both
+native LF/RF cases pass startup but reject alignment command 974; neither lifts
+off, and the conditional chain is blocked. The campaign is now sealed and closed.
+See [native results and the dynamics-aware formulation decision](macro1-contact-control-qualification.md).
+The remaining sections preserve the **pre-qualification architecture/evidence
+snapshot**: their "future", "not authorized" and deferred-controller statements
+describe that earlier checkpoint, not current authority or physical success.
+
+## Pre-Qualification Verdict
 
 **Macro 1 remains IN PROGRESS.** The new explicit `tracking_mode="contact"` replaces
 the independently filtered-root reference composition with a coupled motor/task

@@ -67,10 +67,10 @@ def toy_guard_suite(kind, state):
 
 class ReliabilityRunnerTests(unittest.TestCase):
     def test_allowlist_is_explicit_and_excludes_native_classes(self):
-        self.assertEqual(len(runner.ALLOWLIST), 48)
+        self.assertEqual(len(runner.ALLOWLIST), 49)
         self.assertEqual(runner.ALLOWLIST["tests.test_contact_pipeline"],
                          ("PipelineContractTests", "ContactPipelineCliTests"))
-        self.assertTrue({"tests.test_reference_control", "tests.test_contact_motion", "tests.test_contact_handoffs",
+        self.assertTrue({"tests.test_contact_formulation", "tests.test_reference_control", "tests.test_contact_motion", "tests.test_contact_handoffs",
                           "tests.test_alignment_native_rejection", "tests.test_alignment_feedback_budget", "tests.test_backend_profile",
                           "tests.test_contact_reference", "tests.test_transfer_continuation",
                           "tests.test_source_departure_window",
@@ -455,9 +455,14 @@ class Leaf(Middle):
         for path in ("actor.zip", "actor.pt", "actor.pth", "actor.pkl", "actor.ckpt"):
             with self.subTest(path=path), self.assertRaises(runner.NonphysicalViolation):
                 audit("open", (path, "r", os.O_RDONLY))
-        for path in ("/synthetic-old-artifacts/result.json", str(runner.ROOT / "src/immutable.py")):
+        closed = [runner.ROOT / "outputs" / name / "execution.json" for name in (
+            "macro1-contact-control-qualification-plan-v1", "functional-macro1-alignment-native-v1",
+            "functional-macro1-continuation-native-v1", "functional-qualification-plan-v1")]
+        for path in ("/synthetic-old-artifacts/result.json", runner.ROOT / "src/immutable.py", *closed):
             with self.subTest(path=path), self.assertRaises(runner.NonphysicalViolation):
                 audit("open", (path, "w", os.O_WRONLY))
+        for path in closed:
+            audit("open", (path, "r", os.O_RDONLY))
         audit("open", (str(runner.ROOT / "outputs/new-report.json"), "w", os.O_WRONLY))
         audit("open", ("/tmp/opencode/synthetic.npz", "r", os.O_RDONLY))
         audit("open", ("/synthetic-old-artifacts/report.json", "r", os.O_RDONLY))
