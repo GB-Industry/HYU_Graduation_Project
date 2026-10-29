@@ -80,6 +80,8 @@ goal readiness and measured body progression.
 | 15, LF | Fixed braking reserve, producer `b13e41a` | Extends UNLOAD to 4.525 s; a later response mismatch exceeds the fixed hinge reserve | 4525 / 4525 |
 | 16, LF | Adaptive braking tightening, producer `a3aa610` | Extends UNLOAD to 5.031 s; absolute hinge-braking formulation conflicts with moving body intent | 5031 / 5031 |
 | 17, LF | Phase-consistent policy, producer `7dd59e8` | Source succeeds; nonlinear mode change followed by an unresolved tightened local QP at 5.012 s | 5012 / 5012 |
+| 18, LF | Active-set-scoped model error, producer `ec26339` | Same source-contact transition remains unresolved at 5.014 s; no complete foot transfer | 5014 / 5014 |
+| 19, RF | Unchanged `ec26339` mirrored holdout | Reproduces the 5.014 s unloading failure without controller tuning | 5014 / 5014 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -481,3 +483,21 @@ unchanged inventories for the four original closed campaigns, and exact agreemen
 with persistent macro dispatch accounting. Its receipt is
 `outputs/macro1-evidence-audit-v18-pre/report.json`; it performs zero simulation
 steps and does not reinterpret historical physical qualifications.
+
+The final candidate's selected regression passes 1039/1039 checks across 57
+shards, zero failures/errors/skips/guard violations, unchanged sources, 1419.47 s
+wall and 1820340224 B sampled process-tree RSS. Receipt:
+`outputs/macro1-current-regression-v18/report.json`. Dispatches 18 and 19 then
+reproduce the source-contact transition failure on LF and RF respectively at
+5.014 s. Source/alignment/readiness are successful; neither foot reaches release,
+landing, full loading or final transfer readiness in this candidate. Both remain
+complete negatives. The earlier released prefixes remain historical partials,
+not inherited qualification for this controller.
+
+No further per-prefix controller adjustment is scheduled. The last native slot
+tests one independent right-hand transfer using the unchanged controller via
+`configs/functional_climbing_hand_comparison_v1.json`. It is a prerequisite-scope
+comparison, not a substitute climbing demonstration or waiver of LF/RF gates.
+The connected hand-foot and functional C programs remain blocked because both
+foot qualifications are absent. All attempts continue to use the same persistent
+macro ledger; there is no new native allowance.

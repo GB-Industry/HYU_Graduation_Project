@@ -87,6 +87,13 @@ class WholeBodyQPTests(unittest.TestCase):
         self.assertTrue(all(j["dynamics"]["support_stabilization"] for j in stabilized["jobs"]))
         for old, new in zip(revised["jobs"], stabilized["jobs"]):
             self.assertEqual({k: v for k, v in old.items() if k != "dynamics"}, {k: v for k, v in new.items() if k != "dynamics"})
+        hand = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_hand_comparison_v1.json")
+        validate_config(hand)
+        self.assertFalse(hand["native_authorized"] or hand["training_authorized"])
+        self.assertEqual(len(hand["jobs"]), 1)
+        self.assertEqual(hand["jobs"][0]["dynamics"], stabilized["jobs"][0]["dynamics"])
+        self.assertEqual(hand["jobs"][0]["qualification_scope"], "prerequisite")
+        self.assertEqual(hand["jobs"][0]["moves"], [["RIGHT_HAND", "reach_target"]])
 
     def test_qualifier_never_confuses_a_motor_guide_with_static_admission(self):
         from scripts.functional_climbing_support import _source_reference_valid
