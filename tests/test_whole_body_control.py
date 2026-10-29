@@ -283,30 +283,33 @@ class RecordedWholeBodyTests(unittest.TestCase):
         self.assertFalse(self.solve().metadata["continuous_braking"])
 
     def test_saved_native_braking_face_uses_tightening_not_relaxed_acceptance(self):
-        root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0014-support-stabilized-control"
-        if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
-            self.skipTest("Native braking-face observation is not installed")
-        b, data, manager, record, state = recorded_case("LF-support-1ms", root, warmstart=True)
-        terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
-        supplied = terminal["path_tracking"]["rejected_proposal"]["metadata"]
-        frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
-                  for l, v in supplied["controller_targets"].items()}
-        previous = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
-                    for l, v in state["task_frames"].items()}
-        intent = terminal["load_intent"]
-        dynamics = supplied["dynamics"]
-        before = _integration_state(b.model, data).tobytes()
-        proposal = solve_whole_body(b.model, data, manager, frames, supplied["root_target"],
-            terminal["q_ref"], terminal["qd_ref"], previous_frames=previous, moving=Limb.LEFT_FOOT,
-            moving_weight=intent["moving_weight"], moving_normal_force_N=intent["moving_normal_force_target_N"],
-            moving_support_required=intent["moving_weight"] > .05,
-            root_velocity_target=dynamics["root_velocity_target"], root_acceleration_target=dynamics["root_acceleration_target"],
-            spec=DynamicsSpec(**record["job"]["dynamics"]))
-        self.assertTrue(proposal.feasible, proposal.reason)
-        future = data.qvel + .25 * np.asarray(proposal.metadata["integration_acceleration"])
-        self.assertLessEqual(np.max(np.abs(future[6:])), .1 + 1e-9)
-        self.assertEqual(proposal.metadata["braking_hinge_numerical_reserve_rad_s"], 1e-6)
-        self.assertEqual(_integration_state(b.model, data).tobytes(), before)
+        for name in ("0014-support-stabilized-control", "0015-braking-reserved-control"):
+            root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns" / name
+            if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
+                self.skipTest("Native braking-face observation is not installed")
+            b, data, manager, record, state = recorded_case("LF-support-1ms", root, warmstart=True)
+            terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
+            supplied = terminal["path_tracking"]["rejected_proposal"]["metadata"]
+            frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                      for l, v in supplied["controller_targets"].items()}
+            previous = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                        for l, v in state["task_frames"].items()}
+            intent = terminal["load_intent"]
+            dynamics = supplied["dynamics"]
+            before = _integration_state(b.model, data).tobytes()
+            proposal = solve_whole_body(b.model, data, manager, frames, supplied["root_target"],
+                terminal["q_ref"], terminal["qd_ref"], previous_frames=previous, moving=Limb.LEFT_FOOT,
+                moving_weight=intent["moving_weight"], moving_normal_force_N=intent["moving_normal_force_target_N"],
+                moving_support_required=intent["moving_weight"] > .05,
+                root_velocity_target=dynamics["root_velocity_target"], root_acceleration_target=dynamics["root_acceleration_target"],
+                spec=DynamicsSpec(**record["job"]["dynamics"]))
+            self.assertTrue(proposal.feasible, proposal.reason)
+            future = data.qvel + .25 * np.asarray(proposal.metadata["integration_acceleration"])
+            self.assertLessEqual(np.max(np.abs(future[6:])), .1 + 1e-9)
+            self.assertEqual(proposal.metadata["braking_hinge_numerical_reserve_rad_s"], 1e-6)
+            if name.startswith("0015"):
+                self.assertGreater(max(proposal.metadata["braking_hinge_tightening_rad_s"]), 1e-6)
+            self.assertEqual(_integration_state(b.model, data).tobytes(), before)
 
     def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):
         root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0002-support-transfer"

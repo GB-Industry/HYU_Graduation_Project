@@ -646,6 +646,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         last_reason = "No bounded nonlinear response admitted"
         x = np.clip(baseline_torque / physical, -ceiling / physical, ceiling / physical)
         trust_radius, feasibility_restorations = spec.trust_fraction, 0
+        braking_reserve = np.full(model.nu, 1e-6)
         for refinement in range(spec.refinements):
             y = response(x * physical)
             jacobian = np.empty((len(y), model.nu))
@@ -675,12 +676,13 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 slab(np.eye(model.nu)[i], 0., max(-ceiling[i] / physical[i], x[i] - trust_radius),
                      min(ceiling[i] / physical[i], x[i] + trust_radius))
             # One-interval velocity/ROM barriers, not certified future stopping.
-            for q, v in zip(qi, vi):
+            for motor, (q, v) in enumerate(zip(qi, vi)):
                 slab(dt * step_jacobian[v], data.qvel[v] + dt * step_bias[v], -1., 1.)
                 if stop_horizon is not None:
                     # Tighten the linearized bound; never widen nonlinear/native
                     # acceptance to hide response-map roundoff at a binding face.
-                    slab(stop_horizon * step_jacobian[v], data.qvel[v] + stop_horizon * step_bias[v], -.10 + 1e-6, .10 - 1e-6)
+                    slab(stop_horizon * step_jacobian[v], data.qvel[v] + stop_horizon * step_bias[v],
+                        -.10 + braking_reserve[motor], .10 - braking_reserve[motor])
                 j = int(model.dof_jntid[v])
                 if model.jnt_limited[j]:
                     slab(dt ** 2 * step_jacobian[v], data.qpos[q] + dt * data.qvel[v] + dt ** 2 * step_bias[v],
@@ -846,6 +848,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 integration_prediction="Original implicitfast linear-damping modified mass and semi-implicit position",
                 support_stabilization=spec.support_stabilization, continuous_braking=continuous_braking,
                 braking_hinge_numerical_reserve_rad_s=1e-6 if stop_horizon is not None else None,
+                braking_hinge_tightening_rad_s=tuple(braking_reserve) if stop_horizon is not None else (),
                 braking_body_scope="Body-intent velocity error" if continuous_braking else "Absolute readiness velocity",
                 support_slip_prediction_scope="Instantaneous contact-point acceleration over dt/task horizon; not future no-slip certification",
                 future_stopping_certified=False)
@@ -854,6 +857,11 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     raise ValueError("Live integration state changed during command query")
                 return DynamicsCommand(True, "Nonlinear instantaneous native response admitted", tuple(candidate * physical),
                                        tuple(evaluated[:model.nv]), metadata)
+            if stop_horizon is not None:
+                # Measured model error tightens the NEXT bounded refinement;
+                # increasing a gate's tolerance would do the opposite.
+                braking_reserve = np.maximum(braking_reserve,
+                    1e-6 + 2. * stop_horizon * np.abs(step_acceleration[vi] - predicted_step_acceleration[vi]))
             x, last_reason = candidate, "; ".join(reasons)
         raise ValueError("DYNAMICS_UNRESOLVED: " + last_reason)
     except (ValueError, TypeError, KeyError, FloatingPointError, np.linalg.LinAlgError) as error:

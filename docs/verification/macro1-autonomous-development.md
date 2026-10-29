@@ -77,6 +77,7 @@ goal readiness and measured body progression.
 | 12, LF | Bounded trust restoration, producer `2b30fa2` | Contact-mode boundary crossed; feasible near-boundary QP exits before deadline fallback at 7.738 s | 7738 / 7738 |
 | 13, LF | Boundary-exit certification, producer `2197d3f` | Extends to 7.779 s; body/hinge speeds approach physical ceilings and the next proposal rejects | 7779 / 7779 |
 | 14, LF | Support-stabilized policy, producer `284548e` | Gentle early UNLOAD; nonlinear braking-face roundoff rejects at 3.836 s | 3836 / 3836 |
+| 15, LF | Fixed braking reserve, producer `b13e41a` | Extends UNLOAD to 4.525 s; a later response mismatch exceeds the fixed hinge reserve | 4525 / 4525 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -401,3 +402,16 @@ motion limits and readiness limits remain unchanged; no safety tolerance is
 widened. An exact saved-state/warmstart regression verifies the command before
 another native attempt, without integration or live-state adoption.
 All 37 focused controller checks pass with no skips or guard violations.
+
+Dispatch 15 extends the support-stabilized prefix to 4.525 s, with actual root
+speed 0.04814 m/s and hinge speed 0.09714 rad/s, below safety ceilings. Another
+hinge's projected braking speed reaches 0.100000496 rad/s despite the fixed
+linearization reserve. A larger arbitrary constant is not the next policy.
+Instead, each remaining nonlinear refinement tightens its per-hinge braking
+constraint from the measured acceleration-map discrepancy, with a factor-two
+error reserve plus the original numerical floor. All constraints still use the
+original strict nonlinear gate, and there are still at most three native-response
+refinements. The earlier and later native braking faces are both guarded
+regressions; their saved states are not stepped or adopted live.
+All 37 focused checks pass with no skips or guard violations; the later saved
+observation reports nonzero adaptive tightening above the numerical floor.
