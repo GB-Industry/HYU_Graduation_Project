@@ -520,7 +520,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         discrete_map = np.linalg.solve(mass + dt * np.diag(model.dof_damping), mass)
         # Force cones alone do not prevent compliant stance-point slip. Retain
         # observed contact kinematics, including edge points that can gain load.
-        slip_maps, observed_points, patch_points = [], 0, 0
+        slip_maps, patch_maps, observed_points, patch_points = [], [], 0, 0
         for limb, hold in supports.items():
             if limb.is_hand:
                 continue
@@ -528,17 +528,33 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             observed_points += len(contacts)
             shoe = model.geom(limb.value.lower() + "_geom")
             rotation = scratch.geom(shoe.id).xmat.reshape(3, 3)
-            normal = np.asarray(canonical_geometry(manager.scene.region(hold)).foot_surface_frame.normal)
-            points = [(np.asarray(c.point), np.asarray(c.normal)) for c in contacts]
+            geometry = canonical_geometry(manager.scene.region(hold))
+            surface = geometry.foot_surface_frame
+            normal = np.asarray(surface.normal)
+            points = [(np.asarray(c.point), np.asarray(c.normal), False) for c in contacts]
             if contacts:
-                if shoe.type[0] != mujoco.mjtGeom.mjGEOM_BOX:
-                    raise ValueError("Stance-patch guards require the original box shoes")
-                # Guard the complete sole even when MuJoCo's current manifold
-                # collapses to a pivot. These points confer NO contact force.
-                points.extend((scratch.geom(shoe.id).xpos + rotation @ (shoe.size * (sx, sy, -1.)), normal)
-                    for sx, sy in ((-1., -1.), (-1., 1.), (1., -1.), (1., 1.)))
-                patch_points += 4
-            for point, normal in points:
+                if shoe.type[0] != mujoco.mjtGeom.mjGEOM_BOX or geometry.shape != "box":
+                    raise ValueError("Stance-patch guards require the original box shoes/holds")
+                # Clip the sole to the hold footprint. Plane-gap constraints on
+                # overhanging toes/heels would invent a nonexistent support.
+                surface_rotation = np.asarray(surface.rotation)
+                polygon = [surface_rotation.T @ (scratch.geom(shoe.id).xpos
+                    + rotation @ (shoe.size * (sx, sy, -1.)) - surface.position)
+                    for sx, sy in ((-1., -1.), (1., -1.), (1., 1.), (-1., 1.))]
+                for axis in (0, 1):
+                    for side in (-1., 1.):
+                        clipped = []
+                        for previous, current in zip(polygon[-1:] + polygon[:-1], polygon):
+                            before, after = side * previous[axis] <= geometry.size[axis], side * current[axis] <= geometry.size[axis]
+                            if before != after:
+                                fraction = (side * geometry.size[axis] - previous[axis]) / (current[axis] - previous[axis])
+                                clipped.append(previous + fraction * (current - previous))
+                            if after:
+                                clipped.append(current)
+                        polygon = clipped
+                points.extend((np.asarray(surface.position) + surface_rotation @ point, normal, True) for point in polygon)
+                patch_points += len(polygon)
+            for point, normal, patch in points:
                 jac, drift = np.zeros((3, model.nv)), np.zeros((3, model.nv))
                 for name, sign in ((limb.value.lower() + "_geom", 1.), ("geom_" + hold, -1.)):
                     body = int(model.geom(name).bodyid[0])
@@ -549,6 +565,10 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     drift += sign * dp
                 tangent = np.linalg.svd(np.eye(3) - np.outer(normal, normal))[0][:, :2].T
                 slip_maps.append((tangent @ jac, tangent @ drift @ data.qvel))
+                if patch and limb != moving:
+                    patch_maps.append((normal @ jac, float(normal @ drift @ data.qvel),
+                        float(normal @ (point - surface.position))))
+        metadata["stance_patch_input_gap_range_m"] = (min(p[2] for p in patch_maps), max(p[2] for p in patch_maps)) if patch_maps else None
         # Kinematics are torque independent at this input. No live qacc is used.
         acceleration_rows, demands, weights = [], [], []
         error = np.zeros(model.nv)
@@ -679,6 +699,13 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     for direction in ((1., 0.), (math.sqrt(.5), math.sqrt(.5)), (0., 1.), (-math.sqrt(.5), math.sqrt(.5))):
                         cap = .01 * math.cos(math.pi / 8.)
                         slab(np.asarray(direction) @ velocity_map, np.asarray(direction) @ offset, -cap, cap)
+            # Anticipate loss of the compressed stance patch, rather than only
+            # reacting once the native manifold has collapsed to a pivot. Cold
+            # zero-gap construction must first settle before long-horizon holds.
+            for normal_jac, normal_drift, gap in patch_maps:
+                for horizon in ((dt, spec.task_response_s) if gap < -1e-6 else (dt,)):
+                    offset = gap + horizon * normal_jac @ data.qvel + horizon ** 2 * (normal_jac @ step_bias + .5 * normal_drift)
+                    slab(horizon ** 2 * normal_jac @ step_jacobian, offset, -.001 + 1e-6, 1e-6)
             # Supporting planes are refined until exact hand balls/root norms pass.
             for cuts in range(8):
                 candidate, qp = solve_qp(objective, rhs, a, b, max_iterations=spec.qp_iterations)
@@ -749,6 +776,11 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 for slip_jac, slip_drift in slip_maps for horizon in (dt, spec.task_response_s)), default=0.)
             if support_slip > .01 + 1e-9:
                 reasons.append("Copied-state stance-point tangential velocity exceeds no-slip barrier")
+            patch_gaps = [gap + horizon * normal_jac @ data.qvel + horizon ** 2 * (normal_jac @ step_acceleration + .5 * normal_drift)
+                for normal_jac, normal_drift, gap in patch_maps
+                for horizon in ((dt, spec.task_response_s) if gap < -1e-6 else (dt,))]
+            if any(gap < -.001 + 1e-6 - 1e-9 or gap > 1e-6 + 1e-9 for gap in patch_gaps):
+                reasons.append("Copied-state stance patch leaves its original compliant-contact envelope")
             if any(model.jnt_limited[j] and not model.jnt_range[j, 0] <= p <= model.jnt_range[j, 1]
                    for j, p in zip(joints, next_position)):
                 reasons.append("Copied-state next-ROM heuristic")
@@ -770,6 +802,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 force_schedule_hard=spec.force_schedule_hard, root_velocity_target=tuple(root_velocity),
                 root_acceleration_target=tuple(root_acceleration),
                 support_contact_points=observed_points, support_patch_guard_points=patch_points,
+                predicted_stance_patch_gap_range_m=(min(patch_gaps), max(patch_gaps)) if patch_gaps else None,
                 support_slip_velocity_bound_m_s=support_slip,
                 integration_acceleration=tuple(step_acceleration), predicted_next_velocity=tuple(next_velocity),
                 integration_prediction="Original implicitfast linear-damping modified mass and semi-implicit position",

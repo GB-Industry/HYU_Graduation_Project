@@ -185,6 +185,9 @@ class RecordedWholeBodyTests(unittest.TestCase):
         self.assertGreaterEqual(proposal.metadata["support_contact_points"], 3)
         self.assertEqual(proposal.metadata["support_patch_guard_points"], 4)
         self.assertLessEqual(proposal.metadata["support_slip_velocity_bound_m_s"], .01 + 1e-9)
+        lo, hi = proposal.metadata["predicted_stance_patch_gap_range_m"]
+        self.assertGreaterEqual(lo, -.001 + 1e-6 - 1e-9)
+        self.assertLessEqual(hi, 1e-6 + 1e-9)
         self.assertEqual(_integration_state(b.model, data).tobytes(), before)
 
     def test_implicitfast_velocity_prediction_uses_modified_mass_without_stepping(self):
@@ -411,7 +414,7 @@ class RecordedWholeBodyTests(unittest.TestCase):
         job = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_dynamics_v1.json")["jobs"][0]
         result = preflight_job(job, baseline_only=True, controller_source_sha256="a" * 64)
         self.assertTrue(result["complete"], result["gaps"])
-        self.assertTrue(result["dynamics_source_command"]["feasible"])
+        self.assertTrue(result["dynamics_source_command"]["feasible"], result["dynamics_source_command"]["reason"])
         self.assertFalse(result["native_dispatch_ready"] or result["physical_success"])
         self.assertEqual(result["native_steps"], 0)
 

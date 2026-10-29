@@ -71,6 +71,7 @@ goal readiness and measured body progression.
 | 6, LF | Certified realtime iterate, producer `93722a5` | Separation repeats without recontact; next barrier problem exceeds the objective-gap bound | 5600 / 5600 |
 | 7, LF | Feasible active-set polishing, producer `48c0e91` | Reaches 7.743 s with source non-recontact; actual stance-point slip aborts during LIFT | 7743 / 7743 |
 | 8, LF | Measured-point velocity barriers, producer `d8bb9b1` | Stance manifold changes from one input point to four loaded endpoint points; native slip aborts at 7.741 s | 7741 / 7741 |
+| 9, LF | Discrete full-sole guards, producer `c3b5c66` | Velocity prediction matches native; full-sole control rejects the next QP before the pivot/slip boundary at 7.736 s | 7736 / 7736 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -265,3 +266,39 @@ velocity prediction errors are retained per completed foot interval to distingui
 solver error, discretization and subsequent contact changes.
 All 32 focused checks pass, including an independent modified-mass algebra check
 and saved native stance observation, without integration or guard violations.
+
+Dispatch 9 confirms the discrete velocity algebra: the last native interval's
+maximum predicted/actual velocity difference is 6.2e-16. The controller then
+fails closed with nonzero primal QP violation at 7.736 s, while actual root and
+hinge speeds remain low and the stance foot has not tripped its slip gate. This
+is a bounded unresolved local problem, not global physical infeasibility. Sole
+velocity protection alone arrives too late at the patch/pivot mode boundary.
+
+The next candidate adds stance-sole normal-gap control over the same next-step
+and task horizons, retaining a 1 micrometre numerical margin from the original
+1 mm penetration ceiling and a 1 micrometre numerical construction allowance at
+exact zero-gap source entry. Actual native contact/force requirements are unchanged.
+It excludes the transitioning foot. This
+anticipates loss of compression instead of waiting for a pivot, and still uses
+only real motor torque, native force response and authoritative actual-contact
+audits. Extrapolated gap bounds remain local control heuristics, not a future
+contact-mode certificate or foot weld.
+
+Initial nonphysical source checks reject a full-sole plane-gap formulation:
+overhanging toe/heel corners are not actual hold-support locations. The candidate
+now clips the sole polygon to the hold's finite footprint before building patch
+guards. The gap envelope applies only to possible real support locations, not an
+imaginary infinite plane. All failed source checks remain preserved and charged;
+no new native dispatch has been spent for these rejected formulations.
+
+The stricter patch policy also rejects cold-source construction when it demands
+the entire task-horizon penetration bound before compliant support has settled.
+A full-torque trust-domain diagnostic does not resolve that rejection and is not
+retained as production behavior. The next-step envelope remains unconditional;
+the longer normal-gap horizon activates only at already compressed patch points.
+This permits original zero-gap source construction without predicting constant
+settling acceleration for 0.12 seconds. Native preload, sustained readiness,
+force/slip predicates and the original optimizer trust radius remain unchanged.
+All 32 focused checks pass for this formulation, with no skips or guard
+violations. The unsuccessful geometry and trust-domain checks remain separate
+negative receipts; none consumes an additional native dispatch.
