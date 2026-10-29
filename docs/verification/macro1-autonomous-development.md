@@ -65,6 +65,7 @@ goal readiness and measured body progression.
 | --- | --- | --- | --- |
 | 1, LF | Original DynamicsSpec, producer `b42f21f` (controller unchanged from `87ba30e`) | Complete negative in UNLOAD, before separation | 4841 / 4841 |
 | 2, LF | Support-referenced body transfer, producer `5c2c4ef` | Complete negative, numerical copied-solve consistency rejection 52 ms into UNLOAD | 3553 / 3553 |
+| 3, LF | Original-settings refined oracle, producer `8d7608c` | Full UNLOAD gate passes at 1.434 N; nominal flight-entry contract rejects before LIFT | 5501 / 5501 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -141,3 +142,21 @@ exact native endpoint is now admitted with residual 5.33e-14 and unchanged
 saved-warmstart regression, state/model immutability and physical capability
 checks. Another actual LF evaluation is still required; the negative is not
 retroactively promoted.
+
+## Flight Interface
+
+Dispatch 3 completes the original full load-transfer interval without the prior
+numerical rejection. The body follows the authored support intent and the moving
+foot reaches **1.434 N own-source normal force**, below the unchanged 5 N launch
+threshold. The other contacts remain valid; no physical source separation has
+yet occurred. The next phase's geometric planner rejects because its legacy
+`begin == measured FK` precondition was applied to an accepted desired task.
+
+The dynamics backend already constructs a separate geometric planning seed whose
+FK equals that task. It now supplies that same nominal seed to the geometric
+planner, rather than labelling desired geometry as the actual measured frame.
+The actual native state, accepted motor guide and torque history are not changed.
+A guarded reconstruction of the saved unloaded endpoint admits the full nominal
+flight program and its 1100-knot departure bridge. This remains a kinematic
+program, not actual liftoff. The next physical dispatch must verify separation,
+source non-recontact, landing and full loading under the original native gates.

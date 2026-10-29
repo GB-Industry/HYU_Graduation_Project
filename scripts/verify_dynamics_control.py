@@ -62,7 +62,7 @@ def recorded_case(name="LF-contact-1ms", native=NATIVE, warmstart=False):
     return bundle, data, manager, record, state
 
 
-def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False, body_transfer=False, solver_numerics=False):
+def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False, body_transfer=False, solver_numerics=False, foot_plan=False):
     import numpy as np
     from boulder_v1.contact_geometry import Frame
     from boulder_v1.schema import Limb
@@ -105,6 +105,25 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
                 raise ValueError("Controller query modified a recorded observation")
             results.append(dict(row=i, time_s=data.time, feasible=proposal.feasible, reason=proposal.reason,
                 metadata=dict(proposal.metadata)))
+    flight = None
+    if foot_plan:
+        from boulder_v1.foot_planning import FootPathSpec, plan_foot_path
+        from boulder_v1.contact_reference import ContactContinuationSpec
+        from boulder_v1.contact_geometry import canonical_geometry
+        from boulder_v1.geometry_preflight import contact_pairs
+        moving, hold = record["job"]["moves"][0]
+        moving = Limb(moving)
+        desired = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"]))) for l, v in state["task_frames"].items()}
+        seed = nominal_world_seed(bundle.model, terminal["q_ref"], data.qpos[:7], desired)
+        contacts = {Limb(l): h for l, h in state["contact_ids"].items()}
+        plan = plan_foot_path(bundle.model, seed, moving, desired[moving], canonical_geometry(bundle.scene.region(hold)).foot_frame,
+            FootPathSpec(**record["job"]["foot_path"]), dt=float(bundle.model.opt.timestep), initial_velocity=terminal["qd_ref"],
+            measured_qpos=seed, allowed_pairs=contact_pairs(bundle.model, {l:h for l,h in contacts.items() if l != moving}),
+            source_pair=contact_pairs(bundle.model, {moving:contacts[moving]})[0], target_pair=contact_pairs(bundle.model, {moving:hold})[0],
+            reference_continuation=ContactContinuationSpec(**record["job"]["reference_continuation"]),
+            reference_world_velocity=state["task_twists"][moving.value])
+        flight = dict(feasible=plan.feasible, reason=plan.reason, classification=plan.classification,
+            bridge_knots=len(plan.bridge_qpos), scope="Nominal task program only; accepted motor guide and native measured state are not replaced")
     numerics = None
     if solver_numerics:
         import copy
@@ -168,6 +187,7 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
     return dict(case=name, independent_observations=results, all_admitted=all(r["feasible"] for r in results),
         body_transfer_geometry=body_geometry,
         solver_numerics=numerics,
+        nominal_flight_plan=flight,
         scope="Saved qpos/qvel/ctrl/equalities; terminal posture guide and capacities held for ablation; zero warmstart, not literal native-force replay or accepted reference stream",
         native_steps=0, native_episodes=0, physical_success=False)
 
@@ -182,6 +202,7 @@ def main():
     parser.add_argument("--soft-force", action="store_true")
     parser.add_argument("--body-transfer", action="store_true")
     parser.add_argument("--solver-numerics", action="store_true")
+    parser.add_argument("--foot-plan", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -205,7 +226,7 @@ def main():
         try:
             for name in args.jobs:
                 results.append(verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
-                    soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics))
+                    soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics, foot_plan=args.foot_plan))
         except BaseException as error:
             errors.append(f"{type(error).__name__}: {error}")
     if sources != source_hashes() or any(inventory(p) != preserved[str(p)] for p in protected) or guards.violations or budget.exceeded:

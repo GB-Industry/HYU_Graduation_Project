@@ -1199,7 +1199,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             world_velocity = reference_twist(model, data.qpos, qref, qdref, request.limb, data.qvel[:6])
         plan = plan_foot_path(
             model, planning_seed, request.limb, begin, frame, request.path, dt=dt,
-            initial_velocity=qdref, measured_qpos=data.qpos,
+            initial_velocity=qdref, measured_qpos=planning_seed if dynamics is not None else data.qpos,
             allowed_pairs=contact_pairs(model, supports),
             source_pair=contact_pairs(model, {request.limb: request.source})[0],
             target_pair=contact_pairs(model, {request.limb: request.target})[0], phase=phase,
