@@ -58,3 +58,52 @@ regression counts are not functional completion. Native outcomes, architectural
 decisions, resource costs and demonstration artifacts will be recorded as they
 are produced. The target remains an actual continuous hand/foot climb with stable
 goal readiness and measured body progression.
+
+## Native Evidence
+
+| Macro Dispatch | Controller | Actual Result | Native / Fatigue Intervals |
+| --- | --- | --- | --- |
+| 1, LF | Original DynamicsSpec, producer `b42f21f` (controller unchanged from `87ba30e`) | Complete negative in UNLOAD, before separation | 4841 / 4841 |
+
+The first child campaign is sealed at
+`outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
+errors. Source holds 2000 intervals and succeeds with sustained readiness. All
+1000 alignment commands complete, then another fresh readiness window succeeds.
+UNLOAD executes 1340 intervals before the next proposal rejects at native time
+4.841 s. No source separation, landing or transfer success is claimed.
+
+Actual whole-source peak root linear/angular speeds are 0.001029 m/s /
+0.000791 rad/s; peak hinge speed 0.108261 rad/s. Action peaks are 0.000323 m/s /
+0.0000313 rad/s and 0.006723 rad/s. All are within the original safety limits.
+There are no measured ROM, motor, warning, clock, external-force or root-actuation
+violations. At rejection the moving foot still carries 96.189 N and the other
+749.289 N. The right elbow is at its 98% engineering reserve: 63.70 / 65 Nm.
+
+The immediate rejection is **not** a physical force-capacity failure. The internal
+scheduled normal-force ceiling is 95.870586 N, while the nonlinear copied-state
+response is 95.870597 N, about eleven micro-Newtons higher. Its full dynamics
+residual is about 1.14e-13; all physical force/actuator constraints pass. An owned
+scratch reconstruction reproduces this rejection; changing the schedule to a
+soft tracking objective admits a physical-limit-checked instantaneous command,
+with 97.057 N moving-foot load. This does not prove successful unloading.
+
+The native body was nearly immobile while load shifted through asymmetrical arm
+reactions, exhausting right-elbow headroom. The next formulation therefore treats
+normal-force schedules as tracking goals rather than physical upper capacities,
+and authors a horizontal support-referenced COM/body progression. Desired body
+velocity/acceleration feedforward avoids forcing a moving body guide through a
+stationary-target regulator. The 1 mm geometry, physical speed, ROM, actuator,
+friction, grip, fatigue, release-window and readiness gates are unchanged.
+
+The largest requested support shift has an abdomen/right-forearm collision in
+nominal geometry. A bounded deterministic geometric candidate search rejects it
+and selects a clear smaller shift; no collision allowance is widened. The
+observed-state check selects about +47.85 mm X / +27.18 mm Y over two seconds,
+with unchanged height. These are planned intent and sampled geometry, not a new
+physical body movement. Native evaluation remains necessary.
+
+Candidate configuration: `configs/functional_climbing_support_transfer_v2.json`.
+Its optional fields explicitly select soft force tracking and a support-bias
+policy; the original v1 configuration and receipt semantics remain preserved.
+The revised candidate must earn its own foot qualifications. Both unsuccessful
+and successful nonphysical diagnostic receipts remain in the single macro ledger.

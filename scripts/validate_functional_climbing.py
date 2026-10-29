@@ -304,7 +304,8 @@ def validate_config(config, *, generation=False):
                  "Contact control requires explicit alignment/capture deadlines")
         if "dynamics" in job:
             dynamics = job["dynamics"]
-            require(isinstance(dynamics, dict) and set(dynamics) == set(DYNAMICS_FIELDS)
+            require(isinstance(dynamics, dict) and set(DYNAMICS_FIELDS) <= set(dynamics)
+                    and set(dynamics) <= set(DYNAMICS_FIELDS) | {"force_schedule_hard", "support_bias_fraction"}
                     and path["tracking_mode"] == "contact" and "reference_continuation" in job,
                     "Dynamics requires explicit complete controller spec and contact world-task history")
             require(all(number(dynamics[k], positive=True) for k in DYNAMICS_FIELDS
@@ -314,6 +315,9 @@ def validate_config(config, *, generation=False):
                     and type(dynamics["refinements"]) is int and 1 <= dynamics["refinements"] <= 4
                     and type(dynamics["qp_iterations"]) is int and 1 <= dynamics["qp_iterations"] <= 200,
                     "Invalid bounded dynamics controller parameters")
+            require(type(dynamics.get("force_schedule_hard", True)) is bool
+                    and number(dynamics.get("support_bias_fraction", 0.)) and dynamics.get("support_bias_fraction", 0.) <= 1.,
+                    "Invalid force-tracking/body-transfer policy")
         moves, goals = job["moves"], job["goal_contacts"]
         require(isinstance(moves, list) and 1 <= len(moves) <= 8 and all(isinstance(m, list) and len(m) == 2
             and isinstance(m[0], str) and m[0] in LIMBS and isinstance(m[1], str) and m[1].strip() for m in moves), "Declare explicit moves")

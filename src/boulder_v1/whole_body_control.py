@@ -31,6 +31,8 @@ class DynamicsSpec:
     trust_fraction: float = .35
     refinements: int = 3
     qp_iterations: int = 80
+    force_schedule_hard: bool = True
+    support_bias_fraction: float = 0.
 
     def __post_init__(self):
         for name in ("body_response_s", "task_response_s", "momentum_response_s", "stopping_horizon_s", "linearization_step_Nm"):
@@ -45,6 +47,8 @@ class DynamicsSpec:
             raise ValueError("Require 1..4 bounded native-response refinements")
         if type(self.qp_iterations) is not int or not 1 <= self.qp_iterations <= 200:
             raise ValueError("Require 1..200 bounded QP iterations")
+        if type(self.force_schedule_hard) is not bool or type(self.support_bias_fraction) not in (int, float) or not 0 <= self.support_bias_fraction <= 1:
+            raise ValueError("Invalid force-tracking/support-transfer policy")
 
 
 _dynamics = ContextVar("boulder_whole_body_control", default=None)
@@ -144,6 +148,51 @@ def geometric_planning_reference(model, scene, profile, reference, **capacity_kw
         replace(scene, start_configuration=dict(reference.contact_intent)), profile, seed,
         reference.contact_intent, **capacity_kwargs)
     return planned
+
+
+def support_transfer_guide(model, data, manager, moving, roots, dt, duration, fraction):
+    """Phase-authored horizontal COM transfer, not a recaptured feedback target."""
+    from .contact_motion import RootReferenceGuide
+    from .support import fresh_data
+    from .single_hand import minimum_jerk
+    from .contact_motion import reference_frames
+    from .geometry_preflight import contact_pairs, inspect_pose_geometry
+    base = RootReferenceGuide(roots, dt, float(data.time))
+    count = round(duration / dt)
+    roots = [np.asarray(base.at(float(data.time) + i * dt)).copy() for i in range(count + 1)]
+    opposite = Limb.RIGHT_FOOT if moving == Limb.LEFT_FOOT else Limb.LEFT_FOOT
+    stance = manager.contact_snapshot().feet[opposite]
+    points = [c.point for c in stance.contacts if c.admissible]
+    if not points:
+        raise ValueError("Body load transfer requires observed admissible stance points")
+    measured = fresh_data(model, data)
+    com = measured.subtree_com[model.body("climber_root").id]
+    delta = np.mean(points, axis=0) - com
+    gravity = model.opt.gravity / np.linalg.norm(model.opt.gravity)
+    delta = fraction * (delta - gravity * (gravity @ delta))
+    base_speed = np.max(np.linalg.norm(np.diff(np.asarray(roots)[:, :3], axis=0), axis=1), initial=0.) / dt
+    allowance = duration * max(0., .08 - base_speed) / 1.875
+    if np.linalg.norm(delta) > allowance:
+        delta *= allowance / np.linalg.norm(delta)
+    frames = reference_frames(model, data.qpos)
+    pairs = contact_pairs(model, manager.contact_snapshot().configuration)
+    for scale in (1., .75, .5, .25, 0.):
+        candidate = [p.copy() for p in roots]
+        for i, root in enumerate(candidate):
+            blend, _ = minimum_jerk(i * dt, duration)
+            root[:3] += blend * scale * delta
+        seed, clear = np.array(data.qpos), True
+        try:
+            for i in np.linspace(0, count, 9, dtype=int):
+                seed = nominal_world_seed(model, seed, candidate[i], frames)
+                if not inspect_pose_geometry(model, seed, pairs).feasible:
+                    clear = False
+                    break
+        except ValueError:
+            clear = False
+        if clear:
+            return RootReferenceGuide(tuple(tuple(p) for p in candidate), dt, float(data.time))
+    raise ValueError("Support-transfer body intent has no clear nominal geometric candidate")
 
 
 def plan_dynamics_continuation(model, measured, state, *, dt, spec, phase, moving=None, target=None, clearance_m=.001):
@@ -300,7 +349,8 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
 
 def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *,
                      previous_frames=None, supports=None, moving=None, moving_weight=1.,
-                     moving_normal_force_N=None, allowed_pairs=None, remaining_s=None, spec=None):
+                     moving_normal_force_N=None, moving_support_required=None, root_velocity_target=None,
+                     root_acceleration_target=None, allowed_pairs=None, remaining_s=None, spec=None):
     """Pure command proposal. Preserves all live state, attachments, and fatigue.
 
     World tasks are acceleration objectives, NOT raw-root reference-FK gates.
@@ -388,7 +438,11 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         desired_pose[:7] = root_target
         validate_reference_pose(model, desired_pose)
         mujoco.mj_differentiatePos(model, error, 1., data.qpos, desired_pose)
-        root_demand = error[:6] / spec.body_response_s ** 2 - 2. * data.qvel[:6] / spec.body_response_s
+        root_velocity = np.zeros(6) if root_velocity_target is None else np.asarray(root_velocity_target)
+        root_acceleration = np.zeros(6) if root_acceleration_target is None else np.asarray(root_acceleration_target)
+        if root_velocity.shape != (6,) or root_acceleration.shape != (6,) or not np.isfinite(np.r_[root_velocity, root_acceleration]).all():
+            raise ValueError("Require finite separate body-trajectory derivatives")
+        root_demand = root_acceleration + error[:6] / spec.body_response_s ** 2 + 2. * (root_velocity - data.qvel[:6]) / spec.body_response_s
         acceleration_rows.append(np.eye(model.nv)[:6])
         demands.append(root_demand)
         weights.extend((10., 10., 10., 2., 2., 2.))
@@ -485,6 +539,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 rotation = np.asarray(canonical_geometry(manager.scene.region(supports[limb])).foot_surface_frame.rotation)
                 f, offset = rotation.T @ jacobian[start:start + 3], rotation.T @ bias[start:start + 3]
                 required = 5.000001 if limb != moving or moving_weight == 1. else 0.
+                if limb == moving and moving_support_required is True:
+                    required = 5.000001
                 a.append(-f[2])
                 b.append(offset[2] - required)
                 mu = min(1.8, manager.scene.region(supports[limb]).friction)
@@ -492,7 +548,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     a.append(sx * f[0] + sy * f[1] - mu * f[2])
                     b.append(-sx * offset[0] - sy * offset[1] + mu * offset[2] - (1e-7 if required else 0.))
                 if limb == moving and moving_normal_force_N is not None:
-                    slab(f[2], offset[2], 0., max(5.00001, moving_normal_force_N))
+                    if spec.force_schedule_hard:
+                        slab(f[2], offset[2], 0., max(5.00001, moving_normal_force_N))
                     objective = np.vstack((objective, .02 * f[2]))
                     rhs = np.r_[rhs, .02 * (moving_normal_force_N - offset[2])]
             # Supporting planes are refined until exact hand balls/root norms pass.
@@ -543,9 +600,11 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 geometry = canonical_geometry(manager.scene.region(supports[limb]))
                 force = np.asarray(geometry.foot_surface_frame.rotation).T @ evaluated[start:start + 3]
                 minimum = 5. if limb != moving or moving_weight == 1. else -1e-8
+                if limb == moving and moving_support_required is True:
+                    minimum = 5.
                 if force[2] <= minimum or np.abs(force[:2]).sum() > min(1.8, manager.scene.region(supports[limb]).friction) * force[2] + 1e-7:
                     reasons.append("Actual copied-state unilateral/friction support")
-                if limb == moving and moving_normal_force_N is not None and force[2] > max(5.00001, moving_normal_force_N) + 1e-7:
+                if spec.force_schedule_hard and limb == moving and moving_normal_force_N is not None and force[2] > max(5.00001, moving_normal_force_N) + 1e-7:
                     reasons.append("Actual copied-state contact-transition force schedule")
             next_velocity = data.qvel + dt * evaluated[:model.nv]
             if (np.linalg.norm(next_velocity[:3]) > .10 or np.linalg.norm(next_velocity[3:6]) > .50
@@ -573,6 +632,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 motor_utilization_max=float(np.max(np.abs(candidate))), dynamics_balance_residual=float(np.max(np.abs(balance))),
                 nonlinear_response_error=float(np.max(np.abs(predicted - evaluated))),
                 hard_force_and_actuator_limits=True, instantaneous_stop_horizon_s=stop_horizon,
+                force_schedule_hard=spec.force_schedule_hard, root_velocity_target=tuple(root_velocity),
+                root_acceleration_target=tuple(root_acceleration),
                 future_stopping_certified=False)
             if not reasons:
                 if _integration_state(model, data).tobytes() != frozen:
@@ -632,6 +693,17 @@ def sample_dynamics_reference(model, data, manager, state, moving, desired, nomi
             raise ValueError("Live command differs from accepted total-torque history")
         guide = root_guide if root_guide is not None else state.root_guide
         root_target = state.anchor_root_qpos if guide is None else guide.at(time_s + dt)
+        body_velocity, body_acceleration = np.zeros(6), np.zeros(6)
+        if guide is not None:
+            poses = []
+            for offset in (0., dt, 2. * dt):
+                pose = np.array(state.q_ref)
+                pose[:7] = guide.at(time_s + offset)
+                poses.append(pose)
+            v0, v1 = np.zeros(model.nv), np.zeros(model.nv)
+            mujoco.mj_differentiatePos(model, v0, dt, poses[0], poses[1])
+            mujoco.mj_differentiatePos(model, v1, dt, poses[1], poses[2])
+            body_velocity, body_acceleration = v0[:6], (v1[:6] - v0[:6]) / dt
         rotation, origin = np.empty(9), np.empty(9)
         mujoco.mju_quat2Mat(rotation, data.qpos[3:7])
         mujoco.mju_quat2Mat(origin, np.asarray(root_target[3:7]))
@@ -705,6 +777,9 @@ def sample_dynamics_reference(model, data, manager, state, moving, desired, nomi
         previous = dict(plan.task_frames[0]) if plan is not None and index == 1 else state.task_frames
         control = solve_whole_body(model, data, manager, frames, root_target, q, rate,
             previous_frames=previous, supports=supports, moving=moving, moving_weight=moving_weight,
+            moving_support_required=(phase == "UNLOAD" and moving_weight > .05
+                if not current_dynamics().force_schedule_hard else None),
+            root_velocity_target=body_velocity, root_acceleration_target=body_acceleration,
             moving_normal_force_N=moving_normal_force_N, allowed_pairs=allowed_pairs, remaining_s=remaining)
         metadata.update(dynamics=dict(control.metadata), total_motor_torque_Nm=control.torques_Nm,
             controller_targets=frames, original_targets={**state.anchors, moving: desired},

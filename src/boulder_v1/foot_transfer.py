@@ -480,6 +480,14 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             if value == "UNLOAD" and preparation_plan is not None:
                 roots = tuple(tuple(p[:7]) for p in preparation_plan.qpos)
             contact_root_guide = RootReferenceGuide(roots, dt, float(data.time))
+            if value == "UNLOAD" and dynamics is not None and dynamics.support_bias_fraction:
+                from .whole_body_control import support_transfer_guide
+                duration = request.unload_s if whole_body is None else whole_body.prepare_s
+                contact_root_guide = support_transfer_guide(model, data, manager, request.limb,
+                    roots, dt, duration, dynamics.support_bias_fraction)
+                events.append(dict(event="BODY_TRANSFER_PLANNED", phase=value, time_s=float(data.time), step=steps,
+                    root_start=contact_root_guide.roots[0], root_end=contact_root_guide.roots[-1],
+                    requested_support_bias_fraction=dynamics.support_bias_fraction, geometry_scope="nine nominal poses; actual intervals remain guarded"))
         if dynamics is not None and value in ("UNLOAD", "LOAD"):
             dynamics_phase_load_N = float(manager.contact_snapshot().feet[request.limb].normal_force)
             dynamics_phase_full_load_N = max(dynamics_phase_load_N,

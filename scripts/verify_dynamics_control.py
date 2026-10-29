@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "outputs/macro1-contact-control-qualification-plan-v1"
 
 
-def recorded_case(name="LF-contact-1ms"):
+def recorded_case(name="LF-contact-1ms", native=NATIVE):
     """Read-only observation facade; no episode/reset/attachment/fatigue initialization."""
     import mujoco
     if "mj_step" not in getattr(mujoco, "_nonphysical_entries", {}):
@@ -21,7 +21,7 @@ def recorded_case(name="LF-contact-1ms"):
     from boulder_v1.support import FootSupportSensor
     from scripts.functional_climbing_support import read_json, build_exact_fixture
 
-    record = read_json(NATIVE / "jobs" / name / "functional-evidence.json")
+    record = read_json(Path(native) / "jobs" / name / "functional-evidence.json")
     bundle = build_exact_fixture(record["job"])
     if bundle.inputs["model_xml_sha256"] != record["fixture_inputs"]["model_xml_sha256"]:
         raise ValueError("Historical physical model changed")
@@ -47,26 +47,34 @@ def recorded_case(name="LF-contact-1ms"):
     manager.require_session = bound
     manager._reaction = lambda limb, candidate: GraspManager._reaction(manager, limb, candidate)
     manager.grip_capacity = lambda limb, region: capacities[limb]
-    manager.contact_snapshot = lambda: SimpleNamespace(
-        configuration={Limb(l): h for l, h in terminal["declared_support_contacts"].items()},
-        feet=FootSupportSensor().measure(bundle.model, data, bundle.scene))
+    def snapshot():
+        feet = FootSupportSensor().measure(bundle.model, data, bundle.scene)
+        configuration = {l: a.region.id for l, a in attachments.items()}
+        configuration.update({l: f.primary_region for l, f in feet.items() if f.supporting})
+        return SimpleNamespace(configuration=configuration, feet=feet)
+    manager.contact_snapshot = snapshot
     return bundle, data, manager, record, state
 
 
-def verify(name, budget):
+def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False, body_transfer=False):
     import numpy as np
     from boulder_v1.contact_geometry import Frame
     from boulder_v1.schema import Limb
     from boulder_v1.static_state import _integration_state
-    from boulder_v1.whole_body_control import solve_whole_body
+    from boulder_v1.whole_body_control import solve_whole_body, DynamicsSpec, support_transfer_guide, nominal_world_seed
 
-    bundle, data, manager, record, state = recorded_case(name)
+    bundle, data, manager, record, state = recorded_case(name, native)
     terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
-    frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"]))) for l, v in state["anchors"].items()}
+    rejected = (terminal.get("path_tracking") or {}).get("rejected_proposal") or {}
+    supplied = rejected.get("metadata") or {}
+    source_frames = supplied.get("controller_targets", state["anchors"]) if terminal_only else state["anchors"]
+    frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"]))) for l, v in source_frames.items()}
+    previous_frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+        for l, v in state.get("task_frames", {}).items()}
     results = []
     # Independent saved observations, not a rollout or adoption of QP predictions.
-    with np.load(NATIVE / "jobs" / name / "trajectory.npz", allow_pickle=False) as archive:
-        selected = np.flatnonzero(archive["time_s"] >= 2. - 1e-10)[::5].tolist()
+    with np.load(Path(native) / "jobs" / name / "trajectory.npz", allow_pickle=False) as archive:
+        selected = [] if terminal_only else np.flatnonzero(archive["time_s"] >= 2. - 1e-10)[::5].tolist()
         if len(archive["time_s"]) - 1 not in selected:
             selected.append(len(archive["time_s"]) - 1)
         for i in selected:
@@ -75,14 +83,37 @@ def verify(name, budget):
                 getattr(data, key)[:] = archive[key][i]
             data.time = float(archive["time_s"][i])
             before = _integration_state(bundle.model, data).tobytes()
-            remaining = max(bundle.model.opt.timestep, 3. - data.time)
+            remaining = None if terminal_only else max(bundle.model.opt.timestep, 3. - data.time)
+            intent = terminal.get("load_intent") or {}
+            options = {}
+            if terminal_only and intent:
+                options.update(moving=Limb(record["job"]["moves"][0][0]),
+                    moving_weight=intent["moving_weight"], moving_normal_force_N=intent["moving_normal_force_target_N"],
+                    previous_frames=previous_frames, spec=DynamicsSpec(force_schedule_hard=not soft_force))
             proposal = solve_whole_body(bundle.model, data, manager, frames, state["anchor_root_qpos"],
-                terminal["q_ref"], np.zeros(bundle.model.nv), remaining_s=remaining)
+                terminal["q_ref"], terminal["qd_ref"] if terminal_only else np.zeros(bundle.model.nv), remaining_s=remaining, **options)
             if _integration_state(bundle.model, data).tobytes() != before:
                 raise ValueError("Controller query modified a recorded observation")
             results.append(dict(row=i, time_s=data.time, feasible=proposal.feasible, reason=proposal.reason,
                 metadata=dict(proposal.metadata)))
+    body_geometry = None
+    if body_transfer:
+        from boulder_v1.geometry_preflight import inspect_pose_geometry, contact_pairs
+        moving = Limb(record["job"]["moves"][0][0])
+        guide = support_transfer_guide(bundle.model, data, manager, moving, (tuple(state["anchor_root_qpos"]),),
+            bundle.model.opt.timestep, 2., .5)
+        contact_ids = {Limb(l): h for l, h in record["moves"][0]["underlying_result"]["initial_contacts"].items()}
+        seed, rows = np.asarray(terminal["q_ref"]), []
+        for i in np.linspace(0, len(guide.roots) - 1, 9, dtype=int):
+            budget.check()
+            seed = nominal_world_seed(bundle.model, seed, guide.roots[i], frames)
+            checked = inspect_pose_geometry(bundle.model, seed, contact_pairs(bundle.model, contact_ids))
+            rows.append(dict(index=int(i), feasible=checked.feasible, classification=checked.classification,
+                root=guide.roots[i], failure=None if checked.feasible else checked.to_dict()))
+        body_geometry = dict(all_clear=all(row["feasible"] for row in rows), samples=rows,
+            scope="Sparse geometric body-intent poses only, not dynamics or actual trajectory")
     return dict(case=name, independent_observations=results, all_admitted=all(r["feasible"] for r in results),
+        body_transfer_geometry=body_geometry,
         scope="Saved qpos/qvel/ctrl/equalities; terminal posture guide and capacities held for ablation; zero warmstart, not literal native-force replay or accepted reference stream",
         native_steps=0, native_episodes=0, physical_success=False)
 
@@ -91,6 +122,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--campaign", type=Path, default=NATIVE)
+    parser.add_argument("--jobs", nargs="+", default=["LF-contact-1ms", "RF-contact-1ms"])
+    parser.add_argument("--terminal-only", action="store_true")
+    parser.add_argument("--soft-force", action="store_true")
+    parser.add_argument("--body-transfer", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -100,22 +136,26 @@ def main():
     from scripts.assess_contact_formulation import PROTECTED
     from scripts.preflight_functional_architecture import checked_output, inventory
     from scripts.functional_climbing_support import ResourceBudget, write_json
+    protected = tuple(dict.fromkeys((*PROTECTED, args.campaign.absolute())))
+    for path in protected:
+        install_io_fence(guards, path)
     output = checked_output(args.output)
     output.mkdir(exist_ok=False)
     sources = source_hashes()
-    preserved = {str(p): inventory(p) for p in PROTECTED}
+    preserved = {str(p): inventory(p) for p in protected}
     write_json(output / "inputs.json", dict(runtime=runtime, sources=sources, protected=preserved))
     errors, results = [], []
     started = time.monotonic()
     with ResourceBudget(wall_s=600., rss_gib=2.) as budget:
         try:
-            for name in ("LF-contact-1ms", "RF-contact-1ms"):
-                results.append(verify(name, budget))
+            for name in args.jobs:
+                results.append(verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
+                    soft_force=args.soft_force, body_transfer=args.body_transfer))
         except BaseException as error:
             errors.append(f"{type(error).__name__}: {error}")
-    if sources != source_hashes() or any(inventory(p) != preserved[str(p)] for p in PROTECTED) or guards.violations or budget.exceeded:
+    if sources != source_hashes() or any(inventory(p) != preserved[str(p)] for p in protected) or guards.violations or budget.exceeded:
         errors.append("Source/preservation/guard/resource failure")
-    complete = not errors and len(results) == 2
+    complete = not errors and len(results) == len(args.jobs)
     write_json(output / "report.json", dict(complete=complete, results=results, errors=errors,
         all_instantaneous_commands_admitted=complete and all(r["all_admitted"] for r in results),
         wall_s=time.monotonic() - started, resources=budget.metrics(), guard_violations=guards.violations,

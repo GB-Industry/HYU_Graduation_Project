@@ -27,11 +27,15 @@ class WholeBodyQPTests(unittest.TestCase):
         config = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_dynamics_v1.json")
         validate_config(config)
         self.assertFalse(config["native_authorized"] or config["training_authorized"])
-        self.assertEqual(asdict(DynamicsSpec()), DYNAMICS_FIELDS)
+        self.assertEqual({k: asdict(DynamicsSpec())[k] for k in DYNAMICS_FIELDS}, DYNAMICS_FIELDS)
         self.assertEqual(len(config["jobs"]), 4)
         self.assertEqual(config["jobs"][-1]["min_pelvis_rise_m"], .07)
         self.assertEqual(len(config["jobs"][-1]["requires_success"]), 3)
         self.assertTrue(all(j["dynamics"] == DYNAMICS_FIELDS for j in config["jobs"]))
+        revised = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_support_transfer_v2.json")
+        validate_config(revised)
+        self.assertTrue(all(not j["dynamics"]["force_schedule_hard"] and j["dynamics"]["support_bias_fraction"] == .5
+                            for j in revised["jobs"]))
 
     def test_qualifier_never_confuses_a_motor_guide_with_static_admission(self):
         from scripts.functional_climbing_support import _source_reference_valid
@@ -202,9 +206,29 @@ class RecordedWholeBodyTests(unittest.TestCase):
         self.data.ctrl[:] = 0.
         frames = reference_frames(self.model, self.data.qpos)
         result = solve_whole_body(self.model, self.data, self.manager, frames, self.data.qpos[:7], self.data.qpos,
-            np.zeros(self.model.nv), moving=Limb.LEFT_FOOT, moving_weight=0., moving_normal_force_N=0.)
+            np.zeros(self.model.nv), supports=self.state().contact_ids, moving=Limb.LEFT_FOOT, moving_weight=0., moving_normal_force_N=0.)
         self.assertTrue(result.feasible, result.reason)
         self.assertEqual(result.metadata["predicted_forces_world_N"]["LEFT_FOOT"], (0., 0., 0.))
+
+    def test_force_trajectory_is_not_a_physical_upper_capacity_in_soft_mode(self):
+        result = self.solve(moving=Limb.LEFT_FOOT, moving_weight=.5, moving_normal_force_N=100.,
+            spec=DynamicsSpec(force_schedule_hard=False))
+        self.assertTrue(result.feasible, result.reason)
+        self.assertFalse(result.metadata["force_schedule_hard"])
+        self.assertTrue(result.metadata["hard_force_and_actuator_limits"])
+        self.assertLessEqual(result.metadata["motor_utilization_max"], .98 + 1e-8)
+
+    def test_support_body_trajectory_is_phase_authored_bounded_and_does_not_adopt_state(self):
+        from boulder_v1.whole_body_control import support_transfer_guide
+        before = _integration_state(self.model, self.data).tobytes()
+        start = tuple(self.raw_state["anchor_root_qpos"])
+        guide = support_transfer_guide(self.model, self.data, self.manager, Limb.LEFT_FOOT, (start,), .001, 2., .5)
+        self.assertEqual(guide.roots[0], start)
+        self.assertGreater(guide.roots[-1][0], start[0])
+        self.assertEqual(guide.roots[-1][2], start[2])
+        speed = np.linalg.norm(np.diff(np.asarray(guide.roots)[:, :3], axis=0), axis=1) / .001
+        self.assertLessEqual(np.max(speed), .08 + 1e-8)
+        self.assertEqual(_integration_state(self.model, self.data).tobytes(), before)
 
     def test_dynamic_reference_is_guide_intent_not_a_static_contact_admission(self):
         from boulder_v1.whole_body_control import dynamics_reference
