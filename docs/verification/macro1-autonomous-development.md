@@ -73,6 +73,7 @@ goal readiness and measured body progression.
 | 8, LF | Measured-point velocity barriers, producer `d8bb9b1` | Stance manifold changes from one input point to four loaded endpoint points; native slip aborts at 7.741 s | 7741 / 7741 |
 | 9, LF | Discrete full-sole guards, producer `c3b5c66` | Velocity prediction matches native; full-sole control rejects the next QP before the pivot/slip boundary at 7.736 s | 7736 / 7736 |
 | 10, LF | Finite patch-gap heuristics, producer `3687862` | Source rejects after one interval: long-horizon patch hold enabled before actual settling | 1 / 1 |
+| 11, LF | Readiness-latched patch hold, producer `da8a4e0` | Source stabilization restored; same local QP rejection at 7.736 s, before physical slip | 7736 / 7736 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -321,3 +322,29 @@ regression restores the exact saved 1 ms native source state and acceleration
 warmstart on owned scratch, without stepping or replacing any live state.
 All 33 focused checks pass with no skips or guard violations. An import-only
 indentation failure is retained separately; it dispatched no native physics.
+
+The complete current-source selected regression at `da8a4e0` passes 1035/1035
+checks across 57 shards, zero failures/errors/skips/guard violations, unchanged
+sources, 1455.39 s wall and 1820684288 B sampled process-tree RSS. Its receipt is
+`outputs/macro1-current-regression-v11/report.json`. This source snapshot is not
+automatically a regression certificate for later revisions.
+
+Dispatch 11 restores full source stabilization and readiness, then reproduces
+the local QP boundary at 7.736 s. Before spending another native attempt, five
+guarded saved-state optimizer ablations compare probe sizes 0.005/0.05/0.5 Nm and
+35%/100% normalized torque trust radii. All three small-domain variants fail;
+both wider-domain variants pass complete nonlinear native force, actuator,
+slip, ROM, geometry and balance checks. Smaller finite differences alone do not
+resolve the failure. The local trust box, not demonstrated physical incapacity,
+blocks the admitted instantaneous command. The diagnostic holds the previous
+posture guide and does not claim literal next-guide replay or continuation.
+
+One optimizer-domain restoration to radius 1 is therefore now permitted on a
+bounded QP numerical/unresolved failure, within the original three nonlinear
+response refinements. All physical torque/reserve and contact/state limits are
+unchanged, and actual nonlinear admission remains mandatory. The initial trust
+fraction remains 0.35 and is not mislabelled a physical actuator slew limit.
+Metadata reports the restoration and effective radius. No earlier negative is
+promoted; the revised controller still needs a native full-transfer evaluation.
+All 34 focused controller checks pass with no skips or guard violations,
+including the exact contact-mode observation with one reported restoration.

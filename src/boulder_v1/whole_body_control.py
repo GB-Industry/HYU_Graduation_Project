@@ -636,6 +636,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 force_limits.append((limb, float(manager.grip_capacity(limb, attachments[limb].region))))
         last_reason = "No bounded nonlinear response admitted"
         x = np.clip(baseline_torque / physical, -ceiling / physical, ceiling / physical)
+        trust_radius, feasibility_restorations = spec.trust_fraction, 0
         for refinement in range(spec.refinements):
             y = response(x * physical)
             jacobian = np.empty((len(y), model.nu))
@@ -662,8 +663,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 a.extend((row, -row))
                 b.extend((hi - offset, offset - lo))
             for i in range(model.nu):
-                slab(np.eye(model.nu)[i], 0., max(-ceiling[i] / physical[i], x[i] - spec.trust_fraction),
-                     min(ceiling[i] / physical[i], x[i] + spec.trust_fraction))
+                slab(np.eye(model.nu)[i], 0., max(-ceiling[i] / physical[i], x[i] - trust_radius),
+                     min(ceiling[i] / physical[i], x[i] + trust_radius))
             # One-interval velocity/ROM barriers, not certified future stopping.
             for q, v in zip(qi, vi):
                 slab(dt * step_jacobian[v], data.qvel[v] + dt * step_bias[v], -1., 1.)
@@ -710,8 +711,18 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     offset = gap + horizon * normal_jac @ data.qvel + horizon ** 2 * (normal_jac @ step_bias + .5 * normal_drift)
                     slab(horizon ** 2 * normal_jac @ step_jacobian, offset, -.001 + 1e-6, 1e-6)
             # Supporting planes are refined until exact hand balls/root norms pass.
+            qp_failure = None
             for cuts in range(8):
-                candidate, qp = solve_qp(objective, rhs, a, b, max_iterations=spec.qp_iterations)
+                try:
+                    candidate, qp = solve_qp(objective, rhs, a, b, max_iterations=spec.qp_iterations)
+                except (QPUnresolved, np.linalg.LinAlgError) as error:
+                    if trust_radius >= 1. or refinement + 1 == spec.refinements:
+                        raise
+                    # Restore the optimizer's domain, not a physical slew limit.
+                    # The same torque/reserve and nonlinear physical checks hold.
+                    qp_failure = error
+                    trust_radius, feasibility_restorations = 1., feasibility_restorations + 1
+                    break
                 predicted = bias + jacobian @ candidate
                 predicted_step_acceleration = step_bias + step_jacobian @ candidate
                 violated = False
@@ -739,6 +750,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     break
             else:
                 raise ValueError("DYNAMICS_UNRESOLVED: bounded cone cuts exhausted")
+            if qp_failure is not None:
+                continue
             evaluated = response(candidate * physical)
             step_acceleration = discrete_map @ evaluated[:model.nv]
             # Validate the actual nonlinear force response, never just affine forces.
@@ -793,6 +806,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 reasons.append("Native dynamics balance/root actuation")
             metadata.update(native_forward_solves=solves, numerical_restarts=numerical_restarts,
                 refinement=refinement + 1, qp=qp,
+                qp_feasibility_restorations=feasibility_restorations, admitted_trust_radius=trust_radius,
                 candidate_torque_diagnostics_Nm=tuple(candidate * physical),
                 acceleration_objective_before=float(np.linalg.norm(weights * (task @ y[:model.nv] - demand))),
                 acceleration_objective_after=float(np.linalg.norm(weights * (task @ evaluated[:model.nv] - demand))),

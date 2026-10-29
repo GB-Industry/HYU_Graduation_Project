@@ -212,6 +212,29 @@ class RecordedWholeBodyTests(unittest.TestCase):
         self.assertLessEqual(hi, 1e-6 + 1e-9)
         self.assertEqual(_integration_state(b.model, data).tobytes(), before)
 
+    def test_saved_native_contact_mode_can_restore_optimizer_domain_without_relaxing_physics(self):
+        root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0011-readiness-patch-control"
+        if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
+            self.skipTest("Native contact-mode boundary is not installed")
+        b, data, manager, record, state = recorded_case("LF-support-1ms", root, warmstart=True)
+        terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
+        supplied = terminal["path_tracking"]["rejected_proposal"]["metadata"]
+        frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                  for l, v in supplied["controller_targets"].items()}
+        previous = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                    for l, v in state["task_frames"].items()}
+        before = _integration_state(b.model, data).tobytes()
+        proposal = solve_whole_body(b.model, data, manager, frames, supplied["root_target"],
+            terminal["q_ref"], terminal["qd_ref"], previous_frames=previous, moving=Limb.LEFT_FOOT,
+            spec=DynamicsSpec(**record["job"]["dynamics"]))
+        self.assertTrue(proposal.feasible, proposal.reason)
+        self.assertEqual(proposal.metadata["qp_feasibility_restorations"], 1)
+        self.assertEqual(proposal.metadata["admitted_trust_radius"], 1.)
+        self.assertLessEqual(proposal.metadata["motor_utilization_max"], .98 + 1e-8)
+        self.assertLessEqual(proposal.metadata["support_slip_velocity_bound_m_s"], .01 + 1e-9)
+        self.assertLess(proposal.metadata["dynamics_balance_residual"], 1e-6)
+        self.assertEqual(_integration_state(b.model, data).tobytes(), before)
+
     def test_implicitfast_velocity_prediction_uses_modified_mass_without_stepping(self):
         result = self.solve()
         self.assertTrue(result.feasible, result.reason)

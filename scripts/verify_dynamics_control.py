@@ -215,6 +215,45 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
         native_steps=0, native_episodes=0, physical_success=False)
 
 
+def optimizer_ablation(name, budget, native):
+    import numpy as np
+    from dataclasses import replace
+    from boulder_v1.contact_geometry import Frame
+    from boulder_v1.geometry_preflight import contact_pairs
+    from boulder_v1.schema import Limb
+    from boulder_v1.static_state import _integration_state
+    from boulder_v1.whole_body_control import DynamicsSpec, solve_whole_body
+
+    bundle, data, manager, record, state = recorded_case(name, native, warmstart=True)
+    raw = record["moves"][0]["underlying_result"]
+    terminal = raw["terminal_observation"]
+    supplied = terminal["path_tracking"]["rejected_proposal"]["metadata"]
+    frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+        for l, v in supplied["controller_targets"].items()}
+    previous = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+        for l, v in state["task_frames"].items()}
+    moving = Limb(record["job"]["moves"][0][0])
+    contacts = {Limb(l): h for l, h in raw["initial_contacts"].items() if not raw["released"] or Limb(l) != moving}
+    spec = DynamicsSpec(**record["job"]["dynamics"])
+    before = _integration_state(bundle.model, data).tobytes()
+    rows = []
+    for label, changes in (("original", {}), ("wider_trust", dict(trust_fraction=1.)),
+            ("smaller_probe", dict(linearization_step_Nm=.005)),
+            ("wider_trust_smaller_probe", dict(trust_fraction=1., linearization_step_Nm=.005)),
+            ("larger_probe", dict(linearization_step_Nm=.5))):
+        budget.check()
+        proposal = solve_whole_body(bundle.model, data, manager, frames, supplied["root_target"],
+            terminal["q_ref"], terminal["qd_ref"], previous_frames=previous, moving=moving,
+            allowed_pairs=contact_pairs(bundle.model, contacts), spec=replace(spec, **changes))
+        rows.append(dict(variant=label, changes=changes, feasible=proposal.feasible, reason=proposal.reason,
+            metadata=dict(proposal.metadata), torque_Nm=proposal.torques_Nm))
+        if before != _integration_state(bundle.model, data).tobytes():
+            raise ValueError("Optimizer ablation changed its recorded observation")
+    return dict(case=name, variants=rows, all_admitted=all(row["feasible"] for row in rows),
+        independent_observations=rows, native_steps=0, native_episodes=0, physical_success=False,
+        scope="Exact saved integration/warmstart and rejected world tasks; last accepted posture guide held, not literal next-guide replay or physical continuation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", required=True)
@@ -226,6 +265,7 @@ def main():
     parser.add_argument("--body-transfer", action="store_true")
     parser.add_argument("--solver-numerics", action="store_true")
     parser.add_argument("--foot-plan", action="store_true")
+    parser.add_argument("--optimizer-ablation", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -248,7 +288,8 @@ def main():
     with ResourceBudget(wall_s=600., rss_gib=2.) as budget:
         try:
             for name in args.jobs:
-                results.append(verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
+                results.append(optimizer_ablation(name, budget, args.campaign) if args.optimizer_ablation else
+                    verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
                     soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics, foot_plan=args.foot_plan))
         except BaseException as error:
             errors.append(f"{type(error).__name__}: {error}")
