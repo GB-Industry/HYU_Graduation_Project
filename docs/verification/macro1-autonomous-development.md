@@ -75,6 +75,7 @@ goal readiness and measured body progression.
 | 10, LF | Finite patch-gap heuristics, producer `3687862` | Source rejects after one interval: long-horizon patch hold enabled before actual settling | 1 / 1 |
 | 11, LF | Readiness-latched patch hold, producer `da8a4e0` | Source stabilization restored; same local QP rejection at 7.736 s, before physical slip | 7736 / 7736 |
 | 12, LF | Bounded trust restoration, producer `2b30fa2` | Contact-mode boundary crossed; feasible near-boundary QP exits before deadline fallback at 7.738 s | 7738 / 7738 |
+| 13, LF | Boundary-exit certification, producer `2197d3f` | Extends to 7.779 s; body/hinge speeds approach physical ceilings and the next proposal rejects | 7779 / 7779 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -361,3 +362,29 @@ at-most-1% objective-gap certificate now apply to every bounded solver exit; no
 physical inequality or acceptance tolerance changes. The saved exact QP is a
 regression, not evidence of a physical completed transfer.
 All 35 focused checks pass, with no skips or guard violations.
+
+## Support-Stabilized Candidate
+
+Dispatch 13 exposes the sustainable-control limitation after numerical admission
+is repaired: over roughly 40 ms beyond the contact-mode boundary, root speed
+reaches 0.09999993 m/s and a hinge reaches 1 rad/s. Actual speeds do not exceed
+their original limits; the next command correctly rejects. This is not a reason
+to widen floating-point safety tolerances or pursue another barrier-only patch.
+
+The explicitly different candidate in
+`configs/functional_climbing_stabilized_contact_v3.json` adds stance angular-task
+priority (weight 6 rather than 0.6) and continuous settled-phase braking authority.
+Body braking is relative to the authored body trajectory's velocity/acceleration
+while it moves; terminal continuations retain absolute readiness bounds. Hinges
+retain the original 0.1 rad/s braking target. Native source readiness gates
+engagement, and actual safety/contact/readiness limits are unchanged. These remain
+instantaneous authority constraints, not MPC or a future stopping certificate.
+The original v2 configuration is preserved for direct architectural comparison;
+fixtures, timing, fatigue, physical limits and qualification dependencies are
+identical. The new candidate must independently qualify its complete transfers.
+The first guarded moving-body check exposes norm-cut exhaustion for the added
+continuous error constraint. It is represented by a conservative inscribed L1
+octahedron instead; exact nonlinear norm rechecks remain unchanged. The failed
+nonphysical receipt is preserved and spends no native dispatch.
+All 36 focused checks pass with no skips or guard violations, including both
+controller configurations' cold-source preflight and moving-body braking scope.

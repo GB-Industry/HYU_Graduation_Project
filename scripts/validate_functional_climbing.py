@@ -305,7 +305,7 @@ def validate_config(config, *, generation=False):
         if "dynamics" in job:
             dynamics = job["dynamics"]
             require(isinstance(dynamics, dict) and set(DYNAMICS_FIELDS) <= set(dynamics)
-                    and set(dynamics) <= set(DYNAMICS_FIELDS) | {"force_schedule_hard", "support_bias_fraction"}
+                    and set(dynamics) <= set(DYNAMICS_FIELDS) | {"force_schedule_hard", "support_bias_fraction", "support_stabilization"}
                     and path["tracking_mode"] == "contact" and "reference_continuation" in job,
                     "Dynamics requires explicit complete controller spec and contact world-task history")
             require(all(number(dynamics[k], positive=True) for k in DYNAMICS_FIELDS
@@ -316,6 +316,7 @@ def validate_config(config, *, generation=False):
                     and type(dynamics["qp_iterations"]) is int and 1 <= dynamics["qp_iterations"] <= 200,
                     "Invalid bounded dynamics controller parameters")
             require(type(dynamics.get("force_schedule_hard", True)) is bool
+                    and type(dynamics.get("support_stabilization", False)) is bool
                     and number(dynamics.get("support_bias_fraction", 0.)) and dynamics.get("support_bias_fraction", 0.) <= 1.,
                     "Invalid force-tracking/body-transfer policy")
         moves, goals = job["moves"], job["goal_contacts"]

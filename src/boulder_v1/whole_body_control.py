@@ -33,6 +33,7 @@ class DynamicsSpec:
     qp_iterations: int = 80
     force_schedule_hard: bool = True
     support_bias_fraction: float = 0.
+    support_stabilization: bool = False
 
     def __post_init__(self):
         for name in ("body_response_s", "task_response_s", "momentum_response_s", "stopping_horizon_s", "linearization_step_Nm"):
@@ -47,7 +48,8 @@ class DynamicsSpec:
             raise ValueError("Require 1..4 bounded native-response refinements")
         if type(self.qp_iterations) is not int or not 1 <= self.qp_iterations <= 200:
             raise ValueError("Require 1..200 bounded QP iterations")
-        if type(self.force_schedule_hard) is not bool or type(self.support_bias_fraction) not in (int, float) or not 0 <= self.support_bias_fraction <= 1:
+        if (type(self.force_schedule_hard) is not bool or type(self.support_stabilization) is not bool
+                or type(self.support_bias_fraction) not in (int, float) or not 0 <= self.support_bias_fraction <= 1):
             raise ValueError("Invalid force-tracking/support-transfer policy")
 
 
@@ -465,6 +467,9 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         if remaining_s is not None and (not math.isfinite(remaining_s) or remaining_s < dt - 1e-12):
             raise ValueError("Stopping authority requires the original positive remaining phase clock")
         stop_horizon = None if remaining_s is None else min(spec.stopping_horizon_s, remaining_s)
+        continuous_braking = spec.support_stabilization and stance_settled and remaining_s is None
+        if continuous_braking:
+            stop_horizon = spec.stopping_horizon_s
         snapshot = manager.contact_snapshot()
         supports = dict(snapshot.configuration if supports is None else supports)
         allowed = ({frozenset(pair) for pair in allowed_pairs} if allowed_pairs is not None else
@@ -607,7 +612,9 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             target = task_error / spec.task_response_s ** 2 + 2. * (task_velocity - jac @ data.qvel) / spec.task_response_s - drift
             acceleration_rows.append(jac)
             demands.append(target)
-            weights.extend((5., 5., 5., .6, .6, .6))
+            stance = limb.is_foot and limb in supports and (limb != moving or moving_weight == 1.)
+            angular_weight = 6. if spec.support_stabilization and stance else .6
+            weights.extend((5., 5., 5., angular_weight, angular_weight, angular_weight))
         # Centroidal angular momentum, including its configuration derivative.
         body = model.body("climber_root").id
         momentum = np.empty((3, model.nv))
@@ -676,6 +683,14 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 if model.jnt_limited[j]:
                     slab(dt ** 2 * step_jacobian[v], data.qpos[q] + dt * data.qvel[v] + dt ** 2 * step_bias[v],
                          *model.jnt_range[j])
+            if continuous_braking:
+                # An inscribed L1 octahedron avoids a new iterative norm-cut
+                # dependency for continuous body-trajectory error protection.
+                center = root_velocity + stop_horizon * root_acceleration
+                for begin, cap in ((0, .02), (3, .05)):
+                    offset = data.qvel[begin:begin + 3] + stop_horizon * step_bias[begin:begin + 3] - center[begin:begin + 3]
+                    for normal in ((1., 1., 1.), (1., 1., -1.), (1., -1., 1.), (1., -1., -1.)):
+                        slab(stop_horizon * np.asarray(normal) @ step_jacobian[begin:begin + 3], np.asarray(normal) @ offset, -cap, cap)
             for limb in order:
                 if limb.is_hand or limb not in supports:
                     continue
@@ -738,7 +753,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                         b.append(capacity - min(1e-6, capacity * .5) - normal @ bias[start:start + 3])
                         violated = True
                 speed_balls = [(0, .10, dt), (3, .50, dt)]
-                if stop_horizon is not None:
+                if stop_horizon is not None and not continuous_braking:
                     speed_balls += [(0, .02, stop_horizon), (3, .05, stop_horizon)]
                 for begin, cap, horizon in speed_balls:
                     velocity = data.qvel[begin:begin + 3] + horizon * predicted_step_acceleration[begin:begin + 3]
@@ -786,6 +801,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 reasons.append("Copied-state next-velocity heuristic exceeds physical safety")
             if stop_horizon is not None:
                 braking_velocity = data.qvel + stop_horizon * step_acceleration
+                if continuous_braking:
+                    braking_velocity[:6] -= root_velocity + stop_horizon * root_acceleration
                 if (np.linalg.norm(braking_velocity[:3]) > .02 or np.linalg.norm(braking_velocity[3:6]) > .05
                         or np.max(np.abs(braking_velocity[vi])) > .10 + 1e-9):
                     reasons.append("Instantaneous braking authority fails the immutable remaining horizon")
@@ -825,6 +842,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 support_slip_velocity_bound_m_s=support_slip,
                 integration_acceleration=tuple(step_acceleration), predicted_next_velocity=tuple(next_velocity),
                 integration_prediction="Original implicitfast linear-damping modified mass and semi-implicit position",
+                support_stabilization=spec.support_stabilization, continuous_braking=continuous_braking,
+                braking_body_scope="Body-intent velocity error" if continuous_braking else "Absolute readiness velocity",
                 support_slip_prediction_scope="Instantaneous contact-point acceleration over dt/task horizon; not future no-slip certification",
                 future_stopping_certified=False)
             if not reasons:

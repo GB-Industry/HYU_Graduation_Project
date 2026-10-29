@@ -81,7 +81,12 @@ class WholeBodyQPTests(unittest.TestCase):
         revised = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_support_transfer_v2.json")
         validate_config(revised)
         self.assertTrue(all(not j["dynamics"]["force_schedule_hard"] and j["dynamics"]["support_bias_fraction"] == .5
-                            for j in revised["jobs"]))
+                             for j in revised["jobs"]))
+        stabilized = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_stabilized_contact_v3.json")
+        validate_config(stabilized)
+        self.assertTrue(all(j["dynamics"]["support_stabilization"] for j in stabilized["jobs"]))
+        for old, new in zip(revised["jobs"], stabilized["jobs"]):
+            self.assertEqual({k: v for k, v in old.items() if k != "dynamics"}, {k: v for k, v in new.items() if k != "dynamics"})
 
     def test_qualifier_never_confuses_a_motor_guide_with_static_admission(self):
         from scripts.functional_climbing_support import _source_reference_valid
@@ -114,7 +119,7 @@ class WholeBodyQPTests(unittest.TestCase):
 
     def test_invalid_spec_values_and_scope_restore(self):
         for kwargs in ({"body_response_s": 0.}, {"qp_iterations": True}, {"refinements": 99},
-                       {"trust_fraction": float("nan")}, {"motor_reserve_fraction": .5}):
+                       {"trust_fraction": float("nan")}, {"motor_reserve_fraction": .5}, {"support_stabilization": 1}):
             with self.assertRaises(ValueError):
                 DynamicsSpec(**kwargs)
         self.assertIsNone(current_dynamics())
@@ -261,6 +266,21 @@ class RecordedWholeBodyTests(unittest.TestCase):
             mass @ np.asarray(result.qacc), atol=1e-9)
         np.testing.assert_allclose(result.metadata["predicted_next_velocity"], self.data.qvel + dt * acceleration, atol=1e-12)
         self.assertGreater(np.linalg.norm(acceleration - result.qacc), 1e-8)
+
+    def test_support_stabilization_requires_braking_authority_without_a_phase_deadline(self):
+        velocity = np.array((.03, 0., 0., 0., 0., 0.))
+        acceleration = np.array((.01, 0., 0., 0., 0., 0.))
+        result = self.solve(spec=DynamicsSpec(support_stabilization=True),
+            root_velocity_target=velocity, root_acceleration_target=acceleration)
+        self.assertTrue(result.feasible, result.reason)
+        self.assertTrue(result.metadata["continuous_braking"])
+        horizon = result.metadata["instantaneous_stop_horizon_s"]
+        error = self.data.qvel + horizon * np.asarray(result.metadata["integration_acceleration"])
+        error[:6] -= velocity + horizon * acceleration
+        self.assertLessEqual(np.linalg.norm(error[:3]), .02 + 1e-9)
+        self.assertLessEqual(np.linalg.norm(error[3:6]), .05 + 1e-9)
+        self.assertLessEqual(np.max(np.abs(error[self.vi])), .1 + 1e-9)
+        self.assertFalse(self.solve().metadata["continuous_braking"])
 
     def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):
         root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0002-support-transfer"
@@ -467,12 +487,13 @@ class RecordedWholeBodyTests(unittest.TestCase):
         from pathlib import Path
         from scripts.validate_functional_climbing import read_json
         from scripts.functional_climbing_support import preflight_job
-        job = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_dynamics_v1.json")["jobs"][0]
-        result = preflight_job(job, baseline_only=True, controller_source_sha256="a" * 64)
-        self.assertTrue(result["complete"], result["gaps"])
-        self.assertTrue(result["dynamics_source_command"]["feasible"], result["dynamics_source_command"]["reason"])
-        self.assertFalse(result["native_dispatch_ready"] or result["physical_success"])
-        self.assertEqual(result["native_steps"], 0)
+        for config in ("functional_climbing_dynamics_v1.json", "functional_climbing_stabilized_contact_v3.json"):
+            job = read_json(Path(__file__).resolve().parents[1] / "configs" / config)["jobs"][0]
+            result = preflight_job(job, baseline_only=True, controller_source_sha256="a" * 64)
+            self.assertTrue(result["complete"], result["gaps"])
+            self.assertTrue(result["dynamics_source_command"]["feasible"], result["dynamics_source_command"]["reason"])
+            self.assertFalse(result["native_dispatch_ready"] or result["physical_success"])
+            self.assertEqual(result["native_steps"], 0)
 
     def state(self, *, locked=False):
         return ContactReferenceState(tuple(self.terminal["q_ref"]),
