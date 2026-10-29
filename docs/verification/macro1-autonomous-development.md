@@ -67,6 +67,7 @@ goal readiness and measured body progression.
 | 2, LF | Support-referenced body transfer, producer `5c2c4ef` | Complete negative, numerical copied-solve consistency rejection 52 ms into UNLOAD | 3553 / 3553 |
 | 3, LF | Original-settings refined oracle, producer `8d7608c` | Full UNLOAD gate passes at 1.434 N; nominal flight-entry contract rejects before LIFT | 5501 / 5501 |
 | 4, LF | Correct nominal planner interface, producer `5648f79` | Nominal flight program succeeds; optimizer does not converge at first LIFT command | 5501 / 5501 |
+| 5, LF | Common-step QP, producer `9e73793` | Actual separation at 5.588 s; later optimization barrier criterion rejects after six more intervals | 5594 / 5594 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -180,3 +181,22 @@ violation and stationarity about 1.7e-16, then passes the full nonlinear native
 force/actuator checks with force-balance residual about 4.3e-14. All 28 focused
 tests pass, including the saved native QP regression. Another physical evaluation
 must still establish actual separation and the remainder of the transfer.
+
+Dispatch 5 achieves owner-verified actual LF separation at 5.588 s: zero source
+contact records, zero force and a positive measured source gap. Six further
+intervals contain no source recontact before a later optimization termination
+failure. There is still no landing or complete transfer. Root speed is about
+0.000219 m/s and peak current hinge speed 0.02579 rad/s at termination.
+
+The saved post-separation QP is primal feasible and stationary to about 2.8e-17,
+but its barrier parameter remains 3.84e-6 at the 80-iteration deadline. Exact
+barrier convergence is an optimization criterion, not a physical constraint.
+The realtime controller may now return a finite feasible iterate at its deadline
+only when a primal/dual certificate bounds the linearized objective's relative
+suboptimality to **1%**. The certificate includes stationarity error and actual
+inequality slack; no actuator/contact/state inequality is widened. Normal strict
+convergence remains preferred. Metadata distinguishes certified bounded
+suboptimality from full convergence, and nonlinear native physical checks remain
+mandatory before any torque is issued. The saved QP is a regression alongside
+the earlier native first-LIFT case. All 29 focused checks pass; native continuation
+is still needed rather than interpreting the mathematical certificate as success.

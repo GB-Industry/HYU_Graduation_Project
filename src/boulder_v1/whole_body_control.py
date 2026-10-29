@@ -330,7 +330,19 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
         if (violation <= 1e-8 and np.max(np.abs(primal), initial=0.) <= 1e-9
                 and np.max(np.abs(stationarity), initial=0.) <= 1e-8 and mu <= 1e-9):
             return x, dict(iterations=iteration, primal_residual=violation,
-                dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu)
+                dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu,
+                optimality_converged=True, relative_objective_gap_bound=0.)
+        if iteration + 1 == max_iterations and violation <= 1e-8 and np.min(dual, initial=0.) >= 0.:
+            # Realtime control needs a feasible command, not an arbitrarily tiny
+            # barrier parameter. This is a primal/dual objective-gap certificate,
+            # not a relaxation of ANY actuator/contact/state inequality.
+            certificate = .5 * float(stationarity @ stationarity) + float(dual @ (rhs - rows @ z))
+            objective_value = .5 * float(np.linalg.norm(matrix @ x - target) ** 2)
+            relative_gap = max(0., certificate) / max(objective_value, 1e-30)
+            if np.isfinite(relative_gap) and relative_gap <= .01:
+                return x, dict(iterations=iteration + 1, primal_residual=violation,
+                    dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu,
+                    optimality_converged=False, relative_objective_gap_bound=relative_gap)
         if np.min(slack, initial=1.) < 1e-20 or np.max(dual, initial=0.) > 1e20:
             break
         hessian = np.eye(len(z)) + rows.T @ ((dual / slack)[:, None] * rows)

@@ -32,6 +32,17 @@ class WholeBodyQPTests(unittest.TestCase):
         self.assertLessEqual(info["dual_stationarity"], 1e-8)
         self.assertTrue(np.all(np.asarray(problem["inequalities"]) @ x <= np.asarray(problem["bounds"]) + 1e-8))
 
+    def test_saved_native_post_separation_qp_has_certified_bounded_suboptimality(self):
+        from scripts.validate_functional_climbing import read_receipt
+        path = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0005-converged-lift/jobs/LF-support-1ms/worker-result.json"
+        if not path.exists():
+            self.skipTest("Saved post-separation native QP is not installed")
+        result = read_receipt(path)["result"]
+        problem = result["moves"][0]["terminal_observation"]["path_tracking"]["rejected_proposal"]["metadata"]["dynamics"]["qp_failure_diagnostics"]
+        x, info = solve_qp(problem["matrix"], problem["target"], problem["inequalities"], problem["bounds"], max_iterations=80)
+        self.assertLessEqual(info["relative_objective_gap_bound"], .01)
+        self.assertTrue(np.all(np.asarray(problem["inequalities"]) @ x <= np.asarray(problem["bounds"]) + 1e-8))
+
     def test_consolidated_proposal_is_non_authorizing_and_requires_actual_same_controller_parents(self):
         from pathlib import Path
         from dataclasses import asdict
