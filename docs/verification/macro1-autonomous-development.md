@@ -76,6 +76,7 @@ goal readiness and measured body progression.
 | 11, LF | Readiness-latched patch hold, producer `da8a4e0` | Source stabilization restored; same local QP rejection at 7.736 s, before physical slip | 7736 / 7736 |
 | 12, LF | Bounded trust restoration, producer `2b30fa2` | Contact-mode boundary crossed; feasible near-boundary QP exits before deadline fallback at 7.738 s | 7738 / 7738 |
 | 13, LF | Boundary-exit certification, producer `2197d3f` | Extends to 7.779 s; body/hinge speeds approach physical ceilings and the next proposal rejects | 7779 / 7779 |
+| 14, LF | Support-stabilized policy, producer `284548e` | Gentle early UNLOAD; nonlinear braking-face roundoff rejects at 3.836 s | 3836 / 3836 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -388,3 +389,15 @@ octahedron instead; exact nonlinear norm rechecks remain unchanged. The failed
 nonphysical receipt is preserved and spends no native dispatch.
 All 36 focused checks pass with no skips or guard violations, including both
 controller configurations' cold-source preflight and moving-body braking scope.
+
+Dispatch 14 passes source/alignment/readiness and follows the early body-transfer
+intent with actual root speed 0.01603 m/s, hinge speed 0.05483 rad/s and motor
+utilization 0.8115. It rejects at 3.836 s on an internal projected hinge braking
+speed of 0.100000001071 rad/s, about 7.1e-11 beyond the existing nonlinear
+0.1 + 1e-9 allowance. Body trajectory-error braking is well inside its bounds.
+The next candidate tightens the QP's linearized hinge braking bound by 1e-6 rad/s
+to accommodate finite-response numerical mismatch. The nonlinear check, native
+motion limits and readiness limits remain unchanged; no safety tolerance is
+widened. An exact saved-state/warmstart regression verifies the command before
+another native attempt, without integration or live-state adoption.
+All 37 focused controller checks pass with no skips or guard violations.

@@ -678,7 +678,9 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             for q, v in zip(qi, vi):
                 slab(dt * step_jacobian[v], data.qvel[v] + dt * step_bias[v], -1., 1.)
                 if stop_horizon is not None:
-                    slab(stop_horizon * step_jacobian[v], data.qvel[v] + stop_horizon * step_bias[v], -.10, .10)
+                    # Tighten the linearized bound; never widen nonlinear/native
+                    # acceptance to hide response-map roundoff at a binding face.
+                    slab(stop_horizon * step_jacobian[v], data.qvel[v] + stop_horizon * step_bias[v], -.10 + 1e-6, .10 - 1e-6)
                 j = int(model.dof_jntid[v])
                 if model.jnt_limited[j]:
                     slab(dt ** 2 * step_jacobian[v], data.qpos[q] + dt * data.qvel[v] + dt ** 2 * step_bias[v],
@@ -843,6 +845,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 integration_acceleration=tuple(step_acceleration), predicted_next_velocity=tuple(next_velocity),
                 integration_prediction="Original implicitfast linear-damping modified mass and semi-implicit position",
                 support_stabilization=spec.support_stabilization, continuous_braking=continuous_braking,
+                braking_hinge_numerical_reserve_rad_s=1e-6 if stop_horizon is not None else None,
                 braking_body_scope="Body-intent velocity error" if continuous_braking else "Absolute readiness velocity",
                 support_slip_prediction_scope="Instantaneous contact-point acceleration over dt/task horizon; not future no-slip certification",
                 future_stopping_certified=False)
