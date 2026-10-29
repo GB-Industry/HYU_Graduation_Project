@@ -487,20 +487,32 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
-The current [dynamics-aware whole-body controller](docs/verification/macro1-dynamics-aware-control.md)
-is an explicit `DynamicsSpec` backend shared by source holds, hands, feet and
-no-reset sessions. It optimizes total motor torque using copied-state native
-acceleration/force response, world tasks, body intent and angular momentum.
-It does not require the old hard raw-root reference-FK tube to issue stabilizing
-torque. Bounded motor-guide history and actual physical contact evidence remain
-separate. **No native episode has been run for this controller.**
+**Macro 1 remains incomplete; the autonomous native allowance is exhausted.**
+The [final autonomous development report](docs/verification/macro1-autonomous-development.md)
+records 20 spent slots: **19 known native dispatches and one conservatively spent,
+unsealed hand-preflight reservation**. No new complete foot transfer, native hand
+transfer or connected climb qualified for the dynamics backend. The unchanged
+final controller fails LF/RF unloading at 5.014 s. Earlier candidates achieve real
+LF separation followed by about 2.15 s without source recontact, but no landing,
+full loading or final transfer readiness. Those partials are not qualifications
+for the final controller, and historical Stage 5 successes remain separate.
 
-One consolidated, non-authorizing four-role proposal stages complete LF/RF,
-hand-to-foot continuation, then the original C task's 70 mm actual pelvis-rise
-requirement. New physical execution still needs explicit approval. The report
-documents internal-tolerance rationale, **1026/1026 selected guarded checks**, 22
-non-stepping trace commands, nominal program verification and remaining risks;
-Macro 1 is not complete.
+The opt-in `DynamicsSpec` backend now includes total-motor-torque control, native
+response checks, integrator-consistent prediction, finite support-patch guards,
+phase-consistent braking and bounded numerical feasibility restoration. Motor
+guide history, kinematic intent and actual physical contact evidence remain
+distinct. The hand-only preflight routing bug found in the last reservation is
+fixed and nonphysically tested, **not native-validated or retried**.
+
+Final verification passes **1040/1040 selected guarded checks** plus eight pure
+budget tests, with zero failures/errors/skips/guard violations. All four original
+campaign inventories and all 18 available child seals are preserved; the failed
+hand campaign is explicitly unsealed. The report includes exact accounting,
+19 representative failure recordings, reproducibility artifacts and a concrete
+contact-mode-aware control/planning recommendation. Remaining wall time does not
+renew native authority. No training, paid GPU, migration, push or merge occurred.
+
+### Historical Macro Checkpoints
 
 The [contact-control native qualification](docs/verification/macro1-contact-control-qualification.md)
 at the earlier `10245cf` producer remains sealed: exactly two fresh LF/RF dispatches, both complete
@@ -520,7 +532,7 @@ zero failures/errors/skips/exclusions/guard violations; all four native campaign
 trees and seals verified, with its 43 executed controller modules unchanged at `b76eb8c`.
 All earlier physical outcomes below remain historical and unchanged.
 
-**Macro Milestone 1 remains in progress: both fresh 1 ms retests stop during alignment, with successful native startup.**
+**Earlier alignment checkpoint:** both fresh 1 ms retests stop during alignment, with successful native startup.
 The earlier campaign stopped with three spent dispatches: one bootstrap-unconfirmed
 attempt and two complete native negatives. No foot transfer or connected climb
 qualified; code, nominal references and test counts do not establish completion.

@@ -2,33 +2,42 @@
 
 ## Current Verdict
 
-**Latest physical outcome:** the [contact-control campaign at `10245cf`](macro1-contact-control-qualification.md)
-is sealed with exactly two spent dispatches and two complete LF/RF negatives.
-Startup passes; alignment rejects command 974 after 973 intervals, before liftoff.
-The conditional hand-to-foot sequence is blocked and not reassignable. There is
-no qualifying transfer, connected climb or remaining native authority here.
+**Macro 1 is incomplete, and its autonomous native allowance is exhausted.**
+The [final autonomous report](macro1-autonomous-development.md) records 20 spent
+slots: 19 known native dispatches and one conservatively spent, unsealed
+hand-preflight reservation. There is no qualifying complete foot transfer or
+connected climb for the new backend. The unchanged final controller's LF/RF
+holdouts both terminate during UNLOAD at 5.014 s; LF reports a singular solve,
+RF an unresolved bounded QP. Equal timing does not establish an identical
+numerical mechanism or global physical infeasibility.
 
-**Current engineering:** the [dynamics-aware whole-body formulation](macro1-dynamics-aware-control.md)
-is now implemented. An explicit total-torque QP uses native copied-state
-acceleration/contact-force response, world tasks, body intent, angular momentum,
-actuator constraints and instantaneous braking authority. It replaces the hard
-raw-root reference-knot admission predicate in the new backend, rather than
-widening its tolerance. Source, hand, foot and no-reset ownership are integrated;
-the motor guide is not falsely labelled an admitted physical contact pose.
-No new physics has been run, so the new controller remains native-unqualified.
-The current selection passes **1026/1026 guarded checks** with no failures, errors,
-skips, exclusions or guard violations. All 239 inputs match the freeze; all four
-nominal programs are clear and the historical native evidence/seals are preserved.
-The conditional chain and C climb still need actual same-controller native parents.
-The [997-check pre-qualification architecture snapshot](macro1-contact-consistent-control.md)
-and its explicitly conditional full-protocol replays remain historical evidence.
-The earlier `b76eb8c` post-publication selection passes **1002/1002 guarded checks**, 56 shards /
-49 modules, with no failures, errors, skips, exclusions or guard violations.
-Its 235 inputs matched that freeze, with 43 controller modules unchanged at that
-checkpoint. The new controller changes physical control source intentionally,
-while preserving compiled benchmarks and all four native evidence trees. See
-the dynamics report for current-source verification and the single consolidated
-qualification proposal. This is still the same Macro 1, not another milestone.
+Earlier candidates achieve actual LF separation at 5.588 s, the 1 mm departure
+deadline, and roughly 2.15 s of subsequent no-source-recontact motion. The longest
+released prefix reaches 7.779 s while approaching safety ceilings. None lands,
+completes full loading or obtains new transfer readiness. The independent hand
+comparison never launches an episode: its preflight routes a hand to the foot
+planner and fails closed. The post-budget routing correction passes guarded
+nominal checks only; the spent reservation and unsealed failure remain unchanged.
+
+**Engineering and verification:** the opt-in dynamics-aware whole-body controller
+separates bounded motor-guide history, world-task intent and native physical
+evidence. It adds native total-torque response control, correct `implicitfast`
+velocity prediction, finite stance-patch protection, phase-consistent braking and
+bounded numerical feasibility handling. Actual contact, force, fatigue, geometry,
+ROM, actuator, speed and sustained readiness gates are retained. Native source
+initialization is explicit; no reset or replacement of live integration state is
+used to join movements.
+
+The final source checkpoint `ac5c3ee` passes **1040/1040 selected guarded checks**
+across 57 shards, plus eight pure budget tests, with zero failures/errors/skips or
+guard violations. All 244 inputs remain unchanged during regression. Its 44
+physical source files match the final native controller checkpoint `ec26339`;
+the later hand-preflight fix changes verification routing, not physical control.
+All four original campaign inventories and all 18 available child seals verify.
+The failed hand campaign is explicitly not sealed. No dependent hand-foot or C
+climb is released, no negative is promoted, and remaining wall time grants no
+extra native permission. Historical Stage 5/controller successes retain their
+original scope. This remains one incomplete Macro 1, not a new milestone per fix.
 
 **Historical campaign context:**
 This is one macro milestone, not a completed physical-climbing milestone or a new
@@ -73,20 +82,20 @@ but it is not a qualified functional-climbing demonstration.
 
 | Capability | Starting Evidence | This Checkpoint | Still Required |
 | --- | --- | --- | --- |
-| Hands and legacy short climbs | Historical native successes in bounded fixtures | Existing owners retained; opt-in contact-consistent preparation | New controller's actual prefix qualification |
-| Recent revised foot transfers | Prior foot negatives remain preserved | Contact-controller LF/RF sources pass; both fail SOURCE_ALIGNMENT after 973 intervals | Dynamics-aware body/reference stopping, then newly authorized native release/touchdown/loading/readiness |
-| Foot timestep coverage | Historical 2 ms negatives remain unchanged | Both approved 1 ms cases are complete control negatives; 2 ms clearance remains blocked | New authorization for any native retest; no promotion/refund of earlier negatives |
-| Connected execution | One-shot session with exact boundaries | Effective-request admission and nominal C/D three-move previews | Actual continuous C/D and conditional six/eight runs |
-| Whole-body safety | Source gate and new outboard task | Strict geometry retained through preparation and motion checks | Dynamic tracking and actual collision qualification |
+| Hands and legacy short climbs | Historical native successes in bounded fixtures | New hand source/nominal preflight verified; standalone native comparison blocked before launch | Freshly authorized native hand qualification; no inherited success |
+| Recent revised foot transfers | Prior foot negatives remain preserved | Earlier dynamics candidates separate LF; final LF/RF fail UNLOAD at 5.014 s | Robust contact-mode/force-aware control, then complete landing/loading/readiness |
+| Foot timestep coverage | Historical 2 ms negatives remain unchanged | Autonomous work uses declared 1 ms cases; no new foot transfer qualifies | New authorization and explicit timestep qualification |
+| Connected execution | One-shot session with exact boundaries | Native dependent jobs remain blocked by failed foot qualifications | Same-controller complete foot parents and real connected goal execution |
+| Whole-body safety | Source gate and new outboard task | Native gates remain authoritative; unsafe/unresolved commands fail closed | Predictive feasibility and successful sustained movement, not just bounded prefixes |
 | Adaptive/dynamic movement | No incremental learned capability benefit shown | No additional learning or speculative skill hierarchy | Future STATIC, DEADPOINT/DYNO and adaptive/recovery work |
 
 Historical successes belong to their old controller/model/request evidence. They
 do not validate measured-root tracking, timed preparation or a new route.
 
-## Latest Native Outcome
+## Historical Contact-Control Outcome
 
 The [contact-control qualification and formulation report](macro1-contact-control-qualification.md)
-records the latest actual physics at unchanged producer `10245cf`, not synthetic
+records the preceding actual physics at unchanged producer `10245cf`, not synthetic
 continuation. Each source owns 2000 native intervals and each action 973; total
 native/fatigue ownership is **5946/5946**. Both return complete negatives before
 issuing command 974, with 27 ms left in the immutable alignment horizon. Both feet

@@ -547,3 +547,156 @@ The read-only audit reports both known dispatches and conservative charges. It
 verifies every available seal without falsely describing the failed hand campaign
 as sealed. The original negative preflight diagnosis is preserved separately at
 `outputs/macro1-hand-preflight-diagnosis-final/report.json`.
+
+## Final Verification
+
+Source checkpoint `ac5c3ee45f73eb3317a2d2f868bb60cd00b3019d` passes **1040/1040
+selected guarded checks** across 57 shards and 50 modules: zero failures, errors,
+skips, exclusions or guard violations. All 244 source/config/test inputs match
+before/after hashes, including 44 physical source files. Wall is 1452.728 s,
+sampled test-tree RSS peaks at 1825296384 B, and the longest shard is 212.691 s,
+within the original 1800 s / 2 GiB / 300 s bounds. This is a selected nonphysical
+regression, not an unrestricted suite or native qualification. Eight additional
+pure macro-budget tests pass in 1.272 s. The final physical controller remains
+the `ec26339` source snapshot; later changes fix preflight/audit routing only.
+
+| Receipt | SHA256 |
+| --- | --- |
+| `outputs/macro1-current-regression-final/report.json` | `7c51244ea017c0628e66c8227ae79847e58f420ced0916ca0496ec06572a7dff` |
+| `outputs/macro1-evidence-audit-final-v2/report.json` | `0854acfd919d536bdec4c2bda5a791218dbb8f23d0ef59fc89899cfe2b99d6c3` |
+| `outputs/macro1-hand-preflight-diagnosis-final/report.json` | `d352168fc6e6982fa4c7e760c834e67f70b43724eb13932140aa13e29931fb66` |
+| `outputs/macro1-hand-preflight-correction-final/report.json` | `d0233f9550cdb0713603997d49cbc3f4086a56f02f3cd0cbe9a59b7b90c0283d` |
+
+The final audit completes with no errors or guard violations. It verifies every
+available child seal, compares all four original inventories byte-for-byte with
+the macro's initial snapshot, and checks known dispatches plus conservative
+charges against the same persistent ledger. It deliberately reports
+`all_child_seals_verified=false` because the hand preflight remains unsealed,
+alongside `all_available_child_seals_verified=true`. Audit completion is not
+campaign completion or physical success. Fresh process inspection also finds no
+remaining validation/native workers; historical worker states alone are not a
+fresh liveness proof. Native source initialization resets are distinct from
+no-reset movement continuation.
+
+## Resource Accounting
+
+At the verification close (`2026-10-29T18:35:21.946394Z`), the sole ledger records:
+
+| Quantity | Observed | Authorized Ceiling |
+| --- | --- | --- |
+| Native slots spent | 20: 19 known dispatches + 1 conservative failed/unsealed reservation | 20 |
+| Native reservations / active validations | 0 / none | No unresolved running work |
+| Expensive worker-seconds | 28914.81009337306, about 8.03 h | 86400 s |
+| Peak sampled whole-process-tree RSS | 1896849408 B, about 1.77 GiB | 4294967296 B |
+| Longest supervised episode worker | 974.807 s | 5400 s |
+| Known native / fatigue intervals | 105496 / 105496 | Exactly one fatigue update per owned interval |
+| Original native `mj_step` entry wall | 6.34090563 s | Measurement, not a separate allowance |
+| Supervised episode-worker wall | 13322.1515 s across 19 workers | Already included in macro accounting |
+
+All known episodes use the declared 1 ms clock, totaling 105.496 s of native
+time. Original native-call throughput is about 16637 intervals per measured
+entry-wall second; effective supervised episode throughput is about 7.92
+intervals/s. The latter includes control, planning, contacts, fatigue, recording,
+imports and serialization, not exclusive QP time. Neither is a hardware-general
+benchmark or a real-time control guarantee. Preflight, tests, diagnostics,
+rendering and audits also consume common expensive-validation time. Nested local
+charges are not added twice. The additional conservative outer deadline remains
+2026-10-30 06:31:30 UTC; it does not renew exhausted native slots. RSS enforcement
+is sampled/cooperative with a watchdog, not a hard kernel cgroup guarantee.
+
+No paid GPU, training, checkpoint loading, simulator migration, push or merge is
+performed. Source/configuration changes do not reset accounting. The incomplete
+hand reservation is not refunded on the basis of its later nominal correction.
+
+## Recordings And Reproduction
+
+All native artifacts are local ignored data, not distributed by source commits.
+The frozen manifests, per-job `model.xml`, `trajectory.npz`, `record.json`, native
+worker receipts, reports, seals, audit results and rendering requests remain
+under `outputs/macro1-autonomous-local-v1/campaigns/`. The original four campaign
+trees remain byte-preserved. Current controlled proposals are
+`configs/functional_climbing_stabilized_contact_v3.json` and the separate hand
+comparison configuration; their `native_authorized=false` fields do not grant a
+fresh budget.
+
+A representative stable released prefix is
+`campaigns/0011-readiness-patch-control/renders/0001/artifacts/representative-failure.mp4`
+beneath that macro root, SHA256
+`0b9ff021a03143bd98833016c176f312193ed00a2eef484cb11f0fe88c7ec60e`.
+It shows the historical LF prefix through 7.736 s, not landing or climbing
+completion. Dispatch 13 reaches the longer 7.779 s released prefix, about
+2.191 s after separation, while approaching speed ceilings; it is not a stable
+goal. The final controller's LF/RF raw records are in
+`campaigns/0018-active-model-control/jobs/{LF-support-1ms,RF-support-1ms}/`.
+
+Nineteen sealed 1280x720, 30 fps representative failure videos are available.
+They use sparse native sample-and-hold at recorded 20 ms spacing, without pose
+interpolation, new physics or recomputed forces. Playback is checked at 1.0x
+native time, with complete frame decoding and cursor fidelity in render metadata.
+Exact endpoints are separate PNGs and need not be final video frames. A later
+representative render can select an earlier LF failure again; nineteen files do
+not imply one distinct video per episode or RF-specific footage. The sparse
+display stream is not a full dynamics-resume checkpoint. No successful-climb or
+native hand-transfer video is claimed.
+
+Read-only re-auditing, within the existing expensive-time/outer-deadline envelope,
+uses the canonical runtime and the same ledger:
+working directory `/home/yuchan/Desktop/project/boulder_prototype-functional-climbing`.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 MUJOCO_GL=egl TMPDIR=/tmp/opencode
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
+"$PY" -B scripts/macro1_local_validation.py --check --root outputs/macro1-autonomous-local-v1 \
+  --rationale "Read-only evidence audit; no native retry" --timeout-s 660 -- \
+  "$PY" -B "$PWD/scripts/verify_dynamics_control.py" --run --audit-native-evidence \
+  --campaign "$PWD/outputs/macro1-autonomous-local-v1" --output "$PWD/outputs/NEW-UNIQUE-AUDIT"
+```
+
+The existing final audit receipt avoids rerunning this work. No command above
+replenishes native authority, changes historical evidence or grants physics
+resume. The canonical runtime/model remains Python 3.12.13, NumPy 2.5.3 and
+MuJoCo 3.14.0, using the original compiled contact/actuator/ROM benchmarks.
+
+The non-authorizing machine-readable handoff is
+`outputs/macro1-autonomous-handoff-v1.json`. Its report/ledger hashes bind the
+verification close, not a new permission or a successful-milestone receipt.
+
+## Architectural Assessment
+
+The work replaces the old raw-root reference-FK bottleneck with genuine
+motor-torque feedback and establishes precise native integration prediction,
+strict force epochs, bounded optimizer restoration, finite contact-patch guards,
+phase-aware error braking and preserved execution history. These are engineering
+capabilities, not a functional climbing result. Final LF/RF failures share timing
+and a source-contact transition, but differ numerically; they do not prove global
+physical impossibility or a unique root cause. Source holds and regression counts
+cannot substitute for complete transfers.
+
+The optimizer's 1% bound concerns the linearized regularized QP objective only.
+Active-set convergence/gap metadata is tolerance-based numerical KKT acceptance,
+not rigorous exact optimality. Same-state Jacobian velocity transport is not a
+dynamically feasible reference, and extrapolated braking/slip/gap checks do not
+predict contact-mode evolution or prove recursive feasibility. Scratch numerical
+restarts may also differ from one native forward pass, even with unchanged solver
+settings. Retain explicit native-versus-predicted diagnostics and all actual
+contact/readiness gates.
+
+**Recommended next project decision:** retain CPU MuJoCo as the physical oracle
+and redesign the controller/planner around a mature constrained-QP backend and
+contact-mode/force-aware prospective planning. Plan unload/release timing, body
+COM/momentum, persistent support-patch wrench feasibility and actuator/fatigue
+reserve together, then validate low-level native compliance rather than assigning
+unrealizable forces. Instrument control/planning/observation costs separately;
+the measured native integrator is not the dominant end-to-end cost. A robust
+optimization dependency should be qualified in a declared runtime, not installed
+silently into the shared read-only Stage 6 environment.
+
+More endpoint-specific barrier patches, relaxed physical limits or broader
+qualification labels are not justified by these outcomes. Previously validated
+legacy fixed-fixture skills may remain a scoped fallback/regression oracle, not
+inherited success for the new controller. Simulator migration, large-scale RL,
+paid GPU work and real-boulder reconstruction are not the next demonstrated need.
+Any new physical comparison or native predictive-rollout pilot needs a fresh
+project-level budget decision. Macro 2 has not begun, and Macro 1 is not promoted
+to complete merely because this autonomous engineering allowance is exhausted.
