@@ -1094,6 +1094,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         audit_forces()
         mujoco.mj_step(model, data)
         steps += 1
+        if dynamics is not None and next_generation is not None:
+            prediction = next_generation["dynamics"]
+            prediction["native_forward_acceleration"] = tuple(data.qacc)
+            prediction["native_step_velocity_error_inf"] = float(np.max(np.abs(
+                data.qvel - prediction["predicted_next_velocity"])))
         time_advanced = abs(float(data.time) - before - dt) <= 1e-12
         try:
             if not time_advanced or tuple(int(w.number) for w in data.warning) != warnings:

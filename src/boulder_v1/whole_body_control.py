@@ -509,18 +509,38 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             return np.r_[scratch.qacc.copy(), forces]
 
         y = response(baseline_torque)
+        if (model.opt.integrator != mujoco.mjtIntegrator.mjINT_IMPLICITFAST or model.ntendon
+                or model.nflex or model.nplugin or model.opt.viscosity or model.opt.density
+                or np.any(model.dof_dampingpoly) or model.opt.disableflags):
+            raise ValueError("Discrete response requires the original implicitfast linear-damping motor model")
+        mass = np.empty((model.nv, model.nv))
+        mujoco.mj_fullM(model, scratch, mass)
+        # implicitfast integrates (M + dt*B)^-1 M*qacc, not forward qacc.
+        # This is same-state algebra, never a speculative native step.
+        discrete_map = np.linalg.solve(mass + dt * np.diag(model.dof_damping), mass)
         # Force cones alone do not prevent compliant stance-point slip. Retain
         # observed contact kinematics, including edge points that can gain load.
-        slip_maps = []
+        slip_maps, observed_points, patch_points = [], 0, 0
         for limb, hold in supports.items():
             if limb.is_hand:
                 continue
-            for contact in snapshot.feet[limb].contacts:
-                if contact.surface_geom != "geom_" + hold:
-                    continue
-                point, normal = np.asarray(contact.point), np.asarray(contact.normal)
+            contacts = [c for c in snapshot.feet[limb].contacts if c.surface_geom == "geom_" + hold]
+            observed_points += len(contacts)
+            shoe = model.geom(limb.value.lower() + "_geom")
+            rotation = scratch.geom(shoe.id).xmat.reshape(3, 3)
+            normal = np.asarray(canonical_geometry(manager.scene.region(hold)).foot_surface_frame.normal)
+            points = [(np.asarray(c.point), np.asarray(c.normal)) for c in contacts]
+            if contacts:
+                if shoe.type[0] != mujoco.mjtGeom.mjGEOM_BOX:
+                    raise ValueError("Stance-patch guards require the original box shoes")
+                # Guard the complete sole even when MuJoCo's current manifold
+                # collapses to a pivot. These points confer NO contact force.
+                points.extend((scratch.geom(shoe.id).xpos + rotation @ (shoe.size * (sx, sy, -1.)), normal)
+                    for sx, sy in ((-1., -1.), (-1., 1.), (1., -1.), (1., 1.)))
+                patch_points += 4
+            for point, normal in points:
                 jac, drift = np.zeros((3, model.nv)), np.zeros((3, model.nv))
-                for name, sign in ((contact.shoe_geom, 1.), (contact.surface_geom, -1.)):
+                for name, sign in ((limb.value.lower() + "_geom", 1.), ("geom_" + hold, -1.)):
                     body = int(model.geom(name).bodyid[0])
                     jp, jr, dp, dr = (np.zeros_like(jac) for _ in range(4))
                     mujoco.mj_jac(model, scratch, jp, jr, point, body)
@@ -591,7 +611,6 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         for limb in order:
             if limb.is_hand and limb in attachments:
                 force_limits.append((limb, float(manager.grip_capacity(limb, attachments[limb].region))))
-        mass = np.empty((model.nv, model.nv))
         last_reason = "No bounded nonlinear response admitted"
         x = np.clip(baseline_torque / physical, -ceiling / physical, ceiling / physical)
         for refinement in range(spec.refinements):
@@ -605,6 +624,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 probe[i] += delta
                 jacobian[:, i] = (response(probe * physical) - y) / delta
             bias = y - jacobian @ x
+            step_jacobian, step_bias = discrete_map @ jacobian[:model.nv], discrete_map @ bias[:model.nv]
             objective = weights[:, None] * (task @ jacobian[:model.nv])
             rhs = weights * (demand - task @ bias[:model.nv])
             objective = np.vstack((objective, .02 * np.eye(model.nu)))
@@ -623,12 +643,12 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                      min(ceiling[i] / physical[i], x[i] + spec.trust_fraction))
             # One-interval velocity/ROM barriers, not certified future stopping.
             for q, v in zip(qi, vi):
-                slab(dt * jacobian[v], data.qvel[v] + dt * bias[v], -1., 1.)
+                slab(dt * step_jacobian[v], data.qvel[v] + dt * step_bias[v], -1., 1.)
                 if stop_horizon is not None:
-                    slab(stop_horizon * jacobian[v], data.qvel[v] + stop_horizon * bias[v], -.10, .10)
+                    slab(stop_horizon * step_jacobian[v], data.qvel[v] + stop_horizon * step_bias[v], -.10, .10)
                 j = int(model.dof_jntid[v])
                 if model.jnt_limited[j]:
-                    slab(.5 * dt ** 2 * jacobian[v], data.qpos[q] + dt * data.qvel[v] + .5 * dt ** 2 * bias[v],
+                    slab(dt ** 2 * step_jacobian[v], data.qpos[q] + dt * data.qvel[v] + dt ** 2 * step_bias[v],
                          *model.jnt_range[j])
             for limb in order:
                 if limb.is_hand or limb not in supports:
@@ -654,8 +674,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             # ball without a cutting-plane convergence dependency at each point.
             for slip_jac, slip_drift in slip_maps:
                 for horizon in (dt, spec.task_response_s):
-                    velocity_map = horizon * slip_jac @ jacobian[:model.nv]
-                    offset = slip_jac @ data.qvel + horizon * (slip_jac @ bias[:model.nv] + slip_drift)
+                    velocity_map = horizon * slip_jac @ step_jacobian
+                    offset = slip_jac @ data.qvel + horizon * (slip_jac @ step_bias + slip_drift)
                     for direction in ((1., 0.), (math.sqrt(.5), math.sqrt(.5)), (0., 1.), (-math.sqrt(.5), math.sqrt(.5))):
                         cap = .01 * math.cos(math.pi / 8.)
                         slab(np.asarray(direction) @ velocity_map, np.asarray(direction) @ offset, -cap, cap)
@@ -663,6 +683,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             for cuts in range(8):
                 candidate, qp = solve_qp(objective, rhs, a, b, max_iterations=spec.qp_iterations)
                 predicted = bias + jacobian @ candidate
+                predicted_step_acceleration = step_bias + step_jacobian @ candidate
                 violated = False
                 for limb, capacity in force_limits:
                     start = model.nv + 3 * order.index(limb)
@@ -677,18 +698,19 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 if stop_horizon is not None:
                     speed_balls += [(0, .02, stop_horizon), (3, .05, stop_horizon)]
                 for begin, cap, horizon in speed_balls:
-                    velocity = data.qvel[begin:begin + 3] + horizon * predicted[begin:begin + 3]
+                    velocity = data.qvel[begin:begin + 3] + horizon * predicted_step_acceleration[begin:begin + 3]
                     norm = float(np.linalg.norm(velocity))
                     if norm > cap:
                         normal = velocity / norm
-                        a.append(horizon * normal @ jacobian[begin:begin + 3])
-                        b.append(cap - 1e-7 - normal @ (data.qvel[begin:begin + 3] + horizon * bias[begin:begin + 3]))
+                        a.append(horizon * normal @ step_jacobian[begin:begin + 3])
+                        b.append(cap - 1e-7 - normal @ (data.qvel[begin:begin + 3] + horizon * step_bias[begin:begin + 3]))
                         violated = True
                 if not violated:
                     break
             else:
                 raise ValueError("DYNAMICS_UNRESOLVED: bounded cone cuts exhausted")
             evaluated = response(candidate * physical)
+            step_acceleration = discrete_map @ evaluated[:model.nv]
             # Validate the actual nonlinear force response, never just affine forces.
             reasons = []
             if _unexpected_loaded_contacts(model, scratch, allowed):
@@ -713,17 +735,17 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     reasons.append("Actual copied-state unilateral/friction support")
                 if spec.force_schedule_hard and limb == moving and moving_normal_force_N is not None and force[2] > max(5.00001, moving_normal_force_N) + 1e-7:
                     reasons.append("Actual copied-state contact-transition force schedule")
-            next_velocity = data.qvel + dt * evaluated[:model.nv]
+            next_velocity = data.qvel + dt * step_acceleration
             if (np.linalg.norm(next_velocity[:3]) > .10 or np.linalg.norm(next_velocity[3:6]) > .50
                     or np.max(np.abs(next_velocity[vi])) > 1.):
                 reasons.append("Copied-state next-velocity heuristic exceeds physical safety")
             if stop_horizon is not None:
-                braking_velocity = data.qvel + stop_horizon * evaluated[:model.nv]
+                braking_velocity = data.qvel + stop_horizon * step_acceleration
                 if (np.linalg.norm(braking_velocity[:3]) > .02 or np.linalg.norm(braking_velocity[3:6]) > .05
                         or np.max(np.abs(braking_velocity[vi])) > .10 + 1e-9):
                     reasons.append("Instantaneous braking authority fails the immutable remaining horizon")
-            next_position = data.qpos[qi] + dt * data.qvel[vi] + .5 * dt ** 2 * evaluated[vi]
-            support_slip = max((float(np.linalg.norm(slip_jac @ data.qvel + horizon * (slip_jac @ evaluated[:model.nv] + slip_drift)))
+            next_position = data.qpos[qi] + dt * next_velocity[vi]
+            support_slip = max((float(np.linalg.norm(slip_jac @ data.qvel + horizon * (slip_jac @ step_acceleration + slip_drift)))
                 for slip_jac, slip_drift in slip_maps for horizon in (dt, spec.task_response_s)), default=0.)
             if support_slip > .01 + 1e-9:
                 reasons.append("Copied-state stance-point tangential velocity exceeds no-slip barrier")
@@ -747,7 +769,10 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 hard_force_and_actuator_limits=True, instantaneous_stop_horizon_s=stop_horizon,
                 force_schedule_hard=spec.force_schedule_hard, root_velocity_target=tuple(root_velocity),
                 root_acceleration_target=tuple(root_acceleration),
-                support_contact_points=len(slip_maps), support_slip_velocity_bound_m_s=support_slip,
+                support_contact_points=observed_points, support_patch_guard_points=patch_points,
+                support_slip_velocity_bound_m_s=support_slip,
+                integration_acceleration=tuple(step_acceleration), predicted_next_velocity=tuple(next_velocity),
+                integration_prediction="Original implicitfast linear-damping modified mass and semi-implicit position",
                 support_slip_prediction_scope="Instantaneous contact-point acceleration over dt/task horizon; not future no-slip certification",
                 future_stopping_certified=False)
             if not reasons:

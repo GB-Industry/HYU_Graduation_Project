@@ -70,6 +70,7 @@ goal readiness and measured body progression.
 | 5, LF | Common-step QP, producer `9e73793` | Actual separation at 5.588 s; later optimization barrier criterion rejects after six more intervals | 5594 / 5594 |
 | 6, LF | Certified realtime iterate, producer `93722a5` | Separation repeats without recontact; next barrier problem exceeds the objective-gap bound | 5600 / 5600 |
 | 7, LF | Feasible active-set polishing, producer `48c0e91` | Reaches 7.743 s with source non-recontact; actual stance-point slip aborts during LIFT | 7743 / 7743 |
+| 8, LF | Measured-point velocity barriers, producer `d8bb9b1` | Stance manifold changes from one input point to four loaded endpoint points; native slip aborts at 7.741 s | 7741 / 7741 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -242,3 +243,25 @@ An intermediate array-shape error from reusing the centroidal drift variable is
 also preserved and corrected. All 31 focused checks then pass with no skips or
 guard violations, including the saved pre-slip observation. This is command
 verification only; another frozen native evaluation is required.
+
+## Discrete Contact Coverage
+
+Dispatch 8 again passes unloading and source departure but does not solve stance
+stability. Its last admitted input has only one actual stance contact point;
+the next endpoint has four loaded points and reaches 0.021227 m/s slip. The
+single-point predictor cannot protect points that were absent from its manifold.
+No result is promoted or retried under the same controller.
+
+A targeted source/owner review also identifies a discrete dynamics mismatch:
+MuJoCo 3.14's original `implicitfast` integrates acceleration through the
+modified mass `(M + dt*B)`, not directly with `mj_forward` acceleration. The next
+candidate uses that same-state algebra for next velocity, slip/braking and the
+semi-implicit ROM position estimate. It explicitly rejects models outside the
+original direct-motor/linear-damping scope; benchmark numerics remain unchanged.
+The complete box-shoe sole corners supplement observed contact points so a
+collapsing manifold cannot remove stance rotational protection. These geometric
+guard points provide no contact force or physical-support evidence. Native
+velocity prediction errors are retained per completed foot interval to distinguish
+solver error, discretization and subsequent contact changes.
+All 32 focused checks pass, including an independent modified-mass algebra check
+and saved native stance observation, without integration or guard violations.

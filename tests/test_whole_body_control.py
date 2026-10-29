@@ -183,8 +183,25 @@ class RecordedWholeBodyTests(unittest.TestCase):
             spec=DynamicsSpec(**record["job"]["dynamics"]))
         self.assertTrue(proposal.feasible, proposal.reason)
         self.assertGreaterEqual(proposal.metadata["support_contact_points"], 3)
+        self.assertEqual(proposal.metadata["support_patch_guard_points"], 4)
         self.assertLessEqual(proposal.metadata["support_slip_velocity_bound_m_s"], .01 + 1e-9)
         self.assertEqual(_integration_state(b.model, data).tobytes(), before)
+
+    def test_implicitfast_velocity_prediction_uses_modified_mass_without_stepping(self):
+        result = self.solve()
+        self.assertTrue(result.feasible, result.reason)
+        scratch = mujoco.MjData(self.model)
+        mujoco.mj_copyData(scratch, self.model, self.data)
+        scratch.ctrl[:] = np.asarray(result.torques_Nm) / self.model.actuator_gear[:, 0]
+        mujoco.mj_forward(self.model, scratch)
+        mass = np.empty((self.model.nv, self.model.nv))
+        mujoco.mj_fullM(self.model, scratch, mass)
+        acceleration = np.asarray(result.metadata["integration_acceleration"])
+        dt = float(self.model.opt.timestep)
+        np.testing.assert_allclose((mass + dt * np.diag(self.model.dof_damping)) @ acceleration,
+            mass @ np.asarray(result.qacc), atol=1e-9)
+        np.testing.assert_allclose(result.metadata["predicted_next_velocity"], self.data.qvel + dt * acceleration, atol=1e-12)
+        self.assertGreater(np.linalg.norm(acceleration - result.qacc), 1e-8)
 
     def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):
         root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0002-support-transfer"
