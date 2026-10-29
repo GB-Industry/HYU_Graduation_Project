@@ -78,6 +78,7 @@ goal readiness and measured body progression.
 | 13, LF | Boundary-exit certification, producer `2197d3f` | Extends to 7.779 s; body/hinge speeds approach physical ceilings and the next proposal rejects | 7779 / 7779 |
 | 14, LF | Support-stabilized policy, producer `284548e` | Gentle early UNLOAD; nonlinear braking-face roundoff rejects at 3.836 s | 3836 / 3836 |
 | 15, LF | Fixed braking reserve, producer `b13e41a` | Extends UNLOAD to 4.525 s; a later response mismatch exceeds the fixed hinge reserve | 4525 / 4525 |
+| 16, LF | Adaptive braking tightening, producer `a3aa610` | Extends UNLOAD to 5.031 s; absolute hinge-braking formulation conflicts with moving body intent | 5031 / 5031 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -415,3 +416,51 @@ refinements. The earlier and later native braking faces are both guarded
 regressions; their saved states are not stepped or adopted live.
 All 37 focused checks pass with no skips or guard violations; the later saved
 observation reports nonzero adaptive tightening above the numerical floor.
+
+Dispatch 16 reaches 5.031 s with root speed 0.02705 m/s and hinge speed
+0.09962 rad/s, then encounters a nonzero-primal local QP failure despite its
+bounded domain restoration. The support-stabilized formulation measures body
+braking relative to moving intent but hinge braking absolutely, implicitly asking
+for hinge-rate stopping while the body is deliberately transported through fixed
+contacts. That internal heuristic is not equivalent to terminal readiness.
+
+The next candidate consistently transports all authored world-task/body velocities
+through the current task Jacobian to a minimum-norm kinematic velocity intent.
+Continuous settled-phase hinge braking is relative to that intent. This quantity
+is neither a bounded motor-guide knot nor measured hinge history, is never
+adopted or applied, and certifies no future physical trajectory. Terminal
+continuations retain their original absolute braking/readiness criteria. Actual
+hinge safety remains 1 rad/s and actual sustained readiness remains 0.1 rad/s.
+This is an explicit correction to the moving-phase heuristic, not a relaxation
+or reinterpretation of any native physical gate. All earlier negatives remain
+negative. Saved endpoints from dispatches 14, 15 and 16 test the revised policy.
+
+The first guarded transport check preserves a negative: transport alone does not
+admit dispatch 16's endpoint. At that instant the moving source foot's contact
+manifold reduces from four records to one. The previous guard builder mistakenly
+included virtual stance-patch vertices for that intentionally transitioning foot.
+Predictive whole-patch retention now applies only to persistent stance feet (or
+full-weight source/capture support). The moving foot retains every actual-point
+velocity/force check and all native slip, release-window, recontact and geometry
+audits; losing its commanded support during unloading is not declared success.
+This separates support preservation from the commanded contact transition.
+
+A subsequent saved-QP family ablation remains explicitly algebra-only: removing
+either braking heuristics or slip forecasts admits its reduced linear problem,
+whereas removing motor bounds, the moving force cone, stance-gap bounds or only
+the moving virtual patch does not. Removed physical constraints never emit a
+command or qualify execution. This identifies a braking/slip-forecast conflict,
+not proof of native motor incapacity. The transitioning source foot's 0.12 s
+constant-contact forecast crosses into its permitted release window. That
+unsupported future-mode assumption is removed: transitioning feet retain strict
+next-interval actual-point/possible-patch slip protection, while persistent supports retain both
+next-step and task-horizon guards. Actual native slip, compression, release and
+recontact requirements are untouched. The immutable receipt is
+`outputs/macro1-constraint-family-ablation-v17/report.json`.
+Possible transitioning patch vertices retain next-step protection because absent
+corners can gain load on the very next native interval; only their unsupported
+longer-horizon support assumption is removed.
+The combined phase-consistent candidate passes all 37 focused checks with zero
+skips or guard violations, including command admission at all three saved
+transition endpoints. This is instantaneous evidence only; a fresh native LF
+evaluation must still establish a complete transfer.

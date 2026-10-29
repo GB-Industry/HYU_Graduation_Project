@@ -529,7 +529,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         discrete_map = np.linalg.solve(mass + dt * np.diag(model.dof_damping), mass)
         # Force cones alone do not prevent compliant stance-point slip. Retain
         # observed contact kinematics, including edge points that can gain load.
-        slip_maps, patch_maps, observed_points, patch_points = [], [], 0, 0
+        slip_maps, patch_maps, observed_points, patch_points, persistent_patch_points = [], [], 0, 0, 0
         for limb, hold in supports.items():
             if limb.is_hand:
                 continue
@@ -541,6 +541,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             surface = geometry.foot_surface_frame
             normal = np.asarray(surface.normal)
             points = [(np.asarray(c.point), np.asarray(c.normal), False) for c in contacts]
+            persistent = limb != moving or moving_weight == 1.
             if contacts:
                 if shoe.type[0] != mujoco.mjtGeom.mjGEOM_BOX or geometry.shape != "box":
                     raise ValueError("Stance-patch guards require the original box shoes/holds")
@@ -563,6 +564,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                         polygon = clipped
                 points.extend((np.asarray(surface.position) + surface_rotation @ point, normal, True) for point in polygon)
                 patch_points += len(polygon)
+                persistent_patch_points += len(polygon) if persistent else 0
             for point, normal, patch in points:
                 jac, drift = np.zeros((3, model.nv)), np.zeros((3, model.nv))
                 for name, sign in ((limb.value.lower() + "_geom", 1.), ("geom_" + hold, -1.)):
@@ -573,7 +575,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     jac += sign * jp
                     drift += sign * dp
                 tangent = np.linalg.svd(np.eye(3) - np.outer(normal, normal))[0][:, :2].T
-                slip_maps.append((tangent @ jac, tangent @ drift @ data.qvel))
+                slip_maps.append((tangent @ jac, tangent @ drift @ data.qvel, persistent))
                 if patch and limb != moving:
                     patch_maps.append((normal @ jac, float(normal @ drift @ data.qvel),
                         float(normal @ (point - surface.position))))
@@ -594,6 +596,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         acceleration_rows.append(np.eye(model.nv)[:6])
         demands.append(root_demand)
         weights.extend((10., 10., 10., 2., 2., 2.))
+        velocity_rows, velocity_demands = [], []
         for limb, frame in frames.items():
             site = scratch.site(limb.value.lower() + "_site")
             jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
@@ -612,9 +615,18 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             target = task_error / spec.task_response_s ** 2 + 2. * (task_velocity - jac @ data.qvel) / spec.task_response_s - drift
             acceleration_rows.append(jac)
             demands.append(target)
+            if continuous_braking:
+                velocity_rows.append(jac[:, vi])
+                velocity_demands.append(task_velocity - jac[:, :6] @ root_velocity)
             stance = limb.is_foot and limb in supports and (limb != moving or moving_weight == 1.)
             angular_weight = 6. if spec.support_stabilization and stance else .6
             weights.extend((5., 5., 5., angular_weight, angular_weight, angular_weight))
+        # Same-state world-task transport, NOT a motor-reference knot or measured
+        # hinge-history adoption. Moving-body error braking needs this frame.
+        velocity_intent = np.zeros(model.nv)
+        if continuous_braking:
+            velocity_intent[:6] = root_velocity
+            velocity_intent[vi] = np.linalg.lstsq(np.vstack(velocity_rows), np.concatenate(velocity_demands), rcond=1e-9)[0]
         # Centroidal angular momentum, including its configuration derivative.
         body = model.body("climber_root").id
         momentum = np.empty((3, model.nv))
@@ -682,7 +694,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     # Tighten the linearized bound; never widen nonlinear/native
                     # acceptance to hide response-map roundoff at a binding face.
                     slab(stop_horizon * step_jacobian[v], data.qvel[v] + stop_horizon * step_bias[v],
-                        -.10 + braking_reserve[motor], .10 - braking_reserve[motor])
+                        velocity_intent[v] - .10 + braking_reserve[motor], velocity_intent[v] + .10 - braking_reserve[motor])
                 j = int(model.dof_jntid[v])
                 if model.jnt_limited[j]:
                     slab(dt ** 2 * step_jacobian[v], data.qpos[q] + dt * data.qvel[v] + dt ** 2 * step_bias[v],
@@ -717,8 +729,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     rhs = np.r_[rhs, .02 * (moving_normal_force_N - offset[2])]
             # An inscribed octagon conservatively bounds the actual 2D speed
             # ball without a cutting-plane convergence dependency at each point.
-            for slip_jac, slip_drift in slip_maps:
-                for horizon in (dt, spec.task_response_s):
+            for slip_jac, slip_drift, persistent in slip_maps:
+                for horizon in ((dt, spec.task_response_s) if persistent else (dt,)):
                     velocity_map = horizon * slip_jac @ step_jacobian
                     offset = slip_jac @ data.qvel + horizon * (slip_jac @ step_bias + slip_drift)
                     for direction in ((1., 0.), (math.sqrt(.5), math.sqrt(.5)), (0., 1.), (-math.sqrt(.5), math.sqrt(.5))):
@@ -807,12 +819,14 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 braking_velocity = data.qvel + stop_horizon * step_acceleration
                 if continuous_braking:
                     braking_velocity[:6] -= root_velocity + stop_horizon * root_acceleration
+                    braking_velocity[vi] -= velocity_intent[vi]
                 if (np.linalg.norm(braking_velocity[:3]) > .02 or np.linalg.norm(braking_velocity[3:6]) > .05
                         or np.max(np.abs(braking_velocity[vi])) > .10 + 1e-9):
                     reasons.append("Instantaneous braking authority fails the immutable remaining horizon")
             next_position = data.qpos[qi] + dt * next_velocity[vi]
             support_slip = max((float(np.linalg.norm(slip_jac @ data.qvel + horizon * (slip_jac @ step_acceleration + slip_drift)))
-                for slip_jac, slip_drift in slip_maps for horizon in (dt, spec.task_response_s)), default=0.)
+                for slip_jac, slip_drift, persistent in slip_maps
+                for horizon in ((dt, spec.task_response_s) if persistent else (dt,))), default=0.)
             if support_slip > .01 + 1e-9:
                 reasons.append("Copied-state stance-point tangential velocity exceeds no-slip barrier")
             patch_gaps = [gap + horizon * normal_jac @ data.qvel + horizon ** 2 * (normal_jac @ step_acceleration + .5 * normal_drift)
@@ -842,6 +856,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 force_schedule_hard=spec.force_schedule_hard, root_velocity_target=tuple(root_velocity),
                 root_acceleration_target=tuple(root_acceleration),
                 support_contact_points=observed_points, support_patch_guard_points=patch_points,
+                support_persistent_patch_guard_points=persistent_patch_points,
+                transitioning_contact_prediction_horizon_s=dt if moving is not None and moving.is_foot and moving_weight < 1. else None,
                 predicted_stance_patch_gap_range_m=(min(patch_gaps), max(patch_gaps)) if patch_gaps else None,
                 support_slip_velocity_bound_m_s=support_slip,
                 integration_acceleration=tuple(step_acceleration), predicted_next_velocity=tuple(next_velocity),
@@ -849,6 +865,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 support_stabilization=spec.support_stabilization, continuous_braking=continuous_braking,
                 braking_hinge_numerical_reserve_rad_s=1e-6 if stop_horizon is not None else None,
                 braking_hinge_tightening_rad_s=tuple(braking_reserve) if stop_horizon is not None else (),
+                kinematic_velocity_intent=tuple(velocity_intent) if continuous_braking else (),
+                braking_hinge_scope="World-task velocity error" if continuous_braking else "Absolute readiness velocity",
                 braking_body_scope="Body-intent velocity error" if continuous_braking else "Absolute readiness velocity",
                 support_slip_prediction_scope="Instantaneous contact-point acceleration over dt/task horizon; not future no-slip certification",
                 future_stopping_certified=False)

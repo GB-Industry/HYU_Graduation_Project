@@ -277,13 +277,17 @@ class RecordedWholeBodyTests(unittest.TestCase):
         horizon = result.metadata["instantaneous_stop_horizon_s"]
         error = self.data.qvel + horizon * np.asarray(result.metadata["integration_acceleration"])
         error[:6] -= velocity + horizon * acceleration
+        transport = np.asarray(result.metadata["kinematic_velocity_intent"])
+        np.testing.assert_allclose(transport[:6], velocity, atol=1e-8)
+        self.assertGreater(np.max(np.abs(transport[self.vi])), .01)
+        error[self.vi] -= transport[self.vi]
         self.assertLessEqual(np.linalg.norm(error[:3]), .02 + 1e-9)
         self.assertLessEqual(np.linalg.norm(error[3:6]), .05 + 1e-9)
         self.assertLessEqual(np.max(np.abs(error[self.vi])), .1 + 1e-9)
         self.assertFalse(self.solve().metadata["continuous_braking"])
 
-    def test_saved_native_braking_face_uses_tightening_not_relaxed_acceptance(self):
-        for name in ("0014-support-stabilized-control", "0015-braking-reserved-control"):
+    def test_saved_native_braking_faces_use_phase_consistent_error_bounds(self):
+        for name in ("0014-support-stabilized-control", "0015-braking-reserved-control", "0016-adaptive-braking-control"):
             root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns" / name
             if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
                 self.skipTest("Native braking-face observation is not installed")
@@ -295,20 +299,31 @@ class RecordedWholeBodyTests(unittest.TestCase):
             previous = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
                         for l, v in state["task_frames"].items()}
             intent = terminal["load_intent"]
-            dynamics = supplied["dynamics"]
+            guide = RootReferenceGuide(**state["root_guide"])
+            dt = float(b.model.opt.timestep)
+            poses = [np.asarray(terminal["q_ref"]).copy() for _ in range(3)]
+            for index, pose in enumerate(poses):
+                pose[:7] = guide.at(data.time + index * dt)
+            v0, v1 = np.zeros(b.model.nv), np.zeros(b.model.nv)
+            mujoco.mj_differentiatePos(b.model, v0, dt, poses[0], poses[1])
+            mujoco.mj_differentiatePos(b.model, v1, dt, poses[1], poses[2])
             before = _integration_state(b.model, data).tobytes()
             proposal = solve_whole_body(b.model, data, manager, frames, supplied["root_target"],
                 terminal["q_ref"], terminal["qd_ref"], previous_frames=previous, moving=Limb.LEFT_FOOT,
                 moving_weight=intent["moving_weight"], moving_normal_force_N=intent["moving_normal_force_target_N"],
                 moving_support_required=intent["moving_weight"] > .05,
-                root_velocity_target=dynamics["root_velocity_target"], root_acceleration_target=dynamics["root_acceleration_target"],
+                root_velocity_target=v0[:6], root_acceleration_target=(v1[:6] - v0[:6]) / dt,
                 spec=DynamicsSpec(**record["job"]["dynamics"]))
             self.assertTrue(proposal.feasible, proposal.reason)
             future = data.qvel + .25 * np.asarray(proposal.metadata["integration_acceleration"])
+            future[6:] -= np.asarray(proposal.metadata["kinematic_velocity_intent"])[6:]
             self.assertLessEqual(np.max(np.abs(future[6:])), .1 + 1e-9)
             self.assertEqual(proposal.metadata["braking_hinge_numerical_reserve_rad_s"], 1e-6)
-            if name.startswith("0015"):
-                self.assertGreater(max(proposal.metadata["braking_hinge_tightening_rad_s"]), 1e-6)
+            self.assertEqual(proposal.metadata["braking_hinge_scope"], "World-task velocity error")
+            self.assertLessEqual(np.max(np.abs(proposal.metadata["predicted_next_velocity"][6:])), 1.)
+            self.assertEqual(proposal.metadata["support_patch_guard_points"], 8)
+            self.assertEqual(proposal.metadata["support_persistent_patch_guard_points"], 4)
+            self.assertEqual(proposal.metadata["transitioning_contact_prediction_horizon_s"], .001)
             self.assertEqual(_integration_state(b.model, data).tobytes(), before)
 
     def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):

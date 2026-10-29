@@ -254,6 +254,37 @@ def optimizer_ablation(name, budget, native):
         scope="Exact saved integration/warmstart and rejected world tasks; last accepted posture guide held, not literal next-guide replay or physical continuation")
 
 
+def qp_constraint_ablation(name, budget, native):
+    import numpy as np
+    from scripts.validate_functional_climbing import read_receipt
+    from boulder_v1.whole_body_control import solve_qp
+    record = read_receipt(Path(native) / "jobs" / name / "worker-result.json")["result"]
+    problem = record["moves"][0]["terminal_observation"]["path_tracking"]["rejected_proposal"]["metadata"]["dynamics"]["qp_failure_diagnostics"]
+    matrix, target, a, b = (np.asarray(problem[k]) for k in ("matrix", "target", "inequalities", "bounds"))
+    if a.shape != (450, 25):
+        raise ValueError("This diagnostic's explicitly verified constraint layout requires the saved 450-row LF boundary problem")
+    hinge_braking = {50 + 6 * i + j for i in range(25) for j in (2, 3)}
+    variants = (("original", set()), ("without_braking_heuristics", hinge_braking | set(range(200, 216))),
+        ("without_slip_predictors", set(range(226, 434))),
+        ("without_moving_virtual_patch", set(range(242, 306))),
+        ("without_moving_force_constraints", set(range(216, 221))),
+        ("without_motor_bounds", set(range(50))), ("without_stance_gap_predictor", set(range(434, 450))))
+    results = []
+    for label, removed in variants:
+        budget.check()
+        keep = np.array([i not in removed for i in range(len(a))])
+        try:
+            x, info = solve_qp(matrix, target, a[keep], b[keep])
+            result = dict(algebra_admitted=True, qp=info,
+                original_inequality_violation=float(np.max(a @ x - b, initial=0.)), normalized_motor_peak=float(np.max(np.abs(x))))
+        except (ValueError, np.linalg.LinAlgError) as error:
+            result = dict(algebra_admitted=False, reason=str(error))
+        results.append(dict(variant=label, removed_rows=sorted(removed), **result))
+    return dict(case=name, independent_observations=results, all_admitted=False,
+        scope="Saved linear QP algebra only, inferred construction order checked against 450 rows; REMOVED PHYSICAL CONSTRAINTS ARE DIAGNOSTIC ONLY, never commands or native feasibility",
+        native_steps=0, native_episodes=0, physical_success=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", required=True)
@@ -266,6 +297,7 @@ def main():
     parser.add_argument("--solver-numerics", action="store_true")
     parser.add_argument("--foot-plan", action="store_true")
     parser.add_argument("--optimizer-ablation", action="store_true")
+    parser.add_argument("--qp-constraint-ablation", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -288,7 +320,8 @@ def main():
     with ResourceBudget(wall_s=600., rss_gib=2.) as budget:
         try:
             for name in args.jobs:
-                results.append(optimizer_ablation(name, budget, args.campaign) if args.optimizer_ablation else
+                results.append(qp_constraint_ablation(name, budget, args.campaign) if args.qp_constraint_ablation else
+                    optimizer_ablation(name, budget, args.campaign) if args.optimizer_ablation else
                     verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
                     soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics, foot_plan=args.foot_plan))
         except BaseException as error:
