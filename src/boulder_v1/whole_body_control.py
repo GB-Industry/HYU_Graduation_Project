@@ -659,8 +659,10 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         x = np.clip(baseline_torque / physical, -ceiling / physical, ceiling / physical)
         trust_radius, feasibility_restorations = spec.trust_fraction, 0
         braking_reserve = np.full(model.nu, 1e-6)
+        error_model_resets = 0
         for refinement in range(spec.refinements):
             y = response(x * physical)
+            linearization_state = scratch.efc_state.copy()
             jacobian = np.empty((len(y), model.nu))
             for i in range(model.nu):
                 delta = min(spec.linearization_step_Nm / physical[i], 1. - x[i])
@@ -786,6 +788,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             if qp_failure is not None:
                 continue
             evaluated = response(candidate * physical)
+            active_set_changed = not np.array_equal(linearization_state, scratch.efc_state)
             step_acceleration = discrete_map @ evaluated[:model.nv]
             # Validate the actual nonlinear force response, never just affine forces.
             reasons = []
@@ -844,6 +847,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             metadata.update(native_forward_solves=solves, numerical_restarts=numerical_restarts,
                 refinement=refinement + 1, qp=qp,
                 qp_feasibility_restorations=feasibility_restorations, admitted_trust_radius=trust_radius,
+                response_active_set_changed=active_set_changed, braking_error_model_resets=error_model_resets,
                 candidate_torque_diagnostics_Nm=tuple(candidate * physical),
                 acceleration_objective_before=float(np.linalg.norm(weights * (task @ y[:model.nv] - demand))),
                 acceleration_objective_after=float(np.linalg.norm(weights * (task @ evaluated[:model.nv] - demand))),
@@ -876,10 +880,14 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 return DynamicsCommand(True, "Nonlinear instantaneous native response admitted", tuple(candidate * physical),
                                        tuple(evaluated[:model.nv]), metadata)
             if stop_horizon is not None:
-                # Measured model error tightens the NEXT bounded refinement;
-                # increasing a gate's tolerance would do the opposite.
-                braking_reserve = np.maximum(braking_reserve,
-                    1e-6 + 2. * stop_horizon * np.abs(step_acceleration[vi] - predicted_step_acceleration[vi]))
+                if active_set_changed:
+                    # A discrepancy across native contact modes is not an error
+                    # bound for the next mode's relinearized response map.
+                    braking_reserve = np.full(model.nu, 1e-6)
+                    error_model_resets += 1
+                else:
+                    braking_reserve = np.maximum(braking_reserve,
+                        1e-6 + 2. * stop_horizon * np.abs(step_acceleration[vi] - predicted_step_acceleration[vi]))
             x, last_reason = candidate, "; ".join(reasons)
         raise ValueError("DYNAMICS_UNRESOLVED: " + last_reason)
     except (ValueError, TypeError, KeyError, FloatingPointError, np.linalg.LinAlgError) as error:

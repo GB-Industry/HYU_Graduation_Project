@@ -79,6 +79,7 @@ goal readiness and measured body progression.
 | 14, LF | Support-stabilized policy, producer `284548e` | Gentle early UNLOAD; nonlinear braking-face roundoff rejects at 3.836 s | 3836 / 3836 |
 | 15, LF | Fixed braking reserve, producer `b13e41a` | Extends UNLOAD to 4.525 s; a later response mismatch exceeds the fixed hinge reserve | 4525 / 4525 |
 | 16, LF | Adaptive braking tightening, producer `a3aa610` | Extends UNLOAD to 5.031 s; absolute hinge-braking formulation conflicts with moving body intent | 5031 / 5031 |
+| 17, LF | Phase-consistent policy, producer `7dd59e8` | Source succeeds; nonlinear mode change followed by an unresolved tightened local QP at 5.012 s | 5012 / 5012 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -464,3 +465,19 @@ The combined phase-consistent candidate passes all 37 focused checks with zero
 skips or guard violations, including command admission at all three saved
 transition endpoints. This is instantaneous evidence only; a fresh native LF
 evaluation must still establish a complete transfer.
+
+Dispatch 17 fails at 5.012 s after a first candidate crosses a native response
+active set and has substantial nonlinear braking mismatch. The following local
+QP is unresolved. Carrying that cross-mode discrepancy as a monotonically
+increasing reserve can invalidate the next mode's otherwise accurate local
+model. The next guarded candidate records native `efc_state` signatures and
+resets only the numerical model-error estimate when the response active set
+changes; it relinearizes within the same original bounded refinement count and
+retains all strict nonlinear physical checks. No new native attempt is justified
+until the exact saved endpoint passes this check.
+All 37 focused checks pass, including the latest endpoint with a reported model
+reset. A guarded independent pre-final audit verifies all 17 child seals,
+unchanged inventories for the four original closed campaigns, and exact agreement
+with persistent macro dispatch accounting. Its receipt is
+`outputs/macro1-evidence-audit-v18-pre/report.json`; it performs zero simulation
+steps and does not reinterpret historical physical qualifications.

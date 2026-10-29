@@ -285,6 +285,41 @@ def qp_constraint_ablation(name, budget, native):
         native_steps=0, native_episodes=0, physical_success=False)
 
 
+def audit_native_evidence(root, preserved, budget):
+    from scripts import validate_functional_climbing as campaign
+    ledger = campaign.read_receipt(root / "ledger.json")
+    for old, expected in ledger["previous_native_inventories"].items():
+        if preserved[old] != expected:
+            raise ValueError("Historical native inventory changed: " + old)
+    rows, spent = [], 0
+    for path in sorted((root / "campaigns").iterdir()):
+        budget.check()
+        if not path.is_dir():
+            continue
+        execution = campaign.read_receipt(path / "execution.json")
+        if execution["state"] != "sealed":
+            raise ValueError("Unsealed native campaign: " + str(path))
+        campaign.verify_seal(path, execution)
+        spent += len(execution["attempts"])
+        jobs = []
+        for name in execution["attempts"]:
+            result = campaign.read_receipt(path / "jobs" / name / "worker-result.json")["result"]
+            jobs.append(dict(job=name, complete=result["complete"], physical_success=result["physical_success"],
+                qualification_passed=result["qualification_passed"], native_steps=result["native_steps"],
+                fatigue_updates=result["fatigue_updates"], status=result["status"],
+                moves=[{k: move.get(k) for k in ("moving_limb", "status", "success", "reason", "steps", "release_time_s", "capture_time_s", "load_complete_time_s", "readiness_time_s")}
+                    for move in result["moves"]]))
+        rows.append(dict(campaign=str(path), verified_seal=True, inventory=preserved[str(path)], jobs=jobs,
+            videos=[str(path / relative) for relative in preserved[str(path)]["files_sha256"] if relative.endswith(".mp4")]))
+    if spent != ledger["native_spent"] or ledger["native_reserved"]:
+        raise ValueError("Sealed native spend differs from persistent macro accounting")
+    return dict(case="all_sealed_native_evidence", all_admitted=False, independent_observations=rows,
+        macro_snapshot={k: ledger[k] for k in ("limits", "native_spent", "native_reserved", "expensive_worker_seconds", "peak_process_tree_rss_bytes", "authorization_sha256")},
+        all_original_inventories_preserved=True, all_child_seals_verified=True,
+        scope="Independent read-only seal/inventory/outcome audit, not new simulation or reinterpretation of historical qualification",
+        native_steps=0, native_episodes=0, physical_success=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", required=True)
@@ -298,6 +333,7 @@ def main():
     parser.add_argument("--foot-plan", action="store_true")
     parser.add_argument("--optimizer-ablation", action="store_true")
     parser.add_argument("--qp-constraint-ablation", action="store_true")
+    parser.add_argument("--audit-native-evidence", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -307,7 +343,9 @@ def main():
     from scripts.assess_contact_formulation import PROTECTED
     from scripts.preflight_functional_architecture import checked_output, inventory
     from scripts.functional_climbing_support import ResourceBudget, write_json
-    protected = tuple(dict.fromkeys((*PROTECTED, args.campaign.absolute())))
+    selected = (tuple(p.absolute() for p in sorted((args.campaign / "campaigns").iterdir()) if p.is_dir())
+        if args.audit_native_evidence else (args.campaign.absolute(),))
+    protected = tuple(dict.fromkeys((*PROTECTED, *selected)))
     for path in protected:
         install_io_fence(guards, path)
     output = checked_output(args.output)
@@ -319,16 +357,18 @@ def main():
     started = time.monotonic()
     with ResourceBudget(wall_s=600., rss_gib=2.) as budget:
         try:
-            for name in args.jobs:
+            for name in (() if args.audit_native_evidence else args.jobs):
                 results.append(qp_constraint_ablation(name, budget, args.campaign) if args.qp_constraint_ablation else
                     optimizer_ablation(name, budget, args.campaign) if args.optimizer_ablation else
                     verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
                     soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics, foot_plan=args.foot_plan))
+            if args.audit_native_evidence:
+                results.append(audit_native_evidence(args.campaign.absolute(), preserved, budget))
         except BaseException as error:
             errors.append(f"{type(error).__name__}: {error}")
     if sources != source_hashes() or any(inventory(p) != preserved[str(p)] for p in protected) or guards.violations or budget.exceeded:
         errors.append("Source/preservation/guard/resource failure")
-    complete = not errors and len(results) == len(args.jobs)
+    complete = not errors and len(results) == (1 if args.audit_native_evidence else len(args.jobs))
     write_json(output / "report.json", dict(complete=complete, results=results, errors=errors,
         all_instantaneous_commands_admitted=complete and all(r["all_admitted"] for r in results),
         wall_s=time.monotonic() - started, resources=budget.metrics(), guard_violations=guards.violations,

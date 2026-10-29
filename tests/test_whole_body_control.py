@@ -287,7 +287,8 @@ class RecordedWholeBodyTests(unittest.TestCase):
         self.assertFalse(self.solve().metadata["continuous_braking"])
 
     def test_saved_native_braking_faces_use_phase_consistent_error_bounds(self):
-        for name in ("0014-support-stabilized-control", "0015-braking-reserved-control", "0016-adaptive-braking-control"):
+        for name in ("0014-support-stabilized-control", "0015-braking-reserved-control", "0016-adaptive-braking-control",
+                     "0017-phase-consistent-control"):
             root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns" / name
             if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
                 self.skipTest("Native braking-face observation is not installed")
@@ -324,6 +325,8 @@ class RecordedWholeBodyTests(unittest.TestCase):
             self.assertEqual(proposal.metadata["support_patch_guard_points"], 8)
             self.assertEqual(proposal.metadata["support_persistent_patch_guard_points"], 4)
             self.assertEqual(proposal.metadata["transitioning_contact_prediction_horizon_s"], .001)
+            if name.startswith("0017"):
+                self.assertGreater(proposal.metadata["braking_error_model_resets"], 0)
             self.assertEqual(_integration_state(b.model, data).tobytes(), before)
 
     def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):
