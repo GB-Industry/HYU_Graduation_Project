@@ -842,8 +842,8 @@ def _nominal_preview(bundle, job, budget):
         measured_runtime_preflight_required_after_every_move=True)
 
 
-def _stationary_dynamics_pair_geometry(bundle, job, budget):
-    """Sample nominal hand tasks, then the full nominal foot path; no contact events."""
+def _stationary_dynamics_bench_geometry(bundle, job, budget):
+    """Sample the nominal hand task and optional foot path; no contact events."""
     import numpy as np
     from boulder_v1.contact_geometry import Frame, canonical_geometry
     from boulder_v1.contact_motion import reference_frames
@@ -851,8 +851,8 @@ def _stationary_dynamics_pair_geometry(bundle, job, budget):
     from boulder_v1.schema import Limb
     from boulder_v1.single_hand import reach_frame
     from boulder_v1.whole_body_control import nominal_world_seed
-    if job["moves"] != [["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]]:
-        raise ValueError("Stationary dynamics chain must declare the exact hand/foot benchmark")
+    if job["moves"] not in ([["RIGHT_HAND", "reach_target"]], [["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]]):
+        raise ValueError("Stationary dynamics bench must declare its exact hand or hand/foot benchmark")
     contacts = dict(bundle.scene.start_configuration)
     frames = dict(reference_frames(bundle.model, bundle.seed))
     moving = Limb.RIGHT_HAND
@@ -872,6 +872,9 @@ def _stationary_dynamics_pair_geometry(bundle, job, budget):
                 return dict(feasible=False, gaps=["Stationary hand task geometry: " + geometry.reason], samples=checked,
                     failure=geometry.to_dict(), physical_success=False)
     contacts[moving] = "reach_target"
+    if len(job["moves"]) == 1:
+        return dict(feasible=True, gaps=[], hand_task_samples=checked, physical_success=False,
+            scope="Sparse stationary hand goal geometry only; no native release/capture, accepted history or readiness proof")
     foot = _assess_path(bundle, job, Limb.LEFT_FOOT, "foot_target", pose, pose, contacts, budget)
     return dict(feasible=foot["feasible"], gaps=[] if foot["feasible"] else ["Post-hand nominal foot path unresolved"],
         hand_task_samples=checked, foot=foot, physical_success=False,
@@ -943,14 +946,15 @@ def _preflight_dynamics_job(job, *, output=None, budget=None, released_dependenc
                             and qualify_episode(supplied[name])["success"] is True)]
                         if missing:
                             result["gaps"].append("Missing qualifying same-controller parents: " + ", ".join(missing))
-                        if job["fixture"].startswith("bench_") and len(job["moves"]) == 1:
+                        if (job["fixture"].startswith("bench_") and len(job["moves"]) == 1
+                                and Limb(job["moves"][0][0]).is_foot):
                             limb, target = job["moves"][0]
                             result["nominal_geometry"] = _assess_path(bundle, job, Limb(limb), target,
                                 reference.qpos, reference.qpos, dict(reference.contact_intent), active)
                             if not result["nominal_geometry"]["feasible"]:
                                 result["gaps"].append("Nominal world-task path geometry/support unresolved")
                         elif job["fixture"].startswith("bench_"):
-                            result["nominal_geometry"] = _stationary_dynamics_pair_geometry(bundle, job, active)
+                            result["nominal_geometry"] = _stationary_dynamics_bench_geometry(bundle, job, active)
                             result["gaps"].extend(result["nominal_geometry"]["gaps"])
                         else:
                             # The connected nominal preview may remain unresolved.

@@ -291,15 +291,27 @@ def audit_native_evidence(root, preserved, budget):
     for old, expected in ledger["previous_native_inventories"].items():
         if preserved[old] != expected:
             raise ValueError("Historical native inventory changed: " + old)
-    rows, spent = [], 0
+    records = [r for r in ledger["validations"] if r["kind"] == "native_campaign"]
+    accounted = sum(r["native_spent"] for r in records)
+    known = sum(r["evidence"]["known_local_attempts"] for r in records)
+    rows, spent, unsealed = [], 0, []
     for path in sorted((root / "campaigns").iterdir()):
         budget.check()
         if not path.is_dir():
             continue
         execution = campaign.read_receipt(path / "execution.json")
-        if execution["state"] != "sealed":
-            raise ValueError("Unsealed native campaign: " + str(path))
-        campaign.verify_seal(path, execution)
+        sealed = execution["state"] == "sealed"
+        if sealed:
+            campaign.verify_seal(path, execution)
+        else:
+            matching = [r for r in records if r["evidence"]["campaign"] == str(path)]
+            if (execution["state"] != "failed_closed" or not matching
+                    or any(r["status"] != "uncertain_or_failed_closed" or r["native_spent"] <= 0
+                        or any(w["state"] in ("reserved", "running") for w in r["workers"]) for r in matching)):
+                raise ValueError("Unreconciled native campaign: " + str(path))
+            if campaign.file_sha(path / "execution.json") != matching[-1]["evidence"]["local_ledger_sha256"]:
+                raise ValueError("Failed campaign changed after conservative accounting")
+            unsealed.append(str(path))
         spent += len(execution["attempts"])
         jobs = []
         for name in execution["attempts"]:
@@ -307,16 +319,35 @@ def audit_native_evidence(root, preserved, budget):
             jobs.append(dict(job=name, complete=result["complete"], physical_success=result["physical_success"],
                 qualification_passed=result["qualification_passed"], native_steps=result["native_steps"],
                 fatigue_updates=result["fatigue_updates"], status=result["status"],
+                raw_native_step_wall_s=sum(p["wall_s"] for p in result["performance"]["native_step_timing"]["phases"].values()),
+                physical_metrics={phase: {k: result["physical_metrics"].get(phase, {}).get(k) for k in
+                    ("native_intervals", "root_linear_speed_max_m_s", "root_angular_speed_max_rad_s", "hinge_speed_max_rad_s",
+                     "motor_violation_max_Nm", "rom_violation_max_rad", "root_actuation_max_abs", "external_force_max_abs", "warning_count_max", "clock_errors")}
+                    for phase in ("source", "actions")},
                 moves=[{k: move.get(k) for k in ("moving_limb", "status", "success", "reason", "steps", "release_time_s", "capture_time_s", "load_complete_time_s", "readiness_time_s")}
                     for move in result["moves"]]))
-        rows.append(dict(campaign=str(path), verified_seal=True, inventory=preserved[str(path)], jobs=jobs,
+        rows.append(dict(campaign=str(path), state=execution["state"], verified_seal=sealed,
+            errors=execution.get("errors", []), inventory=preserved[str(path)], jobs=jobs,
             videos=[str(path / relative) for relative in preserved[str(path)]["files_sha256"] if relative.endswith(".mp4")]))
-    if spent != ledger["native_spent"] or ledger["native_reserved"]:
-        raise ValueError("Sealed native spend differs from persistent macro accounting")
+    if spent != known or accounted != ledger["native_spent"] or ledger["native_reserved"] or accounted < known:
+        raise ValueError("Known/conservative native spend differs from persistent macro accounting")
     return dict(case="all_sealed_native_evidence", all_admitted=False, independent_observations=rows,
         macro_snapshot={k: ledger[k] for k in ("limits", "native_spent", "native_reserved", "expensive_worker_seconds", "peak_process_tree_rss_bytes", "authorization_sha256")},
-        all_original_inventories_preserved=True, all_child_seals_verified=True,
+        all_original_inventories_preserved=True, all_child_seals_verified=not unsealed,
+        all_available_child_seals_verified=True, unsealed_campaigns=unsealed,
+        known_native_dispatches=known, conservative_unconfirmed_reservations=accounted - known,
         scope="Independent read-only seal/inventory/outcome audit, not new simulation or reinterpretation of historical qualification",
+        native_steps=0, native_episodes=0, physical_success=False)
+
+
+def preflight_observation(name, budget, native):
+    from scripts.validate_functional_climbing import read_receipt
+    from scripts.functional_climbing_support import preflight_job
+    manifest = read_receipt(Path(native) / "manifest.json")
+    job = next(job for job in manifest["config"]["jobs"] if job["id"] == name)
+    receipt = preflight_job(job, baseline_only=False, controller_source_sha256=manifest["controller_source_sha256"], budget=budget)
+    return dict(case=name, all_admitted=receipt.get("native_dispatch_ready") is True,
+        independent_observations=[receipt], scope="Guarded preflight diagnosis only; no worker retry, simulation or native reservation refund",
         native_steps=0, native_episodes=0, physical_success=False)
 
 
@@ -334,6 +365,7 @@ def main():
     parser.add_argument("--optimizer-ablation", action="store_true")
     parser.add_argument("--qp-constraint-ablation", action="store_true")
     parser.add_argument("--audit-native-evidence", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -358,7 +390,8 @@ def main():
     with ResourceBudget(wall_s=600., rss_gib=2.) as budget:
         try:
             for name in (() if args.audit_native_evidence else args.jobs):
-                results.append(qp_constraint_ablation(name, budget, args.campaign) if args.qp_constraint_ablation else
+                results.append(preflight_observation(name, budget, args.campaign) if args.preflight_only else
+                    qp_constraint_ablation(name, budget, args.campaign) if args.qp_constraint_ablation else
                     optimizer_ablation(name, budget, args.campaign) if args.optimizer_ablation else
                     verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
                     soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics, foot_plan=args.foot_plan))

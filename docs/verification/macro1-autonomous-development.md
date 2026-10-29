@@ -1,5 +1,27 @@
 # Macro 1: Autonomous Functional Climbing Development
 
+## Final Physical Verdict
+
+**Macro 1 is not complete. The 20-slot native allowance is exhausted.** The
+persistent ledger records 19 known native dispatches and one conservatively
+spent, unsealed hand-preflight reservation. No slot is refunded, retried or
+replenished by remaining wall time.
+
+The new backend establishes source stabilization, full alignment and fresh
+readiness. Earlier candidates achieve actual LF separation and a roughly 2.15 s
+no-source-recontact prefix, but no candidate completes landing, full loading and
+new foot-transfer readiness. The final unchanged controller fails mirrored LF/RF
+unloading at 5.014 s. No connected hand-foot or functional C climb is dispatched;
+their same-controller prerequisites remain unqualified. No new hand transfer is
+native-validated. Historical Stage 5 successes remain scoped historical evidence,
+not qualifications for this controller.
+
+Known native/fatigue ownership is **105496 / 105496 intervals**. The final audit
+verifies all 18 available child seals, all four original closed-campaign
+inventories and conservative global accounting, while explicitly retaining the
+unsealed hand-preflight failure. Nineteen sealed representative failure videos
+are available; they are not successful climbing demonstrations.
+
 ## Authority And Budget
 
 The new user instruction authorizes one macro-level local budget, not a fresh
@@ -82,6 +104,7 @@ goal readiness and measured body progression.
 | 17, LF | Phase-consistent policy, producer `7dd59e8` | Source succeeds; nonlinear mode change followed by an unresolved tightened local QP at 5.012 s | 5012 / 5012 |
 | 18, LF | Active-set-scoped model error, producer `ec26339` | Same source-contact transition remains unresolved at 5.014 s; no complete foot transfer | 5014 / 5014 |
 | 19, RF | Unchanged `ec26339` mirrored holdout | Reproduces the 5.014 s unloading failure without controller tuning | 5014 / 5014 |
+| 20, RH reservation | Unchanged physical controller, producer `48daba4` | Preflight fails before episode launch; reservation conservatively spent and evidence remains unsealed | 0 known / 0 known |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -501,3 +524,26 @@ comparison, not a substitute climbing demonstration or waiver of LF/RF gates.
 The connected hand-foot and functional C programs remain blocked because both
 foot qualifications are absent. All attempts continue to use the same persistent
 macro ledger; there is no new native allowance.
+
+## Hand Preflight Failure
+
+The independent hand comparison's baseline succeeds, but its full preflight
+worker exits with `Incomplete static helper receipt` before an episode worker is
+launched. A separately guarded diagnosis exposes the underlying error:
+`ValueError: Select an actual foot Limb`. Single-move benchmark routing sent the
+hand request to the foot-only path assessor. The failed campaign remains exactly
+as recorded at `campaigns/0020-independent-hand-control`, in `failed_closed`
+state, without a fabricated seal or native result. The macro conservatively
+charges the reservation because publication did not complete.
+
+The post-budget correction routes the exact hand benchmark through the existing
+stationary hand geometry procedure, shared with the hand-foot nominal preview.
+A regression forbids invoking the foot planner for a standalone hand, checks all
+32 nominal samples and retains zero-step/non-authorizing scope. All 38 focused
+checks pass. This correction is **nonphysically verified only**: there is no hand
+episode, no native retry, no reservation refund and no hand qualification.
+
+The read-only audit reports both known dispatches and conservative charges. It
+verifies every available seal without falsely describing the failed hand campaign
+as sealed. The original negative preflight diagnosis is preserved separately at
+`outputs/macro1-hand-preflight-diagnosis-final/report.json`.

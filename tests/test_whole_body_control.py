@@ -549,6 +549,20 @@ class RecordedWholeBodyTests(unittest.TestCase):
             self.assertFalse(result["native_dispatch_ready"] or result["physical_success"])
             self.assertEqual(result["native_steps"], 0)
 
+    def test_standalone_hand_preflight_never_dispatches_to_the_foot_planner(self):
+        from pathlib import Path
+        from scripts.validate_functional_climbing import read_json
+        from scripts.functional_climbing_support import preflight_job
+        job = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_hand_comparison_v1.json")["jobs"][0]
+        with patch("scripts.functional_climbing_support._assess_path", side_effect=AssertionError("Hand-only preflight called foot planner")):
+            result = preflight_job(job, baseline_only=False, controller_source_sha256="a" * 64)
+        self.assertTrue(result["complete"], result["gaps"])
+        self.assertTrue(result["native_dispatch_ready"], result["gaps"])
+        self.assertEqual(result["nominal_geometry"]["hand_task_samples"], 32)
+        self.assertNotIn("foot", result["nominal_geometry"])
+        self.assertFalse(result["physical_success"])
+        self.assertEqual((result["native_steps"], result["native_episodes"]), (0, 0))
+
     def state(self, *, locked=False):
         return ContactReferenceState(tuple(self.terminal["q_ref"]),
             (0.,) * self.model.nv if locked else tuple(self.terminal["qd_ref"]), self.frames,
