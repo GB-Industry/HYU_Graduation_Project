@@ -410,13 +410,26 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
         if np.any(np.abs(baseline_torque) > physical):
             raise ValueError("Input motor command exceeds physical capability")
         # Each probe starts from identical integration/warmstart state.
-        solves = 0
+        solves = numerical_restarts = 0
         def response(torque):
-            nonlocal solves
+            nonlocal solves, numerical_restarts
             mujoco.mj_copyData(scratch, model, data)
             scratch.ctrl[:] = torque / model.actuator_gear[:, 0]
-            mujoco.mj_forward(model, scratch)
-            solves += 1
+            # Native Newton may stop on cost decrement before its absolute force
+            # gradient is tiny. Refine the SAME scratch solve with original
+            # numerics, never change the model or adopt this warmstart live.
+            for restart in range(3):
+                mujoco.mj_forward(model, scratch)
+                solves += 1
+                product = np.empty(model.nv)
+                mujoco.mj_mulM(model, scratch, product, scratch.qacc)
+                residual = product - scratch.qfrc_smooth - scratch.qfrc_constraint
+                if np.max(np.abs(residual)) <= 1e-6:
+                    break
+                if restart == 2:
+                    raise ValueError("DYNAMICS_UNRESOLVED: original-settings native numerical refinement exhausted")
+                scratch.qacc_warmstart[:] = scratch.qacc
+                numerical_restarts += 1
             if any(w.number for w in scratch.warning) or not np.isfinite(scratch.qacc).all():
                 raise ValueError("Native response warning/nonfinite acceleration")
             feet = FootSupportSensor().measure(model, scratch, manager.scene, fresh=False)
@@ -623,7 +636,9 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             balance = mass @ scratch.qacc + scratch.qfrc_bias - scratch.qfrc_passive - scratch.qfrc_constraint - scratch.qfrc_actuator
             if np.max(np.abs(balance)) > 1e-6 or np.any(scratch.qfrc_actuator[:6]):
                 reasons.append("Native dynamics balance/root actuation")
-            metadata.update(native_forward_solves=solves, refinement=refinement + 1, qp=qp,
+            metadata.update(native_forward_solves=solves, numerical_restarts=numerical_restarts,
+                refinement=refinement + 1, qp=qp,
+                candidate_torque_diagnostics_Nm=tuple(candidate * physical),
                 acceleration_objective_before=float(np.linalg.norm(weights * (task @ y[:model.nv] - demand))),
                 acceleration_objective_after=float(np.linalg.norm(weights * (task @ evaluated[:model.nv] - demand))),
                 root_acceleration=tuple(evaluated[:6]), angular_momentum=tuple(momentum @ data.qvel),

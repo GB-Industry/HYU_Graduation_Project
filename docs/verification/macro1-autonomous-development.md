@@ -64,6 +64,7 @@ goal readiness and measured body progression.
 | Macro Dispatch | Controller | Actual Result | Native / Fatigue Intervals |
 | --- | --- | --- | --- |
 | 1, LF | Original DynamicsSpec, producer `b42f21f` (controller unchanged from `87ba30e`) | Complete negative in UNLOAD, before separation | 4841 / 4841 |
+| 2, LF | Support-referenced body transfer, producer `5c2c4ef` | Complete negative, numerical copied-solve consistency rejection 52 ms into UNLOAD | 3553 / 3553 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -107,3 +108,36 @@ Its optional fields explicitly select soft force tracking and a support-bias
 policy; the original v1 configuration and receipt semantics remain preserved.
 The revised candidate must earn its own foot qualifications. Both unsuccessful
 and successful nonphysical diagnostic receipts remain in the single macro ledger.
+
+## Native Solver Consistency
+
+Candidate 2 passes source, full alignment and fresh readiness. Its planned body
+transfer is about +47.81 mm X / +27.26 mm Y at unchanged height, but only 52 ms of
+UNLOAD executes before a copied-state residual of 1.00317e-5 exceeds the
+controller's absolute 1e-6 numerical consistency guard. Actual root linear speed
+is 0.000536 m/s; hinge speed 0.001940 rad/s; candidate motor utilization is 72.24%.
+There are no native warnings or physical safety violations and no separation.
+
+The exact saved final integration state includes the real acceleration warmstart.
+Guarded diagnostics restore that state on owned scratch, not into a live episode.
+Dense inertia multiplication and native `mj_mulM` agree within 4.5e-16. The
+recorded native solve takes one Newton iteration with normalized gradient about
+6.27e-8 under `tolerance=1e-10`; MuJoCo 3.14 can terminate on its normalized cost
+decrement rather than this gradient. Tolerance is not an absolute force-residual
+guarantee. Forward/inverse diagnostics independently expose the discrepancy.
+
+A diagnostic model copy with zero tolerance converges after a second iteration,
+but this setting is **not used in production**. More importantly, a second
+`mj_forward` on scratch, seeded by the first scratch acceleration under the
+**unchanged original tolerance and 100-iteration ceiling**, reduces the force
+residual to 1.42e-14. Cold starting alone is worse at this state. The old rejection
+is therefore numerical oracle accuracy, not demonstrated physical infeasibility.
+
+The next controller retains the original 1e-6 consistency guard and all benchmark
+numerics. Each owned scratch response may perform at most three original-settings
+consistency passes; no refined warmstart or scratch state is adopted live. The
+exact native endpoint is now admitted with residual 5.33e-14 and unchanged
+72.24% motor utilization. All 27 focused controller tests pass, including an exact
+saved-warmstart regression, state/model immutability and physical capability
+checks. Another actual LF evaluation is still required; the negative is not
+retroactively promoted.

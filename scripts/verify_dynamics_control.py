@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "outputs/macro1-contact-control-qualification-plan-v1"
 
 
-def recorded_case(name="LF-contact-1ms", native=NATIVE):
+def recorded_case(name="LF-contact-1ms", native=NATIVE, warmstart=False):
     """Read-only observation facade; no episode/reset/attachment/fatigue initialization."""
     import mujoco
     if "mj_step" not in getattr(mujoco, "_nonphysical_entries", {}):
@@ -31,6 +31,12 @@ def recorded_case(name="LF-contact-1ms", native=NATIVE):
     for key in ("qpos", "qvel", "ctrl", "eq_active"):
         getattr(data, key)[:] = terminal[key]
     data.time = terminal["time_s"]
+    if warmstart:
+        import numpy as np
+        full = record["moves"][0].get("final_integration_state")
+        if full is None:
+            raise ValueError("Exact final integration/warmstart state is absent")
+        mujoco.mj_setState(bundle.model, data, np.asarray(full), mujoco.mjtState.mjSTATE_INTEGRATION)
     attachments = {}
     for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
         hold = terminal["hands"][limb.value]["region_id"]
@@ -56,14 +62,14 @@ def recorded_case(name="LF-contact-1ms", native=NATIVE):
     return bundle, data, manager, record, state
 
 
-def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False, body_transfer=False):
+def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False, body_transfer=False, solver_numerics=False):
     import numpy as np
     from boulder_v1.contact_geometry import Frame
     from boulder_v1.schema import Limb
     from boulder_v1.static_state import _integration_state
     from boulder_v1.whole_body_control import solve_whole_body, DynamicsSpec, support_transfer_guide, nominal_world_seed
 
-    bundle, data, manager, record, state = recorded_case(name, native)
+    bundle, data, manager, record, state = recorded_case(name, native, warmstart=solver_numerics)
     terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
     rejected = (terminal.get("path_tracking") or {}).get("rejected_proposal") or {}
     supplied = rejected.get("metadata") or {}
@@ -89,13 +95,60 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
             if terminal_only and intent:
                 options.update(moving=Limb(record["job"]["moves"][0][0]),
                     moving_weight=intent["moving_weight"], moving_normal_force_N=intent["moving_normal_force_target_N"],
-                    previous_frames=previous_frames, spec=DynamicsSpec(force_schedule_hard=not soft_force))
-            proposal = solve_whole_body(bundle.model, data, manager, frames, state["anchor_root_qpos"],
+                    moving_support_required=not soft_force or intent["moving_weight"] > .05,
+                    previous_frames=previous_frames, spec=DynamicsSpec(force_schedule_hard=not soft_force),
+                    root_velocity_target=supplied.get("dynamics", {}).get("root_velocity_target"),
+                    root_acceleration_target=supplied.get("dynamics", {}).get("root_acceleration_target"))
+            proposal = solve_whole_body(bundle.model, data, manager, frames, supplied.get("root_target", state["anchor_root_qpos"]),
                 terminal["q_ref"], terminal["qd_ref"] if terminal_only else np.zeros(bundle.model.nv), remaining_s=remaining, **options)
             if _integration_state(bundle.model, data).tobytes() != before:
                 raise ValueError("Controller query modified a recorded observation")
             results.append(dict(row=i, time_s=data.time, feasible=proposal.feasible, reason=proposal.reason,
                 metadata=dict(proposal.metadata)))
+    numerics = None
+    if solver_numerics:
+        import copy
+        import mujoco
+        torque = proposal.torques_Nm or proposal.metadata.get("candidate_torque_diagnostics_Nm")
+        if torque is None:
+            raise ValueError("No diagnostic candidate to compare")
+        numerics = []
+        for label, cold, tolerance in (("original_warm", False, None), ("original_cold", True, None),
+                                        ("original_refined_same_settings", False, None),
+                                        ("zero_tolerance_diagnostic_copy", False, 0.)):
+            model = copy.copy(bundle.model)
+            if tolerance is not None:
+                model.opt.tolerance = tolerance
+            candidate = mujoco.MjData(model)
+            mujoco.mj_copyData(candidate, model, data)
+            if cold:
+                candidate.qacc_warmstart[:] = 0.
+            candidate.ctrl[:] = np.asarray(torque) / model.actuator_gear[:, 0]
+            mujoco.mj_forward(model, candidate)
+            if label == "original_refined_same_settings":
+                candidate.qacc_warmstart[:] = candidate.qacc
+                mujoco.mj_forward(model, candidate)
+            mass = np.empty((model.nv, model.nv))
+            mujoco.mj_fullM(model, candidate, mass)
+            native_product = np.empty(model.nv)
+            mujoco.mj_mulM(model, candidate, native_product, candidate.qacc)
+            residual = native_product - candidate.qfrc_smooth - candidate.qfrc_constraint
+            correction = np.linalg.solve(mass, residual)
+            niter = int(candidate.solver_niter[0])
+            stats = []
+            for i in range(niter):
+                stat = candidate.solver[i]
+                stats.append(dict(gradient=float(stat.gradient), improvement=float(stat.improvement),
+                    lineslope=float(stat.lineslope)))
+            mujoco.mj_compareFwdInv(model, candidate)
+            numerics.append(dict(case=label, tolerance=float(model.opt.tolerance), meaninertia=float(model.stat.meaninertia),
+                native_solver_iterations=niter, native_solver_stats=stats, force_residual=tuple(residual),
+                dense_native_product_difference=float(np.max(np.abs(mass @ candidate.qacc - native_product))),
+                residual_inf=float(np.max(np.abs(residual))), normalized_gradient=float(np.linalg.norm(residual)/(model.nv*model.stat.meaninertia)),
+                acceleration_discrepancy=tuple(correction), acceleration_discrepancy_inf=float(np.max(np.abs(correction))),
+                solver_fwdinv=tuple(candidate.solver_fwdinv), qacc=tuple(candidate.qacc),
+                constraint_force=tuple(candidate.qfrc_constraint), physical_model_changed=False,
+                diagnostic_numerics_changed=tolerance is not None))
     body_geometry = None
     if body_transfer:
         from boulder_v1.geometry_preflight import inspect_pose_geometry, contact_pairs
@@ -114,6 +167,7 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
             scope="Sparse geometric body-intent poses only, not dynamics or actual trajectory")
     return dict(case=name, independent_observations=results, all_admitted=all(r["feasible"] for r in results),
         body_transfer_geometry=body_geometry,
+        solver_numerics=numerics,
         scope="Saved qpos/qvel/ctrl/equalities; terminal posture guide and capacities held for ablation; zero warmstart, not literal native-force replay or accepted reference stream",
         native_steps=0, native_episodes=0, physical_success=False)
 
@@ -127,6 +181,7 @@ def main():
     parser.add_argument("--terminal-only", action="store_true")
     parser.add_argument("--soft-force", action="store_true")
     parser.add_argument("--body-transfer", action="store_true")
+    parser.add_argument("--solver-numerics", action="store_true")
     args = parser.parse_args()
     from scripts.run_reliability_tests import runtime_identity, install_guards, install_io_fence, guard_child_processes, source_hashes
     runtime = runtime_identity()
@@ -150,7 +205,7 @@ def main():
         try:
             for name in args.jobs:
                 results.append(verify(name, budget, native=args.campaign, terminal_only=args.terminal_only,
-                    soft_force=args.soft_force, body_transfer=args.body_transfer))
+                    soft_force=args.soft_force, body_transfer=args.body_transfer, solver_numerics=args.solver_numerics))
         except BaseException as error:
             errors.append(f"{type(error).__name__}: {error}")
     if sources != source_hashes() or any(inventory(p) != preserved[str(p)] for p in protected) or guards.violations or budget.exceeded:

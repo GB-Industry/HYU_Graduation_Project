@@ -126,6 +126,32 @@ class RecordedWholeBodyTests(unittest.TestCase):
             np.zeros(self.model.nv))
         self.assertTrue(result.feasible, result.reason)
 
+    def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):
+        root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0002-support-transfer"
+        if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
+            self.skipTest("Native support-transfer endpoint is not installed")
+        b, data, manager, record, state = recorded_case("LF-support-1ms", root, warmstart=True)
+        terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
+        rejected = terminal["path_tracking"]["rejected_proposal"]["metadata"]
+        frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                  for l, v in rejected["controller_targets"].items()}
+        previous = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                    for l, v in state["task_frames"].items()}
+        before = _integration_state(b.model, data).tobytes()
+        options = rejected["dynamics"]
+        proposal = solve_whole_body(b.model, data, manager, frames, rejected["root_target"],
+            terminal["q_ref"], terminal["qd_ref"], previous_frames=previous, moving=Limb.LEFT_FOOT,
+            moving_weight=terminal["load_intent"]["moving_weight"], moving_support_required=True,
+            moving_normal_force_N=terminal["load_intent"]["moving_normal_force_target_N"],
+            root_velocity_target=options["root_velocity_target"], root_acceleration_target=options["root_acceleration_target"],
+            spec=DynamicsSpec(**record["job"]["dynamics"]))
+        self.assertTrue(proposal.feasible, proposal.reason)
+        self.assertGreater(proposal.metadata["numerical_restarts"], 0)
+        self.assertLess(proposal.metadata["dynamics_balance_residual"], 1e-6)
+        self.assertEqual(_integration_state(b.model, data).tobytes(), before)
+        self.assertEqual(b.model.opt.tolerance, 1e-10)
+        self.assertEqual(b.model.opt.iterations, 100)
+
     def test_dynamic_session_is_explicit_and_requires_contact_history(self):
         from boulder_v1.climbing_skills import NativeClimbingSession
         from boulder_v1.contact_reference import ContactContinuationSpec
