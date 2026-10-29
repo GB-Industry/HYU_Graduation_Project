@@ -509,6 +509,26 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             return np.r_[scratch.qacc.copy(), forces]
 
         y = response(baseline_torque)
+        # Force cones alone do not prevent compliant stance-point slip. Retain
+        # observed contact kinematics, including edge points that can gain load.
+        slip_maps = []
+        for limb, hold in supports.items():
+            if limb.is_hand:
+                continue
+            for contact in snapshot.feet[limb].contacts:
+                if contact.surface_geom != "geom_" + hold:
+                    continue
+                point, normal = np.asarray(contact.point), np.asarray(contact.normal)
+                jac, drift = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+                for name, sign in ((contact.shoe_geom, 1.), (contact.surface_geom, -1.)):
+                    body = int(model.geom(name).bodyid[0])
+                    jp, jr, dp, dr = (np.zeros_like(jac) for _ in range(4))
+                    mujoco.mj_jac(model, scratch, jp, jr, point, body)
+                    mujoco.mj_jacDot(model, scratch, dp, dr, point, body)
+                    jac += sign * jp
+                    drift += sign * dp
+                tangent = np.linalg.svd(np.eye(3) - np.outer(normal, normal))[0][:, :2].T
+                slip_maps.append((tangent @ jac, tangent @ drift @ data.qvel))
         # Kinematics are torque independent at this input. No live qacc is used.
         acceleration_rows, demands, weights = [], [], []
         error = np.zeros(model.nv)
@@ -630,6 +650,15 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                         slab(f[2], offset[2], 0., max(5.00001, moving_normal_force_N))
                     objective = np.vstack((objective, .02 * f[2]))
                     rhs = np.r_[rhs, .02 * (moving_normal_force_N - offset[2])]
+            # An inscribed octagon conservatively bounds the actual 2D speed
+            # ball without a cutting-plane convergence dependency at each point.
+            for slip_jac, slip_drift in slip_maps:
+                for horizon in (dt, spec.task_response_s):
+                    velocity_map = horizon * slip_jac @ jacobian[:model.nv]
+                    offset = slip_jac @ data.qvel + horizon * (slip_jac @ bias[:model.nv] + slip_drift)
+                    for direction in ((1., 0.), (math.sqrt(.5), math.sqrt(.5)), (0., 1.), (-math.sqrt(.5), math.sqrt(.5))):
+                        cap = .01 * math.cos(math.pi / 8.)
+                        slab(np.asarray(direction) @ velocity_map, np.asarray(direction) @ offset, -cap, cap)
             # Supporting planes are refined until exact hand balls/root norms pass.
             for cuts in range(8):
                 candidate, qp = solve_qp(objective, rhs, a, b, max_iterations=spec.qp_iterations)
@@ -694,6 +723,10 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                         or np.max(np.abs(braking_velocity[vi])) > .10 + 1e-9):
                     reasons.append("Instantaneous braking authority fails the immutable remaining horizon")
             next_position = data.qpos[qi] + dt * data.qvel[vi] + .5 * dt ** 2 * evaluated[vi]
+            support_slip = max((float(np.linalg.norm(slip_jac @ data.qvel + horizon * (slip_jac @ evaluated[:model.nv] + slip_drift)))
+                for slip_jac, slip_drift in slip_maps for horizon in (dt, spec.task_response_s)), default=0.)
+            if support_slip > .01 + 1e-9:
+                reasons.append("Copied-state stance-point tangential velocity exceeds no-slip barrier")
             if any(model.jnt_limited[j] and not model.jnt_range[j, 0] <= p <= model.jnt_range[j, 1]
                    for j, p in zip(joints, next_position)):
                 reasons.append("Copied-state next-ROM heuristic")
@@ -714,6 +747,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 hard_force_and_actuator_limits=True, instantaneous_stop_horizon_s=stop_horizon,
                 force_schedule_hard=spec.force_schedule_hard, root_velocity_target=tuple(root_velocity),
                 root_acceleration_target=tuple(root_acceleration),
+                support_contact_points=len(slip_maps), support_slip_velocity_bound_m_s=support_slip,
+                support_slip_prediction_scope="Instantaneous contact-point acceleration over dt/task horizon; not future no-slip certification",
                 future_stopping_certified=False)
             if not reasons:
                 if _integration_state(model, data).tobytes() != frozen:

@@ -69,6 +69,7 @@ goal readiness and measured body progression.
 | 4, LF | Correct nominal planner interface, producer `5648f79` | Nominal flight program succeeds; optimizer does not converge at first LIFT command | 5501 / 5501 |
 | 5, LF | Common-step QP, producer `9e73793` | Actual separation at 5.588 s; later optimization barrier criterion rejects after six more intervals | 5594 / 5594 |
 | 6, LF | Certified realtime iterate, producer `93722a5` | Separation repeats without recontact; next barrier problem exceeds the objective-gap bound | 5600 / 5600 |
+| 7, LF | Feasible active-set polishing, producer `48c0e91` | Reaches 7.743 s with source non-recontact; actual stance-point slip aborts during LIFT | 7743 / 7743 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -212,3 +213,32 @@ modes become degenerate. Both saved post-separation problems and the original
 first-LIFT problem pass under the same physical constraints; all 30 focused
 checks pass. A new frozen controller must still validate the resulting physical
 continuation.
+
+Dispatch 7 no longer terminates on a QP numerical failure. Actual separation at
+5.588 s persists for more than two seconds and passes the original 1 mm bridge
+deadline without source recontact. At 7.743 s, a loaded stance-foot edge point
+reaches 0.011249 m/s tangential speed and correctly aborts against the unchanged
+0.01 m/s gate. Both hand grasps remain valid, with no unintended loaded contact.
+The swing foot is within 0.091 mm of its world task. This is not a completed foot
+transfer: landing, full loading and final readiness remain unexecuted.
+
+The optimizer previously constrained aggregate force cones but not contact-point
+tangential velocity. Friction-feasible compliant contact forces do not guarantee
+the native no-slip condition. The next candidate therefore includes each actual
+stance contact point's relative Jacobian and convective acceleration, and applies
+the original 0.01 m/s norm as both a next-interval barrier and an instantaneous
+task-horizon braking heuristic. Edge records are retained even at zero current
+force because they can gain load. A nonlinear copied-state response rechecks the
+same quantities before command admission; the authoritative native slip audit is
+unchanged. Neither this local heuristic nor force feasibility certifies future
+contact stability.
+
+The first focused check exposed cutting-plane exhaustion on an existing
+zero-force-foot counterfactual. The no-slip ball is therefore represented by an
+inscribed tangent-plane octagon, a conservative linear approximation with a
+derived `cos(pi/8)` face bound, rather than introducing another iterative norm
+cut loop. The failed nonphysical receipt is retained and charged.
+An intermediate array-shape error from reusing the centroidal drift variable is
+also preserved and corrected. All 31 focused checks then pass with no skips or
+guard violations, including the saved pre-slip observation. This is command
+verification only; another frozen native evaluation is required.

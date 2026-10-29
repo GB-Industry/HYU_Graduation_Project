@@ -161,6 +161,31 @@ class RecordedWholeBodyTests(unittest.TestCase):
             np.zeros(self.model.nv))
         self.assertTrue(result.feasible, result.reason)
 
+    def test_native_stance_points_have_explicit_no_slip_velocity_barriers(self):
+        root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0007-active-set-control"
+        if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
+            self.skipTest("Native stance-slip observation is not installed")
+        b, data, manager, record, state = recorded_case("LF-support-1ms", root, warmstart=True)
+        raw = record["moves"][0]["underlying_result"]
+        sample = raw["sparse_path_samples"][-2]
+        with np.load(root / "jobs/LF-support-1ms/trajectory.npz", allow_pickle=False) as archive:
+            index = int(np.argmin(np.abs(archive["time_s"] - sample["time_s"])))
+            self.assertAlmostEqual(float(archive["time_s"][index]), sample["time_s"], places=8)
+            for name in ("qpos", "qvel", "ctrl", "eq_active"):
+                getattr(data, name)[:] = archive[name][index]
+            data.time = float(archive["time_s"][index])
+        intent = sample["path_tracking"]["reference_generation"]
+        frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                  for l, v in intent["controller_targets"].items()}
+        before = _integration_state(b.model, data).tobytes()
+        proposal = solve_whole_body(b.model, data, manager, frames, intent["root_target"],
+            sample["q_ref"], sample["qd_ref"], previous_frames=frames, moving=Limb.LEFT_FOOT,
+            spec=DynamicsSpec(**record["job"]["dynamics"]))
+        self.assertTrue(proposal.feasible, proposal.reason)
+        self.assertGreaterEqual(proposal.metadata["support_contact_points"], 3)
+        self.assertLessEqual(proposal.metadata["support_slip_velocity_bound_m_s"], .01 + 1e-9)
+        self.assertEqual(_integration_state(b.model, data).tobytes(), before)
+
     def test_saved_native_warmstart_refines_without_changing_live_state_or_solver_settings(self):
         root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0002-support-transfer"
         if not (root / "jobs/LF-support-1ms/functional-evidence.json").exists():
