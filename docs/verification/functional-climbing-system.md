@@ -8,19 +8,27 @@ Startup passes; alignment rejects command 974 after 973 intervals, before liftof
 The conditional hand-to-foot sequence is blocked and not reassignable. There is
 no qualifying transfer, connected climb or remaining native authority here.
 
-**Current engineering:** the integrated raw-root reference architecture remains
-unchanged. Guarded endpoint analysis now excludes the next reference knot under
-the original motor/task/deadline box and finds separate instantaneous rigid-model
-braking witnesses. This supports a fundamental dynamics-aware whole-body momentum
-and contact-force formulation, not another local filter/tolerance fix.
-It is an assessment, not an implemented or native-validated replacement controller.
+**Current engineering:** the [dynamics-aware whole-body formulation](macro1-dynamics-aware-control.md)
+is now implemented. An explicit total-torque QP uses native copied-state
+acceleration/contact-force response, world tasks, body intent, angular momentum,
+actuator constraints and instantaneous braking authority. It replaces the hard
+raw-root reference-knot admission predicate in the new backend, rather than
+widening its tolerance. Source, hand, foot and no-reset ownership are integrated;
+the motor guide is not falsely labelled an admitted physical contact pose.
+No new physics has been run, so the new controller remains native-unqualified.
+The current selection passes **1026/1026 guarded checks** with no failures, errors,
+skips, exclusions or guard violations. All 239 inputs match the freeze; all four
+nominal programs are clear and the historical native evidence/seals are preserved.
+The conditional chain and C climb still need actual same-controller native parents.
 The [997-check pre-qualification architecture snapshot](macro1-contact-consistent-control.md)
 and its explicitly conditional full-protocol replays remain historical evidence.
-The post-publication selection passes **1002/1002 guarded checks**, 56 shards /
+The earlier `b76eb8c` post-publication selection passes **1002/1002 guarded checks**, 56 shards /
 49 modules, with no failures, errors, skips, exclusions or guard violations.
-All 235 current inputs match the source freeze; the 43 controller modules and
-all four native campaign inventories/seals are unchanged. This is not a new
-native-suite pass or a physical controller refinement.
+Its 235 inputs matched that freeze, with 43 controller modules unchanged at that
+checkpoint. The new controller changes physical control source intentionally,
+while preserving compiled benchmarks and all four native evidence trees. See
+the dynamics report for current-source verification and the single consolidated
+qualification proposal. This is still the same Macro 1, not another milestone.
 
 **Historical campaign context:**
 This is one macro milestone, not a completed physical-climbing milestone or a new

@@ -1,0 +1,728 @@
+"""Compliance-aware whole-body torque QP. Only motor torque may leave this module.
+
+The response model is mj_forward on owned copies at ONE measured state, never a
+rollout. Native compliant contacts and point grasps determine force authority;
+there are no freely assignable contact forces, welded feet or root actuators.
+Linear predictions are rechecked by a fresh nonlinear solve before admission.
+"""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import wraps
+import math
+from types import MappingProxyType
+
+import mujoco
+import numpy as np
+
+from . import runtime
+from .runtime import validate_reference_pose
+from .schema import Limb
+
+
+@dataclass(frozen=True)
+class DynamicsSpec:
+    body_response_s: float = .25
+    task_response_s: float = .12
+    momentum_response_s: float = .2
+    stopping_horizon_s: float = .25
+    motor_reserve_fraction: float = .02
+    linearization_step_Nm: float = .05
+    trust_fraction: float = .35
+    refinements: int = 3
+    qp_iterations: int = 80
+
+    def __post_init__(self):
+        for name in ("body_response_s", "task_response_s", "momentum_response_s", "stopping_horizon_s", "linearization_step_Nm"):
+            v = getattr(self, name)
+            if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if (type(self.motor_reserve_fraction) not in (int, float)
+                or not 0 <= self.motor_reserve_fraction < .5
+                or type(self.trust_fraction) not in (int, float) or not 0 < self.trust_fraction <= 1):
+            raise ValueError("Invalid dynamics reserve/trust region")
+        if type(self.refinements) is not int or not 1 <= self.refinements <= 4:
+            raise ValueError("Require 1..4 bounded native-response refinements")
+        if type(self.qp_iterations) is not int or not 1 <= self.qp_iterations <= 200:
+            raise ValueError("Require 1..200 bounded QP iterations")
+
+
+_dynamics = ContextVar("boulder_whole_body_control", default=None)
+
+
+def current_dynamics():
+    return _dynamics.get()
+
+
+@contextmanager
+def dynamics_scope(spec):
+    if spec is not None and not isinstance(spec, DynamicsSpec):
+        raise ValueError("dynamics must be DynamicsSpec or None")
+    token = _dynamics.set(spec)
+    try:
+        yield
+    finally:
+        _dynamics.reset(token)
+
+
+def dynamics_boundary(function):
+    @wraps(function)
+    def call(self, *args, **kwargs):
+        if self.dynamics is not self._bound_dynamics:
+            raise ValueError("A live climbing session cannot switch dynamics formulation")
+        with dynamics_scope(self.dynamics):
+            return function(self, *args, **kwargs)
+    return call
+
+
+@dataclass(frozen=True)
+class DynamicsCommand:
+    feasible: bool
+    reason: str
+    torques_Nm: tuple = ()
+    qacc: tuple = ()
+    metadata: object = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+
+@dataclass(frozen=True)
+class DynamicsReference:
+    """Persistent motor/body intent, NOT a geometrically admitted static pose.
+
+    Physical endpoint contact, acquisition and readiness evidence is separate and
+    remains owned by the native primitive/session. No measured hinges are adopted.
+    """
+    qpos: tuple
+    target_pose: object
+    contact_intent: object
+    residuals: tuple = ()
+    admitted: bool = field(default=False, init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "qpos", tuple(self.qpos))
+        object.__setattr__(self, "target_pose", MappingProxyType(dict(self.target_pose)))
+        object.__setattr__(self, "contact_intent", MappingProxyType(dict(self.contact_intent)))
+
+
+def dynamics_reference(model, q_ref, contacts, root_target):
+    pose = np.array(q_ref)
+    pose[:7] = root_target
+    validate_reference_pose(model, pose)
+    joints = model.actuator_trnid[:, 0]
+    return DynamicsReference(tuple(pose), {model.joint(int(j)).name: float(pose[model.jnt_qposadr[j]]) for j in joints}, contacts)
+
+
+def nominal_world_seed(model, q_ref, measured_root, frames):
+    """Geometric planning seed only; never emitted or adopted as motor history."""
+    from .contact_ik import solve_foot_reference, solve_hand_reference
+    seed = np.array(q_ref)
+    seed[:7] = measured_root
+    for limb, frame in frames.items():
+        solver = solve_foot_reference if limb.is_foot else solve_hand_reference
+        solution = solver(model, seed, limb, frame, tolerance=1e-10)
+        if not solution.converged:
+            raise ValueError("Nominal world-task geometry unresolved: " + solution.reason)
+        seed = np.asarray(solution.qpos).copy()
+    return seed
+
+
+def geometric_planning_reference(model, scene, profile, reference, **capacity_kwargs):
+    """Separate canonical planning pose; NEVER replace accepted motor/body history."""
+    if not isinstance(reference, DynamicsReference):
+        return reference
+    if current_dynamics() is None:
+        raise ValueError("A dynamics guide cannot silently become a legacy static source")
+    from dataclasses import replace
+    from .contact_geometry import canonical_geometry
+    from .static_state import initialize_static_reference
+    frames = {l: getattr(canonical_geometry(scene.region(h)), "hand_frame" if l.is_hand else "foot_frame")
+              for l, h in reference.contact_intent.items()}
+    seed = nominal_world_seed(model, reference.qpos, reference.qpos[:7], frames)
+    planned, _ = initialize_static_reference(model, mujoco.MjData(model),
+        replace(scene, start_configuration=dict(reference.contact_intent)), profile, seed,
+        reference.contact_intent, **capacity_kwargs)
+    return planned
+
+
+def plan_dynamics_continuation(model, measured, state, *, dt, spec, phase, moving=None, target=None, clearance_m=.001):
+    """Decoupled world-task settling and bounded motor-guide braking.
+
+    World positions join the last accepted task, not FK of an unrelated posture
+    guide. Capture is an actual-contact-triggered servo mode switch; no C1/C2
+    world-task or future physical stopping claim is made. Motor history is exact.
+    """
+    from .contact_motion import reference_frames
+    from .contact_reference import ReferenceContinuationPlan
+    from .reference_control import next_motor_bounds, validate_motor_knot
+    from .single_hand import reach_frame
+    spec.validate(dt)
+    duration = float(getattr(spec, phase + "_s"))
+    ticks = round(duration / dt)
+    metadata = dict(phase=phase, representation="world_task_torque_curve", dt_s=dt, duration_s=duration,
+        start_time_s=state.time_s, native_intervals=ticks, initial_history_exact=True,
+        contact_anchors=dict(state.anchors), geometry=dict(clearance_m=clearance_m),
+        endpoint_status="BOUNDED_MOTOR_GUIDE_STOP", endpoint_stop_checked=False,
+        native_execution=False, continuous_certified=False, physical_success=False,
+        nominal_motor_guides_only=True, task_velocity_contract="Hybrid contact-triggered servo goal; no C1/C2 world-task claim")
+    try:
+        if phase not in ("alignment", "capture") or dt != float(model.opt.timestep):
+            raise ValueError("Require original alignment/capture native clock")
+        targets = dict(state.anchors)
+        if phase == "capture":
+            if moving not in targets or target is None:
+                raise ValueError("Capture requires its original limb and canonical target")
+            actual = reference_frames(model, measured, (moving,))[moving]
+            if np.linalg.norm(np.asarray(actual.position) - target.position) > .001:
+                raise ValueError("Actual capture entry exceeds the unchanged canonical 1 mm gate")
+            targets[moving] = target
+        initial = dict(state.task_frames or state.anchors)
+        metadata["original_targets"] = targets
+        poses, rates, tasks = [state.q_ref], [state.qd_ref], []
+        qi = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+        vi = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+        for i in range(ticks + 1):
+            tasks.append(dict(initial) if i == 0 else dict(targets) if i >= ticks - 1 else
+                {l: reach_frame(initial[l], targets[l], i * dt, duration - dt, 0.) for l in targets})
+            if i == 0:
+                continue
+            lo, hi = next_motor_bounds(model, poses[-1], rates[-1], dt, remaining_s=(ticks - i + 1) * dt)
+            q = np.array(poses[-1])
+            v = np.asarray(rates[-1])[vi]
+            braking = np.sign(v) * np.maximum(0., np.abs(v) - 2. * dt)
+            q[qi] = np.clip(q[qi] + dt * braking, lo, hi)
+            _, q, rate = validate_motor_knot(model, q, poses[-1], rates[-1], dt)
+            poses.append(tuple(q))
+            rates.append(tuple(rate))
+        if any(rates[-1]):
+            raise ValueError("Motor guide did not stop on the original phase deadline")
+        metadata["endpoint_stop_checked"] = True
+        return ReferenceContinuationPlan(True, "DYNAMICS_WORLD_TASK_PLAN", "World tasks and exact motor-guide brake supplied",
+            tuple(poses), tuple(rates), tuple(tasks), tuple({} for _ in tasks), tuple({} for _ in tasks), (), None, metadata)
+    except (ValueError, TypeError, KeyError, np.linalg.LinAlgError) as error:
+        return ReferenceContinuationPlan(False, "DYNAMICS_PLAN_UNRESOLVED", str(error), (), (), (), (), (), (),
+            dict(stage="dynamics_continuation", reason=str(error)), metadata)
+
+
+def bind_dynamics_continuation(model, state, plan, index, phase, dt):
+    """Validate clock, anchors, guide history and fixed world-task endpoints."""
+    from .reference_control import validate_motor_knot
+    expected = "alignment" if phase == "SOURCE_ALIGNMENT" else "capture" if phase in ("CAPTURE", "LOAD") else None
+    if (not plan.feasible or plan.metadata.get("representation") != "world_task_torque_curve"
+            or plan.metadata["phase"] != expected or plan.metadata["dt_s"] != dt
+            or dict(plan.metadata["contact_anchors"]) != dict(state.anchors)
+            or type(index) is not int or not 1 <= index < len(plan.qpos)
+            or not math.isclose(plan.metadata["duration_s"], (len(plan.qpos) - 1) * dt, rel_tol=0, abs_tol=1e-10)
+            or not math.isclose(plan.metadata["start_time_s"] + (index - 1) * dt, state.time_s, rel_tol=0, abs_tol=1e-9)):
+        raise ValueError("World-task plan differs from accepted phase, anchors or immutable clock")
+    from .single_hand import reach_frame
+    from .contact_ik import _rotation_error
+    targets = plan.metadata["original_targets"]
+    expected_tasks = (dict(targets) if index >= len(plan.qpos) - 2 else {
+        l: reach_frame(plan.task_frames[0][l], targets[l], index * dt, plan.metadata["duration_s"] - dt, 0.) for l in targets})
+    if any(np.linalg.norm(np.asarray(plan.task_frames[index][l].position) - f.position) > 1e-10
+           or np.linalg.norm(_rotation_error(np.asarray(plan.task_frames[index][l].rotation), np.asarray(f.rotation), l.is_hand)) > 1e-10
+           for l, f in expected_tasks.items()):
+        raise ValueError("World-task knot differs from the immutable original curve")
+    if index > 1:
+        if state.continuation_plan is not plan or state.continuation_index + 1 != index:
+            raise ValueError("World-task continuation cannot reset its accepted cursor")
+        return
+    if plan.qpos[0] != state.q_ref or plan.qd_ref[0] != state.qd_ref or any(plan.qd_ref[-1]):
+        raise ValueError("World-task continuation changed accepted motor history")
+    if dict(plan.task_frames[0]) != dict(state.task_frames or state.anchors) or dict(plan.task_frames[-1]) != dict(plan.metadata["original_targets"]):
+        raise ValueError("World-task continuation changed accepted task or endpoint")
+    for i in range(1, len(plan.qpos)):
+        _, q, rate = validate_motor_knot(model, plan.qpos[i], plan.qpos[i - 1], plan.qd_ref[i - 1], dt)
+        if not np.allclose(q, plan.qpos[i], rtol=0, atol=1e-10) or not np.allclose(rate, plan.qd_ref[i], rtol=0, atol=1e-10):
+            raise ValueError("World-task nominal guide violates original motor/ROM braking bounds")
+
+
+def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
+    """Strictly convex least squares, A x <= b, via primal-dual interior point.
+
+    Numerical failure exposes no command. A bounded unresolved solve is not an
+    infeasibility certificate. Regularization is supplied by the caller.
+    """
+    matrix, target, a, b = (np.asarray(v, dtype=float) for v in (matrix, target, inequalities, bounds))
+    if (matrix.ndim != 2 or target.shape != (len(matrix),) or a.ndim != 2
+            or a.shape[1] != matrix.shape[1] or b.shape != (len(a),)
+            or not all(np.isfinite(v).all() for v in (matrix, target, a, b))):
+        raise ValueError("Invalid finite QP arrays")
+    constant = np.all(a == 0., axis=1)
+    if np.any(b[constant] < 0.):
+        raise ValueError("DYNAMICS_UNRESOLVED: constant inequality has no authority")
+    a, b = a[~constant], b[~constant]
+    # Whiten objective coordinates with QR; do not invert an ill-conditioned
+    # normal matrix. The objective Hessian is identity in these coordinates.
+    q, r = np.linalg.qr(matrix, mode="reduced")
+    free = np.linalg.solve(r, q.T @ target)
+    transform = np.linalg.solve(r, np.eye(len(r)))
+    rows = a @ transform
+    scale = np.maximum(np.linalg.norm(rows, axis=1), 1e-12)
+    rows, rhs = rows / scale[:, None], (b - a @ free) / scale
+    z = np.zeros(len(r))
+    slack, dual = np.maximum(1., rhs), np.ones(len(rows))
+    def step_length(value, delta):
+        negative = delta < 0
+        return min(1., float(np.min(-value[negative] / delta[negative]))) if np.any(negative) else 1.
+    for iteration in range(max_iterations):
+        primal, stationarity = rows @ z + slack - rhs, z + rows.T @ dual
+        mu = float(slack @ dual / max(1, len(rows)))
+        x = free + transform @ z
+        violation = float(np.max(a @ x - b, initial=0.))
+        if (violation <= 1e-8 and np.max(np.abs(primal), initial=0.) <= 1e-9
+                and np.max(np.abs(stationarity), initial=0.) <= 1e-8 and mu <= 1e-9):
+            return x, dict(iterations=iteration, primal_residual=violation,
+                dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu)
+        if np.min(slack, initial=1.) < 1e-20 or np.max(dual, initial=0.) > 1e20:
+            break
+        hessian = np.eye(len(z)) + rows.T @ ((dual / slack)[:, None] * rows)
+        def newton(central):
+            dz = np.linalg.solve(hessian, -stationarity + rows.T @ ((central - dual * primal) / slack))
+            ds = -primal - rows @ dz
+            dl = (-central - dual * ds) / slack
+            return dz, ds, dl
+        dz, ds, dl = newton(slack * dual)
+        alpha, beta = step_length(slack, ds), step_length(dual, dl)
+        affine_mu = float((slack + alpha * ds) @ (dual + beta * dl) / max(1, len(rows)))
+        sigma = min(1., (affine_mu / max(mu, 1e-30)) ** 3)
+        dz, ds, dl = newton(slack * dual + ds * dl - sigma * mu)
+        alpha, beta = .995 * step_length(slack, ds), .995 * step_length(dual, dl)
+        z += alpha * dz
+        slack += alpha * ds
+        dual += beta * dl
+        if not all(np.isfinite(v).all() for v in (z, slack, dual)) or np.min(slack, initial=1.) <= 0:
+            break
+    raise ValueError(f"DYNAMICS_UNRESOLVED: bounded QP exhausted (primal {violation:.6g}); not global infeasibility")
+
+
+def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *,
+                     previous_frames=None, supports=None, moving=None, moving_weight=1.,
+                     moving_normal_force_N=None, allowed_pairs=None, remaining_s=None, spec=None):
+    """Pure command proposal. Preserves all live state, attachments, and fatigue.
+
+    World tasks are acceleration objectives, NOT raw-root reference-FK gates.
+    Physical contact/capture/readiness gates remain native-owner responsibilities.
+    No predicted force is reported as an observed support or acquisition.
+    """
+    from .contact_geometry import canonical_geometry
+    from .contact_ik import _rotation_error
+    from .static_state import _integration_state, _unexpected_loaded_contacts
+    from .support import FootSupportSensor
+
+    spec = spec or current_dynamics() or DynamicsSpec()
+    if not isinstance(spec, DynamicsSpec):
+        raise ValueError("Require DynamicsSpec")
+    metadata = dict(backend="native_response_whole_body_qp", integration_calls=0,
+        prediction_scope="instantaneous copied-state native response; no future-contact/stability certificate",
+        task_contract="world acceleration objectives; nominal motor guide is not a hard FK tube",
+        root_actuated=False, total_torque=True, physical_success=False)
+    try:
+        manager.require_session(model, data, manager.scene)
+        validate_reference_pose(model, data.qpos)
+        validate_reference_pose(model, q_ref)
+        if (not np.isfinite(data.qvel).all() or not np.isfinite(data.ctrl).all()
+                or np.any(data.qfrc_applied) or np.any(data.xfrc_applied)
+                or any(w.number for w in data.warning)):
+            raise ValueError("Invalid measured state, warnings or external force")
+        joints = model.actuator_trnid[:, 0]
+        qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+        if set(vi) != set(range(6, model.nv)) or model.jnt_type[0] != mujoco.mjtJoint.mjJNT_FREE:
+            raise ValueError("Require the floating-base direct-hinge humanoid")
+        names = tuple(model.joint(int(j)).name for j in joints)
+        # Reuse actuator-layout/gain validation on scratch, never live controls.
+        scratch = mujoco.MjData(model)
+        mujoco.mj_copyData(scratch, model, data)
+        physical = np.asarray(runtime.compute_pose_control(model, scratch, dict(zip(names, np.asarray(q_ref)[qi])),
+            kp=0., kd=0.).limits_Nm)
+        ceiling = physical * (1. - spec.motor_reserve_fraction)
+        dt = float(model.opt.timestep)
+        if not math.isfinite(dt) or dt <= 0 or not 0 <= moving_weight <= 1:
+            raise ValueError("Invalid interval or contact transition weight")
+        if moving_normal_force_N is not None and (not math.isfinite(moving_normal_force_N) or moving_normal_force_N < 0):
+            raise ValueError("Invalid phase-entry-bound moving normal-force schedule")
+        if remaining_s is not None and (not math.isfinite(remaining_s) or remaining_s < dt - 1e-12):
+            raise ValueError("Stopping authority requires the original positive remaining phase clock")
+        stop_horizon = None if remaining_s is None else min(spec.stopping_horizon_s, remaining_s)
+        snapshot = manager.contact_snapshot()
+        supports = dict(snapshot.configuration if supports is None else supports)
+        allowed = ({frozenset(pair) for pair in allowed_pairs} if allowed_pairs is not None else
+                   {frozenset((l.value.lower() + "_geom", "geom_" + h)) for l, h in snapshot.configuration.items()})
+        attachments = dict(manager.active_attachments())
+        if set(np.flatnonzero(data.eq_active)) != {a.eq_id for a in attachments.values()}:
+            raise ValueError("Actual point-grasp activation differs from the bound manager")
+        if set(frames) != set(Limb) or np.asarray(qd_ref).shape != (model.nv,):
+            raise ValueError("Require all-limb world tasks and complete guide history")
+        frozen = _integration_state(model, data).tobytes()
+        baseline_torque = np.asarray(data.ctrl) * model.actuator_gear[:, 0]
+        if np.any(np.abs(baseline_torque) > physical):
+            raise ValueError("Input motor command exceeds physical capability")
+        # Each probe starts from identical integration/warmstart state.
+        solves = 0
+        def response(torque):
+            nonlocal solves
+            mujoco.mj_copyData(scratch, model, data)
+            scratch.ctrl[:] = torque / model.actuator_gear[:, 0]
+            mujoco.mj_forward(model, scratch)
+            solves += 1
+            if any(w.number for w in scratch.warning) or not np.isfinite(scratch.qacc).all():
+                raise ValueError("Native response warning/nonfinite acceleration")
+            feet = FootSupportSensor().measure(model, scratch, manager.scene, fresh=False)
+            forces = []
+            for limb in Limb:
+                if limb.is_hand:
+                    forces.extend(manager._reaction(limb, scratch))
+                else:
+                    own = [c for c in feet[limb].contacts if c.admissible
+                           and c.surface_geom == "geom_" + supports.get(limb, "")]
+                    forces.extend(np.sum([c.force_world for c in own], axis=0) if own else np.zeros(3))
+            return np.r_[scratch.qacc.copy(), forces]
+
+        y = response(baseline_torque)
+        # Kinematics are torque independent at this input. No live qacc is used.
+        acceleration_rows, demands, weights = [], [], []
+        error = np.zeros(model.nv)
+        desired_pose = np.array(data.qpos)
+        desired_pose[:7] = root_target
+        validate_reference_pose(model, desired_pose)
+        mujoco.mj_differentiatePos(model, error, 1., data.qpos, desired_pose)
+        root_demand = error[:6] / spec.body_response_s ** 2 - 2. * data.qvel[:6] / spec.body_response_s
+        acceleration_rows.append(np.eye(model.nv)[:6])
+        demands.append(root_demand)
+        weights.extend((10., 10., 10., 2., 2., 2.))
+        for limb, frame in frames.items():
+            site = scratch.site(limb.value.lower() + "_site")
+            jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+            dp, dr = np.zeros_like(jp), np.zeros_like(jr)
+            mujoco.mj_jacSite(model, scratch, jp, jr, site.id)
+            mujoco.mj_jacDot(model, scratch, dp, dr, site.xpos, int(model.site_bodyid[site.id]))
+            rotation = (site.xmat if limb.is_hand else scratch.geom(limb.value.lower() + "_geom").xmat).reshape(3, 3)
+            angular = np.eye(3) - np.outer(rotation[:, 2], rotation[:, 2]) if limb.is_hand else np.eye(3)
+            previous = (previous_frames or {}).get(limb, frame)
+            task_velocity = np.r_[(np.asarray(frame.position) - previous.position) / dt,
+                _rotation_error(np.asarray(previous.rotation), np.asarray(frame.rotation), limb.is_hand) / dt]
+            task_error = np.r_[np.asarray(frame.position) - site.xpos,
+                _rotation_error(rotation, np.asarray(frame.rotation), limb.is_hand)]
+            jac = np.vstack((jp, angular @ jr))
+            drift = np.r_[dp @ data.qvel, angular @ dr @ data.qvel]
+            target = task_error / spec.task_response_s ** 2 + 2. * (task_velocity - jac @ data.qvel) / spec.task_response_s - drift
+            acceleration_rows.append(jac)
+            demands.append(target)
+            weights.extend((5., 5., 5., .6, .6, .6))
+        # Centroidal angular momentum, including its configuration derivative.
+        body = model.body("climber_root").id
+        momentum = np.empty((3, model.nv))
+        mujoco.mj_angmomMat(model, scratch, momentum, body)
+        shifted = mujoco.MjData(model)
+        shifted.qpos[:] = data.qpos
+        epsilon = 1e-6
+        mujoco.mj_integratePos(model, shifted.qpos, data.qvel, epsilon)
+        mujoco.mj_kinematics(model, shifted)
+        mujoco.mj_comPos(model, shifted)
+        derivative = np.empty_like(momentum)
+        mujoco.mj_angmomMat(model, shifted, derivative, body)
+        drift = ((derivative - momentum) / epsilon) @ data.qvel
+        acceleration_rows.append(momentum)
+        demands.append(-(momentum @ data.qvel) / spec.momentum_response_s - drift)
+        weights.extend((.5, .5, .5))
+        posture = np.eye(model.nv)[vi]
+        acceleration_rows.append(posture)
+        demands.append(4. * (np.asarray(q_ref)[qi] - data.qpos[qi]) + 4. * (np.asarray(qd_ref)[vi] - data.qvel[vi]))
+        weights.extend([.05] * model.nu)
+        task = np.vstack(acceleration_rows)
+        demand = np.concatenate(demands)
+        weights = np.asarray(weights)
+        order = tuple(Limb)
+        force_limits = []
+        for limb in order:
+            if limb.is_hand and limb in attachments:
+                force_limits.append((limb, float(manager.grip_capacity(limb, attachments[limb].region))))
+        mass = np.empty((model.nv, model.nv))
+        last_reason = "No bounded nonlinear response admitted"
+        x = np.clip(baseline_torque / physical, -ceiling / physical, ceiling / physical)
+        for refinement in range(spec.refinements):
+            y = response(x * physical)
+            jacobian = np.empty((len(y), model.nu))
+            for i in range(model.nu):
+                delta = min(spec.linearization_step_Nm / physical[i], 1. - x[i])
+                if delta < 1e-8:
+                    delta = -min(spec.linearization_step_Nm / physical[i], 1. + x[i])
+                probe = x.copy()
+                probe[i] += delta
+                jacobian[:, i] = (response(probe * physical) - y) / delta
+            bias = y - jacobian @ x
+            objective = weights[:, None] * (task @ jacobian[:model.nv])
+            rhs = weights * (demand - task @ bias[:model.nv])
+            objective = np.vstack((objective, .02 * np.eye(model.nu)))
+            rhs = np.r_[rhs, .02 * x]
+            if moving is not None and moving.is_hand and moving in attachments and moving_weight < 1.:
+                start = model.nv + 3 * order.index(moving)
+                weight = .02 * (1. - moving_weight)
+                objective = np.vstack((objective, weight * jacobian[start:start + 3]))
+                rhs = np.r_[rhs, -weight * bias[start:start + 3]]
+            a, b = [], []
+            def slab(row, offset, lo, hi):
+                a.extend((row, -row))
+                b.extend((hi - offset, offset - lo))
+            for i in range(model.nu):
+                slab(np.eye(model.nu)[i], 0., max(-ceiling[i] / physical[i], x[i] - spec.trust_fraction),
+                     min(ceiling[i] / physical[i], x[i] + spec.trust_fraction))
+            # One-interval velocity/ROM barriers, not certified future stopping.
+            for q, v in zip(qi, vi):
+                slab(dt * jacobian[v], data.qvel[v] + dt * bias[v], -1., 1.)
+                if stop_horizon is not None:
+                    slab(stop_horizon * jacobian[v], data.qvel[v] + stop_horizon * bias[v], -.10, .10)
+                j = int(model.dof_jntid[v])
+                if model.jnt_limited[j]:
+                    slab(.5 * dt ** 2 * jacobian[v], data.qpos[q] + dt * data.qvel[v] + .5 * dt ** 2 * bias[v],
+                         *model.jnt_range[j])
+            for limb in order:
+                if limb.is_hand or limb not in supports:
+                    continue
+                start = model.nv + 3 * order.index(limb)
+                rotation = np.asarray(canonical_geometry(manager.scene.region(supports[limb])).foot_surface_frame.rotation)
+                f, offset = rotation.T @ jacobian[start:start + 3], rotation.T @ bias[start:start + 3]
+                required = 5.000001 if limb != moving or moving_weight == 1. else 0.
+                a.append(-f[2])
+                b.append(offset[2] - required)
+                mu = min(1.8, manager.scene.region(supports[limb]).friction)
+                for sx, sy in ((1., 1.), (1., -1.), (-1., 1.), (-1., -1.)):
+                    a.append(sx * f[0] + sy * f[1] - mu * f[2])
+                    b.append(-sx * offset[0] - sy * offset[1] + mu * offset[2] - (1e-7 if required else 0.))
+                if limb == moving and moving_normal_force_N is not None:
+                    slab(f[2], offset[2], 0., max(5.00001, moving_normal_force_N))
+                    objective = np.vstack((objective, .02 * f[2]))
+                    rhs = np.r_[rhs, .02 * (moving_normal_force_N - offset[2])]
+            # Supporting planes are refined until exact hand balls/root norms pass.
+            for cuts in range(8):
+                candidate, qp = solve_qp(objective, rhs, a, b, max_iterations=spec.qp_iterations)
+                predicted = bias + jacobian @ candidate
+                violated = False
+                for limb, capacity in force_limits:
+                    start = model.nv + 3 * order.index(limb)
+                    force = predicted[start:start + 3]
+                    load = float(np.linalg.norm(force))
+                    if load > capacity:
+                        normal = force / max(load, 1e-30)
+                        a.append(normal @ jacobian[start:start + 3])
+                        b.append(capacity - min(1e-6, capacity * .5) - normal @ bias[start:start + 3])
+                        violated = True
+                speed_balls = [(0, .10, dt), (3, .50, dt)]
+                if stop_horizon is not None:
+                    speed_balls += [(0, .02, stop_horizon), (3, .05, stop_horizon)]
+                for begin, cap, horizon in speed_balls:
+                    velocity = data.qvel[begin:begin + 3] + horizon * predicted[begin:begin + 3]
+                    norm = float(np.linalg.norm(velocity))
+                    if norm > cap:
+                        normal = velocity / norm
+                        a.append(horizon * normal @ jacobian[begin:begin + 3])
+                        b.append(cap - 1e-7 - normal @ (data.qvel[begin:begin + 3] + horizon * bias[begin:begin + 3]))
+                        violated = True
+                if not violated:
+                    break
+            else:
+                raise ValueError("DYNAMICS_UNRESOLVED: bounded cone cuts exhausted")
+            evaluated = response(candidate * physical)
+            # Validate the actual nonlinear force response, never just affine forces.
+            reasons = []
+            if _unexpected_loaded_contacts(model, scratch, allowed):
+                reasons.append("Copied-state unintended loaded contact")
+            final_feet = FootSupportSensor().measure(model, scratch, manager.scene, fresh=False)
+            if any(c.normal_force > 1e-6 and not c.admissible for foot in final_feet.values() for c in foot.contacts):
+                reasons.append("Copied-state inadmissible loaded foot contact")
+            for limb, cap in force_limits:
+                start = model.nv + 3 * order.index(limb)
+                if np.linalg.norm(evaluated[start:start + 3]) > cap:
+                    reasons.append("Actual copied-state hand capacity")
+            for limb in order:
+                if limb.is_hand or limb not in supports:
+                    continue
+                start = model.nv + 3 * order.index(limb)
+                geometry = canonical_geometry(manager.scene.region(supports[limb]))
+                force = np.asarray(geometry.foot_surface_frame.rotation).T @ evaluated[start:start + 3]
+                minimum = 5. if limb != moving or moving_weight == 1. else -1e-8
+                if force[2] <= minimum or np.abs(force[:2]).sum() > min(1.8, manager.scene.region(supports[limb]).friction) * force[2] + 1e-7:
+                    reasons.append("Actual copied-state unilateral/friction support")
+                if limb == moving and moving_normal_force_N is not None and force[2] > max(5.00001, moving_normal_force_N) + 1e-7:
+                    reasons.append("Actual copied-state contact-transition force schedule")
+            next_velocity = data.qvel + dt * evaluated[:model.nv]
+            if (np.linalg.norm(next_velocity[:3]) > .10 or np.linalg.norm(next_velocity[3:6]) > .50
+                    or np.max(np.abs(next_velocity[vi])) > 1.):
+                reasons.append("Copied-state next-velocity heuristic exceeds physical safety")
+            if stop_horizon is not None:
+                braking_velocity = data.qvel + stop_horizon * evaluated[:model.nv]
+                if (np.linalg.norm(braking_velocity[:3]) > .02 or np.linalg.norm(braking_velocity[3:6]) > .05
+                        or np.max(np.abs(braking_velocity[vi])) > .10 + 1e-9):
+                    reasons.append("Instantaneous braking authority fails the immutable remaining horizon")
+            next_position = data.qpos[qi] + dt * data.qvel[vi] + .5 * dt ** 2 * evaluated[vi]
+            if any(model.jnt_limited[j] and not model.jnt_range[j, 0] <= p <= model.jnt_range[j, 1]
+                   for j, p in zip(joints, next_position)):
+                reasons.append("Copied-state next-ROM heuristic")
+            mujoco.mj_fullM(model, scratch, mass)
+            balance = mass @ scratch.qacc + scratch.qfrc_bias - scratch.qfrc_passive - scratch.qfrc_constraint - scratch.qfrc_actuator
+            if np.max(np.abs(balance)) > 1e-6 or np.any(scratch.qfrc_actuator[:6]):
+                reasons.append("Native dynamics balance/root actuation")
+            metadata.update(native_forward_solves=solves, refinement=refinement + 1, qp=qp,
+                acceleration_objective_before=float(np.linalg.norm(weights * (task @ y[:model.nv] - demand))),
+                acceleration_objective_after=float(np.linalg.norm(weights * (task @ evaluated[:model.nv] - demand))),
+                root_acceleration=tuple(evaluated[:6]), angular_momentum=tuple(momentum @ data.qvel),
+                angular_momentum_rate=tuple(momentum @ evaluated[:model.nv] + drift),
+                predicted_forces_world_N={l.value: tuple(evaluated[model.nv + 3 * order.index(l):model.nv + 3 * order.index(l) + 3]) for l in order},
+                motor_utilization_max=float(np.max(np.abs(candidate))), dynamics_balance_residual=float(np.max(np.abs(balance))),
+                nonlinear_response_error=float(np.max(np.abs(predicted - evaluated))),
+                hard_force_and_actuator_limits=True, instantaneous_stop_horizon_s=stop_horizon,
+                future_stopping_certified=False)
+            if not reasons:
+                if _integration_state(model, data).tobytes() != frozen:
+                    raise ValueError("Live integration state changed during command query")
+                return DynamicsCommand(True, "Nonlinear instantaneous native response admitted", tuple(candidate * physical),
+                                       tuple(evaluated[:model.nv]), metadata)
+            x, last_reason = candidate, "; ".join(reasons)
+        raise ValueError("DYNAMICS_UNRESOLVED: " + last_reason)
+    except (ValueError, TypeError, KeyError, FloatingPointError, np.linalg.LinAlgError) as error:
+        return DynamicsCommand(False, str(error), metadata=metadata)
+
+
+def apply_dynamics_command(model, data, q_ref, proposal):
+    """Validated TOTAL torque path; no second impedance term or force application."""
+    if not isinstance(proposal, DynamicsCommand) or not proposal.feasible or len(proposal.torques_Nm) != model.nu:
+        raise ValueError("No admitted complete dynamics command")
+    joints = model.actuator_trnid[:, 0]
+    names = tuple(model.joint(int(j)).name for j in joints)
+    limits = model.actuator_gear[:, 0] * np.minimum(-model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
+    if not np.isfinite(proposal.torques_Nm).all() or np.any(np.abs(proposal.torques_Nm) > limits):
+        raise ValueError("Dynamics command exceeds physical motor capability")
+    return runtime.compute_pose_control(model, data, dict(zip(names, np.asarray(q_ref)[model.jnt_qposadr[joints]])),
+        kp=0., kd=0., feedforward=dict(zip(names, proposal.torques_Nm)))
+
+
+def sample_dynamics_reference(model, data, manager, state, moving, desired, nominal, *, dt, spec,
+                              phase, time_s, allowed_pairs, plan=None, index=None, stop=False,
+                              locked=False, source_departure=None, geometry_details=False,
+                              root_guide=None, moving_weight=1., moving_normal_force_N=None):
+    """Owner adapter: bounded posture history plus direct world-task torque control.
+
+    The nominal motor guide never substitutes measured hinges. It is not required
+    to geometrically compensate a free-root measurement before torque can act.
+    Completed-interval adoption remains exclusively in the native owners.
+    """
+    from dataclasses import replace
+    from .contact_motion import ContactReferenceState, _bind_continuation, reference_frames
+    from .contact_ik import _rotation_error
+    from .foot_planning import FootReferenceSample, assess_source_departure_geometry
+    from .geometry_preflight import assess_interval_clearance
+    from .reference_control import next_motor_bounds, validate_motor_knot
+
+    metadata = dict(tracking_mode="contact", reference_backend="native_response_whole_body_qp",
+        native_execution=False, continuous_certified=False, continuous_physical_certified=False,
+        measured_joints_adopted=False, root_adopted=False, proposal_accepted=False,
+        generation_root_input_time_s=time_s, reference_target_time_s=time_s + dt,
+        anchor_capture_time_s=state.anchor_time_s, task_tubes_enforced_on_nominal_guide=False)
+    try:
+        spec.validate(dt)
+        if (not isinstance(state, ContactReferenceState) or spec.tracking_mode != "contact"
+                or current_dynamics() is None or not math.isclose(state.time_s, time_s, abs_tol=1e-9, rel_tol=0)
+                or not math.isclose(float(data.time), time_s, abs_tol=1e-9, rel_tol=0)
+                or dt != float(model.opt.timestep)):
+            raise ValueError("Require bound dynamics scope and exact accepted native-clock history")
+        if state.motor_torque_Nm and (len(state.motor_torque_Nm) != model.nu
+                or not np.allclose(data.ctrl * model.actuator_gear[:, 0], state.motor_torque_Nm, rtol=0, atol=1e-10)):
+            raise ValueError("Live command differs from accepted total-torque history")
+        guide = root_guide if root_guide is not None else state.root_guide
+        root_target = state.anchor_root_qpos if guide is None else guide.at(time_s + dt)
+        rotation, origin = np.empty(9), np.empty(9)
+        mujoco.mju_quat2Mat(rotation, data.qpos[3:7])
+        mujoco.mju_quat2Mat(origin, np.asarray(root_target[3:7]))
+        if (np.linalg.norm(data.qpos[:3] - root_target[:3]) > spec.root_translation_limit_m
+                or np.linalg.norm(_rotation_error(origin.reshape(3, 3), rotation.reshape(3, 3), False)) > spec.root_rotation_limit_rad):
+            raise ValueError("Actual body exceeds unchanged declared body-intent correction bounds")
+        frames = {**state.anchors, moving: desired}
+        remaining = None
+        if plan is not None:
+            if plan.metadata.get("representation") == "world_task_torque_curve":
+                expected_targets = dict(state.anchors)
+                if plan.metadata["phase"] == "capture":
+                    expected_targets[moving] = desired
+                if dict(plan.metadata["original_targets"]) != expected_targets:
+                    raise ValueError("Dynamics plan changed fixed anchors or canonical capture target")
+                bind_dynamics_continuation(model, state, plan, index, phase, dt)
+            else:
+                _bind_continuation(model, state, plan, index, phase, dt)
+            if not np.array_equal(nominal, plan.qpos[index]):
+                raise ValueError("Nominal guide differs from immutable continuation")
+            frames = dict(plan.task_frames[index])
+            remaining = (len(plan.qpos) - index) * dt
+            stop = stop or index == len(plan.qpos) - 1
+        lower, upper = next_motor_bounds(model, state.q_ref, state.qd_ref, dt,
+            stop=stop or locked or state.locked, remaining_s=remaining)
+        qi = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+        q = np.array(state.q_ref)
+        q[qi] = np.clip(np.asarray(nominal)[qi], lower, upper)
+        _, q, rate = validate_motor_knot(model, q, state.q_ref, state.qd_ref, dt)
+        departure = state.source_departure
+        if source_departure is not None:
+            if departure is None:
+                if source_departure.samples_checked:
+                    raise ValueError("Departure cannot import another accepted history")
+            elif departure is not source_departure and not (
+                    departure.reference_index == 0 and departure.pending_samples > 0
+                    and replace(source_departure, plan=departure.plan) == departure):
+                raise ValueError("Departure cannot reset its accepted clock, cursor or geometry history")
+            # Actual geometry is checked as actual geometry, not passed off as an
+            # executable motor reference. This controller commands torque tasks.
+            checked = assess_source_departure_geometry(model, data.qpos, data.qpos, nominal,
+                dt=dt, spec=spec, source_departure=source_departure, time_s=time_s,
+                allowed_pairs=allowed_pairs, previous_reference_qpos=None,
+                geometry_details=geometry_details, actual_only=True)
+            metadata.update({k: v for k, v in checked.items() if k not in ("feasible", "next_state")})
+            if not checked["feasible"]:
+                raise ValueError(checked["reason"])
+            departure = checked["next_state"]
+        else:
+            geometry = assess_interval_clearance(model, data.qpos, dt, allowed_pairs,
+                clearance_m=spec.clearance_margin_m, retain_contributions=geometry_details)
+            metadata["geometry"] = geometry.to_dict() if geometry_details or not geometry.feasible else geometry.to_summary()
+            if not geometry.feasible:
+                raise ValueError("Conditional actual interval geometry: " + geometry.reason)
+        snapshot = manager.contact_snapshot()
+        supports = dict(snapshot.configuration)
+        # A contacting moving foot is modelled but not required as support during
+        # UNLOAD; after release no source force is credited or manufactured.
+        if moving.is_foot and phase in ("UNLOAD", "LIFT"):
+            own = [c for c in snapshot.feet[moving].contacts if c.surface_geom == "geom_" + state.contact_ids[moving]]
+            if phase == "UNLOAD" and own:
+                supports[moving] = state.contact_ids[moving]
+            elif not own or not snapshot.feet[moving].supporting:
+                supports.pop(moving, None)
+        elif moving.is_foot and phase == "LOAD":
+            permitted = {frozenset(pair) for pair in allowed_pairs}
+            own = [c for c in snapshot.feet[moving].contacts if c.admissible
+                   and frozenset((moving.value.lower() + "_geom", c.surface_geom)) in permitted]
+            if own:
+                supports[moving] = own[0].region_id
+        previous = dict(plan.task_frames[0]) if plan is not None and index == 1 else state.task_frames
+        control = solve_whole_body(model, data, manager, frames, root_target, q, rate,
+            previous_frames=previous, supports=supports, moving=moving, moving_weight=moving_weight,
+            moving_normal_force_N=moving_normal_force_N, allowed_pairs=allowed_pairs, remaining_s=remaining)
+        metadata.update(dynamics=dict(control.metadata), total_motor_torque_Nm=control.torques_Nm,
+            controller_targets=frames, original_targets={**state.anchors, moving: desired},
+            generation_root_qpos=tuple(data.qpos[:7]), root_target=tuple(root_target))
+        if not control.feasible:
+            raise ValueError(control.reason)
+        next_state = replace(state, q_ref=tuple(q), qd_ref=tuple(rate),
+            qdd_ref=tuple((rate - state.qd_ref) / dt), time_s=time_s + dt,
+            generation_root_qpos=tuple(data.qpos[:7]), generation_root_input_time_s=time_s,
+            accepted_index=state.accepted_index + 1, continuation_plan=plan, continuation_index=index or 0,
+            source_departure=departure, locked=bool(locked or state.locked), nominal_q_ref=tuple(nominal),
+            phase=phase, root_guide=guide, task_frames=frames, motor_torque_Nm=control.torques_Nm,
+            task_twists={l: tuple(np.r_[(np.asarray(f.position) - previous.get(l, f).position) / dt,
+                _rotation_error(np.asarray(previous.get(l, f).rotation), np.asarray(f.rotation), l.is_hand) / dt])
+                for l, f in frames.items()})
+        metadata["proposal_accepted"] = True
+        return FootReferenceSample(True, "DYNAMICS_COMMAND_FEASIBLE", control.reason, tuple(q), tuple(rate),
+            reference_frames(model, q, (moving,))[moving], None, metadata, next_state)
+    except (ValueError, TypeError, KeyError, FloatingPointError, np.linalg.LinAlgError) as error:
+        return FootReferenceSample(False, "DYNAMICS_UNRESOLVED", str(error), (), (), None,
+            dict(stage="whole_body_dynamics", reason=str(error)), metadata, state)

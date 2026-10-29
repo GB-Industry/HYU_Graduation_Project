@@ -150,6 +150,11 @@ def _assess_foot_candidate(model, data, scene, profile, reference, manager, requ
         if (manager.mode != ContactMode.PHYSICAL or manager.profile is not profile
                 or not _finite_state(model, data) or data.qfrc_applied.any() or data.xfrc_applied.any()):
             return finish("SOURCE_INFEASIBLE", "Require the owned physical profile, finite state and zero external forces")
+        from .whole_body_control import geometric_planning_reference, DynamicsReference
+        if isinstance(reference, DynamicsReference):
+            diagnostics["geometric_planning_reference_only"] = True
+            reference = geometric_planning_reference(model, scene, profile, reference,
+                **manager._capacity_kwargs(reference.contact_intent))
         if not isinstance(reference, StaticReference):
             return finish("SOURCE_INFEASIBLE", "Require the exact incoming StaticReference")
         if (set(reference.contact_intent) != set(Limb)

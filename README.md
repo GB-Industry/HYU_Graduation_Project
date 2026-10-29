@@ -487,8 +487,23 @@ producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
 ## Functional Climbing Macro
 
+The current [dynamics-aware whole-body controller](docs/verification/macro1-dynamics-aware-control.md)
+is an explicit `DynamicsSpec` backend shared by source holds, hands, feet and
+no-reset sessions. It optimizes total motor torque using copied-state native
+acceleration/force response, world tasks, body intent and angular momentum.
+It does not require the old hard raw-root reference-FK tube to issue stabilizing
+torque. Bounded motor-guide history and actual physical contact evidence remain
+separate. **No native episode has been run for this controller.**
+
+One consolidated, non-authorizing four-role proposal stages complete LF/RF,
+hand-to-foot continuation, then the original C task's 70 mm actual pelvis-rise
+requirement. New physical execution still needs explicit approval. The report
+documents internal-tolerance rationale, **1026/1026 selected guarded checks**, 22
+non-stepping trace commands, nominal program verification and remaining risks;
+Macro 1 is not complete.
+
 The [contact-control native qualification](docs/verification/macro1-contact-control-qualification.md)
-at `10245cf` is now sealed: exactly two fresh LF/RF dispatches, both complete
+at the earlier `10245cf` producer remains sealed: exactly two fresh LF/RF dispatches, both complete
 negatives at alignment command 974 after 973 accepted intervals. Startup passes;
 neither foot lifts off, and the conditional hand-to-foot chain is not dispatched.
 **Macro 1 remains open; no further native authority remains in this campaign.**
@@ -500,9 +515,9 @@ deadline bounds at the recorded root, while finding instantaneous rigid-model
 braking witnesses. This supports investigating dynamics-aware whole-body momentum
 and contact-force control, not wider tolerances or another local filter fix.
 The witnesses are not a stopping trajectory or a validated replacement controller.
-Post-publication verification passes **1002/1002 selected guarded checks** with
+That earlier post-publication checkpoint passes **1002/1002 selected guarded checks** with
 zero failures/errors/skips/exclusions/guard violations; all four native campaign
-trees and seals verify, and all 43 executed controller modules remain unchanged.
+trees and seals verified, with its 43 executed controller modules unchanged at `b76eb8c`.
 All earlier physical outcomes below remain historical and unchanged.
 
 **Macro Milestone 1 remains in progress: both fresh 1 ms retests stop during alignment, with successful native startup.**

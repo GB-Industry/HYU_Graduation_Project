@@ -334,6 +334,10 @@ def assess_hand_transfer(model, data, scene, profile, reference, manager, reques
     try:
         snapshot = manager.contact_snapshot()
         diagnostics["native_contacts"] = snapshot
+        from .whole_body_control import geometric_planning_reference, DynamicsReference
+        if isinstance(reference, DynamicsReference):
+            diagnostics["geometric_planning_reference_only"] = True
+            reference = geometric_planning_reference(model, scene, profile, reference, **manager._capacity_kwargs(intent))
         if snapshot.configuration != intent or not isinstance(reference, StaticReference) or dict(reference.contact_intent) != intent:
             return finish("SOURCE_INFEASIBLE", "Explicit source contacts must match the actual native source and reference intent")
         for limb, hand in snapshot.hands.items():

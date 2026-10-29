@@ -1,5 +1,10 @@
 # Macro 1: Native Contact-Control Qualification And Formulation Decision
 
+The [subsequent dynamics-aware formulation](macro1-dynamics-aware-control.md) is
+now implemented without new physics. This report preserves the prior campaign
+and `b76eb8c` assessment checkpoint; its unchanged-controller statements describe
+that checkpoint, not native validation of the newer controller.
+
 ## Verdict
 
 **Macro 1 remains IN PROGRESS.** The approved campaign at `10245cf` spent exactly

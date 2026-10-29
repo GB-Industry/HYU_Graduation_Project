@@ -1,0 +1,329 @@
+"""Guarded copied-observation/controller tests. No native integration or episodes."""
+from dataclasses import replace
+import unittest
+from unittest.mock import patch
+
+import mujoco
+import numpy as np
+
+if "mj_step" not in getattr(mujoco, "_nonphysical_entries", {}):
+    raise RuntimeError("Install nonphysical guards before controller/test imports")
+
+from boulder_v1.contact_geometry import Frame
+from boulder_v1.contact_motion import ContactReferenceState, RootReferenceGuide, sample_contact_reference
+from boulder_v1.foot_planning import FootPathSpec
+from boulder_v1.schema import Limb
+from boulder_v1.static_state import _integration_state
+from boulder_v1.whole_body_control import (DynamicsSpec, DynamicsCommand, dynamics_scope, current_dynamics,
+    solve_qp, solve_whole_body, apply_dynamics_command)
+from scripts.verify_dynamics_control import recorded_case, NATIVE
+
+
+class WholeBodyQPTests(unittest.TestCase):
+    def test_consolidated_proposal_is_non_authorizing_and_requires_actual_same_controller_parents(self):
+        from pathlib import Path
+        from dataclasses import asdict
+        from scripts.validate_functional_climbing import read_json, validate_config, DYNAMICS_FIELDS
+        config = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_dynamics_v1.json")
+        validate_config(config)
+        self.assertFalse(config["native_authorized"] or config["training_authorized"])
+        self.assertEqual(asdict(DynamicsSpec()), DYNAMICS_FIELDS)
+        self.assertEqual(len(config["jobs"]), 4)
+        self.assertEqual(config["jobs"][-1]["min_pelvis_rise_m"], .07)
+        self.assertEqual(len(config["jobs"][-1]["requires_success"]), 3)
+        self.assertTrue(all(j["dynamics"] == DYNAMICS_FIELDS for j in config["jobs"]))
+
+    def test_qualifier_never_confuses_a_motor_guide_with_static_admission(self):
+        from scripts.functional_climbing_support import _source_reference_valid
+        old = dict(source_reference_admitted=True)
+        new = dict(source_reference_admitted=False, source_motor_guide_valid=True,
+                   controller_backend="native_response_whole_body_qp")
+        self.assertTrue(_source_reference_valid(old))
+        self.assertFalse(_source_reference_valid(old, dynamics=True))
+        self.assertFalse(_source_reference_valid(new))
+        self.assertTrue(_source_reference_valid(new, dynamics=True))
+
+    def test_qp_constrained_corner_and_coupled_face(self):
+        x, info = solve_qp(np.eye(2), (2., -1.), ((1., 0.), (-1., 0.), (0., -1.)), (1., 0., 0.))
+        np.testing.assert_allclose(x, (1., 0.), atol=1e-8)
+        self.assertLessEqual(info["primal_residual"], 1e-8)
+        x, _ = solve_qp(np.eye(2), (2., 2.), ((1., 1.),), (1.,))
+        np.testing.assert_allclose(x, (.5, .5), atol=1e-8)
+
+    def test_qp_inconsistent_inequalities_fail_without_partial_commands(self):
+        with self.assertRaises(ValueError):
+            solve_qp(np.eye(1), (0.,), ((1.,), (-1.,)), (0., -1.), max_iterations=20)
+
+    def test_qp_scaled_correlated_constraints_and_regularization(self):
+        matrix = np.diag((1e3, 1., .1))
+        target = matrix @ np.array((2., 2., 2.))
+        a = np.array(((1., 1., 0.), (1., 1.000001, 0.), (0., 1., 1.), (-1., 0., 0.)))
+        x, info = solve_qp(matrix, target, a, (1., 1.000001, 1., 0.))
+        self.assertTrue(np.all(a @ x <= np.array((1., 1.000001, 1., 0.)) + 1e-8))
+        self.assertLess(info["dual_stationarity"], 1e-6)
+
+    def test_invalid_spec_values_and_scope_restore(self):
+        for kwargs in ({"body_response_s": 0.}, {"qp_iterations": True}, {"refinements": 99},
+                       {"trust_fraction": float("nan")}, {"motor_reserve_fraction": .5}):
+            with self.assertRaises(ValueError):
+                DynamicsSpec(**kwargs)
+        self.assertIsNone(current_dynamics())
+        spec = DynamicsSpec()
+        with self.assertRaises(RuntimeError), dynamics_scope(spec):
+            self.assertIs(current_dynamics(), spec)
+            raise RuntimeError("scope unwinds")
+        self.assertIsNone(current_dynamics())
+
+
+class RecordedWholeBodyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (NATIVE / "jobs/LF-contact-1ms/functional-evidence.json").exists():
+            raise unittest.SkipTest("Read-only native contact-control observations are not installed")
+        cls.bundle, cls.data, cls.manager, cls.record, cls.raw_state = recorded_case()
+        cls.model = cls.bundle.model
+        cls.terminal = cls.record["moves"][0]["underlying_result"]["terminal_observation"]
+        cls.frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
+                      for l, v in cls.raw_state["anchors"].items()}
+        cls.base = mujoco.MjData(cls.model)
+        mujoco.mj_copyData(cls.base, cls.model, cls.data)
+        cls.capacities = dict(cls.manager.capacities)
+        cls.qi = cls.model.jnt_qposadr[cls.model.actuator_trnid[:, 0]]
+        cls.vi = cls.model.jnt_dofadr[cls.model.actuator_trnid[:, 0]]
+
+    def setUp(self):
+        mujoco.mj_copyData(self.data, self.model, self.base)
+        self.manager.capacities.update(self.capacities)
+        self.assertFalse(mujoco._nonphysical_entries["mj_step"][1].violations)
+
+    def solve(self, **kwargs):
+        return solve_whole_body(self.model, self.data, self.manager, self.frames, self.raw_state["anchor_root_qpos"],
+            self.terminal["q_ref"], self.terminal["qd_ref"], **kwargs)
+
+    def test_recorded_endpoint_brakes_body_and_momentum_with_actual_native_force_authority(self):
+        result = self.solve(remaining_s=.027)
+        self.assertTrue(result.feasible, result.reason)
+        m = result.metadata
+        self.assertLess(m["acceleration_objective_after"], m["acceleration_objective_before"])
+        self.assertLess(m["root_acceleration"][1], 0.)
+        self.assertLess(np.dot(m["angular_momentum"], m["angular_momentum_rate"]), 0.)
+        self.assertLess(m["motor_utilization_max"], .98)
+        self.assertLess(m["dynamics_balance_residual"], 1e-6)
+        self.assertFalse(m["root_actuated"] or m["physical_success"] or m["future_stopping_certified"])
+        self.assertEqual(m["integration_calls"], 0)
+
+    def test_original_source_seed_has_an_admissible_full_dynamics_command(self):
+        from boulder_v1.contact_motion import reference_frames
+        self.data.qpos[:] = self.bundle.seed
+        self.data.qvel[:] = 0.
+        self.data.ctrl[:] = 0.
+        result = solve_whole_body(self.model, self.data, self.manager,
+            reference_frames(self.model, self.bundle.seed), self.bundle.seed[:7], self.bundle.seed,
+            np.zeros(self.model.nv))
+        self.assertTrue(result.feasible, result.reason)
+
+    def test_dynamic_session_is_explicit_and_requires_contact_history(self):
+        from boulder_v1.climbing_skills import NativeClimbingSession
+        from boulder_v1.contact_reference import ContactContinuationSpec
+        with self.assertRaises(ValueError):
+            NativeClimbingSession(dynamics=DynamicsSpec())
+        session = NativeClimbingSession(dynamics=DynamicsSpec(),
+            foot_path=FootPathSpec(tracking_mode="contact", support_coverage="all"),
+            reference_continuation=ContactContinuationSpec())
+        self.assertFalse(session.initialized)
+        self.assertIsInstance(session.dynamics, DynamicsSpec)
+
+    def test_query_preserves_complete_live_state_derived_arrays_model_and_capacity_history(self):
+        before = _integration_state(self.model, self.data).tobytes()
+        derived = [getattr(self.data, n).copy() for n in ("qacc", "qfrc_actuator", "qfrc_constraint", "qacc_warmstart")]
+        model = [getattr(self.model, n).copy() for n in ("eq_data", "actuator_gear", "actuator_ctrlrange", "geom_friction")]
+        result = self.solve()
+        self.assertTrue(result.feasible, result.reason)
+        self.assertEqual(_integration_state(self.model, self.data).tobytes(), before)
+        for name, original in zip(("qacc", "qfrc_actuator", "qfrc_constraint", "qacc_warmstart"), derived):
+            np.testing.assert_array_equal(getattr(self.data, name), original)
+        for name, original in zip(("eq_data", "actuator_gear", "actuator_ctrlrange", "geom_friction"), model):
+            np.testing.assert_array_equal(getattr(self.model, name), original)
+        self.assertEqual(self.manager.capacities, self.capacities)
+
+    def test_total_torque_application_does_not_add_another_pd_term(self):
+        result = self.solve()
+        self.assertTrue(result.feasible, result.reason)
+        command = apply_dynamics_command(self.model, self.data, self.terminal["q_ref"], result)
+        np.testing.assert_allclose(command.commanded_Nm, result.torques_Nm, atol=1e-12)
+        np.testing.assert_allclose(self.data.ctrl * self.model.actuator_gear[:, 0], result.torques_Nm, atol=1e-12)
+        self.assertFalse(any(command.saturated))
+        self.assertFalse(any(command.stiffness_Nm_rad) or any(command.damping_Nms_rad))
+        self.assertFalse(self.data.qfrc_applied.any() or self.data.xfrc_applied.any())
+
+    def test_forged_failed_or_oversized_total_torque_is_atomic(self):
+        original = self.data.ctrl.copy()
+        for proposal in (DynamicsCommand(False, "unresolved"), DynamicsCommand(True, "forged", (1e12,) * self.model.nu)):
+            with self.assertRaises(ValueError):
+                apply_dynamics_command(self.model, self.data, self.terminal["q_ref"], proposal)
+            np.testing.assert_array_equal(self.data.ctrl, original)
+
+    def test_invalid_clock_external_force_and_grasp_activation_fail_closed(self):
+        self.assertFalse(self.solve(remaining_s=.0001).feasible)
+        self.data.qfrc_applied[0] = 1.
+        result = self.solve()
+        self.assertFalse(result.feasible)
+        self.assertEqual(result.torques_Nm, ())
+        self.data.qfrc_applied[0] = 0.
+        self.data.eq_active[:] = False
+        self.assertFalse(self.solve().feasible)
+
+    def test_exhausted_grips_are_not_replaced_by_fabricated_support(self):
+        self.manager.capacities.update({l: 0. for l in self.capacities})
+        result = self.solve()
+        self.assertFalse(result.feasible)
+        self.assertEqual(result.torques_Nm, ())
+
+    def test_small_unload_changes_use_native_reactions_not_free_force_variables(self):
+        normals = []
+        for weight in (1., .99, .98):
+            result = self.solve(moving=Limb.LEFT_FOOT, moving_weight=weight,
+                moving_normal_force_N=weight * 352.717121)
+            self.assertTrue(result.feasible, result.reason)
+            normals.append(result.metadata["predicted_forces_world_N"]["LEFT_FOOT"][2])
+        self.assertLess(normals[-1], normals[0])
+        self.assertLessEqual(normals[-1], .98 * 352.717121 + 1e-3)
+
+    def test_optional_zero_force_contact_does_not_require_a_positive_friction_margin(self):
+        from boulder_v1.contact_ik import solve_foot_reference
+        from boulder_v1.contact_motion import reference_frames
+        # Counterfactual static pose only; no physical liftoff event is produced.
+        frame = reference_frames(self.model, self.data.qpos)[Limb.LEFT_FOOT]
+        raised = Frame(tuple(np.asarray(frame.position) + .01 * np.asarray(frame.normal)), frame.rotation)
+        solved = solve_foot_reference(self.model, self.data.qpos, Limb.LEFT_FOOT, raised)
+        self.assertTrue(solved.converged)
+        self.data.qpos[:] = solved.qpos
+        self.data.qvel[:] = 0.
+        self.data.ctrl[:] = 0.
+        frames = reference_frames(self.model, self.data.qpos)
+        result = solve_whole_body(self.model, self.data, self.manager, frames, self.data.qpos[:7], self.data.qpos,
+            np.zeros(self.model.nv), moving=Limb.LEFT_FOOT, moving_weight=0., moving_normal_force_N=0.)
+        self.assertTrue(result.feasible, result.reason)
+        self.assertEqual(result.metadata["predicted_forces_world_N"]["LEFT_FOOT"], (0., 0., 0.))
+
+    def test_dynamic_reference_is_guide_intent_not_a_static_contact_admission(self):
+        from boulder_v1.whole_body_control import dynamics_reference
+        guide = dynamics_reference(self.model, self.terminal["q_ref"], self.state().contact_ids,
+            self.raw_state["anchor_root_qpos"])
+        self.assertFalse(guide.admitted)
+        np.testing.assert_array_equal(np.asarray(guide.qpos)[self.qi], np.asarray(self.terminal["q_ref"])[self.qi])
+        self.assertEqual(guide.residuals, ())
+
+    def test_preparation_uses_separate_geometric_seed_without_adopting_it(self):
+        from boulder_v1.whole_body_control import dynamics_reference, geometric_planning_reference
+        from boulder_v1.whole_body_motion import WholeBodyMotion, prepare_whole_body, reference_frames
+        from boulder_v1.static_state import StaticReference
+        guide = dynamics_reference(self.model, self.terminal["q_ref"], self.state().contact_ids,
+            self.raw_state["anchor_root_qpos"])
+        before = _integration_state(self.model, self.data).tobytes()
+        with dynamics_scope(DynamicsSpec()):
+            geometry = geometric_planning_reference(self.model, self.bundle.scene, self.bundle.profile, guide)
+            root, _ = reference_frames(self.model, geometry.qpos)
+            motion = WholeBodyMotion(root, {n: geometry.target_pose[n] for n in ("waist_yaw", "waist_pitch", "waist_roll")},
+                prepare_s=.2, reference_mode="timed")
+            _, path, _ = prepare_whole_body(self.model, self.bundle.scene, self.bundle.profile, guide, motion)
+        self.assertIsInstance(geometry, StaticReference)
+        self.assertTrue(path)
+        self.assertFalse(guide.admitted)
+        np.testing.assert_array_equal(np.asarray(guide.qpos)[self.qi], np.asarray(self.terminal["q_ref"])[self.qi])
+        self.assertEqual(_integration_state(self.model, self.data).tobytes(), before)
+
+    def test_dynamics_continuation_preserves_history_without_old_capture_fk_gates(self):
+        from boulder_v1.contact_motion import reference_frames
+        from boulder_v1.contact_reference import ContactContinuationSpec
+        from boulder_v1.whole_body_control import plan_dynamics_continuation, bind_dynamics_continuation
+        state = self.state()
+        # A synthetic task endpoint on the existing measured pose, NOT native acquisition.
+        target = reference_frames(self.model, self.data.qpos)[Limb.RIGHT_HAND]
+        plan = plan_dynamics_continuation(self.model, self.data.qpos, state, dt=.001,
+            spec=ContactContinuationSpec(), phase="capture", moving=Limb.RIGHT_HAND, target=target)
+        self.assertTrue(plan.feasible, plan.reason)
+        self.assertEqual(plan.qpos[0], state.q_ref)
+        self.assertEqual(plan.qd_ref[0], state.qd_ref)
+        self.assertFalse(any(plan.qd_ref[-1]))
+        self.assertEqual(plan.task_frames[0], state.anchors)
+        self.assertEqual(plan.task_frames[-1][Limb.RIGHT_HAND], target)
+        bind_dynamics_continuation(self.model, state, plan, 1, "CAPTURE", .001)
+        bad_frames = list(plan.task_frames)
+        bad_frames[1] = {**bad_frames[1], Limb.RIGHT_HAND: target}
+        forged = replace(plan, task_frames=tuple(bad_frames))
+        with self.assertRaises(ValueError):
+            bind_dynamics_continuation(self.model, state, forged, 1, "CAPTURE", .001)
+        with self.assertRaises(ValueError):
+            bind_dynamics_continuation(self.model, state, plan, 2, "CAPTURE", .001)
+
+    def test_actuation_keeps_existing_runtime_instrumentation_visible(self):
+        from boulder_v1 import runtime
+        with patch.object(runtime, "compute_pose_control", wraps=runtime.compute_pose_control) as tap:
+            result = self.solve()
+            self.assertTrue(result.feasible, result.reason)
+            apply_dynamics_command(self.model, self.data, self.terminal["q_ref"], result)
+        self.assertEqual(sum(call.args[1] is self.data for call in tap.call_args_list), 1)
+
+    def test_frozen_normal_force_target_does_not_compound_with_current_load(self):
+        target = .98 * 352.717121
+        first = self.solve(moving=Limb.LEFT_FOOT, moving_weight=.98, moving_normal_force_N=target)
+        self.assertTrue(first.feasible, first.reason)
+        apply_dynamics_command(self.model, self.data, self.terminal["q_ref"], first)
+        second = self.solve(moving=Limb.LEFT_FOOT, moving_weight=.98, moving_normal_force_N=target)
+        self.assertTrue(second.feasible, second.reason)
+        a = first.metadata["predicted_forces_world_N"]["LEFT_FOOT"][2]
+        b = second.metadata["predicted_forces_world_N"]["LEFT_FOOT"][2]
+        self.assertLess(abs(a - b), .01)
+        self.assertLessEqual(b, target + 1e-6)
+
+    def test_new_controller_source_preflight_cannot_authorize_or_dispatch(self):
+        from pathlib import Path
+        from scripts.validate_functional_climbing import read_json
+        from scripts.functional_climbing_support import preflight_job
+        job = read_json(Path(__file__).resolve().parents[1] / "configs/functional_climbing_dynamics_v1.json")["jobs"][0]
+        result = preflight_job(job, baseline_only=True, controller_source_sha256="a" * 64)
+        self.assertTrue(result["complete"], result["gaps"])
+        self.assertTrue(result["dynamics_source_command"]["feasible"])
+        self.assertFalse(result["native_dispatch_ready"] or result["physical_success"])
+        self.assertEqual(result["native_steps"], 0)
+
+    def state(self, *, locked=False):
+        return ContactReferenceState(tuple(self.terminal["q_ref"]),
+            (0.,) * self.model.nv if locked else tuple(self.terminal["qd_ref"]), self.frames,
+            {Limb(l): h for l, h in self.terminal["declared_support_contacts"].items()},
+            tuple(self.raw_state["anchor_root_qpos"]), float(self.data.time), 2., accepted_index=973,
+            generation_root_qpos=tuple(self.raw_state["generation_root_qpos"]), locked=locked,
+            motor_torque_Nm=tuple(self.data.ctrl * self.model.actuator_gear[:, 0]))
+
+    def test_both_limb_adapters_preserve_guides_and_only_propose_history(self):
+        for moving in (Limb.LEFT_FOOT, Limb.RIGHT_HAND):
+            state = self.state()
+            before = _integration_state(self.model, self.data).tobytes()
+            with dynamics_scope(DynamicsSpec()), patch("boulder_v1.reference_control.project_reference", side_effect=AssertionError("Old knot projector must not run")):
+                sample = sample_contact_reference(self.model, self.data.qpos, state, moving,
+                    self.frames[moving], state.q_ref, dt=.001, spec=FootPathSpec(tracking_mode="contact", support_coverage="all"),
+                    phase="SOURCE_STABILIZE", time_s=float(self.data.time),
+                    allowed_pairs=[(l.value.lower() + "_geom", "geom_" + h) for l, h in state.contact_ids.items()],
+                    dynamics_data=self.data, dynamics_manager=self.manager)
+            self.assertTrue(sample.feasible, sample.reason)
+            self.assertEqual(state.accepted_index, 973)
+            self.assertEqual(sample.governor_state.accepted_index, 974)
+            self.assertEqual(sample.governor_state.time_s, state.time_s + .001)
+            self.assertLessEqual(np.max(np.abs(sample.qd_ref)), .5 + 1e-10)
+            self.assertLessEqual(np.max(np.abs((np.asarray(sample.qd_ref) - state.qd_ref) / .001)), 2. + 1e-7)
+            self.assertEqual(_integration_state(self.model, self.data).tobytes(), before)
+
+    def test_locked_posture_guide_stays_exact_while_torque_controls_body(self):
+        state = self.state(locked=True)
+        with dynamics_scope(DynamicsSpec()):
+            sample = sample_contact_reference(self.model, self.data.qpos, state, Limb.LEFT_FOOT,
+                self.frames[Limb.LEFT_FOOT], state.q_ref, dt=.001,
+                spec=FootPathSpec(tracking_mode="contact", support_coverage="all"), phase="SETTLE",
+                time_s=float(self.data.time), allowed_pairs=[(l.value.lower() + "_geom", "geom_" + h) for l, h in state.contact_ids.items()],
+                locked=True, dynamics_data=self.data, dynamics_manager=self.manager)
+        self.assertTrue(sample.feasible, sample.reason)
+        self.assertEqual(sample.q_ref, state.q_ref)
+        self.assertEqual(sample.qd_ref, state.qd_ref)
+        self.assertTrue(sample.governor_state.locked)
+        self.assertTrue(sample.governor_state.motor_torque_Nm)

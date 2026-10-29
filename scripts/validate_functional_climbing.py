@@ -70,6 +70,9 @@ COORDINATED_PATH_FIELDS = dict(governor_response_s=.1, governor_lag_m=.002, gove
     landing_position_limit_m=.00025, landing_rotation_limit_rad=.001)
 SOURCE_STARTUP_FIELDS = dict(mode="preloaded", max_iterations=4, transition_s=.2, motor_reserve_fraction=.1)
 REFERENCE_CONTINUATION_FIELDS = dict(alignment_s=1., capture_s=1., numeric_uncertainty_m=1e-6)
+DYNAMICS_FIELDS = dict(body_response_s=.25, task_response_s=.12, momentum_response_s=.2,
+    stopping_horizon_s=.25, motor_reserve_fraction=.02, linearization_step_Nm=.05,
+    trust_fraction=.35, refinements=3, qp_iterations=80)
 PROFILE_FIELDS = {"torso_length", "shoulder_width", "hip_width", "upper_arm_length",
     "forearm_length", "thigh_length", "shin_length", "mass_scale", "rom_scale",
     "strength_scale", "power_scale", "grip_capacity", "grip_fatigue_rate", "grip_recovery_rate"}
@@ -223,7 +226,7 @@ def validate_config(config, *, generation=False):
     require(isinstance(jobs, list) and jobs and isinstance(slots, list), "Require concrete jobs and separate slot IDs")
     ids = []
     for job in jobs:
-        require(isinstance(job, dict) and set(job) - {"qualification_role", "qualification_scope", "source_startup", "reference_continuation"} == JOB_FIELDS
+        require(isinstance(job, dict) and set(job) - {"qualification_role", "qualification_scope", "source_startup", "reference_continuation", "dynamics"} == JOB_FIELDS
                 and (generation or "qualification_role" not in job) and identifier(job["id"]), "Malformed concrete job")
         require("qualification_role" not in job or identifier(job["qualification_role"]), "Invalid qualification role")
         require(job.get("qualification_scope", "functional") in ("functional", "prerequisite"), "Invalid qualification scope")
@@ -298,7 +301,19 @@ def validate_config(config, *, generation=False):
             require(all(math.isfinite(v) and abs(v - round(v)) <= 1e-8 and 2 <= round(v) < 20000
                          for v in continuation_ticks), "Invalid reference_continuation native clock/sample budget")
         require(path["tracking_mode"] != "contact" or "reference_continuation" in job,
-                "Contact control requires explicit alignment/capture deadlines")
+                 "Contact control requires explicit alignment/capture deadlines")
+        if "dynamics" in job:
+            dynamics = job["dynamics"]
+            require(isinstance(dynamics, dict) and set(dynamics) == set(DYNAMICS_FIELDS)
+                    and path["tracking_mode"] == "contact" and "reference_continuation" in job,
+                    "Dynamics requires explicit complete controller spec and contact world-task history")
+            require(all(number(dynamics[k], positive=True) for k in DYNAMICS_FIELDS
+                        if k not in ("motor_reserve_fraction", "refinements", "qp_iterations"))
+                    and number(dynamics["motor_reserve_fraction"]) and dynamics["motor_reserve_fraction"] < .5
+                    and dynamics["trust_fraction"] <= 1.
+                    and type(dynamics["refinements"]) is int and 1 <= dynamics["refinements"] <= 4
+                    and type(dynamics["qp_iterations"]) is int and 1 <= dynamics["qp_iterations"] <= 200,
+                    "Invalid bounded dynamics controller parameters")
         moves, goals = job["moves"], job["goal_contacts"]
         require(isinstance(moves, list) and 1 <= len(moves) <= 8 and all(isinstance(m, list) and len(m) == 2
             and isinstance(m[0], str) and m[0] in LIMBS and isinstance(m[1], str) and m[1].strip() for m in moves), "Declare explicit moves")

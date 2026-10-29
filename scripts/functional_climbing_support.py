@@ -842,9 +842,145 @@ def _nominal_preview(bundle, job, budget):
         measured_runtime_preflight_required_after_every_move=True)
 
 
+def _stationary_dynamics_pair_geometry(bundle, job, budget):
+    """Sample nominal hand tasks, then the full nominal foot path; no contact events."""
+    import numpy as np
+    from boulder_v1.contact_geometry import Frame, canonical_geometry
+    from boulder_v1.contact_motion import reference_frames
+    from boulder_v1.geometry_preflight import inspect_pose_geometry, contact_pairs
+    from boulder_v1.schema import Limb
+    from boulder_v1.single_hand import reach_frame
+    from boulder_v1.whole_body_control import nominal_world_seed
+    if job["moves"] != [["RIGHT_HAND", "reach_target"], ["LEFT_FOOT", "foot_target"]]:
+        raise ValueError("Stationary dynamics chain must declare the exact hand/foot benchmark")
+    contacts = dict(bundle.scene.start_configuration)
+    frames = dict(reference_frames(bundle.model, bundle.seed))
+    moving = Limb.RIGHT_HAND
+    source, target = frames[moving], canonical_geometry(bundle.scene.region("reach_target")).hand_frame
+    clear = Frame(tuple(np.asarray(source.position) + .01 * np.asarray(source.normal)), source.rotation)
+    pose, checked = np.array(bundle.seed), 0
+    supports = {l: h for l, h in contacts.items() if l != moving}
+    for stage, begin, end, count, arch in (("clearance", source, clear, 8, 0.), ("reach", clear, target, 24, .02)):
+        for i in range(1, count + 1):
+            budget.check()
+            task = reach_frame(begin, end, i, count, arch)
+            pose = nominal_world_seed(bundle.model, pose, bundle.seed[:7], {**frames, moving: task})
+            allowed = contacts if stage == "clearance" and i < count else {**supports, moving: "reach_target"} if stage == "reach" else supports
+            geometry = inspect_pose_geometry(bundle.model, pose, contact_pairs(bundle.model, allowed))
+            checked += 1
+            if not geometry.feasible:
+                return dict(feasible=False, gaps=["Stationary hand task geometry: " + geometry.reason], samples=checked,
+                    failure=geometry.to_dict(), physical_success=False)
+    contacts[moving] = "reach_target"
+    foot = _assess_path(bundle, job, Limb.LEFT_FOOT, "foot_target", pose, pose, contacts, budget)
+    return dict(feasible=foot["feasible"], gaps=[] if foot["feasible"] else ["Post-hand nominal foot path unresolved"],
+        hand_task_samples=checked, foot=foot, physical_success=False,
+        scope="Sparse stationary hand goal geometry plus full nominal foot geometry/static estimates; no native release/capture, executed history or continuous hand-path proof")
+
+
+def _preflight_dynamics_job(job, *, output=None, budget=None, released_dependencies=None,
+                            controller_source_sha256=None, baseline_only=False):
+    """New-controller source QP and nominal geometry, never old-kernel replay."""
+    started = time.monotonic()
+    from scripts.run_reliability_tests import source_hashes
+    frozen = source_hashes()
+    result = dict(format_version="functional_climbing_preflight_v1", job=value(job), job_sha256=value_sha(job),
+        request_sha256=value_sha(job), controller_source_sha256=controller_source_sha256, baseline_only=baseline_only,
+        complete=False, gaps=[], native_steps=0, native_episodes=0, native_verified=False,
+        native_validation_readiness=False, native_dispatch_ready=False, physical_success=False,
+        training=False, checkpoints_loaded=False, scratch_state_adopted=False,
+        scope="Instantaneous compliance-aware source QP and nominal task geometry only; no predicted native transfer, future force, fatigue or stability proof")
+    with no_native_steps(preserve_guards=True):
+        from scripts.run_reliability_tests import NonphysicalViolation
+        try:
+            import mujoco
+            import numpy as np
+            from boulder_v1.contact_motion import reference_frames
+            from boulder_v1.schema import Limb
+            from boulder_v1.geometry_preflight import contact_pairs, inspect_pose_geometry, assess_interval_clearance
+            from boulder_v1.static_state import initialize_static_reference, _integration_state
+            from boulder_v1.static_control import StaticStartupSpec, assess_static_startup
+            from boulder_v1.support_allocation import support_allocation_scope
+            from boulder_v1.whole_body_control import DynamicsSpec, solve_whole_body
+            with _preflight_budget(budget, wall_s=3600.) as active, support_allocation_scope("constrained"):
+                bundle = build_exact_fixture(job)
+                spec = DynamicsSpec(**job["dynamics"])
+                pairs = contact_pairs(bundle.model, bundle.scene.start_configuration)
+                geometry = inspect_pose_geometry(bundle.model, bundle.seed, pairs)
+                result.update(fixture_inputs=bundle.inputs, source_geometry=geometry.to_dict(),
+                    model_xml_sha256=bundle.inputs["model_xml_sha256"], model_binary_sha256=bundle.inputs["model_binary_sha256"])
+                if not geometry.feasible:
+                    result["gaps"].append("Source geometry rejected")
+                else:
+                    scratch = mujoco.MjData(bundle.model)
+                    reference, manager = initialize_static_reference(bundle.model, scratch, bundle.scene,
+                        bundle.profile, bundle.seed, bundle.scene.start_configuration)
+                    if "source_startup" in job:
+                        startup = StaticStartupSpec(**job["source_startup"])
+                        result["startup_assessment"] = value(assess_static_startup(bundle.model, scratch, manager.scene,
+                            bundle.profile, reference, manager, spec=startup))
+                        if not result["startup_assessment"]["admissible"]:
+                            result["gaps"].append("Original instantaneous preload admission rejected")
+                        spec = replace(spec, motor_reserve_fraction=max(spec.motor_reserve_fraction, startup.motor_reserve_fraction))
+                    before = _integration_state(bundle.model, scratch).tobytes()
+                    proposal = solve_whole_body(bundle.model, scratch, manager, reference_frames(bundle.model, reference.qpos),
+                        reference.qpos[:7], reference.qpos, np.zeros(bundle.model.nv), spec=spec)
+                    result["dynamics_source_command"] = dict(feasible=proposal.feasible, reason=proposal.reason,
+                        metadata=dict(proposal.metadata), spec=value(spec), torque_Nm=proposal.torques_Nm)
+                    if before != _integration_state(bundle.model, scratch).tobytes():
+                        raise ValueError("Controller source query changed scratch observation inputs")
+                    if not proposal.feasible:
+                        result["gaps"].append("Instantaneous source dynamics command unresolved: " + proposal.reason)
+                    interval = assess_interval_clearance(bundle.model, reference.qpos, job["timestep"], pairs,
+                        retain_contributions=False)
+                    result["source_interval_clearance"] = interval.to_summary()
+                    if not interval.feasible:
+                        result["gaps"].append("Conditional source interval clearance rejected")
+                    if not baseline_only:
+                        supplied = {} if released_dependencies is None else released_dependencies
+                        missing = [name for name in job.get("requires_success", ()) if not (
+                            name in supplied and supplied[name].get("controller_source_sha256") == controller_source_sha256
+                            and qualify_episode(supplied[name])["success"] is True)]
+                        if missing:
+                            result["gaps"].append("Missing qualifying same-controller parents: " + ", ".join(missing))
+                        if job["fixture"].startswith("bench_") and len(job["moves"]) == 1:
+                            limb, target = job["moves"][0]
+                            result["nominal_geometry"] = _assess_path(bundle, job, Limb(limb), target,
+                                reference.qpos, reference.qpos, dict(reference.contact_intent), active)
+                            if not result["nominal_geometry"]["feasible"]:
+                                result["gaps"].append("Nominal world-task path geometry/support unresolved")
+                        elif job["fixture"].startswith("bench_"):
+                            result["nominal_geometry"] = _stationary_dynamics_pair_geometry(bundle, job, active)
+                            result["gaps"].extend(result["nominal_geometry"]["gaps"])
+                        else:
+                            # The connected nominal preview may remain unresolved.
+                            # Never release physical work by treating that as success.
+                            result["nominal_preview"] = _nominal_preview(bundle, job, active)
+                            result["gaps"].extend(result["nominal_preview"]["gaps"])
+                active.check()
+                result["complete"] = True
+            if hasattr(active, "metrics"):
+                result["resources"] = active.metrics()
+        except (Exception, NonphysicalViolation) as error:
+            result["gaps"].append(f"{type(error).__name__}: {error}")
+    result["sources_unchanged"] = source_hashes() == frozen
+    if not result["sources_unchanged"]:
+        result["complete"] = False
+        result["gaps"].append("Source changed during preflight")
+    ready = result["complete"] and not result["gaps"] and not baseline_only
+    result.update(native_dispatch_ready=bool(ready), native_validation_readiness=bool(ready),
+        status="BASELINE_ONLY" if baseline_only and result["complete"] else "READY_FOR_NATIVE_REVIEW" if ready else "BLOCKED_PREFLIGHT",
+        native_dispatch_ready_scope=result["scope"], wall_s=time.monotonic() - started)
+    return write_json(output, result) if output is not None else value(result)
+
+
 def preflight_job(job, *, output=None, budget=None, released_dependencies=None,
                   controller_source_sha256=None, baseline_only=False):
     """Return a static receipt without an episode, retry, native step or retiming."""
+    if "dynamics" in job:
+        return _preflight_dynamics_job(job, output=output, budget=budget,
+            released_dependencies=released_dependencies, controller_source_sha256=controller_source_sha256,
+            baseline_only=baseline_only)
     if output is not None:
         output = checked_output(output)
         if output.exists():
@@ -1368,7 +1504,15 @@ def _contacts_valid(measurement, expected):
     return True
 
 
-def _foot_lifecycle(move, limb, source, target):
+def _source_reference_valid(terminal, dynamics=False):
+    if dynamics:
+        return (terminal.get("controller_backend") == "native_response_whole_body_qp"
+                and terminal.get("source_reference_admitted") is False
+                and terminal.get("source_motor_guide_valid") is True)
+    return terminal.get("source_reference_admitted") is True and terminal.get("controller_backend") != "native_response_whole_body_qp"
+
+
+def _foot_lifecycle(move, limb, source, target, *, dynamics=False):
     """Positive owner events and terminal force, never absence-as-success."""
     events = move.get("events", [])
     names = ("SEPARATION", "TOUCHDOWN", "NATIVE_SUPPORT", "ACQUIRED", "LOAD_COMPLETE", "FINAL_READY")
@@ -1395,7 +1539,7 @@ def _foot_lifecycle(move, limb, source, target):
     source_contact = terminal.get("source_contact") or {}
     admission = move.get("support_admission") or {}
     initial_contacts = (move.get("incoming_reference") or {}).get("contact_intent", {})
-    if (admission.get("admitted") is not True or terminal.get("source_reference_admitted") is not True
+    if (admission.get("admitted") is not True or not _source_reference_valid(terminal, dynamics)
             or not _contacts_valid(dict(contacts=initial_contacts, contact_snapshot=dict(
                 mode="physical", feet=admission.get("native_feet", {}), hands=admission.get("native_hands", {}))), initial_contacts)):
         return False
@@ -1628,10 +1772,10 @@ def qualify_episode(result):
                 control.append(f"move {index}: missing current sustained readiness/reference")
             if ("guard_failure" not in move or move.get("guard_failure") is not None
                     or (move.get("support_admission") or {}).get("admitted") is not True
-                    or terminal.get("source_reference_admitted") is not True):
+                    or not _source_reference_valid(terminal, "dynamics" in job)):
                 issues.append(f"move {index}: maintained native guard/admission evidence missing")
             source_hold = (incoming or {}).get("contact_intent", {}).get(limb)
-            if limb.endswith("FOOT") and (not source_hold or not _foot_lifecycle(move, limb, source_hold, target)):
+            if limb.endswith("FOOT") and (not source_hold or not _foot_lifecycle(move, limb, source_hold, target, dynamics="dynamics" in job)):
                 control.append(f"move {index}: positive foot lifecycle/source no-recontact proof missing")
         if raw != "SUCCESS" and index != len(moves) - 1:
             issues.append("Execution continued after failed move")
@@ -1736,6 +1880,9 @@ def run_episode(job, output_dir, manifest, budget=None):
     if "reference_continuation" in job:
         from boulder_v1.contact_reference import ContactContinuationSpec
         startup_options["reference_continuation"] = ContactContinuationSpec(**job["reference_continuation"])
+    if "dynamics" in job:
+        from boulder_v1.whole_body_control import DynamicsSpec
+        startup_options["dynamics"] = DynamicsSpec(**job["dynamics"])
     session._bind(*bundle, foot_reference_mode="bounded", execution_mode="training", keep_samples=False,
                   allocation_mode="constrained", foot_path=FootPathSpec(**job["foot_path"]), preparation_s=job["preparation_s"],
                   **startup_options)

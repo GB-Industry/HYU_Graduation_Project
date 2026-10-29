@@ -192,6 +192,9 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
     load_transfer_fraction, tracking_workspace = 0., None
     contact_workspace = None
     contact_root_guide = None
+    from .whole_body_control import current_dynamics, DynamicsCommand, apply_dynamics_command, dynamics_reference
+    dynamics = current_dynamics()
+    dynamics_phase_load_N = dynamics_phase_full_load_N = None
     path_sample_stride = (max(1, round(.05 / dt)) if path_trace_enabled and math.isfinite(dt)
                           and dt > 0 and math.isfinite(.05 / dt) else 1)
     joints = model.actuator_trnid[:, 0]
@@ -266,6 +269,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 "q_ref": qref.tolist() if qref is not None else None,
                 "qd_ref": qdref.tolist() if qref is not None else None,
                 "source_reference_admitted": source_admitted, "root_pose": data.qpos[:7].tolist(),
+                "source_motor_guide_valid": bool(dynamics is not None and qref is not None),
+                "controller_backend": "native_response_whole_body_qp" if dynamics is not None else "reference_impedance",
                 "root_linear_m_s": linear, "root_angular_rad_s": angular, "joint_max_rad_s": maximum,
                 "ctrl": data.ctrl.tolist(), "command": control, "eq_active": data.eq_active.tolist(),
                 "hands": {l.value: asdict(s) for l, s in snapshot.hands.items()},
@@ -332,7 +337,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 result["load_intent"] = copy.deepcopy(load_intent)
                 if coordinated_tracking:
                     result["path_tracking"].update(rejected_proposal=copy.deepcopy(rejected_proposal),
-                        tracking_semantics="governed-root two-foot reference; raw-root reference error is not achieved error",
+                        tracking_semantics=("world-task torque control; nominal guide FK is not actual tracking or a hard tube"
+                            if dynamics is not None else "governed-root two-foot reference; raw-root reference error is not achieved error"),
                         governor_handoff="accepted state and motor histories persist across all phase joins/replans")
         return result
 
@@ -440,7 +446,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 "last_accepted_reference_target_time_s": coordinated_state.reference_target_time_s,
                 "last_accepted_kind": "incoming_handoff" if coordinated_state.accepted_index == 0 else "coordinated_sample",
                 "last_accepted_root_velocity_world": None if contact_tracking else coordinated_state.root_velocity_world,
-                "reference_backend": "raw_root_constrained_motor_projection" if contact_tracking else "root_governor",
+                "reference_backend": ("native_response_whole_body_qp" if dynamics is not None else
+                    "raw_root_constrained_motor_projection" if contact_tracking else "root_governor"),
                 "accepted_index": coordinated_state.accepted_index,
                 "fixed_foot_anchors": {l.value: asdict(f) for l, f in coordinated_state.foot_anchors.items()},
                 "rejected_proposal": rejected_proposal, "continuous_certified": False,
@@ -464,14 +471,19 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         return result
 
     def enter(value):
-        nonlocal phase, contact_root_guide
+        nonlocal phase, contact_root_guide, dynamics_phase_load_N, dynamics_phase_full_load_N
         phase = value
         if contact_tracking:
             from .contact_motion import RootReferenceGuide
-            roots = (tuple(data.qpos[:7]),)
+            roots = ((coordinated_state.root_guide.at(float(data.time)) if coordinated_state.root_guide is not None
+                      else coordinated_state.anchor_root_qpos) if dynamics is not None else tuple(data.qpos[:7]),)
             if value == "UNLOAD" and preparation_plan is not None:
                 roots = tuple(tuple(p[:7]) for p in preparation_plan.qpos)
             contact_root_guide = RootReferenceGuide(roots, dt, float(data.time))
+        if dynamics is not None and value in ("UNLOAD", "LOAD"):
+            dynamics_phase_load_N = float(manager.contact_snapshot().feet[request.limb].normal_force)
+            dynamics_phase_full_load_N = max(dynamics_phase_load_N,
+                .45 * float(model.body_subtreemass[model.body("climber_root").id]) * abs(float(model.opt.gravity[2])))
         phases.append(value)
         events.append({"phase": value, "time_s": float(data.time), "step": steps})
 
@@ -579,10 +591,11 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             raise ValueError("Reference target_pose must exactly match compiled hinge coordinates")
         if manager.contact_configuration() != dict(proposed):
             raise ValueError("Source reference intent differs from actual initialized contacts")
-        initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=dict(proposed)),
-                                    profile, seed, proposed, **manager._capacity_kwargs(proposed))
+        if dynamics is None:
+            initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=dict(proposed)),
+                                        profile, seed, proposed, **manager._capacity_kwargs(proposed))
         tracker = ReadinessTracker(model, data, manager)
-        intent, qref, source_admitted = dict(proposed), seed, True
+        intent, qref, source_admitted = dict(proposed), seed, dynamics is None
     except Exception as error:
         reason = str(error)
         return finish()
@@ -594,6 +607,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             raise ValueError("Invalid moving foot or source/target intent")
         if fault is not None and (not isinstance(fault, str) or fault != "support_loss"):
             raise ValueError("Unknown declared foot fault")
+        if dynamics is not None and fault is not None:
+            raise ValueError("Dynamics control does not yet support declared external-force fault injection")
         durations = (request.unload_s, request.lift_s, request.support_s, request.reach_s,
                      request.contact_timeout_s, request.load_s, request.settle_timeout_s)
         if any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v <= 0
@@ -717,6 +732,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
 
     def allocation(contacts, *, snapshot=None, pose=None, capacity_kwargs=None):
         nonlocal landing_point, cache_uses
+        if dynamics is not None:
+            return {"torques_Nm": {n: 0. for n in names}}
         snapshot = manager.contact_snapshot() if snapshot is None else snapshot
         points = {}
         for limb, hold in contacts.items():
@@ -742,6 +759,14 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
 
     def transition_allocation(weight, contacts):
         nonlocal load_intent
+        if dynamics is not None:
+            load_intent = dict(phase=phase, load_transfer_fraction=float(1. - weight if phase == "UNLOAD" else weight),
+                moving_weight=float(weight), source_epoch_time_s=float(data.time),
+                phase_entry_normal_force_N=dynamics_phase_load_N,
+                moving_normal_force_target_N=(weight * dynamics_phase_load_N if phase == "UNLOAD" else
+                    dynamics_phase_load_N + weight * (dynamics_phase_full_load_N - dynamics_phase_load_N)),
+                estimated_only=True, backend="native_response_whole_body_qp")
+            return {n: 0. for n in names}
         snapshot, pose = manager.contact_snapshot(), data.qpos.copy()
         check_source_phase(snapshot.feet[request.limb], "pre_command_endpoint")
         capacities = copy.deepcopy(manager._capacity_kwargs(contacts))
@@ -949,6 +974,12 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 task_options["geometry_details"] = False
             if contact_tracking:
                 task_options.update(contact_phase=phase, lock_reference=locked, root_guide=contact_root_guide)
+                if dynamics is not None:
+                    task_options.update(dynamics_data=data, dynamics_manager=manager,
+                        moving_weight=(max(0., 1. - load_transfer_fraction) if phase == "UNLOAD" else
+                            load_intent["moving_weight"] if phase == "LOAD" else 1.),
+                        moving_normal_force_N=(load_intent["moving_normal_force_target_N"]
+                            if phase in ("UNLOAD", "LOAD") else None))
             if continuation is not None:
                 task_options.update(continuation_plan=continuation, continuation_index=reference_index,
                                     continuation_phase=phase)
@@ -966,7 +997,7 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 departure = coordinated_state.source_departure
                 bridge_start = unload_end_time_s if phase == "UNLOAD" else departure_bridge_start_s
                 if departure is None:
-                    departure = initialize_source_departure(model, data.qpos, qref, request.limb, flight_plan,
+                    departure = initialize_source_departure(model, data.qpos, data.qpos if dynamics is not None else qref, request.limb, flight_plan,
                         bridge_start_time_s=bridge_start, release_time_s=release["time_s"],
                         reference_index=0 if phase == "UNLOAD" else departure_index - 1, time_s=before)
                     event("SOURCE_DEPARTURE_CORRIDOR", source_pair=departure.source_pair,
@@ -1034,8 +1065,12 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 raise
         else:
             shaped, velocity = _shape_reference(model, goal, qref, qdref, dt)
-        command = compute_pose_control(model, data, dict(zip(names, shaped[qi])),
-                                       target_velocity=dict(zip(names, velocity[vi])), feedforward=ff)
+        if dynamics is not None:
+            command = apply_dynamics_command(model, data, shaped,
+                DynamicsCommand(True, "Owned whole-body torque proposal", tuple(sample.metadata["total_motor_torque_Nm"])))
+        else:
+            command = compute_pose_control(model, data, dict(zip(names, shaped[qi])),
+                                           target_velocity=dict(zip(names, velocity[vi])), feedforward=ff)
         if not contact_tracking:
             qref, qdref = shaped.copy(), velocity.copy()
         if coordinated_tracking and not contact_tracking:
@@ -1144,11 +1179,18 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         nonlocal status
         status = FootTransferStatus.PATH_PLAN_INFEASIBLE
         world_velocity = None
-        if contact_tracking:
+        planning_seed = qref
+        if dynamics is not None:
+            from .whole_body_control import nominal_world_seed
+            begin = coordinated_state.task_frames.get(request.limb, begin)
+            planning_seed = nominal_world_seed(model, qref, data.qpos[:7],
+                {**coordinated_state.anchors, **dict(coordinated_state.task_frames), request.limb: begin})
+            world_velocity = np.asarray(coordinated_state.task_twists.get(request.limb, (0.,) * 6))
+        elif contact_tracking:
             from .contact_motion import reference_twist
             world_velocity = reference_twist(model, data.qpos, qref, qdref, request.limb, data.qvel[:6])
         plan = plan_foot_path(
-            model, qref, request.limb, begin, frame, request.path, dt=dt,
+            model, planning_seed, request.limb, begin, frame, request.path, dt=dt,
             initial_velocity=qdref, measured_qpos=data.qpos,
             allowed_pairs=contact_pairs(model, supports),
             source_pair=contact_pairs(model, {request.limb: request.source})[0],
@@ -1183,6 +1225,14 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             tracking_failure = {"phase": phase_name, "stage": "continuation_plan", "reason": plan.reason,
                                 "plan_failure": record["failure"]}
             raise ValueError(plan.reason)
+        if dynamics is not None:
+            # Do not advance a trial clock while keeping measured data frozen.
+            from .whole_body_control import bind_dynamics_continuation
+            bind_dynamics_continuation(model, coordinated_state, plan, 1, phase_name, dt)
+            record.update(preflight_complete=True, native_knots=len(plan.qpos) - 1,
+                scope="Nominal world-task/guide provision only; per-interval dynamics and actual geometry remain runtime-owned")
+            status = FootTransferStatus.CONTROL_FAILURE
+            return
         trial = coordinated_state
         trial_root_guide = None
         if contact_tracking:
@@ -1213,12 +1263,17 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
         if continuation_tracking:
             from .contact_reference import plan_contact_alignment
             status = FootTransferStatus.REFERENCE_TRACKING_INFEASIBLE
-            alignment_plan = plan_contact_alignment(model, data.qpos, qref, qdref, dt=dt,
-                spec=request.reference_continuation, foot_anchors=coordinated_state.foot_anchors,
-                allowed_pairs=contact_pairs(model, intent), clearance_m=request.path.clearance_margin_m,
-                workspace=tracking_workspace, path_spec=request.path,
-                incoming_qdd_ref=coordinated_state.qdd_ref or None,
-                **({"contact_anchors": coordinated_state.anchors} if contact_tracking else {}))
+            if dynamics is not None:
+                from .whole_body_control import plan_dynamics_continuation
+                alignment_plan = plan_dynamics_continuation(model, data.qpos, coordinated_state, dt=dt,
+                    spec=request.reference_continuation, phase="alignment", clearance_m=request.path.clearance_margin_m)
+            else:
+                alignment_plan = plan_contact_alignment(model, data.qpos, qref, qdref, dt=dt,
+                    spec=request.reference_continuation, foot_anchors=coordinated_state.foot_anchors,
+                    allowed_pairs=contact_pairs(model, intent), clearance_m=request.path.clearance_margin_m,
+                    workspace=tracking_workspace, path_spec=request.path,
+                    incoming_qdd_ref=coordinated_state.qdd_ref or None,
+                    **({"contact_anchors": coordinated_state.anchors} if contact_tracking else {}))
             admit_continuation(alignment_plan, "SOURCE_ALIGNMENT", intent)
             enter("SOURCE_ALIGNMENT")
             for index, pose in enumerate(alignment_plan.qpos[1:], 1):
@@ -1318,7 +1373,8 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             reach_plan = replan(begin, "post_three_point; measured swing-start frame", phase="reach")
         enter("REACH")
         reach_ticks = (round((request.reach_s + request.contact_timeout_s) / dt) if reach_plan is None else
-                       len(reach_plan.bridge_qpos) + len(reach_plan.reach_qpos) + round(request.contact_timeout_s / dt))
+                        len(reach_plan.bridge_qpos) + len(reach_plan.reach_qpos) + round(request.contact_timeout_s / dt))
+        landing_admitted = False
         for i in range(reach_ticks):
             if reach_plan is None:
                 if phase == "REACH" and i * dt >= request.reach_s - .25 - 1e-12:
@@ -1351,23 +1407,34 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
             touch = [c for c in moving.contacts if c.surface_geom == "geom_" + request.target
                      and c.admissible and c.normal_force > 0. and c.tangential_speed <= MAX_SLIP_SPEED]
             if phase == "LANDING" and touch:
-                touchdown = event("TOUCHDOWN", normal_force_N=sum(c.normal_force for c in touch),
-                                  supporting=moving.supporting, foot=asdict(moving))
+                if touchdown is None:
+                    touchdown = event("TOUCHDOWN", normal_force_N=sum(c.normal_force for c in touch),
+                                      supporting=moving.supporting, foot=asdict(moving))
                 landing_point = np.mean([c.point for c in touch], axis=0)
+                if dynamics is not None:
+                    actual_site = fresh_data(model, data).site(request.limb.value.lower() + "_site").xpos
+                    if np.linalg.norm(actual_site - frame.position) > .001:
+                        continue  # Keep settling inside the original contact timeout.
+                landing_admitted = True
                 break
-        if touchdown is None:
+        if touchdown is None or not landing_admitted:
             status = FootTransferStatus.LANDING_FAILURE
             raise ValueError("No compressive own-target native touchdown before contact timeout")
         load_ticks = round(request.load_s / dt)
         if continuation_tracking:
             from .contact_reference import plan_contact_capture
             status = FootTransferStatus.REFERENCE_TRACKING_INFEASIBLE
-            capture_plan = plan_contact_capture(model, data.qpos, qref, qdref, request.limb, frame,
-                dt=dt, spec=request.reference_continuation, foot_anchors=coordinated_state.foot_anchors,
-                allowed_pairs=contact_pairs(model, new_contacts), clearance_m=request.path.clearance_margin_m,
-                workspace=tracking_workspace, path_spec=request.path,
-                incoming_qdd_ref=coordinated_state.qdd_ref or None,
-                **({"contact_anchors": coordinated_state.anchors} if contact_tracking else {}))
+            if dynamics is not None:
+                capture_plan = plan_dynamics_continuation(model, data.qpos, coordinated_state, dt=dt,
+                    spec=request.reference_continuation, phase="capture", moving=request.limb, target=frame,
+                    clearance_m=request.path.clearance_margin_m)
+            else:
+                capture_plan = plan_contact_capture(model, data.qpos, qref, qdref, request.limb, frame,
+                    dt=dt, spec=request.reference_continuation, foot_anchors=coordinated_state.foot_anchors,
+                    allowed_pairs=contact_pairs(model, new_contacts), clearance_m=request.path.clearance_margin_m,
+                    workspace=tracking_workspace, path_spec=request.path,
+                    incoming_qdd_ref=coordinated_state.qdd_ref or None,
+                    **({"contact_anchors": coordinated_state.anchors} if contact_tracking else {}))
             if capture_plan.feasible:
                 capture_ticks = len(capture_plan.qpos) - 1
                 capture_stop_s = capture_ticks * dt
@@ -1445,11 +1512,14 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 tracking_failure = {"phase": phase, "stage": "terminal_stop",
                                     "reason": "Final coordinated motor reference is not exactly stopped"}
                 raise ValueError("Final coordinated motor reference must stop before static admission")
-            produced = qref.copy()
-            produced[root_q:root_q + 7] = coordinated_state.generation_root_qpos
-            settled_reference, _ = initialize_static_reference(model, mujoco.MjData(model),
-                replace(scene, start_configuration=new_contacts), profile, produced, new_contacts,
-                **manager._capacity_kwargs(new_contacts))
+            if dynamics is not None:
+                settled_reference = dynamics_reference(model, qref, new_contacts, contact_root_guide.at(float(data.time)))
+            else:
+                produced = qref.copy()
+                produced[root_q:root_q + 7] = coordinated_state.generation_root_qpos
+                settled_reference, _ = initialize_static_reference(model, mujoco.MjData(model),
+                    replace(scene, start_configuration=new_contacts), profile, produced, new_contacts,
+                    **manager._capacity_kwargs(new_contacts))
         else:
             final_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts,
                                             **manager._capacity_kwargs(new_contacts))
@@ -1479,11 +1549,14 @@ def execute_foot_transfer(model, data, scene, profile, reference, manager, reque
                 event("REFERENCE_STOPPED")
             if stopped and tracker.evidence.ready:
                 if contact_tracking:
-                    produced = qref.copy()
-                    produced[root_q:root_q + 7] = data.qpos[root_q:root_q + 7]
-                    settled_reference, _ = initialize_static_reference(model, mujoco.MjData(model),
-                        replace(scene, start_configuration=new_contacts), profile, produced, new_contacts,
-                        **manager._capacity_kwargs(new_contacts))
+                    if dynamics is not None:
+                        settled_reference = dynamics_reference(model, qref, new_contacts, contact_root_guide.at(float(data.time)))
+                    else:
+                        produced = qref.copy()
+                        produced[root_q:root_q + 7] = data.qpos[root_q:root_q + 7]
+                        settled_reference, _ = initialize_static_reference(model, mujoco.MjData(model),
+                            replace(scene, start_configuration=new_contacts), profile, produced, new_contacts,
+                            **manager._capacity_kwargs(new_contacts))
                 status, reason = FootTransferStatus.SUCCESS, "Separated, natively landed/loaded and sustained new Stage3 readiness"
                 final_reference = settled_reference
                 if contact_tracking:

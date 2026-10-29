@@ -399,6 +399,15 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
             or abs(duration / dt - round(duration / dt)) > 1e-8):
         raise ValueError("Invalid static integration/settling/scoring budgets")
     total_steps = round(duration / dt)
+    from .whole_body_control import current_dynamics, solve_whole_body, apply_dynamics_command
+    dynamics = current_dynamics()
+    dynamics_last = None
+    if dynamics is not None and disturbance is not None:
+        raise ValueError("Dynamics control does not yet support declared external-force disturbances")
+    if dynamics is not None:
+        from dataclasses import replace
+        startup_dynamics = (replace(dynamics, motor_reserve_fraction=max(dynamics.motor_reserve_fraction,
+            startup.motor_reserve_fraction)) if isinstance(startup, StaticStartupSpec) else dynamics)
     startup_assessment = None
     clearance = None
     if interval_clearance:
@@ -518,8 +527,18 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
             assess_source_interval()
         allocation = estimate_static_feedforward(model, scene, profile, reference,
                                                 **manager._capacity_kwargs(reference.contact_intent))
-        command = compute_pose_control(model, data, reference.target_pose,
-                                       feedforward={} if startup_assessment is None else startup_assessment["feedforward_Nm"])
+        if dynamics is None:
+            command = compute_pose_control(model, data, reference.target_pose,
+                                           feedforward={} if startup_assessment is None else startup_assessment["feedforward_Nm"])
+        else:
+            from .contact_motion import reference_frames
+            dynamics_frames = reference_frames(model, reference.qpos)
+            dynamics_last = solve_whole_body(model, data, manager, dynamics_frames, reference.qpos[:7],
+                reference.qpos, np.zeros(model.nv), supports=reference.contact_intent, allowed_pairs=allowed,
+                spec=startup_dynamics)
+            if not dynamics_last.feasible:
+                raise ValueError(dynamics_last.reason)
+            command = apply_dynamics_command(model, data, reference.qpos, dynamics_last)
     except ValueError as exc:
         result = {"success": False, "status": StaticStatus.REFERENCE_INVALID.value, "reason": str(exc),
                   "steps": 0, "duration_s": 0., "initial_state": initial, "final_state": initial,
@@ -601,7 +620,15 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
             if pulse_body is not None:
                 data.xfrc_applied[pulse_body, :3] = force if pulse_active else 0.
             try:
-                command = compute_pose_control(model, data, reference.target_pose, feedforward=feedforward)
+                if dynamics is None:
+                    command = compute_pose_control(model, data, reference.target_pose, feedforward=feedforward)
+                else:
+                    dynamics_last = solve_whole_body(model, data, manager, dynamics_frames, reference.qpos[:7],
+                        reference.qpos, np.zeros(model.nv), supports=reference.contact_intent, allowed_pairs=allowed,
+                        spec=startup_dynamics if startup is not None and elapsed < startup.transition_s else dynamics)
+                    if not dynamics_last.feasible:
+                        raise ValueError(dynamics_last.reason)
+                    command = apply_dynamics_command(model, data, reference.qpos, dynamics_last)
                 decisions = manager.evaluate_and_update()
                 if any(not d.maintain for d in decisions.values()) or any(not manager.is_attached(limb) for limb in HANDS):
                     status, reason = StaticStatus.GRASP_OVERLOAD, "Hand capacity/geometry failed before integration"
@@ -790,6 +817,10 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
         result["samples"] = samples
     if startup_assessment is not None:
         result["startup"] = startup_assessment
+    if dynamics is not None:
+        result["dynamics_control"] = dict(backend="native_response_whole_body_qp",
+            total_torque=True, quasistatic_preload_used_as_command=False,
+            last_proposal=dict(dynamics_last.metadata) if dynamics_last is not None else None)
     if whole_source_motion is not None:
         result["whole_source_motion"] = whole_source_motion
     if clearance is not None:

@@ -134,6 +134,11 @@ def _plan_contact_hand(model, measured_qpos, state, moving, target, contacts, *,
     """Plan only, retaining all anchors and exact accepted derivative history."""
     from .contact_reference import plan_contact_alignment, plan_contact_capture
     from .geometry_preflight import contact_pairs
+    from .whole_body_control import current_dynamics, plan_dynamics_continuation
+    if current_dynamics() is not None:
+        return plan_dynamics_continuation(model, measured_qpos, state, dt=dt, spec=spec,
+            phase="capture" if capture else "alignment", moving=moving, target=target,
+            clearance_m=path.clearance_margin_m)
 
     options = dict(dt=dt, spec=spec, foot_anchors=state.foot_anchors, contact_anchors=state.anchors,
                    path_spec=path, incoming_qdd_ref=state.qdd_ref or None,
@@ -201,6 +206,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     contact_state = reference_state
     contact_workspace = continuation_spec = None
     contact_root_guide = None
+    from .whole_body_control import current_dynamics, DynamicsCommand, apply_dynamics_command, dynamics_reference
+    dynamics = current_dynamics()
     contact_records = []
 
     def observe(row):
@@ -251,6 +258,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                "q_ref": last_qref.tolist() if last_qref is not None else None,
                "qd_ref": last_qdref.tolist() if last_qref is not None else None,
                "source_reference_admitted": source_admitted,
+               "source_motor_guide_valid": bool(dynamics is not None and last_qref is not None),
+               "controller_backend": "native_response_whole_body_qp" if dynamics is not None else "reference_impedance",
                "root_pose": data.qpos[:7].tolist(), "root_linear_m_s": float(np.linalg.norm(data.qvel[:3])),
                "root_angular_rad_s": float(np.linalg.norm(data.qvel[3:6])),
                "joint_max_rad_s": float(np.max(np.abs(data.qvel[vi]))),
@@ -350,7 +359,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         phase = value
         if contact_tracking:
             from .contact_motion import RootReferenceGuide
-            roots = (tuple(data.qpos[:7]),)
+            roots = ((contact_state.root_guide.at(float(data.time)) if contact_state.root_guide is not None
+                      else contact_state.anchor_root_qpos) if dynamics is not None else tuple(data.qpos[:7]),)
             if value == "LOAD_TRANSFER" and preparation_plan is not None:
                 roots = tuple(tuple(p[:7]) for p in preparation_plan.qpos)
             contact_root_guide = RootReferenceGuide(roots, dt, float(data.time))
@@ -394,9 +404,10 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             raise ValueError("Reference target_pose must exactly match its compiled hinge coordinates")
         if manager.contact_configuration() != proposed_intent:
             raise ValueError("Source reference intent differs from actual initialized contacts")
-        initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=proposed_intent),
-                                    profile, seed, proposed_intent, **manager._capacity_kwargs(proposed_intent))
-        intent, last_qref, source_admitted = proposed_intent, seed, True
+        if dynamics is None:
+            initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=proposed_intent),
+                                        profile, seed, proposed_intent, **manager._capacity_kwargs(proposed_intent))
+        intent, last_qref, source_admitted = proposed_intent, seed, dynamics is None
         if contact_tracking:
             from .contact_motion import ContactReferenceState
             from .contact_reference import ContactContinuationSpec
@@ -433,6 +444,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             raise ValueError("Invalid physical source, target, profile or state")
         if fault is not None and (not isinstance(fault, str) or fault not in _FAULTS):
             raise ValueError("Unknown declared single-hand fault")
+        if dynamics is not None and fault is not None:
+            raise ValueError("Dynamics control does not yet support declared external-force fault injection")
         durations = (request.transfer_s, request.support_s, request.reach_s, request.capture_timeout_s, request.settle_timeout_s)
         if (not math.isfinite(dt) or dt <= 0 or any(isinstance(v, bool) or not isinstance(v, Real)
                 or not math.isfinite(v) or v <= 0 or abs(v / dt - round(v / dt)) > 1e-8 for v in durations)):
@@ -556,6 +569,8 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         return finish()
 
     def allocation(contacts):
+        if dynamics is not None:
+            return {n: 0. for n in names}
         if whole_body is not None:
             snapshot = manager.contact_snapshot()
             points = {}
@@ -588,7 +603,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 dt=dt, spec=contact_path, phase=phase, time_s=before,
                 allowed_pairs=contact_pairs(model, contacts), plan=continuation, index=reference_index,
                 landing=phase in ("CAPTURE", "SETTLE"), locked=locked, workspace=contact_workspace,
-                root_guide=contact_root_guide)
+                root_guide=contact_root_guide,
+                **({"dynamics_data": data, "dynamics_manager": manager,
+                    "moving_weight": max(0., 1. - minimum_jerk(before + dt - contact_root_guide.start_time_s,
+                        request.transfer_s if whole_body is None else whole_body.prepare_s)[0])
+                    if phase == "LOAD_TRANSFER" else 1.} if dynamics is not None else {}))
             if not proposal.feasible:
                 status, reason = SingleHandStatus.REFERENCE_TRACKING_INFEASIBLE, proposal.reason
                 status_failure = {"phase": phase, **dict(proposal.failure or {})}
@@ -609,8 +628,12 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 return False
         else:
             qref, qd = _shape_reference(model, qref, last_qref, last_qdref, dt)
-        command = compute_pose_control(model, data, dict(zip(names, qref[qi])),
-                                       target_velocity=dict(zip(names, qd[vi])), feedforward=ff)
+        if dynamics is not None:
+            command = apply_dynamics_command(model, data, qref,
+                DynamicsCommand(True, "Owned whole-body torque proposal", tuple(proposal.metadata["total_motor_torque_Nm"])))
+        else:
+            command = compute_pose_control(model, data, dict(zip(names, qref[qi])),
+                                           target_velocity=dict(zip(names, qd[vi])), feedforward=ff)
         if not contact_tracking:
             last_qref, last_qdref = qref.copy(), qd.copy()
         decisions = manager.evaluate_and_update()
@@ -763,7 +786,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         if contact_tracking:
             from .contact_motion import assess_reference_interval
             from .geometry_preflight import contact_pairs
-            clearance = assess_reference_interval(model, data.qpos, last_qref, dt=dt,
+            clearance = assess_reference_interval(model, data.qpos, data.qpos if dynamics is not None else last_qref, dt=dt,
                 allowed_pairs=contact_pairs(model, supports), clearance_m=contact_path.clearance_margin_m)
             contact_records.append({"phase": "PRE_DETACH_CLEARANCE", **clearance})
             if not clearance["feasible"]:
@@ -892,11 +915,14 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 if tracker.evidence.ready:
                     # Admit the PRODUCED motors at the current raw root. Never
                     # solve a new measured-hinge posture to manufacture a stop.
-                    pose = last_qref.copy()
-                    pose[:7] = data.qpos[:7]
-                    admitted, _ = initialize_static_reference(model, mujoco.MjData(model),
-                        replace(scene, start_configuration=new_contacts), profile, pose, new_contacts,
-                        **manager._capacity_kwargs(new_contacts))
+                    if dynamics is not None:
+                        admitted = dynamics_reference(model, last_qref, new_contacts, contact_root_guide.at(float(data.time)))
+                    else:
+                        pose = last_qref.copy()
+                        pose[:7] = data.qpos[:7]
+                        admitted, _ = initialize_static_reference(model, mujoco.MjData(model),
+                            replace(scene, start_configuration=new_contacts), profile, pose, new_contacts,
+                            **manager._capacity_kwargs(new_contacts))
                     contact_state = finish_contact_move(model, contact_state, admitted,
                         request.limb, desired_frame, new_contacts)
                     final_reference = admitted

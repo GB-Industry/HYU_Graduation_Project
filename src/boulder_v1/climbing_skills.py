@@ -313,6 +313,9 @@ def _valid_contacts(snapshot):
     return True
 
 
+from .whole_body_control import DynamicsSpec, dynamics_boundary
+
+
 class NativeClimbingSession:
     """One-shot native owner facade suitable for external QualityMeter taps.
 
@@ -333,7 +336,7 @@ class NativeClimbingSession:
                  execution_mode="training", keep_samples=False, task=None, allocation_mode="legacy",
                  foot_path: FootPathSpec | None = None, preparation_s=None,
                  source_startup: StaticStartupSpec | None = None,
-                 reference_continuation: ContactContinuationSpec | None = None):
+                 reference_continuation: ContactContinuationSpec | None = None, dynamics: DynamicsSpec | None = None):
         if fixture not in ("short", "two_level", "outboard_two_level"):
             raise ValueError("fixture must be 'short', 'two_level' or 'outboard_two_level'")
         layout = {"layout": "outboard"} if fixture == "outboard_two_level" else {}
@@ -342,12 +345,13 @@ class NativeClimbingSession:
                    allocation_mode=allocation_mode, **({"foot_path": foot_path} if foot_path is not None else {}),
                    **({"preparation_s": preparation_s} if preparation_s is not None else {}),
                    **({"source_startup": source_startup} if source_startup is not None else {}),
-                   **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}))
+                    **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}),
+                    **({"dynamics": dynamics} if dynamics is not None else {}))
 
     def _bind(self, model, data, scene, profile, seed, inputs, *, foot_reference_mode, execution_mode, keep_samples,
               allocation_mode="legacy", foot_path: FootPathSpec | None = None, preparation_s=None,
               source_startup: StaticStartupSpec | None = None,
-              reference_continuation: ContactContinuationSpec | None = None):
+               reference_continuation: ContactContinuationSpec | None = None, dynamics: DynamicsSpec | None = None):
         ExecutionContext(execution_mode)
         with support_allocation_scope(allocation_mode):
             pass  # Validate without changing the enclosing allocation policy.
@@ -376,6 +380,9 @@ class NativeClimbingSession:
                 raise ValueError("reference_continuation requires a coordinated/contact foot_path when a session path is supplied")
         if getattr(foot_path, "tracking_mode", None) == "contact" and reference_continuation is None:
             raise ValueError("Contact mode requires explicit alignment and capture deadlines")
+        if dynamics is not None and (not isinstance(dynamics, DynamicsSpec)
+                or getattr(foot_path, "tracking_mode", None) != "contact" or reference_continuation is None):
+            raise ValueError("Dynamics control requires DynamicsSpec and persistent contact world-task planning")
         if source_startup is not None:
             if not isinstance(source_startup, StaticStartupSpec):
                 raise ValueError("source_startup must be an immutable StaticStartupSpec or None")
@@ -391,6 +398,8 @@ class NativeClimbingSession:
         self.preparation_s = preparation_s
         self.source_startup = source_startup
         self.reference_continuation = reference_continuation
+        self.dynamics = dynamics
+        self._bound_dynamics = dynamics
         self.reference = self.manager = None
         self.reference_state = None
         self.last_transfer = self.last_selection = self.initial_static = None
@@ -406,6 +415,7 @@ class NativeClimbingSession:
         return inspect_pose_geometry(self.model, self.seed, contact_pairs(self.model, self.scene.start_configuration))
 
     @execution_boundary
+    @dynamics_boundary
     def initialize(self, *, observer=None):
         if self._initialization_attempted:
             raise RuntimeError("A climbing session can initialize only once; construct a fresh session")
@@ -434,7 +444,9 @@ class NativeClimbingSession:
                 **({"startup": self.source_startup} if self.source_startup is not None else {}),
                 **({"interval_clearance": True} if self.reference_continuation is not None else {}))
         self.initial_static.update(_planning_config(self.foot_path, self.allocation_mode, self.preparation_s,
-                                                   self.source_startup, self.reference_continuation))
+                                                    self.source_startup, self.reference_continuation))
+        if self.dynamics is not None:
+            self.initial_static.setdefault("planning_config", {})["dynamics"] = asdict(self.dynamics)
         self._stopped = not self.initial_static["success"]
         if not self._stopped and getattr(self.foot_path, "tracking_mode", None) == "contact":
             from .contact_motion import initialize_contact_reference
@@ -442,6 +454,10 @@ class NativeClimbingSession:
             self.reference_state = initialize_contact_reference(self.model, self.data.qpos,
                 self.reference.qpos, np.zeros(self.model.nv), self.manager.contact_configuration(),
                 time_s=float(self.data.time))
+            if self.dynamics is not None:
+                self.reference_state = replace(self.reference_state,
+                    motor_torque_Nm=tuple(self.data.ctrl * self.model.actuator_gear[:, 0]),
+                    anchor_root_qpos=tuple(self.reference.qpos[:7]))
             self._stopped = False
         return self.initial_static
 
@@ -475,7 +491,8 @@ class NativeClimbingSession:
                 (id(gm.model), id(gm.data), id(gm.scene), id(gm.profile)),
                 tuple(getattr(gm, name, None) for name in ("_fatigue_timestep", "_fatigue_warnings", "_fatigue_requested")),
                 self.allocation_mode, id(self.foot_path), repr(self.foot_path), self.preparation_s,
-                id(self.source_startup), repr(self.source_startup),
+                 id(self.source_startup), repr(self.source_startup),
+                 id(self.dynamics), repr(self.dynamics),
                 *((id(self.reference_continuation), repr(self.reference_continuation))
                   if self.reference_continuation is not None else ()),
                 tuple(getattr(self.data, name).tobytes() for name in
@@ -507,13 +524,14 @@ class NativeClimbingSession:
             if not timed.feasible:
                 raise ValueError(timed.reason)
             stage = "GEOMETRY_PREFLIGHT_FAILED"
-            geometry = inspect_path_geometry(self.model, timed.qpos,
-                contact_pairs(self.model, request.source_contacts), max_samples=2 * len(timed.qpos) - 1)
+            geometric_path = assessment.preparation_qpos if self.dynamics is not None else timed.qpos
+            geometry = inspect_path_geometry(self.model, geometric_path,
+                contact_pairs(self.model, request.source_contacts), max_samples=2 * len(geometric_path) - 1)
             metadata["preparation_geometry"] = {k: v for k, v in geometry.to_dict().items() if k != "sample_parameters"}
             if not geometry.feasible:
                 raise ValueError("Timed preparation geometry: " + geometry.reason)
             stage = "PATH_PLAN_INFEASIBLE"
-            prepared = timed.qpos[-1]
+            prepared = assessment.preparation_qpos[-1] if self.dynamics is not None else timed.qpos[-1]
             _, frames = reference_frames(self.model, prepared)
             supports = {l: h for l, h in request.source_contacts.items() if l != request.limb}
             plan = plan_foot_path(self.model, prepared, request.limb, frames[request.limb],
@@ -606,7 +624,7 @@ class NativeClimbingSession:
                 if not plan.feasible:
                     evidence.update(classification=plan.classification, reason=plan.reason)
                     return evidence
-                paths[0] = ("preparation", plan.qpos, None)
+                paths[0] = ("preparation", preparation if self.dynamics is not None else plan.qpos, None)
             for phase, poses, policies in paths:
                 report = inspect_path_geometry(self.model, poses, source_pairs if policies is None else (),
                                                **({"policies": policies} if policies is not None else {}),
@@ -624,6 +642,7 @@ class NativeClimbingSession:
         return evidence
 
     @execution_boundary
+    @dynamics_boundary
     def move(self, limb, target, *, observer=None, foot_request=None, preparation_mode="auto"):
         """Continue the owned source; none omits a guide, never primitive admission."""
         if not self.initialized or self._stopped:
@@ -781,6 +800,8 @@ class NativeClimbingSession:
             config["planning_config"]["effective_reference_continuation"] = (
                 asdict(effective_continuation) if effective_continuation is not None else None)
         move.update(config)
+        if self.dynamics is not None:
+            move.setdefault("planning_config", {})["dynamics"] = asdict(self.dynamics)
         if explicit_foot and "planning_config" in move:
             move["planning_config"]["effective_foot_path"] = asdict(foot_request.path) if foot_request.path is not None else None
             move["planning_config"]["explicit_foot_request"] = True
@@ -889,16 +910,22 @@ def execute_skill_sequence(model, data, scene, profile, reference, manager, spec
                            keep_samples=False, execution_mode="training", observer=None, allocation_mode="legacy",
                            foot_path: FootPathSpec | None = None, preparation_s=None,
                            source_startup: StaticStartupSpec | None = None,
-                            reference_continuation: ContactContinuationSpec | None = None, reference_state=None):
+                             reference_continuation: ContactContinuationSpec | None = None, reference_state=None,
+                             dynamics: DynamicsSpec | None = None):
     """Continue an already initialized source; never admit/reset a live episode."""
     manager.require_session(model, data, scene)
     session = NativeClimbingSession.__new__(NativeClimbingSession)
+    from .whole_body_control import current_dynamics
+    dynamics = current_dynamics() if dynamics is None else dynamics
+    if dynamics is not None and reference_state is None:
+        raise ValueError("Dynamics continuation requires its exact previously accepted reference/torque history")
     session._bind(model, data, scene, profile, None, None, foot_reference_mode=foot_reference_mode,
                   execution_mode=execution_mode, keep_samples=keep_samples, allocation_mode=allocation_mode,
                   **({"foot_path": foot_path} if foot_path is not None else {}),
                   **({"preparation_s": preparation_s} if preparation_s is not None else {}),
                   **({"source_startup": source_startup} if source_startup is not None else {}),
-                  **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}))
+                  **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}),
+                  **({"dynamics": dynamics} if dynamics is not None else {}))
     session.reference, session.manager, session.initialized = reference, manager, True
     if getattr(foot_path, "tracking_mode", None) == "contact":
         from .contact_motion import initialize_contact_reference
@@ -912,7 +939,7 @@ def run_skill_sequence(spec, profile=None, timestep=.002, *, fixture="two_level"
                        keep_samples=False, execution_mode="training", observer=None, task=None, allocation_mode="legacy",
                        foot_path: FootPathSpec | None = None, preparation_s=None,
                        source_startup: StaticStartupSpec | None = None,
-                       reference_continuation: ContactContinuationSpec | None = None):
+                        reference_continuation: ContactContinuationSpec | None = None, dynamics: DynamicsSpec | None = None):
     """Own one fresh episode. Use the session API instead for per-move taps."""
     session = NativeClimbingSession(profile, timestep, fixture=fixture, foot_reference_mode=foot_reference_mode,
                                     execution_mode=execution_mode, keep_samples=keep_samples, task=task,
@@ -920,7 +947,8 @@ def run_skill_sequence(spec, profile=None, timestep=.002, *, fixture="two_level"
                                     **({"foot_path": foot_path} if foot_path is not None else {}),
                                     **({"preparation_s": preparation_s} if preparation_s is not None else {}),
                                     **({"source_startup": source_startup} if source_startup is not None else {}),
-                                    **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}))
+                                     **({"reference_continuation": reference_continuation} if reference_continuation is not None else {}),
+                                     **({"dynamics": dynamics} if dynamics is not None else {}))
     spec.validate(session.scene)
     session.initialize(observer=observer)
     result = session.execute(spec, observer=observer)

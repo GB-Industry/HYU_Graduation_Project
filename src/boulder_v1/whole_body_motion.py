@@ -55,6 +55,8 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
     """
     if not isinstance(motion, WholeBodyMotion):
         raise ValueError("Whole-body motion requires a WholeBodyMotion")
+    from .whole_body_control import geometric_planning_reference
+    reference = geometric_planning_reference(model, scene, profile, reference)
     _validated_frame(motion.root_target, "whole-body root target")
     dt = float(model.opt.timestep)
     if (isinstance(motion.prepare_s, bool) or not isinstance(motion.prepare_s, (float, int))

@@ -359,8 +359,8 @@ def _departure_pose_report(report, pair, uncertainty):
 
 
 def assess_source_departure_geometry(model, measured_qpos, reference_qpos, nominal_pose, *, dt, spec,
-                                     source_departure, time_s, allowed_pairs=(), previous_reference_qpos=None,
-                                     geometry_details=True):
+                                      source_departure, time_s, allowed_pairs=(), previous_reference_qpos=None,
+                                      geometry_details=True, actual_only=False):
     """Partial interval admission, NOT continuous whole-body/source clearance.
 
     No pair is added to allowed_pairs. Only the bound shoe/source pair can use
@@ -374,7 +374,7 @@ def assess_source_departure_geometry(model, measured_qpos, reference_qpos, nomin
     from .geometry_preflight import assess_interval_clearance, inspect_pose_geometry
 
     departure = source_departure
-    if not isinstance(geometry_details, bool):
+    if not isinstance(geometry_details, bool) or type(actual_only) is not bool:
         raise ValueError("geometry_details must be boolean")
     if not isinstance(departure, SourceDepartureState) or not isinstance(spec, FootPathSpec):
         raise ValueError("Require a source-departure descriptor and its bound FootPathSpec")
@@ -435,13 +435,15 @@ def assess_source_departure_geometry(model, measured_qpos, reference_qpos, nomin
     # Near-zero geometry can round to zero; retain the fixed allowance and cumulative high-water budget.
     if actual_gap < -uncertainty:
         reason = "Actual released source geometry penetrates beyond original numeric allowance"
-    elif reference_gap < -uncertainty or reference_gap < departure.reference_gap_high_water_m - uncertainty:
+    elif not actual_only and (reference_gap < -uncertainty or reference_gap < departure.reference_gap_high_water_m - uncertainty):
         reason = "Released source reference must stay within the original numeric allowance and nondecreasing gap budget"
     elif midpoint_gap is not None and (midpoint_gap < max(0., departure.reference_gap_high_water_m) - uncertainty
                                       or reference_gap < midpoint_gap - uncertainty):
         reason = "Released source reference midpoint violates zero-gap/nondecreasing progress"
-    elif not pending and index == len(departure.plan.bridge_qpos) and reference_gap < deadline_clearance:
+    elif not actual_only and not pending and index == len(departure.plan.bridge_qpos) and reference_gap < deadline_clearance:
         reason = "Source reference misses the fixed bridge-end 1 mm clearance deadline"
+    if actual_only:
+        diagnostic["reference_scope"] = "Actual pre-command boundary only; completed native endpoint owns deadline clearance; no prospective motor-reference claim"
     result = {"feasible": False, "reason": reason, "source_departure": diagnostic, "next_state": departure}
     if not geometry_details:
         result["geometry_details"] = True
@@ -887,7 +889,8 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
                                       continuation_plan=None, continuation_index=None,
                                       continuation_phase=None, interval_clearance=False,
                                       preserve_nominal_legs=False, source_departure=None, geometry_details=True,
-                                      contact_phase=None, lock_reference=False, root_guide=None):
+                                      contact_phase=None, lock_reference=False, root_guide=None,
+                                      dynamics_data=None, dynamics_manager=None, moving_weight=1., moving_normal_force_N=None):
     """Bounded SE(3) generation-root proposal plus two independent leg solves.
 
     The clock/target is NEVER delayed. Root lag is the virtual generation-root
@@ -923,7 +926,9 @@ def sample_coordinated_foot_reference(model, measured_qpos, q_ref, qd_ref, limb,
             time_s=state.time_s if measured_time_s is None else measured_time_s,
             allowed_pairs=allowed_pairs, plan=continuation_plan, index=continuation_index,
             landing=landing, locked=lock_reference, workspace=workspace,
-            source_departure=source_departure, geometry_details=geometry_details, root_guide=root_guide)
+            source_departure=source_departure, geometry_details=geometry_details, root_guide=root_guide,
+            dynamics_data=dynamics_data, dynamics_manager=dynamics_manager, moving_weight=moving_weight,
+            moving_normal_force_N=moving_normal_force_N)
     metadata = {"tracking_mode": "coordinated", "native_execution": False, "continuous_certified": False,
                 "continuous_physical_certified": False, "intended_support_robust_certified": False,
                 "root_adopted": False, "measured_joints_adopted": False,

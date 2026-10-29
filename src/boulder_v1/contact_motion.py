@@ -121,9 +121,11 @@ class ContactReferenceState:
     phase: str = ""
     root_guide: object = None
     task_frames: object = field(default_factory=dict)
+    motor_torque_Nm: tuple = ()
+    task_twists: object = field(default_factory=dict)
 
     def __post_init__(self):
-        for name in ("q_ref", "qd_ref", "qdd_ref", "anchor_root_qpos", "generation_root_qpos", "nominal_q_ref"):
+        for name in ("q_ref", "qd_ref", "qdd_ref", "anchor_root_qpos", "generation_root_qpos", "nominal_q_ref", "motor_torque_Nm"):
             values = tuple(float(v) for v in getattr(self, name))
             if not all(math.isfinite(v) for v in values):
                 raise ValueError("Reference history must be finite")
@@ -140,6 +142,10 @@ class ContactReferenceState:
         object.__setattr__(self, "contact_ids", MappingProxyType(dict(self.contact_ids)))
         object.__setattr__(self, "task_frames", MappingProxyType({l: ReferenceTask(l, f, .00025, .001).frame
                                                                 for l, f in self.task_frames.items()}))
+        twists = {l: tuple(float(v) for v in t) for l, t in self.task_twists.items()}
+        if any(l not in self.anchors or len(t) != 6 or not all(math.isfinite(v) for v in t) for l, t in twists.items()):
+            raise ValueError("Require finite accepted world-task twists")
+        object.__setattr__(self, "task_twists", MappingProxyType(twists))
 
     def __deepcopy__(self, memo):
         return self
@@ -175,10 +181,12 @@ def begin_contact_move(model, state, measured_qpos, reference, contacts, *, time
             or np.any(np.asarray(state.qd_ref) != 0.)
             or not np.array_equal(np.asarray(state.q_ref)[qi], np.asarray(reference.qpos)[qi])):
         raise ValueError("Primitive handoff must retain contact identity and exact stopped motor history")
-    return replace(state, q_ref=tuple(reference.qpos), anchor_root_qpos=tuple(measured_qpos[:7]),
+    from .whole_body_control import current_dynamics
+    return replace(state, q_ref=tuple(reference.qpos),
+        anchor_root_qpos=tuple(reference.qpos[:7]) if current_dynamics() is not None else tuple(measured_qpos[:7]),
         anchor_time_s=float(time_s), generation_root_qpos=tuple(measured_qpos[:7]),
         continuation_plan=None, continuation_index=0, source_departure=None, locked=False,
-        nominal_q_ref=(), phase="", root_guide=None, task_frames={})
+        nominal_q_ref=(), phase="", root_guide=None, task_frames={}, task_twists={})
 
 
 def finish_contact_move(model, state, reference, moving, target_frame, contacts):
@@ -341,8 +349,17 @@ def _bind_continuation(model, state, plan, index, phase, dt):
 def sample_contact_reference(model, measured_qpos, state, moving, desired, nominal, *, dt, spec,
                              phase, time_s, allowed_pairs, plan=None, index=None, landing=False,
                              stop=False, locked=False, workspace=None, source_departure=None,
-                             geometry_details=False, root_guide=None):
+                              geometry_details=False, root_guide=None, dynamics_data=None,
+                              dynamics_manager=None, moving_weight=1., moving_normal_force_N=None):
     """One proposed reference interval. Native completion/adoption belongs to the owner."""
+    from .whole_body_control import current_dynamics, sample_dynamics_reference
+    if current_dynamics() is not None:
+        if dynamics_data is None or dynamics_manager is None or not np.array_equal(measured_qpos, dynamics_data.qpos):
+            raise ValueError("Dynamics control requires the exact measured data and bound contact owner")
+        return sample_dynamics_reference(model, dynamics_data, dynamics_manager, state, moving, desired, nominal,
+            dt=dt, spec=spec, phase=phase, time_s=time_s, allowed_pairs=allowed_pairs, plan=plan, index=index,
+            stop=stop, locked=locked, source_departure=source_departure, geometry_details=geometry_details,
+            root_guide=root_guide, moving_weight=moving_weight, moving_normal_force_N=moving_normal_force_N)
     from .foot_planning import FootReferenceSample, assess_source_departure_geometry
     from .geometry_preflight import assess_interval_clearance, inspect_pose_geometry
 
