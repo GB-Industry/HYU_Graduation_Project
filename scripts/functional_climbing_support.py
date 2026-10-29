@@ -924,7 +924,7 @@ def _preflight_dynamics_job(job, *, output=None, budget=None, released_dependenc
                         spec = replace(spec, motor_reserve_fraction=max(spec.motor_reserve_fraction, startup.motor_reserve_fraction))
                     before = _integration_state(bundle.model, scratch).tobytes()
                     proposal = solve_whole_body(bundle.model, scratch, manager, reference_frames(bundle.model, reference.qpos),
-                        reference.qpos[:7], reference.qpos, np.zeros(bundle.model.nv), spec=spec)
+                        reference.qpos[:7], reference.qpos, np.zeros(bundle.model.nv), stance_settled=False, spec=spec)
                     result["dynamics_source_command"] = dict(feasible=proposal.feasible, reason=proposal.reason,
                         metadata=dict(proposal.metadata), spec=value(spec), torque_Nm=proposal.torques_Nm)
                     if before != _integration_state(bundle.model, scratch).tobytes():

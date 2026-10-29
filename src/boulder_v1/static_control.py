@@ -452,6 +452,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
         return result
     start = float(data.time)
     tracker = ReadinessTracker(model, data, manager)
+    stance_settled = False
     allowed = {frozenset((f"{limb.value.lower()}_geom", f"geom_{hold}"))
                for limb, hold in reference.contact_intent.items()}
     samples = []
@@ -535,7 +536,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
             dynamics_frames = reference_frames(model, reference.qpos)
             dynamics_last = solve_whole_body(model, data, manager, dynamics_frames, reference.qpos[:7],
                 reference.qpos, np.zeros(model.nv), supports=reference.contact_intent, allowed_pairs=allowed,
-                spec=startup_dynamics)
+                stance_settled=stance_settled, spec=startup_dynamics)
             if not dynamics_last.feasible:
                 raise ValueError(dynamics_last.reason)
             command = apply_dynamics_command(model, data, reference.qpos, dynamics_last)
@@ -625,6 +626,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                 else:
                     dynamics_last = solve_whole_body(model, data, manager, dynamics_frames, reference.qpos[:7],
                         reference.qpos, np.zeros(model.nv), supports=reference.contact_intent, allowed_pairs=allowed,
+                        stance_settled=stance_settled,
                         spec=startup_dynamics if startup is not None and elapsed < startup.transition_s else dynamics)
                     if not dynamics_last.feasible:
                         raise ValueError(dynamics_last.reason)
@@ -688,6 +690,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                     status, reason = StaticStatus.STABILIZATION_TIMEOUT, source_error
                     break
                 evidence = tracker.sample_after_step(before)
+                stance_settled = stance_settled or evidence.ready
                 saturation_duration = saturation_duration + dt if any(command.saturated) else 0.
                 if collect_rows:
                     row = measure_row(snapshot.hands, snapshot.feet, evidence, unintended)

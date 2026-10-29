@@ -415,7 +415,7 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
 def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *,
                      previous_frames=None, supports=None, moving=None, moving_weight=1.,
                      moving_normal_force_N=None, moving_support_required=None, root_velocity_target=None,
-                     root_acceleration_target=None, allowed_pairs=None, remaining_s=None, spec=None):
+                     root_acceleration_target=None, allowed_pairs=None, remaining_s=None, stance_settled=True, spec=None):
     """Pure command proposal. Preserves all live state, attachments, and fatigue.
 
     World tasks are acceleration objectives, NOT raw-root reference-FK gates.
@@ -430,6 +430,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
     spec = spec or current_dynamics() or DynamicsSpec()
     if not isinstance(spec, DynamicsSpec):
         raise ValueError("Require DynamicsSpec")
+    if type(stance_settled) is not bool:
+        raise ValueError("Require an explicit native-owner stance settling policy")
     metadata = dict(backend="native_response_whole_body_qp", integration_calls=0,
         prediction_scope="instantaneous copied-state native response; no future-contact/stability certificate",
         task_contract="world acceleration objectives; nominal motor guide is not a hard FK tube",
@@ -569,6 +571,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                     patch_maps.append((normal @ jac, float(normal @ drift @ data.qvel),
                         float(normal @ (point - surface.position))))
         metadata["stance_patch_input_gap_range_m"] = (min(p[2] for p in patch_maps), max(p[2] for p in patch_maps)) if patch_maps else None
+        metadata["stance_patch_hold_enabled"] = stance_settled
         # Kinematics are torque independent at this input. No live qacc is used.
         acceleration_rows, demands, weights = [], [], []
         error = np.zeros(model.nv)
@@ -700,10 +703,10 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                         cap = .01 * math.cos(math.pi / 8.)
                         slab(np.asarray(direction) @ velocity_map, np.asarray(direction) @ offset, -cap, cap)
             # Anticipate loss of the compressed stance patch, rather than only
-            # reacting once the native manifold has collapsed to a pivot. Cold
-            # zero-gap construction must first settle before long-horizon holds.
+            # reacting once the native manifold has collapsed to a pivot. The
+            # native owner latches long-horizon holds after sustained readiness.
             for normal_jac, normal_drift, gap in patch_maps:
-                for horizon in ((dt, spec.task_response_s) if gap < -1e-6 else (dt,)):
+                for horizon in ((dt, spec.task_response_s) if stance_settled else (dt,)):
                     offset = gap + horizon * normal_jac @ data.qvel + horizon ** 2 * (normal_jac @ step_bias + .5 * normal_drift)
                     slab(horizon ** 2 * normal_jac @ step_jacobian, offset, -.001 + 1e-6, 1e-6)
             # Supporting planes are refined until exact hand balls/root norms pass.
@@ -778,7 +781,7 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
                 reasons.append("Copied-state stance-point tangential velocity exceeds no-slip barrier")
             patch_gaps = [gap + horizon * normal_jac @ data.qvel + horizon ** 2 * (normal_jac @ step_acceleration + .5 * normal_drift)
                 for normal_jac, normal_drift, gap in patch_maps
-                for horizon in ((dt, spec.task_response_s) if gap < -1e-6 else (dt,))]
+                for horizon in ((dt, spec.task_response_s) if stance_settled else (dt,))]
             if any(gap < -.001 + 1e-6 - 1e-9 or gap > 1e-6 + 1e-9 for gap in patch_gaps):
                 reasons.append("Copied-state stance patch leaves its original compliant-contact envelope")
             if any(model.jnt_limited[j] and not model.jnt_range[j, 0] <= p <= model.jnt_range[j, 1]

@@ -72,6 +72,7 @@ goal readiness and measured body progression.
 | 7, LF | Feasible active-set polishing, producer `48c0e91` | Reaches 7.743 s with source non-recontact; actual stance-point slip aborts during LIFT | 7743 / 7743 |
 | 8, LF | Measured-point velocity barriers, producer `d8bb9b1` | Stance manifold changes from one input point to four loaded endpoint points; native slip aborts at 7.741 s | 7741 / 7741 |
 | 9, LF | Discrete full-sole guards, producer `c3b5c66` | Velocity prediction matches native; full-sole control rejects the next QP before the pivot/slip boundary at 7.736 s | 7736 / 7736 |
+| 10, LF | Finite patch-gap heuristics, producer `3687862` | Source rejects after one interval: long-horizon patch hold enabled before actual settling | 1 / 1 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -302,3 +303,21 @@ force/slip predicates and the original optimizer trust radius remain unchanged.
 All 32 focused checks pass for this formulation, with no skips or guard
 violations. The unsuccessful geometry and trust-domain checks remain separate
 negative receipts; none consumes an additional native dispatch.
+
+Dispatch 10 reveals that contact compression is not sustained settling. After one
+source interval the patch is compressed by roughly 2 micrometres, but its
+long-horizon hold is still premature and the QP returns `Singular matrix`. The
+legacy static owner's generic label is `NONFINITE_STATE`, while the saved actual
+state is finite and no native physical safety violation is identified. The
+complete negative and its single fatigue/native interval remain spent.
+
+The next candidate makes source engagement an explicit native-owner policy:
+next-step geometry/slip protection remains unconditional, while long-horizon
+normal-patch holding latches only after original sustained readiness succeeds.
+It never switches off again when readiness fluctuates. Cold nonphysical source
+construction uses the startup policy, not an assertion of settled support; limb
+transfers retain the settled policy after their qualified source. A guarded
+regression restores the exact saved 1 ms native source state and acceleration
+warmstart on owned scratch, without stepping or replacing any live state.
+All 33 focused checks pass with no skips or guard violations. An import-only
+indentation failure is retained separately; it dispatched no native physics.

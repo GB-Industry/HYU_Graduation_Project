@@ -158,8 +158,30 @@ class RecordedWholeBodyTests(unittest.TestCase):
         self.data.ctrl[:] = 0.
         result = solve_whole_body(self.model, self.data, self.manager,
             reference_frames(self.model, self.bundle.seed), self.bundle.seed[:7], self.bundle.seed,
-            np.zeros(self.model.nv))
+            np.zeros(self.model.nv), stance_settled=False)
         self.assertTrue(result.feasible, result.reason)
+
+    def test_saved_native_startup_settles_before_latching_patch_hold(self):
+        from scripts.validate_functional_climbing import read_receipt
+        from boulder_v1.contact_motion import reference_frames
+        root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns"
+        path = root / "0010-contact-patch-control/jobs/LF-support-1ms/worker-result.json"
+        if not path.exists():
+            self.skipTest("Native source-settling observation is not installed")
+        source = read_receipt(path)["result"]
+        b, data, manager, record, state = recorded_case("LF-support-1ms", root / "0009-discrete-stance-control")
+        self.assertEqual(record["fixture_inputs"]["model_xml_sha256"], source["fixture_inputs"]["model_xml_sha256"])
+        mujoco.mj_setState(b.model, data, np.asarray(source["final_measurement"]["integration_state"]), mujoco.mjtState.mjSTATE_INTEGRATION)
+        manager.capacities.update({Limb(l): h["capacity"] for l, h in source["final_measurement"]["contact_snapshot"]["hands"].items()})
+        guide = np.asarray(source["literal_source"]["qpos"])
+        before = _integration_state(b.model, data).tobytes()
+        proposal = solve_whole_body(b.model, data, manager, reference_frames(b.model, guide), guide[:7],
+            guide, np.zeros(b.model.nv), stance_settled=False,
+            spec=replace(DynamicsSpec(**source["job"]["dynamics"]),
+                motor_reserve_fraction=source["job"]["source_startup"]["motor_reserve_fraction"]))
+        self.assertTrue(proposal.feasible, proposal.reason)
+        self.assertFalse(proposal.metadata["stance_patch_hold_enabled"])
+        self.assertEqual(_integration_state(b.model, data).tobytes(), before)
 
     def test_native_stance_points_have_explicit_no_slip_velocity_barriers(self):
         root = NATIVE.parent / "macro1-autonomous-local-v1/campaigns/0007-active-set-control"
