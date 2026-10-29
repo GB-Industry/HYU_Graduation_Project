@@ -20,6 +20,18 @@ from scripts.verify_dynamics_control import recorded_case, NATIVE
 
 
 class WholeBodyQPTests(unittest.TestCase):
+    def test_saved_native_lift_qp_converges_without_relaxing_its_inequalities(self):
+        from scripts.validate_functional_climbing import read_receipt
+        path = NATIVE.parent / "macro1-lift-qp-diagnosis-v5/report.json"
+        if not path.exists():
+            self.skipTest("Saved native LIFT QP is not installed")
+        report = read_receipt(path)
+        problem = report["results"][0]["independent_observations"][0]["metadata"]["qp_failure_diagnostics"]
+        x, info = solve_qp(problem["matrix"], problem["target"], problem["inequalities"], problem["bounds"], max_iterations=80)
+        self.assertLessEqual(info["primal_residual"], 1e-8)
+        self.assertLessEqual(info["dual_stationarity"], 1e-8)
+        self.assertTrue(np.all(np.asarray(problem["inequalities"]) @ x <= np.asarray(problem["bounds"]) + 1e-8))
+
     def test_consolidated_proposal_is_non_authorizing_and_requires_actual_same_controller_parents(self):
         from pathlib import Path
         from dataclasses import asdict

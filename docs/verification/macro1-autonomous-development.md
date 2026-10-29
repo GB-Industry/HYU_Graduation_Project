@@ -66,6 +66,7 @@ goal readiness and measured body progression.
 | 1, LF | Original DynamicsSpec, producer `b42f21f` (controller unchanged from `87ba30e`) | Complete negative in UNLOAD, before separation | 4841 / 4841 |
 | 2, LF | Support-referenced body transfer, producer `5c2c4ef` | Complete negative, numerical copied-solve consistency rejection 52 ms into UNLOAD | 3553 / 3553 |
 | 3, LF | Original-settings refined oracle, producer `8d7608c` | Full UNLOAD gate passes at 1.434 N; nominal flight-entry contract rejects before LIFT | 5501 / 5501 |
+| 4, LF | Correct nominal planner interface, producer `5648f79` | Nominal flight program succeeds; optimizer does not converge at first LIFT command | 5501 / 5501 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -160,3 +161,22 @@ A guarded reconstruction of the saved unloaded endpoint admits the full nominal
 flight program and its 1100-knot departure bridge. This remains a kinematic
 program, not actual liftoff. The next physical dispatch must verify separation,
 source non-recontact, landing and full loading under the original native gates.
+
+## Realtime QP Convergence
+
+Dispatch 4 reaches LIFT with the same successful native unloading and a valid
+1100-knot nominal bridge. Its first LIFT optimization has zero primal constraint
+violation but does not converge: stationarity about 0.00921 and duality gap
+1.50e-5 after 80 iterations. The exact saved state, warmstart, accepted guide,
+bridge and contact permissions reproduce this failure without new integration.
+An initial offline reconstruction omitted the still-permitted pre-release source
+pair; that diagnostic false rejection is retained and corrected explicitly.
+
+The infeasible-start predictor/corrector updated primal and dual variables with
+different step lengths, repeatedly reintroducing stationarity error. A common
+fraction-to-boundary step contracts both KKT residuals. No inequality or physical
+tolerance changes. The saved QP converges in 10 iterations with zero primal
+violation and stationarity about 1.7e-16, then passes the full nonlinear native
+force/actuator checks with force-balance residual about 4.3e-14. All 28 focused
+tests pass, including the saved native QP regression. Another physical evaluation
+must still establish actual separation and the remainder of the transfer.

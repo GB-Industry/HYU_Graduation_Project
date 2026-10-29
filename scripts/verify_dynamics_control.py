@@ -62,6 +62,27 @@ def recorded_case(name="LF-contact-1ms", native=NATIVE, warmstart=False):
     return bundle, data, manager, record, state
 
 
+def recorded_flight_plan(bundle, data, record, state):
+    from boulder_v1.foot_planning import FootPathSpec, plan_foot_path
+    from boulder_v1.contact_reference import ContactContinuationSpec
+    from boulder_v1.contact_geometry import Frame, canonical_geometry
+    from boulder_v1.geometry_preflight import contact_pairs
+    from boulder_v1.schema import Limb
+    from boulder_v1.whole_body_control import nominal_world_seed
+    terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
+    moving, hold = record["job"]["moves"][0]
+    moving = Limb(moving)
+    desired = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"]))) for l, v in state["task_frames"].items()}
+    seed = nominal_world_seed(bundle.model, terminal["q_ref"], data.qpos[:7], desired)
+    contacts = {Limb(l): h for l, h in state["contact_ids"].items()}
+    return plan_foot_path(bundle.model, seed, moving, desired[moving], canonical_geometry(bundle.scene.region(hold)).foot_frame,
+        FootPathSpec(**record["job"]["foot_path"]), dt=float(bundle.model.opt.timestep), initial_velocity=terminal["qd_ref"],
+        measured_qpos=seed, allowed_pairs=contact_pairs(bundle.model, {l:h for l,h in contacts.items() if l != moving}),
+        source_pair=contact_pairs(bundle.model, {moving:contacts[moving]})[0], target_pair=contact_pairs(bundle.model, {moving:hold})[0],
+        reference_continuation=ContactContinuationSpec(**record["job"]["reference_continuation"]),
+        reference_world_velocity=state["task_twists"][moving.value])
+
+
 def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False, body_transfer=False, solver_numerics=False, foot_plan=False):
     import numpy as np
     from boulder_v1.contact_geometry import Frame
@@ -69,7 +90,7 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
     from boulder_v1.static_state import _integration_state
     from boulder_v1.whole_body_control import solve_whole_body, DynamicsSpec, support_transfer_guide, nominal_world_seed
 
-    bundle, data, manager, record, state = recorded_case(name, native, warmstart=solver_numerics)
+    bundle, data, manager, record, state = recorded_case(name, native, warmstart=terminal_only or solver_numerics)
     terminal = record["moves"][0]["underlying_result"]["terminal_observation"]
     rejected = (terminal.get("path_tracking") or {}).get("rejected_proposal") or {}
     supplied = rejected.get("metadata") or {}
@@ -77,6 +98,7 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
     frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"]))) for l, v in source_frames.items()}
     previous_frames = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"])))
         for l, v in state.get("task_frames", {}).items()}
+    plan = recorded_flight_plan(bundle, data, record, state) if foot_plan else None
     results = []
     # Independent saved observations, not a rollout or adoption of QP predictions.
     with np.load(Path(native) / "jobs" / name / "trajectory.npz", allow_pickle=False) as archive:
@@ -92,36 +114,37 @@ def verify(name, budget, *, native=NATIVE, terminal_only=False, soft_force=False
             remaining = None if terminal_only else max(bundle.model.opt.timestep, 3. - data.time)
             intent = terminal.get("load_intent") or {}
             options = {}
-            if terminal_only and intent:
+            if terminal_only and intent and terminal["phase"] == "UNLOAD":
                 options.update(moving=Limb(record["job"]["moves"][0][0]),
                     moving_weight=intent["moving_weight"], moving_normal_force_N=intent["moving_normal_force_target_N"],
                     moving_support_required=not soft_force or intent["moving_weight"] > .05,
                     previous_frames=previous_frames, spec=DynamicsSpec(force_schedule_hard=not soft_force),
                     root_velocity_target=supplied.get("dynamics", {}).get("root_velocity_target"),
                     root_acceleration_target=supplied.get("dynamics", {}).get("root_acceleration_target"))
+            qguide, qrate = terminal["q_ref"], terminal["qd_ref"] if terminal_only else np.zeros(bundle.model.nv)
+            if terminal_only and terminal["phase"] == "LIFT":
+                from boulder_v1.reference_control import next_motor_bounds, validate_motor_knot
+                if plan is None or not plan.feasible:
+                    raise ValueError("LIFT reproduction requires its feasible nominal flight plan")
+                dt = float(bundle.model.opt.timestep)
+                qi = bundle.model.jnt_qposadr[bundle.model.actuator_trnid[:, 0]]
+                lo, hi = next_motor_bounds(bundle.model, qguide, qrate, dt)
+                q = np.array(qguide)
+                q[qi] = np.clip(np.asarray(plan.bridge_qpos[0])[qi], lo, hi)
+                _, qguide, qrate = validate_motor_knot(bundle.model, q, qguide, qrate, dt)
+                options.update(moving=Limb(record["job"]["moves"][0][0]), previous_frames=previous_frames,
+                    spec=DynamicsSpec(**record["job"]["dynamics"]))
+                from boulder_v1.geometry_preflight import contact_pairs
+                initial_contacts = {Limb(l): h for l, h in record["moves"][0]["underlying_result"]["initial_contacts"].items()}
+                options["allowed_pairs"] = contact_pairs(bundle.model, initial_contacts)
             proposal = solve_whole_body(bundle.model, data, manager, frames, supplied.get("root_target", state["anchor_root_qpos"]),
-                terminal["q_ref"], terminal["qd_ref"] if terminal_only else np.zeros(bundle.model.nv), remaining_s=remaining, **options)
+                qguide, qrate, remaining_s=remaining, **options)
             if _integration_state(bundle.model, data).tobytes() != before:
                 raise ValueError("Controller query modified a recorded observation")
             results.append(dict(row=i, time_s=data.time, feasible=proposal.feasible, reason=proposal.reason,
                 metadata=dict(proposal.metadata)))
     flight = None
     if foot_plan:
-        from boulder_v1.foot_planning import FootPathSpec, plan_foot_path
-        from boulder_v1.contact_reference import ContactContinuationSpec
-        from boulder_v1.contact_geometry import canonical_geometry
-        from boulder_v1.geometry_preflight import contact_pairs
-        moving, hold = record["job"]["moves"][0]
-        moving = Limb(moving)
-        desired = {Limb(l): Frame(tuple(v["position"]), tuple(map(tuple, v["rotation"]))) for l, v in state["task_frames"].items()}
-        seed = nominal_world_seed(bundle.model, terminal["q_ref"], data.qpos[:7], desired)
-        contacts = {Limb(l): h for l, h in state["contact_ids"].items()}
-        plan = plan_foot_path(bundle.model, seed, moving, desired[moving], canonical_geometry(bundle.scene.region(hold)).foot_frame,
-            FootPathSpec(**record["job"]["foot_path"]), dt=float(bundle.model.opt.timestep), initial_velocity=terminal["qd_ref"],
-            measured_qpos=seed, allowed_pairs=contact_pairs(bundle.model, {l:h for l,h in contacts.items() if l != moving}),
-            source_pair=contact_pairs(bundle.model, {moving:contacts[moving]})[0], target_pair=contact_pairs(bundle.model, {moving:hold})[0],
-            reference_continuation=ContactContinuationSpec(**record["job"]["reference_continuation"]),
-            reference_world_velocity=state["task_twists"][moving.value])
         flight = dict(feasible=plan.feasible, reason=plan.reason, classification=plan.classification,
             bridge_knots=len(plan.bridge_qpos), scope="Nominal task program only; accepted motor guide and native measured state are not replaced")
     numerics = None

@@ -288,6 +288,12 @@ def bind_dynamics_continuation(model, state, plan, index, phase, dt):
             raise ValueError("World-task nominal guide violates original motor/ROM braking bounds")
 
 
+class QPUnresolved(ValueError):
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
 def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
     """Strictly convex least squares, A x <= b, via primal-dual interior point.
 
@@ -336,15 +342,22 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
         dz, ds, dl = newton(slack * dual)
         alpha, beta = step_length(slack, ds), step_length(dual, dl)
         affine_mu = float((slack + alpha * ds) @ (dual + beta * dl) / max(1, len(rows)))
-        sigma = min(1., (affine_mu / max(mu, 1e-30)) ** 3)
+        sigma = min(1., max(0., (affine_mu / max(mu, 1e-30)) ** 3))
         dz, ds, dl = newton(slack * dual + ds * dl - sigma * mu)
-        alpha, beta = .995 * step_length(slack, ds), .995 * step_length(dual, dl)
-        z += alpha * dz
-        slack += alpha * ds
-        dual += beta * dl
+        # A common step contracts both infeasible-start KKT residuals. Separate
+        # primal/dual steps can repeatedly reintroduce stationarity error.
+        step = .995 * min(step_length(slack, ds), step_length(dual, dl))
+        z += step * dz
+        slack += step * ds
+        dual += step * dl
         if not all(np.isfinite(v).all() for v in (z, slack, dual)) or np.min(slack, initial=1.) <= 0:
             break
-    raise ValueError(f"DYNAMICS_UNRESOLVED: bounded QP exhausted (primal {violation:.6g}); not global infeasibility")
+    raise QPUnresolved(f"DYNAMICS_UNRESOLVED: bounded QP exhausted (primal {violation:.6g}); not global infeasibility",
+        dict(primal_residual=violation, duality_gap=mu, dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)),
+            minimum_slack=float(np.min(slack, initial=1.)), maximum_dual=float(np.max(dual, initial=0.)),
+            iterations=iteration + 1, candidate_diagnostics_only=tuple(x),
+            objective=float(np.linalg.norm(matrix @ x - target)),
+            matrix=matrix.tolist(), target=target.tolist(), inequalities=a.tolist(), bounds=b.tolist()))
 
 
 def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *,
@@ -658,6 +671,8 @@ def solve_whole_body(model, data, manager, frames, root_target, q_ref, qd_ref, *
             x, last_reason = candidate, "; ".join(reasons)
         raise ValueError("DYNAMICS_UNRESOLVED: " + last_reason)
     except (ValueError, TypeError, KeyError, FloatingPointError, np.linalg.LinAlgError) as error:
+        if isinstance(error, QPUnresolved):
+            metadata["qp_failure_diagnostics"] = error.diagnostics
         return DynamicsCommand(False, str(error), metadata=metadata)
 
 
