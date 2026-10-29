@@ -369,21 +369,7 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
             return x, dict(iterations=iteration, primal_residual=violation,
                 dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu,
                 optimality_converged=True, relative_objective_gap_bound=0.)
-        if iteration + 1 == max_iterations and violation <= 1e-8 and np.min(dual, initial=0.) >= 0.:
-            polished = polish(z)
-            if polished is not None:
-                return polished
-            # Realtime control needs a feasible command, not an arbitrarily tiny
-            # barrier parameter. This is a primal/dual objective-gap certificate,
-            # not a relaxation of ANY actuator/contact/state inequality.
-            certificate = .5 * float(stationarity @ stationarity) + float(dual @ (rhs - rows @ z))
-            objective_value = .5 * float(np.linalg.norm(matrix @ x - target) ** 2)
-            relative_gap = max(0., certificate) / max(objective_value, 1e-30)
-            if np.isfinite(relative_gap) and relative_gap <= .01:
-                return x, dict(iterations=iteration + 1, primal_residual=violation,
-                    dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=mu,
-                    optimality_converged=False, relative_objective_gap_bound=relative_gap)
-        if np.min(slack, initial=1.) < 1e-20 or np.max(dual, initial=0.) > 1e20:
+        if iteration + 1 == max_iterations or np.min(slack, initial=1.) < 1e-20 or np.max(dual, initial=0.) > 1e20:
             break
         hessian = np.eye(len(z)) + rows.T @ ((dual / slack)[:, None] * rows)
         def newton(central):
@@ -404,6 +390,22 @@ def solve_qp(matrix, target, inequalities, bounds, *, max_iterations=80):
         dual += step * dl
         if not all(np.isfinite(v).all() for v in (z, slack, dual)) or np.min(slack, initial=1.) <= 0:
             break
+    x = free + transform @ z
+    stationarity = z + rows.T @ dual
+    violation = float(np.max(a @ x - b, initial=0.))
+    if np.isfinite(x).all() and violation <= 1e-8 and np.isfinite(dual).all() and np.min(dual, initial=0.) >= 0.:
+        polished = polish(z)
+        if polished is not None:
+            return polished
+        # Deadline AND numerical boundary exits use the same feasible objective
+        # certificate. No actuator/contact/state inequality is relaxed.
+        certificate = .5 * float(stationarity @ stationarity) + float(dual @ (rhs - rows @ z))
+        objective_value = .5 * float(np.linalg.norm(matrix @ x - target) ** 2)
+        relative_gap = max(0., certificate) / max(objective_value, 1e-30)
+        if np.isfinite(relative_gap) and relative_gap <= .01:
+            return x, dict(iterations=iteration + 1, primal_residual=violation,
+                dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)), duality_gap=certificate / max(1, len(rows)),
+                optimality_converged=False, relative_objective_gap_bound=relative_gap)
     raise QPUnresolved(f"DYNAMICS_UNRESOLVED: bounded QP exhausted (primal {violation:.6g}); not global infeasibility",
         dict(primal_residual=violation, duality_gap=mu, dual_stationarity=float(np.max(np.abs(stationarity), initial=0.)),
             minimum_slack=float(np.min(slack, initial=1.)), maximum_dual=float(np.max(dual, initial=0.)),

@@ -74,6 +74,7 @@ goal readiness and measured body progression.
 | 9, LF | Discrete full-sole guards, producer `c3b5c66` | Velocity prediction matches native; full-sole control rejects the next QP before the pivot/slip boundary at 7.736 s | 7736 / 7736 |
 | 10, LF | Finite patch-gap heuristics, producer `3687862` | Source rejects after one interval: long-horizon patch hold enabled before actual settling | 1 / 1 |
 | 11, LF | Readiness-latched patch hold, producer `da8a4e0` | Source stabilization restored; same local QP rejection at 7.736 s, before physical slip | 7736 / 7736 |
+| 12, LF | Bounded trust restoration, producer `2b30fa2` | Contact-mode boundary crossed; feasible near-boundary QP exits before deadline fallback at 7.738 s | 7738 / 7738 |
 
 The first child campaign is sealed at
 `outputs/macro1-autonomous-local-v1/campaigns/0001-dynamics/` with no publication
@@ -348,3 +349,15 @@ Metadata reports the restoration and effective radius. No earlier negative is
 promoted; the revised controller still needs a native full-transfer evaluation.
 All 34 focused controller checks pass with no skips or guard violations,
 including the exact contact-mode observation with one reported restoration.
+
+Dispatch 12 crosses the previously blocked contact-mode boundary. Wider-domain
+commands retain all physical checks and predict native velocities within 6e-15.
+At 7.738 s, an interior-point numerical exit occurs before its deadline: primal
+violation 2.7e-16, stationarity 3.95e-7, barrier gap 2.78e-18 and minimum slack
+1.51e-21. The previous implementation reached active-set/certificate fallback
+only on the final allowed iteration, so this early boundary exit wrongly bypasses
+the already-defined feasible-command policy. The same active-set polishing and
+at-most-1% objective-gap certificate now apply to every bounded solver exit; no
+physical inequality or acceptance tolerance changes. The saved exact QP is a
+regression, not evidence of a physical completed transfer.
+All 35 focused checks pass, with no skips or guard violations.
