@@ -68,3 +68,38 @@ class NaturalClimbingTests(unittest.TestCase):
             make_natural_fixture(timestep=.01)
         with self.assertRaises(ValueError):
             WholeBodyMotion(Frame((0., 0., 1.), ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))), {}, coordination="unknown")
+
+    def test_native_load_clock_roundoff_requires_full_integer_intervals(self):
+        import copy
+        import json
+        from pathlib import Path
+        from scripts.functional_climbing_support import _foot_lifecycle
+        path = Path(__file__).resolve().parents[1] / "outputs/natural-climbing-v1/baseline-historical-2ms-v1/result.json"
+        if not path.exists():
+            self.skipTest("Fresh native baseline is not installed")
+        result = json.loads(path.read_text())
+        foot = next(m for m in result["moves"] if m["moving_limb"] == "LEFT_FOOT")
+        self.assertTrue(_foot_lifecycle(foot, foot["moving_limb"], foot["source"], foot["target"]))
+        shortened = copy.deepcopy(foot)
+        for event in shortened["events"]:
+            if event.get("event") == "LOAD_COMPLETE":
+                event["step"] -= 1
+        self.assertFalse(_foot_lifecycle(shortened, shortened["moving_limb"], shortened["source"], shortened["target"]))
+
+    def test_source_plan_includes_flat_landing_and_preserves_live_state(self):
+        from boulder_v1.natural_climbing import plan_natural_transfer
+        from boulder_v1.transfers import TransferRequest
+        from boulder_v1.static_state import _integration_state
+        from boulder_v1.climbing_skills import _model_hash
+        model, data, scene, profile, seed, _ = make_natural_fixture()
+        reference, manager = initialize_static_reference(model, data, scene, profile, seed, scene.start_configuration)
+        before, model_before = _integration_state(model, data).tobytes(), _model_hash(model)
+        contacts = dict(reference.contact_intent)
+        request = TransferRequest(Limb.LEFT_FOOT, contacts[Limb.LEFT_FOOT], "foot_target", contacts)
+        motion, evidence = plan_natural_transfer(model, data, scene, profile, reference, manager, request)
+        self.assertIsNotNone(motion, evidence)
+        self.assertTrue(evidence["candidates"][-1]["landing_geometry_checked"])
+        self.assertLessEqual(evidence["candidates"][-1]["estimated_motor_utilization"], .98 + 1e-8)
+        self.assertGreater(motion.root_target.position[2], reference.qpos[2])
+        self.assertEqual(_integration_state(model, data).tobytes(), before)
+        self.assertEqual(_model_hash(model), model_before)

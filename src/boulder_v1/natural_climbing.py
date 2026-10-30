@@ -111,6 +111,8 @@ def make_natural_fixture(profile=None, timestep=.002, *, fixture="high_reach"):
             else:
                 shoe = model.geom(limb.value.lower() + "_geom")
                 center = scratch.geom(shoe.id).xpos.copy()
+                site = scratch.site(limb.value.lower() + "_site").xpos
+                center[:2] = site[:2] - (scratch.geom(shoe.id).xmat.reshape(3, 3) @ (0., .01, 0.))[:2]
                 center[2] -= shoe.size[2] + region.half_size[2]
             regions.append(replace(region, position=tuple(center)))
         sources = {r.id: r for r in regions}
@@ -134,11 +136,15 @@ def make_natural_fixture(profile=None, timestep=.002, *, fixture="high_reach"):
         solved = solve_contact_pose(model, scene, profile, seed, scene.start_configuration)
         if not solved.admitted:
             raise ValueError("Natural source geometry unresolved: " + solved.reason)
-        seed = np.asarray(solved.qpos)
+        seed = np.asarray(solved.qpos).copy()
+        # A declared 1 micrometre source compression avoids a zero-gap collision
+        # classification ambiguity. Forces still come solely from native physics.
+        seed[2] -= 1e-6
         data = mujoco.MjData(model)
         route = ((Limb.LEFT_FOOT, "foot_target"), (Limb.RIGHT_HAND, "reach_target"),
                  (Limb.RIGHT_FOOT, "right_foot_target"), (Limb.LEFT_HAND, "left_reach_target"))
-        metadata = dict(fixture="natural_high_reach_v1", world_design_profile=ClimberProfile("geometry_reference").to_dict())
+        metadata = dict(fixture="natural_high_reach_v1", world_design_profile=ClimberProfile("geometry_reference").to_dict(),
+            source_compression_m=1e-6, source_tangential_offset_m=.01)
     metadata = dict(metadata, mjcf_xml=xml, model_xml_sha256=hashlib.sha256(xml.encode()).hexdigest(),
         profile=profile.to_dict(), scene=scene.to_dict(), seed_qpos=tuple(seed), timestep_s=timestep,
         route=[(limb.value, target) for limb, target in route])
@@ -158,6 +164,8 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
     horizontal = centroid - root.position
     horizontal[2] = 0.
     shift = spec.stance_shift_fraction * horizontal
+    if moving.is_foot:
+        shift[1] = 0.  # Transfer laterally; hip approach belongs with the later leg push.
     bound = .05 * profile.leg_reach
     if np.linalg.norm(shift) > bound:
         shift *= bound / np.linalg.norm(shift)
@@ -168,44 +176,55 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
              for name in ("waist_yaw", "waist_pitch", "waist_roll")}
     candidates = []
     selected = None
+    if moving.is_hand:
+        choices = [(scale, angle, scale * rise) for scale in (1., .8, .6) for angle in (sign * spec.yaw_rad, 0.)]
+    else:
+        assistance = min(.36 * max(0., target_frame.position[2] - frames[moving].position[2]), .04 * profile.leg_reach)
+        choices = [(scale, 0., height) for height in (0., assistance) for scale in (1., .8, .6)]
     with support_allocation_scope("constrained"):
-        for scale in (1., .8, .6):
-            for angle in ((sign * spec.yaw_rad, 0.) if moving.is_hand else (0.,)):
-                c, s = math.cos(angle), math.sin(angle)
-                rotation = np.asarray(((c, -s, 0.), (s, c, 0.), (0., 0., 1.))) @ root.rotation
-                position = np.asarray(root.position) + scale * shift + (0., 0., scale * rise)
-                target_waist = {**waist, "waist_pitch": min(.15, waist["waist_pitch"] + (scale * .035 if moving.is_hand else 0.)),
-                    "waist_yaw": waist["waist_yaw"] - .5 * angle}
-                motion = WholeBodyMotion(Frame(tuple(position), tuple(map(tuple, rotation))), target_waist,
-                    spec.preparation_s, "timed", "climber")
-                row = dict(scale=scale, yaw_rad=angle, root_target=motion.root_target, feasible=False)
-                candidates.append(row)
-                try:
-                    _, path, endpoint = prepare_whole_body(model, scene, profile, reference, motion,
-                        **(dict(hand_target=target_frame, limb=moving, target=request.target) if moving.is_hand else {}))
-                    peak = 0.
-                    check = mujoco.MjData(model)
-                    for pose in path:
-                        check.qpos[:] = pose
-                        mujoco.mj_kinematics(model, check)
-                        if visible_wall_clearance(model, check, scene) < .001:
-                            raise ValueError("Visible limb crosses the wall despite native collision masks")
-                        allocation = estimate_support_torques(model, scene, profile, pose, supports,
-                            **manager._capacity_kwargs(supports), allocation_mode="constrained")
-                        peak = max(peak, allocation["allocation_diagnostics"]["motor_utilization_max"])
-                    if peak > .98:
-                        raise ValueError("Insufficient estimated motor reserve for coordinated support")
-                    timing = plan_timed_preparation(model, path, motion.prepare_s, float(model.opt.timestep),
-                        initial_qref=reference.qpos, initial_qdref=np.zeros(model.nv))
-                    if not timing.feasible:
-                        raise ValueError(timing.reason)
-                    row.update(feasible=True, estimated_motor_utilization=peak, motor_reference=timing.metadata)
-                    selected = motion
-                    break
-                except (ValueError, np.linalg.LinAlgError) as error:
-                    row["reason"] = str(error)
-            if selected is not None:
+        for scale, angle, height in choices:
+            c, s = math.cos(angle), math.sin(angle)
+            rotation = np.asarray(((c, -s, 0.), (s, c, 0.), (0., 0., 1.))) @ root.rotation
+            position = np.asarray(root.position) + scale * shift + (0., 0., height)
+            target_waist = {**waist, "waist_pitch": waist["waist_pitch"] - (scale * .035 if moving.is_hand else 0.),
+                "waist_yaw": waist["waist_yaw"] - .5 * angle}
+            motion = WholeBodyMotion(Frame(tuple(position), tuple(map(tuple, rotation))), target_waist,
+                spec.preparation_s, "timed", "climber")
+            row = dict(scale=scale, yaw_rad=angle, root_target=motion.root_target, feasible=False)
+            candidates.append(row)
+            try:
+                _, path, endpoint = prepare_whole_body(model, scene, profile, reference, motion,
+                    **(dict(hand_target=target_frame, limb=moving, target=request.target) if moving.is_hand else {}))
+                if moving.is_foot:
+                    from .whole_body_reference import solve_whole_body_reference
+                    endpoint = solve_whole_body_reference(model, scene, profile, path[-1],
+                        {**reference.contact_intent, moving: request.target}, root_target=motion.root_target,
+                        waist_target=target_waist, support_frames={**frames, moving: target_frame})
+                    if not endpoint.converged:
+                        raise ValueError("Flat-foot landing geometry unresolved: " + endpoint.reason)
+                peak = 0.
+                check = mujoco.MjData(model)
+                for pose in (*path, endpoint.qpos):
+                    check.qpos[:] = pose
+                    mujoco.mj_kinematics(model, check)
+                    if visible_wall_clearance(model, check, scene) < .001:
+                        raise ValueError("Visible limb crosses the wall despite native collision masks")
+                    allocation = estimate_support_torques(model, scene, profile, pose, supports,
+                        **manager._capacity_kwargs(supports), allocation_mode="constrained", motor_reserve_fraction=.02)
+                    peak = max(peak, allocation["allocation_diagnostics"]["motor_utilization_max"])
+                if peak > .98 + 1e-8:
+                    raise ValueError("Insufficient estimated motor reserve for coordinated support")
+                timing = plan_timed_preparation(model, path, motion.prepare_s, float(model.opt.timestep),
+                    initial_qref=reference.qpos, initial_qdref=np.zeros(model.nv))
+                if not timing.feasible:
+                    raise ValueError(timing.reason)
+                row.update(feasible=True, estimated_motor_utilization=peak, motor_reference=timing.metadata,
+                    landing_geometry_checked=True)
+                selected = motion
                 break
+            except (ValueError, np.linalg.LinAlgError) as error:
+                row["reason"] = str(error)
+                row["failure"] = getattr(error, "metadata", None)
     if before != _integration_state(model, data).tobytes():
         raise RuntimeError("Natural planning changed the live integration state")
     return selected, dict(feasible=selected is not None, candidates=candidates, native_steps=0,

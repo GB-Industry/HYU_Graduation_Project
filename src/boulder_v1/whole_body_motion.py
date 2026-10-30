@@ -81,7 +81,7 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
         b = s ** 3 * (10. + s * (-15. + 6. * s))
         frame = reach_frame(root, motion.root_target, time, motion.prepare_s, 0.)
         if motion.coordination == "climber":
-            # Move over support before extending the legs. Both channels are C2
+            # Move laterally over support before extending the legs. Both channels are C2
             # at their start/finish; the timed motor planner checks the result.
             def blend(value):
                 value = min(1., max(0., value))
@@ -89,16 +89,24 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
             gravity = np.asarray(model.opt.gravity)
             up = -gravity / np.linalg.norm(gravity)
             delta = np.asarray(motion.root_target.position) - root.position
-            vertical = (delta @ up) * up
-            horizontal = delta - vertical
-            frame = Frame(tuple(np.asarray(root.position) + blend(s / .65) * horizontal
-                + blend((s - .15) / .85) * vertical), frame.rotation)
+            lateral = np.cross(up, np.asarray(scene.walls[0].normal))
+            lateral /= np.linalg.norm(lateral)
+            transfer = (delta @ lateral) * lateral
+            # Hip approach to the wall follows the push, not the early lateral
+            # transfer; otherwise planted hands can exhaust wrist ROM first.
+            frame = Frame(tuple(np.asarray(root.position) + blend(s / .65) * transfer
+                + blend((s - .15) / .85) * (delta - transfer)), frame.rotation)
         solution = solve_whole_body_reference(
             model, scene, profile, seed, reference.contact_intent, root_target=frame,
             waist_target={n: (1. - b) * waist[n] + b * motion.waist_target[n] for n in waist},
             support_frames=frames)
         if not solution.converged:
-            raise ValueError("Whole-body preparation reference failed: " + solution.reason)
+            failure = ValueError("Whole-body preparation reference failed: " + solution.reason)
+            failure.metadata = dict(sample_index=index, sample_time_s=time,
+                residuals={r.limb.value: dict(position_m=r.position_error, rotation_rad=r.orientation_error) for r in solution.residuals},
+                active_rom=[model.joint(j).name for j in model.actuator_trnid[:, 0] if model.jnt_limited[j]
+                    and min(abs(solution.qpos[model.jnt_qposadr[j]] - bound) for bound in model.jnt_range[j]) < 1e-5])
+            raise failure
         seed = np.array(solution.qpos)
         initialize_static_reference(model, mujoco.MjData(model),
                                     replace(scene, start_configuration=dict(reference.contact_intent)),

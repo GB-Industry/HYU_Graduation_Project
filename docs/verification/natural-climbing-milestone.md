@@ -41,3 +41,40 @@ model/contact/point-grasp activation and force-epoch parity before it can replac
 that oracle. New GPU dependencies, if useful, belong in an isolated environment
 with explicit memory limits. Backend migration must not displace the movement
 milestone or be reported as natural movement.
+
+## Fresh Baseline Findings
+
+The first fresh historical 2 ms incumbent reproduces all three primitive
+successes and 88.541 mm measured pelvis rise in 28.794 s including source hold,
+with exact state/reference handoffs. It is NOT accepted as the new milestone:
+full-period source instrumentation exposes startup speed/ROM excursions that
+the historical steady-source acceptance did not cover. All movement-period
+speed/ROM/motor limits pass. The new trial enables the maintained explicit
+motor-torque source preload rather than hiding those initial intervals.
+
+Two audit incompatibilities are corrected without weakening physical gates:
+fatigue-dependent capture decisions use capacity at the activation epoch, not
+the lower capacity after subsequent settling; a two-second LOAD is proven by
+integer native intervals when a long floating-point clock differs by picoseconds.
+An underlength interval-count counterexample still rejects. The first baseline
+remains an immutable negative under the new full-source contract.
+
+The high-reach source uses a declared 1 micrometre initial compression to avoid
+zero-gap contact classification ambiguity. No forces are injected and no live
+movement state is changed to manufacture support. This is a new frozen source
+condition, not a retrofit of the old Macro 1 worlds. Geometry, visible-wall
+clearance and instantaneous preload checks pass; actual native execution is
+still required. Six guarded source/coordination/timing tests pass.
+
+The first planned foot step now checks the full flat-shoe landing geometry,
+not merely source preparation. It selects the required stance-leg extension
+when zero-rise landing exhausts ankle workspace. Weight transfer is lateral;
+approach toward the wall follows the leg push instead of straining planted
+wrists first. Source feet retain the previously used 10 mm tangential placement
+offset, avoiding an accidental 50 mm backward target displacement.
+
+Support planning explicitly solves with a 2% motor reserve. Rejecting an arbitrary
+nearest-nominal force distribution on the physical torque boundary would not
+prove that a reserved distribution is absent. Actual model motor limits remain
+unchanged, and planned reactions are never injected. Seven guarded checks pass,
+including source/model immutability, future flat landing and integer LOAD timing.

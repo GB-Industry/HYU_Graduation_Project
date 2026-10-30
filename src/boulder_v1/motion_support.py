@@ -15,7 +15,7 @@ from .support_allocation import allocate_support_forces, current_allocation_mode
 
 
 def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None,
-                            allocation_mode=None):
+                            allocation_mode=None, motor_reserve_fraction=0.):
     """Project nominal gravity shares onto six free-root balance rows.
 
     One or two ordinary feet and bounded hands are required. Real sole/face
@@ -27,6 +27,9 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
     mode = current_allocation_mode() if allocation_mode is None else allocation_mode
     if not isinstance(mode, str) or mode not in ("legacy", "constrained"):
         raise ValueError("allocation_mode must be 'legacy' or 'constrained'")
+    if (type(motor_reserve_fraction) not in (int, float) or not 0 <= motor_reserve_fraction < .5
+            or motor_reserve_fraction and mode != "constrained"):
+        raise ValueError("A bounded motor reserve requires constrained allocation")
     feet = tuple(limb for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT) if limb in contacts)
     hands = tuple(limb for limb in (Limb.LEFT_HAND, Limb.RIGHT_HAND) if limb in contacts)
     if (not isinstance(contacts, Mapping) or any(not isinstance(l, Limb) for l in contacts)
@@ -88,7 +91,7 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
             hand_capacities={i: bounded_capacity(effective_grip_capacity(
                 profile, scene.region(contacts[l]), scene.region(contacts[l]).normal), l, grip_capacities)
                              for i, l in enumerate((*feet, *hands)) if l.is_hand},
-            motor_rows=jacobian[dofs], motor_bias=data.qfrc_bias[dofs], motor_limits=ceiling)
+            motor_rows=jacobian[dofs], motor_bias=data.qfrc_bias[dofs], motor_limits=ceiling * (1. - motor_reserve_fraction))
     if not np.isfinite(force).all() or np.max(np.abs(root @ force - data.qfrc_bias[:6])) > 1e-8:
         raise ValueError("Support reference root balance failed")
     for index, limb in enumerate((*feet, *hands)):
@@ -112,5 +115,8 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
               "root_balance_residual": float(np.max(np.abs(root @ force - data.qfrc_bias[:6]))),
               "scope": "estimated support reactions; only derived hinge motor torque is applied"}
     if mode == "constrained":
+        allocation_diagnostics["optimization_motor_utilization_max"] = allocation_diagnostics["motor_utilization_max"]
+        allocation_diagnostics["motor_utilization_max"] = float(np.max(np.abs(torque) / ceiling))
+        allocation_diagnostics["motor_reserve_fraction"] = motor_reserve_fraction
         result["allocation_diagnostics"] = allocation_diagnostics
     return result

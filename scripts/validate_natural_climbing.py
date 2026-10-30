@@ -11,6 +11,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -70,6 +71,7 @@ def run_worker(request):
     from boulder_v1.climbing_skills import NativeClimbingSession
     from boulder_v1.natural_climbing import make_natural_fixture, execute_natural_move, NaturalMotionSpec, visible_wall_clearance
     from boulder_v1.static_state import _integration_state, initialize_static_reference
+    from boulder_v1.static_control import StaticStartupSpec, assess_static_startup
     from boulder_v1.geometry_preflight import inspect_pose_geometry, contact_pairs
     from scripts.functional_climbing_support import SparseRecorder, NativeStepTiming, value
     from scripts.evaluation_support import QualityMeter
@@ -85,11 +87,24 @@ def run_worker(request):
     source_wall = visible_wall_clearance(model, visual, scene)
     if request["kind"] == "check":
         scratch = mujoco.MjData(model)
-        reference, _ = initialize_static_reference(model, scratch, scene, profile, seed, scene.start_configuration)
+        reference, manager = initialize_static_reference(model, scratch, scene, profile, seed, scene.start_configuration)
+        startup = assess_static_startup(model, scratch, scene, profile, reference, manager, spec=StaticStartupSpec())
         result = dict(complete=True, native_steps=0, native_episodes=0, physical_success=False,
             source_geometry=geometry.to_dict(), geometric_source_reference_constructed=True,
             visible_wall_clearance_m=source_wall,
+            source_startup=startup,
             inputs=inputs, guard_violations=guards.violations, scope="NONPHYSICAL source construction, not executed movement")
+        if config["policy"] == "natural":
+            from boulder_v1.schema import Limb
+            from boulder_v1.transfers import TransferRequest
+            from boulder_v1.natural_climbing import plan_natural_transfer
+            limb, target = inputs["route"][0]
+            limb = Limb(limb)
+            contacts = dict(reference.contact_intent)
+            request_plan = TransferRequest(limb, contacts[limb], target, contacts,
+                support_contacts={l: h for l, h in contacts.items() if l != limb})
+            _, result["first_movement_plan"] = plan_natural_transfer(model, scratch, scene, profile,
+                reference, manager, request_plan)
         if config.get("preview"):
             import imageio.v3 as imageio
             scratch.qpos[:] = seed
@@ -110,7 +125,8 @@ def run_worker(request):
         raise ValueError("Source visible rig intersects/crosses wall")
     session = NativeClimbingSession.__new__(NativeClimbingSession)
     session._bind(*bundle, foot_reference_mode="stock", execution_mode="training", keep_samples=False,
-        allocation_mode="legacy" if config["policy"] == "baseline" and config["fixture"] == "historical" else "constrained")
+        allocation_mode="legacy" if config["policy"] == "baseline" and config["fixture"] == "historical" else "constrained",
+        source_startup=StaticStartupSpec())
     recorder, audit, meter = SparseRecorder(session), _AuditSession(session), QualityMeter(session)
     timing = NativeStepTiming(mujoco.mj_step)
     minimum_visual_wall = source_wall
@@ -196,8 +212,20 @@ def run_worker(request):
                 if absent and change["contact_count"]:
                     problems.append("Actual source recontact after observed separation")
                 absent = absent or change["contact_count"] == 0
-        elif not _capture_valid(raw, raw["final_contacts"]):
-            problems.append("Strict native hand capture gate failed")
+        else:
+            # Fatigue evolves during settling: final capacity is NOT capture
+            # capacity. Geometry/events remain unchanged; validate each decision
+            # against the actual capacity recorded at its own activation epoch.
+            decisions = (raw.get("capture") or {}).get("post_activation_decisions") or {}
+            valid = _capture_valid(raw, raw["final_contacts"], bounded=False)
+            valid &= set(decisions) == {l for l in raw["final_contacts"] if l.endswith("HAND")}
+            valid &= all(d.get("maintain") is True and d.get("effective_capacity", 0.) > 0.
+                and 0 <= d.get("required_load", -1.) <= d["effective_capacity"]
+                and math.isclose(d.get("utilization", -1.), d["required_load"] / d["effective_capacity"], abs_tol=1e-8)
+                for d in decisions.values())
+            valid &= (raw.get("capture") or {}).get("initial_reaction_N", math.inf) <= decisions.get(limb, {}).get("effective_capacity", -1.)
+            if not valid:
+                problems.append("Strict native hand capture gate failed")
     complete = error is None and session.initial_static is not None
     success = bool(complete and session.initial_static["success"] and len(moves) == len(inputs["route"])
         and all(m["success"] for m in moves) and not problems and final["contacts_valid"]

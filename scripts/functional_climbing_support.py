@@ -1529,6 +1529,16 @@ def _foot_lifecycle(move, limb, source, target, *, dynamics=False):
     if any(a["time_s"] > b["time_s"] for a, b in zip(chain, chain[1:])):
         return False
     release, touch, support, acquired, load, ready = chain
+    load_duration_valid = _finite(load.get("duration_s")) and load["duration_s"] >= 2. - 1e-12
+    if not load_duration_valid:
+        # Long native clocks accumulate roundoff. Prove the unchanged two-second
+        # requirement with completed owner intervals, not a widened duration gate.
+        starts = [e for e in events if e.get("phase") == "LOAD"]
+        dt = move.get("dt_s")
+        if (len(starts) == 1 and dt in (.001, .002) and type(starts[0].get("step")) is int
+                and type(load.get("step")) is int and _finite(load.get("duration_s"))):
+            intervals = load["step"] - starts[0]["step"]
+            load_duration_valid = intervals >= round(2. / dt) and abs(load["duration_s"] - intervals * dt) <= 1e-8
     if not (release.get("limb") == limb and release.get("source") == source
             and _finite(release.get("signed_source_geom_distance_m"))
             and release.get("contact_count") == 0 and release.get("supporting") is False
@@ -1537,7 +1547,7 @@ def _foot_lifecycle(move, limb, source, target, *, dynamics=False):
             and all(_foot_valid(e.get("foot"), target) for e in (support, acquired))
             and _finite(touch.get("normal_force_N")) and touch["normal_force_N"] > 0
             and _finite(acquired.get("sustained_s")) and acquired["sustained_s"] >= .1 - 1e-12
-            and _finite(load.get("duration_s")) and load["duration_s"] >= 2. - 1e-12):
+            and load_duration_valid):
         return False
     terminal = move.get("terminal_observation") or {}
     source_contact = terminal.get("source_contact") or {}
