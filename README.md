@@ -485,6 +485,32 @@ native validation proposal](docs/verification/physical-execution-reliability.md)
 The proposed maximum eight native episodes require separate approval and a new
 producer freeze. The old 18/19 attempt count grants no remaining authorization.
 
+## Natural Movement Milestone
+
+Renewed local authority is separate from the exhausted Macro 1 campaign below;
+its old ledger and negative results remain unchanged. The new explicit impedance
+trajectory policy coordinates weight transfer, leg extension, torso motion,
+palm peeling and free-hand reach rather than continuing the failed DynamicsSpec
+solver repair loop.
+
+**A fresh LF -> RH -> RF -> LH no-reset ascent passes at both 2 ms and 1 ms:**
+88.959 / 88.965 mm measured pelvis rise, strict native hand capture, actual foot
+landing/loading, final 0.5 s readiness and exact state/reference handoffs. Full
+source/action audits show no physical-limit violations. The current selected
+guarded regression passes **1059/1059** checks, not the full repository suite.
+
+- [Qualification, implementation and limits](docs/verification/natural-climbing-milestone.md).
+- [Evidence summary](outputs/natural-climbing-v1/milestone-v1.json).
+- [Rear 1x video](outputs/natural-climbing-v1/scene-rear-v1/rear.mp4).
+- [Side 1x video](outputs/natural-climbing-v1/scene-side-v1/side.mp4).
+- [Front 1x video](outputs/natural-climbing-v1/scene-front-v1/front.mp4), with the wall hidden in the display model only.
+
+This is a bounded physical movement milestone, **not generalized humanlike
+climbing**. The four-move execution is conservative and takes about 48 seconds.
+The fixed-world +5% limb profile remains unresolved in its first airborne foot
+reference search. Native contact jerk remains high; visual naturalness is not
+certified. No RL or GPU physics replacement is claimed.
+
 ## Functional Climbing Macro
 
 **Macro 1 remains incomplete; the autonomous native allowance is exhausted.**

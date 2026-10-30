@@ -1,5 +1,37 @@
 # Natural Whole-Body Climbing Milestone
 
+## Current Qualification
+
+The baseline high-reach fixture completes LF -> RH -> RF -> LH without reset at
+both native clocks. This is a qualified coordinated physical ascent, not finished
+human naturalness or generalized morphology/route planning.
+
+| Profile | Clock | Native/Fatigue Intervals | Pelvis Rise | Result |
+| --- | --- | --- | --- | --- |
+| Baseline | 2 ms | 23,926 / 23,926 | 88.959 mm | Four moves, strict capture/loading, final readiness |
+| Baseline | 1 ms | 47,846 / 47,846 | 88.965 mm | Four moves, strict capture/loading, final readiness |
+| +5% arm/leg lengths, same world | 2 ms | 4,762 / 4,762 | -3.952 mm | Rejected during first foot REACH; local leg IK unresolved |
+
+The two successful clocks differ in measured pelvis rise by only 5.989 micrometres.
+All controller `src/` hashes match between the successful recordings. Both have
+zero physical validation problems and exact integration/reference handoffs.
+The morphology negative also respects physical guards, but is not a completed
+transfer, a qualified profile, or proof of global physical impossibility.
+
+The final selected 51-module guarded regression in `reliability-selected51-v2`
+passes **1,059/1,059**, with zero failures/errors/skips and unchanged sources.
+Its elapsed time is 1,665.28 s and sampled peak process-tree RSS 1,785,364,480 bytes.
+This is the selected nonphysical regression, not the full repository suite.
+
+The exclusive evidence summary `outputs/natural-climbing-v1/milestone-v1.json`
+checks native result/request checksums, exact boundaries, measured palm separation,
+fixed-world identity, unchanged controller hashes, regression results and all
+three video identities/timing reports. Its SHA256 is
+`8f905ca7edfa870f2814eae37700ccfbd1a634efd9e6b7e493be8315af8106cd`.
+There are ten renewed native dispatches and no active attempts at closeout.
+The old Macro ledger SHA256 remains
+`7d71762f7a521e4b002c8b38fd20c3ce452f1e7a2cecc0b29ff17ba90f621185`.
+
 ## Purpose And Correction
 
 The project targets physically valid, profile-dependent climbing characters with
@@ -199,3 +231,57 @@ the exact hidden names recorded; holds and original XML remain unchanged. A
 renewed render attempt uses the same write-ahead/resource supervisor, installs
 native/actor guards before application imports and permits only the known
 FFmpeg/ffprobe child executables. Rendering is not physical certification.
+
+## Visual And Motion Limits
+
+The three scene-only 1280x720 videos in `scene-{rear,side,front}-v1` use identical
+saved-state indices, 30 fps and 1x native time. Each decodes to 1,436 frames and
+47.8667 s, within one frame of the 47.852 s recording. Separate endpoint images
+contain the exact final sample rather than substituting a future video state.
+The front display hides `bench_wall_geom` only. Native input XML is untouched.
+
+Inspection covers decoded endpoints and three-second contact sheets from all
+three views, not an independent continuous human rating. Weight transfer, separate
+foot placement and torso/hip participation are visible, and the full rig remains
+in frame. The motion is still deliberately slow and phase-separated, with long
+pauses. Therefore `visual_naturalness_verified` remains false even though the
+physical ascent succeeds.
+
+Action-only quality measurements are retained, including unfavorable transients:
+
+| Measurement | 2 ms | 1 ms |
+| --- | --- | --- |
+| Maximum per-hinge finite-difference acceleration RMS | 1.267 rad/s^2 | 1.094 rad/s^2 |
+| Maximum per-hinge finite-difference jerk RMS | 951.03 rad/s^3 | 1583.64 rad/s^3 |
+| Peak finite-difference jerk | 78,331 rad/s^3 | 151,749 rad/s^3 |
+| Absolute mechanical joint work | 200.824 J | 200.771 J |
+| Left/right endpoint hand-load maxima | 273.93 / 137.60 N | 273.79 / 137.57 N |
+
+Contact impulses make these unfiltered native derivatives timestep-sensitive.
+C2 authored reference paths do not certify smooth physical accelerations, low
+jerk or human naturalness. Endpoint required-stance coverage is complete and
+valid; the separate applied-foot QualityMeter aggregate covers about 50.4% of
+action intervals and must not be presented as a complete applied-force series.
+The authoritative native owner/audit evidence remains separate from that metric.
+The historical incumbent uses another fixture/route, so its lower duration or
+work and different jerk statistics are not a matched causal policy comparison.
+
+## Backend And Follow-Up
+
+The successful 2 ms job spends only 1.3813 s inside raw CPU `mj_step`, versus
+570.69 s supervised worker wall time. Host planning/control/contact/audit work,
+not raw physics integration, dominates this single-climber loop. An isolated
+MuJoCo 3.14.0 / MuJoCo-Warp 3.14.0 / Warp 1.15.0 environment and GTX 1660
+enumeration are available, but no GPU physics kernel or contact/grip parity
+qualification was run. Shared Stage 6 dependencies remain untouched. GPU
+migration is consequently not represented as either the solution or a speedup.
+
+The next engineering targets are the longer-profile airborne leg-reference
+failure, shorter phase pauses and a more expressive torso/pelvis motion policy.
+They require fresh native evidence; current success must not be generalized to
+unseen profiles, arbitrary routes, dynamic climbing or learned policies.
+
+The 1 ms worker uses 1,002.50 s and 230,215,680 bytes sampled peak tree RSS.
+The longer-profile negative uses 83.19 s and 188,248,064 bytes. Each offline view
+uses under 11 s and 438 MB sampled tree RSS. All are serial, local jobs. There
+are no remaining workers, no training, no paid compute, and no push or merge.
