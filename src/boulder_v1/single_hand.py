@@ -985,13 +985,32 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         desired_frame = canonical_geometry(target).hand_frame
         tracker = ReadinessTracker(model, data, manager)
         new_contacts = {**intent, request.limb: request.target}
-        new_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts,
-                                      **manager._capacity_kwargs(new_contacts))
-        if not new_pose.admitted:
-            status, reason = SingleHandStatus.CONTROL_FAILURE, "Captured state could not form an admitted final static reference: " + new_pose.reason
-            return
+        if coordinated:
+            from .whole_body_motion import reference_frames
+            from .whole_body_reference import solve_whole_body_reference
+            measured_root = reference_frames(model, data.qpos)[0]
+            wrist = model.joint(("left" if other == Limb.LEFT_HAND else "right") + "_wrist")
+            solution = solve_whole_body_reference(model, scene, profile, last_qref, new_contacts,
+                root_target=measured_root,
+                waist_target={n: float(last_qref[model.joint(n).qposadr[0]]) for n in ("waist_yaw", "waist_pitch", "waist_roll")},
+                support_frames=body_frames, hand_targets={request.limb: desired_frame},
+                hand_normal_cone_rad=whole_body.hand_normal_cone_rad,
+                hand_wrist_targets={other: float(np.clip(reference.qpos[wrist.qposadr[0]], wrist.range[0] + .05, wrist.range[1] - .05))})
+            if not solution.converged:
+                status, reason = SingleHandStatus.CONTROL_FAILURE, "Post-capture whole-body reference unresolved: " + solution.reason
+                return
+            settle_reference, _ = initialize_static_reference(model, mujoco.MjData(model),
+                replace(scene, start_configuration=new_contacts), profile, solution.qpos, new_contacts,
+                **manager._capacity_kwargs(new_contacts))
+        else:
+            new_pose = solve_contact_pose(model, scene, profile, data.qpos, new_contacts,
+                                          **manager._capacity_kwargs(new_contacts))
+            if not new_pose.admitted:
+                status, reason = SingleHandStatus.CONTROL_FAILURE, "Captured state could not form an admitted final static reference: " + new_pose.reason
+                return
+            settle_reference = new_pose.reference
         settle_start_ref = last_qref.copy()
-        settle_goal_ref = np.array(new_pose.qpos)
+        settle_goal_ref = np.array(settle_reference.qpos)
         for i in range(round(request.settle_timeout_s / dt)):
             if fault == "grip_after_capture" and i == 2:
                 body = model.body(request.limb.value.lower()).id
@@ -1006,7 +1025,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             if ((i + 1) * dt >= .5 and np.max(np.abs(last_qref[qi] - settle_goal_ref[qi])) <= 1e-10
                     and np.max(np.abs(last_qdref[vi])) <= 1e-8 and tracker.evidence.ready):
                 status, reason = SingleHandStatus.SUCCESS, "Released, physically captured new hold and sustained new Stage3 readiness"
-                final_reference = new_pose.reference
+                final_reference = settle_reference
                 events.append({"event": "FINAL_READY", "time_s": float(data.time), "step": steps})
                 return
         status, reason = SingleHandStatus.TIMEOUT, "Post-capture sustained readiness timeout"

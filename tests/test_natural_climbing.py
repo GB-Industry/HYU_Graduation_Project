@@ -198,3 +198,32 @@ class NaturalClimbingTests(unittest.TestCase):
             self.assertLessEqual(np.max(np.abs(issued_rates[vi] - rates[vi])), .004 + 1e-10)
             self.assertLessEqual(np.max(np.abs(issued_rates[vi])), .5 + 1e-10)
             previous, rates = issued, issued_rates
+
+    def test_post_capture_keeps_tilted_support_instead_of_reimposing_a_weld(self):
+        import json
+        import math
+        from pathlib import Path
+        from boulder_v1.whole_body_reference import solve_whole_body_reference
+        from boulder_v1.contact_geometry import canonical_geometry
+        path = Path(__file__).resolve().parents[1] / "outputs/natural-climbing-v1/natural-high-reach-2ms-v3/result.json"
+        if not path.exists():
+            self.skipTest("Native captured-hand regression fixture is not installed")
+        move = json.loads(path.read_text())["moves"][1]
+        model, _, scene, profile, _, _ = make_natural_fixture()
+        incoming = move["incoming_reference"]["qpos"]
+        contacts = {Limb(l): h for l, h in move["final_contacts"].items()}
+        _, frames = reference_frames(model, incoming)
+        seed = np.asarray(move["terminal_observation"]["q_ref"])
+        raw = move["terminal_observation"]["qpos"]
+        wrist = model.joint("left_wrist")
+        solution = solve_whole_body_reference(model, scene, profile, seed, contacts,
+            root_target=reference_frames(model, raw)[0],
+            waist_target={n: float(seed[model.joint(n).qposadr[0]]) for n in ("waist_yaw", "waist_pitch", "waist_roll")},
+            support_frames=frames, hand_targets={Limb.RIGHT_HAND: canonical_geometry(scene.region("reach_target")).hand_frame},
+            hand_normal_cone_rad=math.radians(15.),
+            hand_wrist_targets={Limb.LEFT_HAND: float(np.clip(incoming[wrist.qposadr[0]], wrist.range[0] + .05, wrist.range[1] - .05))})
+        self.assertTrue(solution.converged, solution.reason)
+        reference, _ = initialize_static_reference(model, mujoco.MjData(model), replace(scene, start_configuration=contacts),
+            profile, solution.qpos, contacts)
+        self.assertEqual(dict(reference.contact_intent), contacts)
+        self.assertGreater(reference.qpos[wrist.qposadr[0]], wrist.range[0] + .04)

@@ -125,3 +125,13 @@ accepted position/rate history through unchanged online shaping. Zero arm rates
 in the BODY-ONLY planning workspace are not an executed history reset. The
 combined issued body/arm knot still passes the original exact inverse-shaper
 check before every native interval.
+
+The fully supervised `natural-high-reach-2ms-v3` passes hand release, coordinated
+reach and actual strict target capture (15.47 micrometre gap, no penetration,
+bounded activation load). The legacy post-capture canonical-normal solve then
+drives the held left wrist to its limit: whole-route acceptance rejects the
+32.55 microradian actual ROM excursion. All 11,905 native/fatigue intervals and
+the negative outcome remain recorded. Post-capture admission now retains the
+bounded tilted support-hand posture instead of reimposing canonical facing;
+13 guarded checks pass, including this captured-state regression. Native
+completion/readiness of this new correction remains to be demonstrated.
