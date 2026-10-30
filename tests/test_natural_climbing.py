@@ -245,3 +245,22 @@ class NaturalClimbingTests(unittest.TestCase):
         motion, evidence = plan_natural_transfer(model, data, scene, profile, reference, manager, request)
         self.assertIsNotNone(motion, evidence)
         self.assertGreater(motion.reach_root_target.position[2], 1.18)
+
+    def test_palm_separation_cannot_be_inferred_from_detach_or_credited_early(self):
+        import copy
+        from scripts.validate_natural_climbing import valid_hand_peel
+        move = dict(moving_limb="LEFT_HAND", source="left_hand", dt_s=.002, events=[
+            dict(event="RELEASED", step=10, time_s=1.),
+            dict(event="SOURCE_SEPARATED", limb="LEFT_HAND", source="left_hand", step=12, time_s=1.004,
+                applied_contact_count=0, endpoint_gap_m=.001),
+            dict(phase="THREE_POINT", step=12, time_s=1.004)])
+        self.assertTrue(valid_hand_peel(move))
+        for key, value in (("applied_contact_count", 1), ("applied_contact_count", False),
+                           ("endpoint_gap_m", 0.), ("endpoint_gap_m", float("nan")), ("source", "wrong")):
+            bad = copy.deepcopy(move)
+            bad["events"][1][key] = value
+            self.assertFalse(valid_hand_peel(bad))
+        bad = copy.deepcopy(move)
+        bad["events"][2]["step"] = 11
+        self.assertFalse(valid_hand_peel(bad))
+        self.assertFalse(valid_hand_peel({**move, "events": [move["events"][0], move["events"][2]]}))

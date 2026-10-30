@@ -678,6 +678,10 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         snapshot = manager.contact_snapshot()
         required = supports if released and captures is None else ({**intent, request.limb: request.target} if captures else intent)
         allowed = {frozenset((f"{l.value.lower()}_geom", f"geom_{h}")) for l, h in required.items()}
+        if coordinated and phase == "SOURCE_PEEL":
+            # Authored release contact, not three-point support or an allocated
+            # palm load. Measured separation is required before the next phase.
+            allowed.add(frozenset((f"{request.limb.value.lower()}_geom", f"geom_{request.source}")))
         applied_other = _unexpected_loaded_contacts(model, data, allowed)
         endpoint_other = _unexpected_loaded_contacts(model, fresh_data(model, data), allowed)
         if (applied_other or endpoint_other
@@ -814,6 +818,29 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         released = True
         events.append({"event": "RELEASED", "limb": request.limb.value, "source": request.source,
                        "time_s": float(data.time), "step": steps})
+        if coordinated:
+            enter("SOURCE_PEEL")
+            palm, hold = model.geom(request.limb.value.lower() + "_geom").id, model.geom("geom_" + request.source).id
+            for _ in range(round(.5 / dt)):
+                solution = solve_hand_reference(model, data.qpos, request.limb, clearance_frame)
+                if not solution.converged:
+                    status, reason = SingleHandStatus.REACH_INFEASIBLE, solution.reason
+                    return
+                qref = last_qref.copy()
+                qref[arm_q] = np.asarray(solution.qpos)[arm_q]
+                if not step(qref, allocation(supports)):
+                    return
+                endpoint_data = fresh_data(model, data)
+                gap = float(mujoco.mj_geomDistance(model, endpoint_data, palm, hold, math.inf, None))
+                count = sum({int(c.geom1), int(c.geom2)} == {palm, hold} for c in data.contact)
+                if count == 0 and gap > .0002:
+                    events.append(dict(event="SOURCE_SEPARATED", limb=request.limb.value,
+                        source=request.source, time_s=float(data.time), step=steps,
+                        applied_contact_count=count, endpoint_gap_m=gap))
+                    break
+            else:
+                status, reason = SingleHandStatus.CONTACT_LOSS, "Declared palm peel did not achieve measured source separation"
+                return
         enter("THREE_POINT")
         if contact_tracking:
             desired_frame = clearance_frame

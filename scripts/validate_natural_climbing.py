@@ -24,6 +24,22 @@ ROOT = receipts.ROOT
 DEVELOPMENT = ROOT / "outputs/natural-climbing-v1"
 
 
+def valid_hand_peel(move):
+    """Require measured separation before crediting three-point support."""
+    events = move.get("events", [])
+    release = [e for e in events if e.get("event") == "RELEASED"]
+    separated = [e for e in events if e.get("event") == "SOURCE_SEPARATED"]
+    support = [e for e in events if e.get("phase") == "THREE_POINT"]
+    if len(release) != 1 or len(separated) != 1 or len(support) != 1:
+        return False
+    r, s, t = release[0], separated[0], support[0]
+    return (s.get("limb") == move["moving_limb"] and s.get("source") == move["source"]
+        and type(s.get("applied_contact_count")) is int and s["applied_contact_count"] == 0
+        and type(s.get("endpoint_gap_m")) in (float, int) and math.isfinite(s["endpoint_gap_m"]) and s["endpoint_gap_m"] > .0002
+        and r["step"] < s["step"] == t["step"] and r["time_s"] < s["time_s"] == t["time_s"]
+        and math.isclose(s["time_s"] - r["time_s"], (s["step"] - r["step"]) * move["dt_s"], abs_tol=1e-8))
+
+
 def profiles(name):
     from dataclasses import replace
     from boulder_v1.schema import ClimberProfile
@@ -213,6 +229,8 @@ def run_worker(request):
                     problems.append("Actual source recontact after observed separation")
                 absent = absent or change["contact_count"] == 0
         else:
+            if (raw.get("whole_body") or {}).get("reach_root_target") is not None and not valid_hand_peel(raw):
+                problems.append("Missing measured palm separation before three-point support")
             # Fatigue evolves during settling: final capacity is NOT capture
             # capacity. Geometry/events remain unchanged; validate each decision
             # against the actual capacity recorded at its own activation epoch.

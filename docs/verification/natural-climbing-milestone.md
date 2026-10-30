@@ -153,3 +153,21 @@ rates are not misreported as the actually executed compensated motor rates.
 The existing online arm shaper and native capture checks remain authoritative.
 Fourteen guarded checks pass in `unit-check-v27`, including the final-hand plan
 against the actual three-transfer endpoint. This is still nonphysical evidence.
+
+`natural-high-reach-2ms-v5` again completes three moves and admits the final hand
+plan. It stops on native residual source-palm compression immediately after
+detachment, before three-point support (20,354 native/fatigue intervals, no
+physical validation problems). This exposes an instantaneous-release assumption
+in the incumbent owner, not a failed new-hold capture.
+
+Coordinated hands now author a bounded <=0.5 s `SOURCE_PEEL` transition after
+grasp detachment. Only that palm/source pair is declared during this transition;
+no source-palm support is allocated and this phase is not credited as three-point
+support. Other contacts, native speed/ROM/motor/grip guards remain unchanged.
+The owner must observe zero applied source contacts AND >0.2 mm fresh endpoint
+geom separation before entering `THREE_POINT`; failure to separate rejects.
+Source recontact after that phase again uses the original unintended-load guard.
+The natural validator independently requires the ordered measured separation
+event for every completed coordinated hand. Fifteen guarded checks pass in
+`unit-check-v29`, including negative separation evidence and actual-history
+motor bounds. No native success is inferred from these checks.
