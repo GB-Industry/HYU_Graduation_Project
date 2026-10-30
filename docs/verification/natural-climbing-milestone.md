@@ -78,3 +78,36 @@ nearest-nominal force distribution on the physical torque boundary would not
 prove that a reserved distribution is absent. Actual model motor limits remain
 unchanged, and planned reactions are never injected. Seven guarded checks pass,
 including source/model immutability, future flat landing and integer LOAD timing.
+
+The fresh preloaded historical incumbent (`baseline-historical-2ms-v2`, producer
+`3bc67b2`) passes the stricter full-source contract: 14,397 native/fatigue
+intervals, three real transfers and 88.553 mm measured pelvis rise, with no
+physical validation problems. This is a qualified incumbent, not the new
+high-reach natural route or verified visual naturalness.
+
+The first high-reach run (`natural-high-reach-2ms-v1`) completes the actual left
+foot lifecycle and fresh readiness, then rejects the right-hand preparation at
+the wrist ROM boundary without taking another native step. Its 6,778 native
+intervals and 26.266 mm pelvis rise are partial progress, not ascent success.
+
+## Coordinated Reach Correction
+
+The opt-in impedance hand policy transfers laterally first, then combines leg
+extension, torso rotation and the detached hand reach. A point grasp does not
+weld the palm orientation: nominal held normals may swing inside a 15-degree
+planning cone, with a small wrist posture reserve. Acquisition geometry, native
+reaction capacity and all physical gates remain unchanged. The free palm opens
+during clearance/reach and restores strict target facing at the endpoint.
+
+Sampled whole-body geometry and explicit five-second reach timing are checked
+before execution. Runtime body motor knots must execute exactly through the
+existing inverse stopping-goal shaper; measured-body moving-arm compensation is
+shaped separately under the same fixed motor bounds. No root is actuated or
+adopted. Legacy/default policies do not opt into this path, and contact-tracked
+execution explicitly rejects this unsupported combination.
+
+Eleven guarded checks pass in `unit-check-v17`, including the recorded first-foot
+endpoint regression, strict moving-hand facing, unchanged live state, C2 palm
+endpoints and invalid/orphaned waist-goal rejection. Earlier failed geometry and
+timing checks remain in the renewed journal; they are not native runs or proof
+of completed movement. A fresh native run is still required for this correction.

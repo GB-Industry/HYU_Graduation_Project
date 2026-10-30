@@ -21,14 +21,30 @@ class WholeBodyMotion:
     prepare_s: float = 4.
     reference_mode: str = "legacy"
     coordination: str = "simultaneous"
+    hand_normal_cone_rad: float = 0.
+    reach_root_target: Frame | None = None
+    reach_waist_target: Mapping[str, float] | None = None
 
     def __post_init__(self):
         if not isinstance(self.reference_mode, str) or self.reference_mode not in ("legacy", "timed"):
             raise ValueError("reference_mode must be legacy or timed")
         if self.coordination not in ("simultaneous", "climber"):
             raise ValueError("coordination must be simultaneous or climber")
+        if type(self.hand_normal_cone_rad) not in (int, float) or not 0 <= self.hand_normal_cone_rad <= math.radians(15.):
+            raise ValueError("Nominal held-hand normal cone must remain within 15 degrees")
+        if self.reach_root_target is not None:
+            _validated_frame(self.reach_root_target, "reach_root_target")
+            if self.reference_mode != "timed":
+                raise ValueError("Coordinated reach requires timed preparation")
+        if self.reach_waist_target is not None:
+            if (self.reach_root_target is None or not isinstance(self.reach_waist_target, Mapping)
+                    or set(self.reach_waist_target) != {"waist_yaw", "waist_pitch", "waist_roll"}
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in self.reach_waist_target.values())):
+                raise ValueError("reach_waist_target requires a reach root and three finite waist angles")
         if isinstance(self.waist_target, Mapping):
             object.__setattr__(self, "waist_target", MappingProxyType(dict(self.waist_target)))
+        if self.reach_waist_target is not None:
+            object.__setattr__(self, "reach_waist_target", MappingProxyType(dict(self.reach_waist_target)))
 
 
 def reference_frames(model, qpos):
@@ -73,6 +89,12 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
     from dataclasses import replace
     from .static_state import initialize_static_reference
     seed = np.array(reference.qpos)
+    wrist_goals = {}
+    if motion.hand_normal_cone_rad:
+        for hand in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
+            joint = model.joint(("left" if hand == Limb.LEFT_HAND else "right") + "_wrist")
+            source = float(seed[int(joint.qposadr[0])])
+            wrist_goals[hand] = (source, float(np.clip(source, joint.range[0] + .05, joint.range[1] - .05)))
     path = []
     count = max(1, math.ceil(motion.prepare_s / .05))
     for index in range(count + 1):
@@ -99,10 +121,12 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
         solution = solve_whole_body_reference(
             model, scene, profile, seed, reference.contact_intent, root_target=frame,
             waist_target={n: (1. - b) * waist[n] + b * motion.waist_target[n] for n in waist},
-            support_frames=frames)
+            support_frames=frames, hand_normal_cone_rad=motion.hand_normal_cone_rad,
+            hand_wrist_targets={hand: (1. - b) * source + b * goal for hand, (source, goal) in wrist_goals.items()})
         if not solution.converged:
             failure = ValueError("Whole-body preparation reference failed: " + solution.reason)
             failure.metadata = dict(sample_index=index, sample_time_s=time,
+                collisions=[dict(geoms=c.geoms, distance_m=c.signed_distance) for c in solution.collisions],
                 residuals={r.limb.value: dict(position_m=r.position_error, rotation_rad=r.orientation_error) for r in solution.residuals},
                 active_rom=[model.joint(j).name for j in model.actuator_trnid[:, 0] if model.jnt_limited[j]
                     and min(abs(solution.qpos[model.jnt_qposadr[j]] - bound) for bound in model.jnt_range[j]) < 1e-5])
@@ -114,14 +138,96 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
         path.append(seed.copy())
     endpoint = None
     if hand_target is not None:
+        if motion.reach_root_target is not None:
+            from .contact_ik import solve_hand_reference
+            _, clear = hand_release_frames(model, seed, limb)
+            detached = solve_hand_reference(model, seed, limb, clear)
+            if not detached.converged:
+                raise ValueError("Hand release geometry unresolved: " + detached.reason)
+            seed = np.asarray(detached.qpos)
+            seed = coordinated_reach_path(model, scene, profile, seed, reference.contact_intent,
+                motion, limb, target, hand_target, motion.prepare_s, .02, frames)[-1]
         endpoint = solve_whole_body_reference(
             model, scene, profile, seed, {**reference.contact_intent, limb: target},
-            root_target=motion.root_target, waist_target=motion.waist_target,
+            root_target=motion.reach_root_target or motion.root_target,
+            waist_target=motion.waist_target if motion.reach_waist_target is None else motion.reach_waist_target,
             support_frames=frames, hand_targets={limb: hand_target},
-            allowed_hand_holds={limb: (reference.contact_intent[limb], target)})
+            allowed_hand_holds={limb: (reference.contact_intent[limb], target)},
+            hand_normal_cone_rad=motion.hand_normal_cone_rad,
+            hand_wrist_targets={hand: goal for hand, (_, goal) in wrist_goals.items() if hand != limb})
         if not endpoint.converged:
             raise ValueError("Whole-body reach reference failed: " + endpoint.reason)
     return frames, tuple(path), endpoint
+
+
+def hand_release_frames(model, seed, limb):
+    """Open the palm with wrist articulation instead of preserving a fake weld."""
+    source = reference_frames(model, seed)[1][limb]
+    pose = np.asarray(seed).copy()
+    joint = model.joint(("left" if limb == Limb.LEFT_HAND else "right") + "_wrist")
+    q = int(joint.qposadr[0])
+    pose[q] = min(float(joint.range[1]), pose[q] + .12)
+    rotation = reference_frames(model, pose)[1][limb].rotation
+    return source, Frame(tuple(np.asarray(source.position) + .01 * np.asarray(source.normal)), rotation)
+
+
+def coordinated_hand_frame(start, goal, time, duration, clearance):
+    """C2 clearance follows reach progress, not an earlier quadratic excursion."""
+    from .single_hand import reach_frame, minimum_jerk
+    frame = reach_frame(start, goal, time, duration, 0.)
+    b, _ = minimum_jerk(time, duration)
+    arch = 16. * b ** 2 * (1. - b) ** 2
+    # An open reaching palm need not face the hold throughout transit. Flex it
+    # away from wrist extension while clearing, then restore strict facing.
+    angle = .3 * arch
+    c, s = math.cos(angle), math.sin(angle)
+    rotation = np.asarray(frame.rotation) @ np.asarray(((1., 0., 0.), (0., c, -s), (0., s, c)))
+    return Frame(tuple(np.asarray(frame.position) + clearance * arch * np.asarray(goal.normal)),
+        tuple(map(tuple, rotation)))
+
+
+def coordinated_reach_path(model, scene, profile, seed, intent, motion, limb, target, frame,
+                           duration, clearance, support_frames):
+    """Sample virtual body push and free-hand reach together; never step/adopt.
+
+    The runtime separately compensates the moving arm against its measured root.
+    Held contacts retain world anchors. Physical acquisition remains the owner's
+    unchanged native gate, not convergence of this sampled geometry.
+    """
+    from .single_hand import reach_frame, minimum_jerk
+    root, frames = reference_frames(model, seed)
+    waist = {name: float(seed[model.joint(name).qposadr[0]])
+             for name in ("waist_yaw", "waist_pitch", "waist_roll")}
+    goal_waist = motion.reach_waist_target or motion.waist_target
+    poses = [np.asarray(seed).copy()]
+    held_wrist = {}
+    if motion.hand_normal_cone_rad:
+        for hand in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
+            if hand != limb:
+                joint = model.joint(("left" if hand == Limb.LEFT_HAND else "right") + "_wrist")
+                held_wrist[hand] = float(seed[int(joint.qposadr[0])])
+    count = max(1, math.ceil(duration / .05))
+    for index in range(1, count + 1):
+        time = duration * index / count
+        b, _ = minimum_jerk(time, duration)
+        solution = solve_whole_body_reference(model, scene, profile, poses[-1],
+            {**intent, limb: target},
+            root_target=reach_frame(root, motion.reach_root_target, time, duration, 0.),
+            waist_target={name: (1. - b) * waist[name] + b * goal_waist[name] for name in waist},
+            support_frames=support_frames,
+            hand_targets={limb: coordinated_hand_frame(frames[limb], frame, time, duration, clearance)},
+            allowed_hand_holds={limb: (intent[limb], target)},
+            hand_normal_cone_rad=motion.hand_normal_cone_rad, hand_wrist_targets=held_wrist)
+        if not solution.converged:
+            failure = ValueError("Coordinated reach geometry unresolved: " + solution.reason)
+            failure.metadata = dict(sample_index=index, sample_time_s=time,
+                collisions=[dict(geoms=c.geoms, distance_m=c.signed_distance) for c in solution.collisions],
+                residuals={r.limb.value: dict(position_m=r.position_error, rotation_rad=r.orientation_error) for r in solution.residuals},
+                active_rom=[model.joint(j).name for j in model.actuator_trnid[:, 0] if model.jnt_limited[j]
+                    and min(abs(solution.qpos[model.jnt_qposadr[j]] - bound) for bound in model.jnt_range[j]) < 1e-5])
+            raise failure
+        poses.append(np.asarray(solution.qpos))
+    return tuple(poses)
 
 
 def preparation_reference(model, path, time, duration):

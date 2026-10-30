@@ -28,7 +28,7 @@ from .whole_body_motion import WholeBodyMotion, plan_timed_preparation, prepare_
 @dataclass(frozen=True)
 class NaturalMotionSpec:
     preparation_s: float = 3.
-    hand_reach_s: float = 3.
+    hand_reach_s: float = 5.
     foot_reach_s: float = 3.
     stance_shift_fraction: float = .25
     hand_body_rise_fraction: float = .6
@@ -165,7 +165,7 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
     horizontal[2] = 0.
     shift = spec.stance_shift_fraction * horizontal
     if moving.is_foot:
-        shift[1] = 0.  # Transfer laterally; hip approach belongs with the later leg push.
+        shift[1] = 0.  # Hip approach accompanies the later leg push/hand reach.
     bound = .05 * profile.leg_reach
     if np.linalg.norm(shift) > bound:
         shift *= bound / np.linalg.norm(shift)
@@ -190,11 +190,37 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
                 "waist_yaw": waist["waist_yaw"] - .5 * angle}
             motion = WholeBodyMotion(Frame(tuple(position), tuple(map(tuple, rotation))), target_waist,
                 spec.preparation_s, "timed", "climber")
+            if moving.is_hand:
+                # Lateral transfer precedes release; leg push/hip approach and
+                # torso rotation accompany the detached hand's upward reach.
+                preparation = np.asarray(root.position) + scale * shift
+                preparation[1:] = root.position[1:]
+                motion = replace(motion, root_target=Frame(tuple(preparation), root.rotation),
+                    waist_target=waist, hand_normal_cone_rad=math.radians(15.),
+                    reach_root_target=Frame(tuple(position), tuple(map(tuple, rotation))),
+                    reach_waist_target=target_waist)
             row = dict(scale=scale, yaw_rad=angle, root_target=motion.root_target, feasible=False)
             candidates.append(row)
             try:
                 _, path, endpoint = prepare_whole_body(model, scene, profile, reference, motion,
                     **(dict(hand_target=target_frame, limb=moving, target=request.target) if moving.is_hand else {}))
+                reach_path = ()
+                reach_timing = None
+                if moving.is_hand:
+                    from .contact_ik import solve_hand_reference
+                    from .whole_body_motion import coordinated_reach_path, hand_release_frames
+                    _, clear = hand_release_frames(model, path[-1], moving)
+                    detached = solve_hand_reference(model, path[-1], moving, clear)
+                    if not detached.converged:
+                        raise ValueError("Hand release geometry unresolved: " + detached.reason)
+                    reach_path = coordinated_reach_path(model, scene, profile, detached.qpos,
+                        reference.contact_intent, motion, moving, request.target, target_frame,
+                        spec.hand_reach_s, .02, frames)
+                    reach_timing = plan_timed_preparation(model, reach_path, spec.hand_reach_s, float(model.opt.timestep))
+                    if not reach_timing.feasible:
+                        failure = ValueError("Coordinated reach timing unresolved: " + reach_timing.reason)
+                        failure.metadata = dict(reach_timing.failure or {})
+                        raise failure
                 if moving.is_foot:
                     from .whole_body_reference import solve_whole_body_reference
                     endpoint = solve_whole_body_reference(model, scene, profile, path[-1],
@@ -204,7 +230,7 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
                         raise ValueError("Flat-foot landing geometry unresolved: " + endpoint.reason)
                 peak = 0.
                 check = mujoco.MjData(model)
-                for pose in (*path, endpoint.qpos):
+                for pose in (*path, *reach_path, endpoint.qpos):
                     check.qpos[:] = pose
                     mujoco.mj_kinematics(model, check)
                     if visible_wall_clearance(model, check, scene) < .001:
@@ -219,7 +245,8 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
                 if not timing.feasible:
                     raise ValueError(timing.reason)
                 row.update(feasible=True, estimated_motor_utilization=peak, motor_reference=timing.metadata,
-                    landing_geometry_checked=True)
+                    landing_geometry_checked=True,
+                    coordinated_reach=None if reach_timing is None else reach_timing.metadata)
                 selected = motion
                 break
             except (ValueError, np.linalg.LinAlgError) as error:

@@ -201,7 +201,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
     status_failure = None
     observer_error = None
     body_frames, body_path = None, None
-    preparation_plan = None
+    preparation_plan, reach_plan = None, None
     contact_tracking = getattr(contact_path, "tracking_mode", None) == "contact"
     contact_state = reference_state
     contact_workspace = continuation_spec = None
@@ -341,8 +341,16 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         if whole_body is not None and body_path is not None:
             result["whole_body"] = {"root_target": asdict(whole_body.root_target),
                                     "waist_target": dict(whole_body.waist_target),
-                                    "prepare_s": whole_body.prepare_s,
-                                    "preparation_samples": len(body_path)}
+                                     "prepare_s": whole_body.prepare_s,
+                                     "preparation_samples": len(body_path)}
+            if whole_body.reach_root_target is not None:
+                result["whole_body"].update(reach_root_target=asdict(whole_body.reach_root_target),
+                    reach_waist_target=dict(whole_body.reach_waist_target or whole_body.waist_target),
+                    hand_normal_cone_rad=whole_body.hand_normal_cone_rad,
+                    exact_timed_body=True, measured_arm_compensation=True,
+                    coordinated_reach=None if reach_plan is None else dict(
+                        feasible=reach_plan.feasible, native_knots=len(reach_plan.qpos),
+                        failure=reach_plan.failure, metadata=reach_plan.metadata))
             if preparation_plan is not None:
                 result["whole_body"].update(reference_mode="timed", timed_preparation={
                     "feasible": preparation_plan.feasible, "classification": preparation_plan.classification,
@@ -471,6 +479,9 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             axis /= np.linalg.norm(axis)
             frame = Frame(frame.position, tuple(zip(axis, np.cross(n, axis), n)))
         request_summary = asdict(request)
+        coordinated = whole_body is not None and whole_body.reach_root_target is not None
+        if coordinated and contact_tracking:
+            raise ValueError("Coordinated impedance reach does not implement contact-tracked reference semantics")
         if whole_body is None:
             endpoint = solve_hand_reference(model, data.qpos, request.limb, frame)
         else:
@@ -694,7 +705,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
 
     def run():
         nonlocal status, reason, released, captures, eligible, tracker, desired_frame, owned_force, status_failure, final_reference
-        nonlocal preparation_plan, contact_state
+        nonlocal preparation_plan, reach_plan, contact_state
         if contact_tracking:
             desired_frame = contact_state.anchors[request.limb]
             alignment = _plan_contact_hand(model, data.qpos, contact_state, request.limb, desired_frame,
@@ -757,8 +768,11 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
         arm_joints = [model.joint(f"{side}_{n}").id for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist")]
         arm_q = model.jnt_qposadr[arm_joints]
         source_frame = (contact_state.anchors[request.limb] if contact_tracking else
-                        canonical_geometry(scene.region(request.source)).hand_frame)
+                         canonical_geometry(scene.region(request.source)).hand_frame)
         clearance_frame = Frame(tuple(np.array(source_frame.position) + .01 * np.array(source_frame.normal)), source_frame.rotation)
+        if coordinated:
+            from .whole_body_motion import hand_release_frames
+            source_frame, clearance_frame = hand_release_frames(model, last_qref, request.limb)
         base_q = last_qref.copy()
         if contact_tracking:
             guide_seed = base_q.copy()
@@ -825,12 +839,32 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             scratch.qpos[arm_q] = last_qref[arm_q]; mujoco.mj_forward(model, scratch)
             site = scratch.site(f"{request.limb.value.lower()}_site")
             begin_frame = Frame(tuple(site.xpos), tuple(tuple(v for v in row) for row in site.xmat.reshape(3, 3)))
+        reach_plan = None
+        if coordinated:
+            from .whole_body_motion import coordinated_reach_path, plan_timed_preparation
+            guide = solve_hand_reference(model, last_qref, request.limb, begin_frame)
+            if not guide.converged:
+                status, reason = SingleHandStatus.REACH_INFEASIBLE, guide.reason
+                return
+            reach_path = coordinated_reach_path(model, scene, profile, guide.qpos, intent,
+                whole_body, request.limb, request.target, frame, request.reach_s,
+                request.clearance_m, body_frames)
+            reach_plan = plan_timed_preparation(model, reach_path, request.reach_s, dt,
+                last_qref, last_qdref, history_join=True)
+            if not reach_plan.feasible:
+                status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, reach_plan.reason
+                status_failure = dict(reach_plan.failure)
+                return
         enter("REACH")
         reach_start = float(data.time)
         preceding = manager._capture_measurement(request.limb, target)
         for i in range(round((request.reach_s + request.capture_timeout_s) / dt)):
-            reference_time = (i + 1) * dt if contact_tracking else i * dt
+            reference_time = (i + 1) * dt if contact_tracking or coordinated else i * dt
             desired_frame = reach_frame(begin_frame, frame, reference_time, request.reach_s, request.clearance_m)
+            if coordinated:
+                from .whole_body_motion import coordinated_hand_frame
+                desired_frame = coordinated_hand_frame(begin_frame, frame, reference_time,
+                    request.reach_s, request.clearance_m)
             if contact_tracking:
                 b, _ = minimum_jerk(reference_time, request.reach_s)
                 qref = last_qref.copy()
@@ -840,12 +874,19 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 if not solution.converged:
                     status, reason = SingleHandStatus.REACH_INFEASIBLE, solution.reason
                     return
-                qref = last_qref.copy(); qref[arm_q] = np.array(solution.qpos)[arm_q]
+                qref = (np.array(reach_plan.qpos[min(i + 1, len(reach_plan.qpos) - 1)])
+                        if reach_plan is not None else last_qref.copy())
+                qref[arm_q] = np.array(solution.qpos)[arm_q]
+                if reach_plan is not None:
+                    # Compensated arm goals may be shaped; the leg/waist knots
+                    # must still execute exactly on the checked common clock.
+                    shaped_arm, _ = _shape_reference(model, qref, last_qref, last_qdref, dt)
+                    qref[arm_q] = shaped_arm[arm_q]
             if fault == "support_loss" and i == round(.3 / dt):
                 body = model.body("left_foot").id
                 owned_force = (body, data.xfrc_applied[body, :3].copy(), np.array([1500., 0., 0.]))
                 data.xfrc_applied[body, :3] = owned_force[2]
-            if not step(qref, allocation(supports)):
+            if not step(qref, allocation(supports), timed=reach_plan is not None):
                 return
             measurement = manager._capture_measurement(request.limb, target)
             measurement["capture_margin_m"] = CAPTURE_DISTANCE - measurement["gap_m"]

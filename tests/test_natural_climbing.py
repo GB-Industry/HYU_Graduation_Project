@@ -103,3 +103,74 @@ class NaturalClimbingTests(unittest.TestCase):
         self.assertGreater(motion.root_target.position[2], reference.qpos[2])
         self.assertEqual(_integration_state(model, data).tobytes(), before)
         self.assertEqual(_model_hash(model), model_before)
+
+    def test_held_hand_cone_is_nominal_and_moving_hand_stays_strict(self):
+        import math
+        from boulder_v1.whole_body_reference import solve_whole_body_reference
+        from boulder_v1.contact_geometry import canonical_geometry
+        model, data, scene, profile, seed, _ = make_natural_fixture()
+        reference, _ = initialize_static_reference(model, data, scene, profile, seed, scene.start_configuration)
+        root, frames = reference_frames(model, reference.qpos)
+        waist = {n: reference.target_pose[n] for n in ("waist_yaw", "waist_pitch", "waist_roll")}
+        tilted = np.asarray(reference.qpos).copy()
+        tilted[model.joint("left_wrist").qposadr[0]] += .08
+        cone = math.radians(15.)
+        result = solve_whole_body_reference(model, scene, profile, tilted, reference.contact_intent,
+            root_target=root, waist_target=waist, support_frames=frames, hand_normal_cone_rad=cone)
+        self.assertTrue(result.converged, result.reason)
+        for residual in result.residuals:
+            self.assertLessEqual(residual.orientation_error, cone + 1e-6 if residual.limb.is_hand else 1e-6)
+            self.assertLessEqual(residual.position_error, 1e-6)
+        moving = Limb.LEFT_HAND
+        strict = solve_whole_body_reference(model, scene, profile, result.qpos, reference.contact_intent,
+            root_target=root, waist_target=waist, support_frames=frames, hand_normal_cone_rad=cone,
+            hand_targets={moving: canonical_geometry(scene.region(reference.contact_intent[moving])).hand_frame})
+        self.assertTrue(strict.converged, strict.reason)
+        self.assertLessEqual(next(r for r in strict.residuals if r.limb == moving).orientation_error, 1e-6)
+        for value in (True, float("nan"), -.1, math.radians(16.), "0.1"):
+            with self.assertRaises(ValueError):
+                WholeBodyMotion(root, waist, hand_normal_cone_rad=value)
+
+    def test_hand_reach_after_recorded_foot_is_coordinated_and_nonphysical(self):
+        import json
+        from pathlib import Path
+        from boulder_v1.natural_climbing import plan_natural_transfer
+        from boulder_v1.transfers import TransferRequest
+        from boulder_v1.static_state import _integration_state
+        path = Path(__file__).resolve().parents[1] / "outputs/natural-climbing-v1/natural-high-reach-2ms-v1/result.json"
+        if not path.exists():
+            self.skipTest("Native first-foot regression fixture is not installed")
+        recorded = json.loads(path.read_text())["moves"][0]["final_reference"]
+        model, data, scene, profile, _, _ = make_natural_fixture()
+        contacts = {Limb(l): h for l, h in recorded["contact_intent"].items()}
+        reference, manager = initialize_static_reference(model, data, replace(scene, start_configuration=contacts),
+            profile, recorded["qpos"], contacts)
+        before = _integration_state(model, data).tobytes()
+        request = TransferRequest(Limb.RIGHT_HAND, contacts[Limb.RIGHT_HAND], "reach_target", contacts)
+        motion, evidence = plan_natural_transfer(model, data, scene, profile, reference, manager, request)
+        self.assertIsNotNone(motion, evidence)
+        self.assertIsNotNone(motion.reach_root_target)
+        self.assertGreater(motion.reach_root_target.position[2], motion.root_target.position[2])
+        self.assertIsNotNone(evidence["candidates"][-1]["coordinated_reach"])
+        self.assertEqual(_integration_state(model, data).tobytes(), before)
+
+    def test_coordinated_palm_path_has_exact_facing_endpoints(self):
+        from boulder_v1.whole_body_motion import coordinated_hand_frame
+        rotation = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+        start, goal = Frame((0., 0., 0.), rotation), Frame((.04, 0., .10), rotation)
+        for time, frame in ((0., start), (5., goal), (6., goal)):
+            actual = coordinated_hand_frame(start, goal, time, 5., .02)
+            np.testing.assert_allclose(actual.position, frame.position, atol=1e-12)
+            np.testing.assert_allclose(actual.rotation, frame.rotation, atol=1e-12)
+        middle = coordinated_hand_frame(start, goal, 2.5, 5., .02)
+        np.testing.assert_allclose(middle.position, (.02, 0., .07), atol=1e-12)
+        self.assertGreater(np.linalg.norm(np.asarray(middle.rotation) - rotation), .1)
+
+    def test_reach_waist_cannot_be_orphaned_or_silently_empty(self):
+        root = Frame((0., 0., 1.), ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)))
+        waist = dict(waist_yaw=0., waist_pitch=0., waist_roll=0.)
+        for kwargs in (dict(reach_waist_target=waist),
+                       dict(reach_root_target=root, reach_waist_target={}),
+                       dict(reach_root_target=root, reach_waist_target={**waist, "waist_pitch": True})):
+            with self.assertRaises(ValueError):
+                WholeBodyMotion(root, waist, reference_mode="timed", **kwargs)

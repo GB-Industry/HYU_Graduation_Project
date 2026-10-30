@@ -90,6 +90,8 @@ def solve_whole_body_reference(
     allowed_hand_holds: Mapping[Limb, tuple[str, ...]] | None = None,
     max_iterations: int = 100,
     tolerance: float = 1e-6,
+    hand_normal_cone_rad: float = 0.,
+    hand_wrist_targets: Mapping[Limb, float] | None = None,
 ) -> WholeBodyReferenceResult:
     """Solve all motor hinges at an exactly prescribed virtual free-root frame.
 
@@ -123,6 +125,8 @@ def solve_whole_body_reference(
     if (isinstance(max_iterations, bool) or not isinstance(max_iterations, int)
             or max_iterations < 0 or not valid_tolerance):
         raise ValueError("Require nonnegative integer max_iterations and positive finite tolerance")
+    if type(hand_normal_cone_rad) not in (int, float) or not 0 <= hand_normal_cone_rad <= math.radians(15.):
+        raise ValueError("Nominal held-hand normal cone must remain within 15 degrees")
     if not isinstance(scene, BoulderScene) or not isinstance(profile, ClimberProfile):
         raise ValueError("Supply a BoulderScene and ClimberProfile")
     try:
@@ -162,6 +166,17 @@ def solve_whole_body_reference(
             frames[limb] = _validated_frame(frame, label)
         supplied.append(frames)
     hand_targets, support_frames = supplied
+    if hand_wrist_targets is not None and not isinstance(hand_wrist_targets, Mapping):
+        raise ValueError("hand_wrist_targets must map held hands to finite wrist angles")
+    wrist_goals = {}
+    for limb, angle in (hand_wrist_targets or {}).items():
+        if (not isinstance(limb, Limb) or not limb.is_hand or limb in hand_targets
+                or type(angle) not in (int, float) or not math.isfinite(angle)):
+            raise ValueError("Wrist posture goals require held hands and finite angles")
+        joint = model.joint(("left" if limb == Limb.LEFT_HAND else "right") + "_wrist")
+        if not joint.range[0] <= angle <= joint.range[1]:
+            raise ValueError("Wrist posture goal violates compiled ROM")
+        wrist_goals[limb] = (int(joint.qposadr[0]), int(joint.dofadr[0]), angle)
     if allowed_hand_holds is not None and not isinstance(allowed_hand_holds, Mapping):
         raise ValueError("allowed_hand_holds must map hand Limb values to tuples of HOLD IDs")
     additional = dict(allowed_hand_holds) if allowed_hand_holds is not None else {}
@@ -282,6 +297,8 @@ def solve_whole_body_reference(
             offset[2] = 0.
             frame = Frame(tuple(float(v) for v in np.asarray(frame.position) + rotation @ offset), frame.rotation)
         targets[limb] = hand_targets.get(limb, support_frames.get(limb, frame))
+        if limb.is_hand and hand_normal_cone_rad and limb not in hand_targets:
+            targets[limb] = Frame(targets[limb].position, geometry.hand_frame.rotation)
     for region in extra_regions.values():
         _canonical_surface(model, scratch, region)
     allowed = {frozenset((geoms[limb], holds[limb])) for limb in Limb}
@@ -305,8 +322,17 @@ def solve_whole_body_reference(
             goal_rotation = np.asarray(target.rotation)
             ep = np.asarray(target.position) - scratch.site_xpos[site]
             er = _rotation_error(rotation, goal_rotation, limb.is_hand)
+            actual_rotation_error = float(np.linalg.norm(er))
             angular_basis = rotation[:, :2].T if limb.is_hand else np.eye(3)
-            errors.extend((ep, .12 * (angular_basis @ er)))
+            cone = hand_normal_cone_rad if limb.is_hand and limb not in hand_targets else 0.
+            if cone:
+                # The angular inequality leaves tangential normal motion free.
+                angular_basis = ((er / actual_rotation_error)[None, :]
+                    if actual_rotation_error > cone else np.zeros((1, 3)))
+                angular_error = np.array([max(0., actual_rotation_error - cone)])
+            else:
+                angular_error = angular_basis @ er
+            errors.extend((ep, .12 * angular_error))
             if with_jacobian:
                 mujoco.mj_jacSite(model, scratch, jp, jr, site)
                 jacobians.extend((jp[:, dofs].copy(), .12 * (angular_basis @ jr[:, dofs])))
@@ -331,12 +357,16 @@ def solve_whole_body_reference(
             residuals.append(ContactIKResidual(
                 limb, intent[limb], target, float(np.linalg.norm(ep)),
                 float(np.linalg.norm(np.asarray(canonical.position) - scratch.site_xpos[site])),
-                float(np.linalg.norm(er)), float(np.clip(rotation[:, 2] @ goal_rotation[:, 2], -1., 1.)),
+                actual_rotation_error, float(np.clip(rotation[:, 2] @ goal_rotation[:, 2], -1., 1.)),
                 distance, foot, foot_reason, normal_residual, minimum_sole, tangential))
         waist_error = np.array([waist[name] - scratch.qpos[qa] for name, qa in zip(waist_names, waist_qadr)])
         errors.append(.12 * waist_error)
         if with_jacobian:
             jacobians.append(waist_jacobian)
+        for qa, dof, angle in wrist_goals.values():
+            errors.append(np.array([.12 * (angle - scratch.qpos[qa])]))
+            if with_jacobian:
+                jacobians.append(.12 * (dofs == dof)[None, :])
         for contact in scratch.contact:
             g1, g2 = int(contact.geom1), int(contact.geom2)
             if frozenset((g1, g2)) in allowed or contact.dist >= .0002:
@@ -362,8 +392,10 @@ def solve_whole_body_reference(
     converged = False
     for _ in range(max_iterations + 1):
         error, jacobian, residuals, collisions, waist_errors = measure(True)
-        converged = (all(r.position_error <= tolerance and r.orientation_error <= tolerance for r in residuals)
-                     and max(waist_errors.values()) <= tolerance and not collisions)
+        converged = (all(r.position_error <= tolerance and r.orientation_error <= tolerance
+                        + (hand_normal_cone_rad if r.limb.is_hand and r.limb not in hand_targets else 0.) for r in residuals)
+                     and max(waist_errors.values()) <= tolerance and not collisions
+                     and all(abs(scratch.qpos[qa] - angle) <= tolerance for qa, _, angle in wrist_goals.values()))
         if converged or iterations >= max_iterations:
             break
         current, score, accepted = scratch.qpos.copy(), float(error @ error), False
