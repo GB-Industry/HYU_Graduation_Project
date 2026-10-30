@@ -20,10 +20,13 @@ class WholeBodyMotion:
     waist_target: Mapping[str, float]
     prepare_s: float = 4.
     reference_mode: str = "legacy"
+    coordination: str = "simultaneous"
 
     def __post_init__(self):
         if not isinstance(self.reference_mode, str) or self.reference_mode not in ("legacy", "timed"):
             raise ValueError("reference_mode must be legacy or timed")
+        if self.coordination not in ("simultaneous", "climber"):
+            raise ValueError("coordination must be simultaneous or climber")
         if isinstance(self.waist_target, Mapping):
             object.__setattr__(self, "waist_target", MappingProxyType(dict(self.waist_target)))
 
@@ -77,6 +80,19 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
         s = time / motion.prepare_s
         b = s ** 3 * (10. + s * (-15. + 6. * s))
         frame = reach_frame(root, motion.root_target, time, motion.prepare_s, 0.)
+        if motion.coordination == "climber":
+            # Move over support before extending the legs. Both channels are C2
+            # at their start/finish; the timed motor planner checks the result.
+            def blend(value):
+                value = min(1., max(0., value))
+                return value ** 3 * (10. - 15. * value + 6. * value ** 2)
+            gravity = np.asarray(model.opt.gravity)
+            up = -gravity / np.linalg.norm(gravity)
+            delta = np.asarray(motion.root_target.position) - root.position
+            vertical = (delta @ up) * up
+            horizontal = delta - vertical
+            frame = Frame(tuple(np.asarray(root.position) + blend(s / .65) * horizontal
+                + blend((s - .15) / .85) * vertical), frame.rotation)
         solution = solve_whole_body_reference(
             model, scene, profile, seed, reference.contact_intent, root_target=frame,
             waist_target={n: (1. - b) * waist[n] + b * motion.waist_target[n] for n in waist},

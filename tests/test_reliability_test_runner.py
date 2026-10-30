@@ -67,7 +67,7 @@ def toy_guard_suite(kind, state):
 
 class ReliabilityRunnerTests(unittest.TestCase):
     def test_allowlist_is_explicit_and_excludes_native_classes(self):
-        self.assertEqual(len(runner.ALLOWLIST), 50)
+        self.assertEqual(len(runner.ALLOWLIST), 51)
         self.assertEqual(runner.ALLOWLIST["tests.test_contact_pipeline"],
                          ("PipelineContractTests", "ContactPipelineCliTests"))
         self.assertTrue({"tests.test_whole_body_control", "tests.test_contact_formulation", "tests.test_reference_control", "tests.test_contact_motion", "tests.test_contact_handoffs",
