@@ -154,7 +154,8 @@ def prepare_whole_body(model, scene, profile, reference, motion, *, hand_target=
             support_frames=frames, hand_targets={limb: hand_target},
             allowed_hand_holds={limb: (reference.contact_intent[limb], target)},
             hand_normal_cone_rad=motion.hand_normal_cone_rad,
-            hand_wrist_targets={hand: goal for hand, (_, goal) in wrist_goals.items() if hand != limb})
+            hand_wrist_targets={hand: float(seed[model.joint(("left" if hand == Limb.LEFT_HAND else "right") + "_wrist").qposadr[0]])
+                for hand in wrist_goals if hand != limb})
         if not endpoint.converged:
             raise ValueError("Whole-body reach reference failed: " + endpoint.reason)
     return frames, tuple(path), endpoint
@@ -179,7 +180,7 @@ def coordinated_hand_frame(start, goal, time, duration, clearance):
     arch = 16. * b ** 2 * (1. - b) ** 2
     # An open reaching palm need not face the hold throughout transit. Flex it
     # away from wrist extension while clearing, then restore strict facing.
-    angle = .3 * arch
+    angle = .5 * arch
     c, s = math.cos(angle), math.sin(angle)
     rotation = np.asarray(frame.rotation) @ np.asarray(((1., 0., 0.), (0., c, -s), (0., s, c)))
     return Frame(tuple(np.asarray(frame.position) + clearance * arch * np.asarray(goal.normal)),
@@ -205,7 +206,8 @@ def coordinated_reach_path(model, scene, profile, seed, intent, motion, limb, ta
         for hand in (Limb.LEFT_HAND, Limb.RIGHT_HAND):
             if hand != limb:
                 joint = model.joint(("left" if hand == Limb.LEFT_HAND else "right") + "_wrist")
-                held_wrist[hand] = float(seed[int(joint.qposadr[0])])
+                source = float(seed[int(joint.qposadr[0])])
+                held_wrist[hand] = (source, max(float(joint.range[0]) + .05, source - .10))
     count = max(1, math.ceil(duration / .05))
     for index in range(1, count + 1):
         time = duration * index / count
@@ -217,10 +219,18 @@ def coordinated_reach_path(model, scene, profile, seed, intent, motion, limb, ta
             support_frames=support_frames,
             hand_targets={limb: coordinated_hand_frame(frames[limb], frame, time, duration, clearance)},
             allowed_hand_holds={limb: (intent[limb], target)},
-            hand_normal_cone_rad=motion.hand_normal_cone_rad, hand_wrist_targets=held_wrist)
+            hand_normal_cone_rad=motion.hand_normal_cone_rad,
+            hand_wrist_targets={hand: (1. - b) * source + b * goal for hand, (source, goal) in held_wrist.items()})
         if not solution.converged:
             failure = ValueError("Coordinated reach geometry unresolved: " + solution.reason)
+            endpoint = solve_whole_body_reference(model, scene, profile, poses[-1], {**intent, limb: target},
+                root_target=motion.reach_root_target, waist_target=goal_waist, support_frames=support_frames,
+                hand_targets={limb: frame}, allowed_hand_holds={limb: (intent[limb], target)},
+                hand_normal_cone_rad=motion.hand_normal_cone_rad,
+                hand_wrist_targets={hand: goal for hand, (_, goal) in held_wrist.items()})
             failure.metadata = dict(sample_index=index, sample_time_s=time,
+                endpoint_feasible=endpoint.converged,
+                endpoint_residuals={r.limb.value: dict(position_m=r.position_error, rotation_rad=r.orientation_error) for r in endpoint.residuals},
                 collisions=[dict(geoms=c.geoms, distance_m=c.signed_distance) for c in solution.collisions],
                 residuals={r.limb.value: dict(position_m=r.position_error, rotation_rad=r.orientation_error) for r in solution.residuals},
                 active_rom=[model.joint(j).name for j in model.actuator_trnid[:, 0] if model.jnt_limited[j]

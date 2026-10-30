@@ -28,7 +28,7 @@ from .whole_body_motion import WholeBodyMotion, plan_timed_preparation, prepare_
 @dataclass(frozen=True)
 class NaturalMotionSpec:
     preparation_s: float = 3.
-    hand_reach_s: float = 5.
+    hand_reach_s: float = 6.
     foot_reach_s: float = 3.
     stance_shift_fraction: float = .25
     hand_body_rise_fraction: float = .6
@@ -177,15 +177,17 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
     candidates = []
     selected = None
     if moving.is_hand:
-        choices = [(scale, angle, scale * rise) for scale in (1., .8, .6) for angle in (sign * spec.yaw_rad, 0.)]
+        choices = [(scale, angle, scale * rise, approach) for approach in (1., 0., -.5, -1.)
+            for scale in (1., .8, .6) for angle in (sign * spec.yaw_rad, 0.)]
     else:
         assistance = min(.36 * max(0., target_frame.position[2] - frames[moving].position[2]), .04 * profile.leg_reach)
-        choices = [(scale, 0., height) for height in (0., assistance) for scale in (1., .8, .6)]
+        choices = [(scale, 0., height, 1.) for height in (0., assistance) for scale in (1., .8, .6)]
     with support_allocation_scope("constrained"):
-        for scale, angle, height in choices:
+        for scale, angle, height, approach in choices:
             c, s = math.cos(angle), math.sin(angle)
             rotation = np.asarray(((c, -s, 0.), (s, c, 0.), (0., 0., 1.))) @ root.rotation
             position = np.asarray(root.position) + scale * shift + (0., 0., height)
+            position[1] = root.position[1] + approach * scale * shift[1]
             target_waist = {**waist, "waist_pitch": waist["waist_pitch"] - (scale * .035 if moving.is_hand else 0.),
                 "waist_yaw": waist["waist_yaw"] - .5 * angle}
             motion = WholeBodyMotion(Frame(tuple(position), tuple(map(tuple, rotation))), target_waist,
@@ -199,7 +201,7 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
                     waist_target=waist, hand_normal_cone_rad=math.radians(15.),
                     reach_root_target=Frame(tuple(position), tuple(map(tuple, rotation))),
                     reach_waist_target=target_waist)
-            row = dict(scale=scale, yaw_rad=angle, root_target=motion.root_target, feasible=False)
+            row = dict(scale=scale, yaw_rad=angle, wall_approach_fraction=approach, root_target=motion.root_target, feasible=False)
             candidates.append(row)
             try:
                 _, path, endpoint = prepare_whole_body(model, scene, profile, reference, motion,
@@ -216,7 +218,13 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
                     reach_path = coordinated_reach_path(model, scene, profile, detached.qpos,
                         reference.contact_intent, motion, moving, request.target, target_frame,
                         spec.hand_reach_s, .02, frames)
-                    reach_timing = plan_timed_preparation(model, reach_path, spec.hand_reach_s, float(model.opt.timestep))
+                    side = "left" if moving == Limb.LEFT_HAND else "right"
+                    arm_q = model.jnt_qposadr[[model.joint(f"{side}_{n}").id
+                        for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist")]]
+                    timing_path = [np.asarray(p).copy() for p in reach_path]
+                    for pose in timing_path:
+                        pose[arm_q] = np.asarray(detached.qpos)[arm_q]
+                    reach_timing = plan_timed_preparation(model, timing_path, spec.hand_reach_s, float(model.opt.timestep))
                     if not reach_timing.feasible:
                         failure = ValueError("Coordinated reach timing unresolved: " + reach_timing.reason)
                         failure.metadata = dict(reach_timing.failure or {})
@@ -246,6 +254,7 @@ def plan_natural_transfer(model, data, scene, profile, reference, manager, reque
                     raise ValueError(timing.reason)
                 row.update(feasible=True, estimated_motor_utilization=peak, motor_reference=timing.metadata,
                     landing_geometry_checked=True,
+                    reach_timing_scope="Body motors only; free-arm tracking requires bounded online execution",
                     coordinated_reach=None if reach_timing is None else reach_timing.metadata)
                 selected = motion
                 break

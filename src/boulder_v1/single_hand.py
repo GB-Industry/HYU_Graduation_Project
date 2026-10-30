@@ -995,7 +995,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                 waist_target={n: float(last_qref[model.joint(n).qposadr[0]]) for n in ("waist_yaw", "waist_pitch", "waist_roll")},
                 support_frames=body_frames, hand_targets={request.limb: desired_frame},
                 hand_normal_cone_rad=whole_body.hand_normal_cone_rad,
-                hand_wrist_targets={other: float(np.clip(reference.qpos[wrist.qposadr[0]], wrist.range[0] + .05, wrist.range[1] - .05))})
+                hand_wrist_targets={other: float(np.clip(last_qref[wrist.qposadr[0]], wrist.range[0] + .05, wrist.range[1] - .05))})
             if not solution.converged:
                 status, reason = SingleHandStatus.CONTROL_FAILURE, "Post-capture whole-body reference unresolved: " + solution.reason
                 return

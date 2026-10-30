@@ -135,3 +135,21 @@ the negative outcome remain recorded. Post-capture admission now retains the
 bounded tilted support-hand posture instead of reimposing canonical facing;
 13 guarded checks pass, including this captured-state regression. Native
 completion/readiness of this new correction remains to be demonstrated.
+
+`natural-high-reach-2ms-v4` completes LF -> RH -> RF continuously with fresh
+readiness and zero physical validation problems (17,839 native/fatigue intervals).
+The remaining LH plan rejects before another native step. Foot settlement lowers
+the pelvis slightly; the measured rise after those three moves is 53.494 mm.
+
+Planning now considers both hip approach and bounded retreat, because the foot
+centroid is not always the correct wall-normal cue for a raised arm. The support
+wrist can extend gradually while retaining 0.05 rad nominal ROM reserve. The
+held-normal cone remains 15 degrees; a temporary 25-degree planning-only probe
+was rejected as unnecessary and is not used by the final candidate. Free-palm
+articulation is increased during transit, with exact strict-facing endpoints.
+The explicit hand duration is six seconds. Both offline and runtime timing
+checks now clearly cover the body motors only; hypothetical moving-arm guide
+rates are not misreported as the actually executed compensated motor rates.
+The existing online arm shaper and native capture checks remain authoritative.
+Fourteen guarded checks pass in `unit-check-v27`, including the final-hand plan
+against the actual three-transfer endpoint. This is still nonphysical evidence.

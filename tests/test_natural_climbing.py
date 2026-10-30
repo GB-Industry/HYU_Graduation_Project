@@ -227,3 +227,21 @@ class NaturalClimbingTests(unittest.TestCase):
             profile, solution.qpos, contacts)
         self.assertEqual(dict(reference.contact_intent), contacts)
         self.assertGreater(reference.qpos[wrist.qposadr[0]], wrist.range[0] + .04)
+
+    def test_last_hand_after_three_real_transfers_has_a_coordinated_plan(self):
+        import json
+        from pathlib import Path
+        from boulder_v1.natural_climbing import plan_natural_transfer
+        from boulder_v1.transfers import TransferRequest
+        path = Path(__file__).resolve().parents[1] / "outputs/natural-climbing-v1/natural-high-reach-2ms-v4/result.json"
+        if not path.exists():
+            self.skipTest("Native three-transfer regression fixture is not installed")
+        recorded = json.loads(path.read_text())["moves"][2]["final_reference"]
+        model, data, scene, profile, _, _ = make_natural_fixture()
+        contacts = {Limb(l): h for l, h in recorded["contact_intent"].items()}
+        reference, manager = initialize_static_reference(model, data, replace(scene, start_configuration=contacts),
+            profile, recorded["qpos"], contacts)
+        request = TransferRequest(Limb.LEFT_HAND, contacts[Limb.LEFT_HAND], "left_reach_target", contacts)
+        motion, evidence = plan_natural_transfer(model, data, scene, profile, reference, manager, request)
+        self.assertIsNotNone(motion, evidence)
+        self.assertGreater(motion.reach_root_target.position[2], 1.18)
