@@ -262,6 +262,96 @@ class RenderSkillSequenceTests(unittest.TestCase):
                     self.assertEqual(report["native_sample_indices"], [0])
                     self.assertTrue(report["terminal_sample_in_video"])
 
+    def test_opted_views_report_layout_camera_and_only_hide_display_wall_alpha(self):
+        geoms = "".join(f'<geom name="{name}" type="box" size=".1 .1 .1" rgba=".2 .4 .6 .8"/>'
+                        for name in ("wall_main_geom", "bench_wall_geom", "geom_reach_target",
+                                     "wallpaper", "hold_wall_grip"))
+        self.xml = self.xml.replace("<worldbody>", "<worldbody>" + geoms)
+        self.metadata["model_xml_sha256"] = hashlib.sha256(self.xml.encode()).hexdigest()
+        self.save()
+        before = {path.name: path.read_bytes() for path in self.input.iterdir()}
+        original_load = render.load_recording
+        loaded = []
+
+        def load(directory):
+            result = original_load(directory)
+            loaded.append((result[0], result[0].geom_rgba.copy(), result[0].geom_contype.copy(),
+                           result[0].geom_conaffinity.copy()))
+            return result
+
+        with mock.patch.object(render, "load_recording", side_effect=load), \
+                mock.patch.object(mujoco, "Renderer", side_effect=AssertionError("No GL")), \
+                mock.patch.object(iio, "get_writer", side_effect=AssertionError("No encoder")), \
+                mock.patch.object(render.subprocess, "run", side_effect=AssertionError("No subprocess")):
+            for scene_only in (False, True):
+                for view, azimuth in (("rear", 135.), ("side", 0.), ("front", 315.)):
+                    with self.subTest(scene_only=scene_only, view=view):
+                        report = render.render_sequence(self.input, self.output, check=True,
+                                                        scene_only=scene_only, view=view)
+                        scene_width = 1280 if scene_only else 960
+                        self.assertEqual(report["scene_viewport"], [0, 0, scene_width, 720])
+                        self.assertEqual(report["sidebar"], None if scene_only else [960, 0, 320, 720])
+                        self.assertEqual(report["camera"]["azimuth_deg"], azimuth)
+                        self.assertEqual(report["camera"]["elevation_deg"], -8.)
+                        expected_hidden = ["wall_main_geom", "bench_wall_geom"] if view == "front" else []
+                        if scene_only or view != "rear":
+                            self.assertEqual(report["scene_only"], scene_only)
+                            self.assertEqual(report["view"], view)
+                            self.assertEqual(report["hidden_geoms"], expected_hidden)
+                        else:
+                            self.assertNotIn("scene_only", report)  # Preserve the legacy report schema.
+                        if view == "front":
+                            self.assertIn("display model only", report["wall_visibility_reason"])
+                            self.assertIn("input XML", report["wall_visibility_reason"])
+                        model, rgba, contype, conaffinity = loaded[-1]
+                        for name in expected_hidden:
+                            rgba[model.geom(name).id, 3] = 0.
+                        np.testing.assert_array_equal(model.geom_rgba, rgba)
+                        np.testing.assert_array_equal(model.geom_contype, contype)
+                        np.testing.assert_array_equal(model.geom_conaffinity, conaffinity)
+                        self.assertEqual(report["native_sample_indices"], [0, 1, 3, 5])
+                        self.assertTrue(report["frame_cursor_fidelity_checked"])
+                        self.assertEqual(report["physics_steps_executed"], 0)
+                        self.assertEqual(report["record_metadata"], self.metadata)
+        self.assertEqual(len({id(item[0]) for item in loaded}), 6)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in self.input.iterdir()})
+        self.assertFalse(self.output.parent.exists())
+
+    def test_scene_only_mocked_export_bypasses_sidebar_and_keeps_exact_endpoints(self):
+        renderer = mock.Mock()
+        renderer.render.return_value = np.full((720, 1280, 3), 71, dtype=np.uint8)
+        writer = mock.MagicMock()
+        writer.__enter__.return_value = writer
+        with mock.patch.object(mujoco, "Renderer", return_value=renderer) as create_renderer, \
+                mock.patch.object(iio, "get_writer", return_value=writer), \
+                mock.patch.object(render.subprocess, "run", return_value=SimpleNamespace(stdout=" V....D libx264 H.264\n")), \
+                mock.patch.object(render, "_compose", side_effect=AssertionError("No sidebar")), \
+                mock.patch.object(render, "_copy_state", wraps=render._copy_state) as copy_state, \
+                mock.patch.object(render, "_video_timing", return_value={"verified": True}) as timing:
+            report = render.render_sequence(self.input, self.output, scene_only=True, view="side")
+        self.assertEqual(create_renderer.call_args.kwargs, {"width": 1280, "height": 720})
+        self.assertEqual(renderer.update_scene.call_args.kwargs["camera"].azimuth, 0.)
+        self.assertEqual([call.args[-1] for call in copy_state.call_args_list[-6:]], [0, 1, 3, 5, 0, 6])
+        self.assertEqual(writer.append_data.call_count, 4)
+        for call in writer.append_data.call_args_list:
+            self.assertEqual(call.args[0].shape, (720, 1280, 3))
+        timing.assert_called_once_with(self.output, 30., 4, self.times[-1] - self.times[0], 1280, 720)
+        self.assertEqual(json.loads(self.output.with_suffix(".json").read_text()), report)
+        for label in ("first", "final"):
+            with Image.open(self.output.with_name("view_" + label + ".png")) as image:
+                np.testing.assert_array_equal(np.asarray(image), renderer.render.return_value)
+        renderer.close.assert_called_once()
+
+    def test_invalid_view_fails_before_loading_or_opening_outputs(self):
+        with mock.patch.object(render, "load_recording", side_effect=AssertionError("No load")), \
+                mock.patch.object(mujoco, "Renderer", side_effect=AssertionError("No GL")):
+            with self.assertRaisesRegex(ValueError, "view must be"):
+                render.render_sequence(self.input, self.output, scene_only=True, view="overhead")
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                render.main(["--input", str(self.input), "--output", str(self.output), "--view", "overhead"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertFalse(self.output.parent.exists())
+
     def test_all_native_pose_bounds_include_intermediate_and_failed_endpoint_not_just_root(self):
         model, arrays, _, _ = self.load()
         _, framing = render._camera(mujoco, model, arrays, 960, 720)
@@ -420,6 +510,15 @@ class RenderSkillSequenceTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 1)
         self.assertIn("format_version", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_cli_forwards_scene_only_and_view(self):
+        with mock.patch.object(render, "ROOT", self.directory), \
+                mock.patch.object(render, "render_sequence", return_value={}) as render_sequence, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(render.main(["--input", str(self.input), "--output", str(self.output),
+                                          "--scene-only", "--view", "front", "--check"]), 0)
+        render_sequence.assert_called_once_with(self.input, self.output.absolute(), width=1280, height=720,
+                                                fps=30., check=True, scene_only=True, view="front")
 
 
 if __name__ == "__main__":

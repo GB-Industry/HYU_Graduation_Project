@@ -254,10 +254,14 @@ def _video_timing(path, fps, frame_count, native_duration, width, height):
             "playback_speed": 1.}
 
 
-def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check=False):
+def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check=False,
+                    scene_only=False, view="rear"):
     """Check the complete display stream without GL, or export one MP4 and endpoints."""
     import mujoco
 
+    azimuths = {"rear": 135., "side": 0., "front": 315.}
+    if view not in azimuths:
+        raise ValueError("view must be rear, side or front")
     if width < 1280 or height < 720 or width % 2 or height % 2:
         raise ValueError("Use an even resolution of at least 1280x720")
     output = Path(output)
@@ -270,16 +274,27 @@ def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"Refuse to overwrite existing output: {path}")
     model, arrays, metadata, identity = load_recording(input_dir)
+    hidden_geoms = []
+    if view == "front":
+        # The high-reach fixture calls its wall bench_wall, not wall_main.
+        # Alpha changes belong only to this freshly loaded display model.
+        for geom in range(model.ngeom):
+            name = model.geom(geom).name
+            if name and (name.startswith("wall_") or name == "bench_wall_geom"):
+                model.geom_rgba[geom, 3] = 0.
+                hidden_geoms.append(name)
     cursors, indices = frame_cursor(arrays["time_s"], fps)
-    scene_width = width * 3 // 4
+    scene_width = width if scene_only else width * 3 // 4
     camera, framing = _camera(mujoco, model, arrays, scene_width, height)
+    camera.azimuth = framing["azimuth_deg"] = azimuths[view]
     display = mujoco.MjData(model)
     duration = float(arrays["time_s"][-1] - arrays["time_s"][0])
     report = {"format_version": FORMAT, "input_identity": identity, "record_metadata": metadata,
               "sampling": SAMPLING, "physics_steps_executed": 0, "dynamics_replayed": False,
               "forces_recomputed": False, "physics_certified": False, "controller_experimental": True,
               "check_only": check, "resolution": [width, height], "fps": fps,
-              "scene_viewport": [0, 0, scene_width, height], "sidebar": [scene_width, 0, width - scene_width, height],
+              "scene_viewport": [0, 0, scene_width, height],
+              "sidebar": None if scene_only else [scene_width, 0, width - scene_width, height],
               "camera": framing, "native_duration_s": duration, "video_time_offset_s": float(arrays["time_s"][0]),
               "frame_count": len(indices), "frame_cursor_time_s": cursors.tolist(),
               "native_sample_indices": indices.tolist(), "saved_state_time_s": arrays["time_s"][indices].tolist(),
@@ -287,6 +302,12 @@ def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check
               "terminal_sample_in_video": int(indices[-1]) == len(arrays["time_s"]) - 1,
               "endpoint_note": "Exact endpoints are separate PNGs; video ticks never substitute a future state.",
               "planned_duration_s": len(indices) / fps, "video_alignment": None, "artifacts": {}}
+    if scene_only or view != "rear":
+        report.update(scene_only=scene_only, view=view, hidden_geoms=hidden_geoms,
+                      wall_visibility_reason=(
+                          "Front-view occlusion removal: wall geom alpha set to zero in the freshly loaded "
+                          "display model only; holds, input XML and recorded states are unchanged."
+                          if view == "front" else "Wall visibility unchanged."))
     if check:
         for index in indices:
             _copy_state(mujoco, model, display, arrays, int(index))
@@ -302,7 +323,7 @@ def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check
         raise ValueError("imageio FFmpeg does not provide the required libx264 encoder")
     if not Path("/usr/bin/ffprobe").is_file():
         raise ValueError("/usr/bin/ffprobe is required for decoded frame-count verification")
-    # Only this display-owned model's framebuffer/clipping is changed, never XML or geometry.
+    # Framebuffer/clipping changes also belong only to the display model, never XML.
     model.vis.global_.offwidth = max(scene_width, model.vis.global_.offwidth)
     model.vis.global_.offheight = max(height, model.vis.global_.offheight)
     model.vis.map.zfar = max(model.vis.map.zfar, camera.distance * 4. / model.stat.extent)
@@ -324,7 +345,7 @@ def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check
             _copy_state(mujoco, model, display, arrays, int(index))
             renderer.update_scene(display, camera=camera, scene_option=options)
             scene = Image.fromarray(renderer.render().copy())
-            return _compose(scene, arrays, metadata, int(index), float(cursor), width, height)
+            return scene if scene_only else _compose(scene, arrays, metadata, int(index), float(cursor), width, height)
 
         with iio.get_writer(str(output), fps=fps, codec="libx264", pixelformat="yuv420p", quality=8,
                             macro_block_size=1, ffmpeg_params=["-threads", "2"]) as writer:
@@ -350,13 +371,16 @@ def main(argv=None):
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--fps", type=float, default=30.)
     parser.add_argument("--check", action="store_true", help="validate every frame cursor without GL or writing artifacts")
+    parser.add_argument("--scene-only", action="store_true", help="use the full viewport without a sidebar")
+    parser.add_argument("--view", choices=("rear", "side", "front"), default="rear")
     args = parser.parse_args(argv)
     output = args.output.absolute()
     if not output.resolve().is_relative_to((ROOT / "outputs").resolve()):
         parser.error("Output must be beneath this worktree's outputs directory")
     os.environ.setdefault("MUJOCO_GL", "egl")
     try:
-        report = render_sequence(args.input, output, width=args.width, height=args.height, fps=args.fps, check=args.check)
+        report = render_sequence(args.input, output, width=args.width, height=args.height, fps=args.fps,
+                                 check=args.check, scene_only=args.scene_only, view=args.view)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"render_skill_sequence: {error}\n")
     print(json.dumps(report, allow_nan=False))

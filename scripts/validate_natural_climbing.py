@@ -62,6 +62,25 @@ def run_worker(request):
         raise ValueError("Worker requires its exact write-ahead attempt")
     if request["sources"] != receipts.source_hashes():
         raise ValueError("Frozen natural-movement source changed before worker")
+    if request["kind"] == "render":
+        from scripts.run_reliability_tests import install_guards
+        guards = install_guards()
+        import imageio_ffmpeg
+        allowed = {Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve(), Path("/usr/bin/ffprobe").resolve()}
+        def display_children(event, args):
+            if event == "subprocess.Popen" and Path(args[0]).resolve() not in allowed:
+                guards.deny("Non-display child in offline render")
+        sys.addaudithook(display_children)
+        from scripts.render_skill_sequence import render_sequence
+        report = render_sequence(config["input"], directory / (config["view"] + ".mp4"),
+            scene_only=True, view=config["view"])
+        unchanged = request["sources"] == receipts.source_hashes()
+        receipts.write_json(directory / "result.json", dict(complete=unchanged and not guards.violations,
+            physical_success=False, visual_naturalness_verified=False, native_steps=0, native_episodes=0,
+            sources_unchanged=unchanged, guard_violations=guards.violations, guard_coverage=guards.coverage,
+            scope="Offline literal saved-state display; only FFmpeg/ffprobe child executables allowed. No physics or force refresh.",
+            display=report))
+        return
     guards = None
     if request["kind"] == "check":
         from scripts.run_reliability_tests import install_guards, install_io_fence, guard_child_processes
@@ -269,6 +288,7 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--run", action="store_true")
+    modes.add_argument("--render", action="store_true")
     modes.add_argument("--worker", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--fixture", choices=("historical", "high_reach"), default="high_reach")
@@ -277,9 +297,13 @@ def main():
     parser.add_argument("--dt", type=float, choices=(.001, .002), default=.002)
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--tests", action="store_true")
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--view", choices=("rear", "side", "front"), default="rear")
     args = parser.parse_args()
     if args.run and (args.preview or args.tests):
         parser.error("Preview/tests are nonphysical checks, not different native protocols")
+    if args.render and (args.input is None or args.preview or args.tests):
+        parser.error("Offline display requires --input and does not run preview/tests")
     receipts.runtime_identity()
     if args.worker:
         run_worker(receipts.read_receipt(args.worker))
@@ -292,6 +316,11 @@ def main():
         raise ValueError("Closed prior budget changed; do not reset or edit it")
     output = receipts.checked_output(args.output)
     config = dict(fixture=args.fixture, policy=args.policy, profile=args.profile, dt=args.dt, preview=args.preview, tests=args.tests)
+    if args.render:
+        source = args.input.resolve()
+        if not source.is_dir() or not source.is_relative_to((ROOT / "outputs").resolve()):
+            raise ValueError("Offline display requires an existing local outputs recording")
+        config.update(input=str(source), view=args.view)
     sources = receipts.source_hashes()
     producer = receipts.committed_producer() if args.run else receipts.git_commit()
     journal_path = DEVELOPMENT / "journal.json"
@@ -303,7 +332,7 @@ def main():
         journal = receipts.read_receipt(journal_path) if journal_path.exists() else dict(attempts=[], native_dispatches=0, worker_wall_s=0.)
         if any(a["state"] == "running" for a in journal["attempts"]):
             raise ValueError("Unreconciled earlier attempt; never reset its journal")
-        kind = "native" if args.run else "check"
+        kind = "native" if args.run else "render" if args.render else "check"
         identity = receipts.value_sha(dict(kind=kind, config=config, sources=sources))
         if any(a["identity"] == identity for a in journal["attempts"]):
             raise ValueError("Equivalent attempt already recorded; change source/protocol, not its directory name")

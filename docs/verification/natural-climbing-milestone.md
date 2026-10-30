@@ -171,3 +171,31 @@ The natural validator independently requires the ordered measured separation
 event for every completed coordinated hand. Fifteen guarded checks pass in
 `unit-check-v29`, including negative separation evidence and actual-history
 motor bounds. No native success is inferred from these checks.
+
+## First Qualified Natural Ascent
+
+`natural-high-reach-2ms-v6` (producer `5bedd4f`) completes all four moves without
+reset: LF -> RH -> RF -> LH. Measured pelvis rise is **88.959 mm**, with final
+0.5 s actual readiness. All 23,926 native intervals have exactly one fatigue
+update; every state/reference boundary is exact. Full source and action auditing
+finds no physical validation problems, ROM/motor violation, external/root force,
+clock error or warning. Minimum visible-rig wall clearance is 50.656 mm.
+
+Action maxima: root speed 0.07634 m/s, angular speed 0.08162 rad/s, hinge speed
+0.53447 rad/s. Actual hand capture gaps are 12.11 and 38.65 micrometres. Both
+hands have measured source separation before three-point support. The fully
+supervised worker takes 570.69 s with 206,430,208 bytes sampled peak tree RSS.
+This qualifies this baseline morphology at 2 ms only, not yet the 1 ms clock,
+second morphology or visual naturalness.
+
+The selected 51-module guarded regression passes **1,059/1,059** checks in
+`reliability-selected51-v1`. It includes the new scene-only sparse-display views;
+it is not the entire repository suite or a substitute for native validation.
+
+Offline views preserve exact recorded sample-and-hold states at 1x with separate
+exact endpoint images. Rear/side/front display options add no physics or force
+refresh. The front view hides wall alpha in the display-owned model only, with
+the exact hidden names recorded; holds and original XML remain unchanged. A
+renewed render attempt uses the same write-ahead/resource supervisor, installs
+native/actor guards before application imports and permits only the known
+FFmpeg/ffprobe child executables. Rendering is not physical certification.
