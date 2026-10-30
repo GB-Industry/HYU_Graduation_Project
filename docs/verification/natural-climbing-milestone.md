@@ -111,3 +111,17 @@ endpoint regression, strict moving-hand facing, unchanged live state, C2 palm
 endpoints and invalid/orphaned waist-goal rejection. Earlier failed geometry and
 timing checks remain in the renewed journal; they are not native runs or proof
 of completed movement. A fresh native run is still required for this correction.
+
+`natural-high-reach-2ms-v2` retains the successful first foot and reaches hand
+release, but rejects the subsequent timing join at the right elbow acceleration
+bound (9,029 native/fatigue intervals total, no physical validation problems).
+Its terminal supervisor was interrupted by the tool's 120-second timeout; an
+external monitor finished reconciliation with an explicitly recorded resource
+monitoring gap. Neither that attempt nor its native negative is promoted.
+
+The join correction checks the open-loop body clock independently of the
+hypothetical free-arm guide. The compensated arm continues from its actual
+accepted position/rate history through unchanged online shaping. Zero arm rates
+in the BODY-ONLY planning workspace are not an executed history reset. The
+combined issued body/arm knot still passes the original exact inverse-shaper
+check before every native interval.

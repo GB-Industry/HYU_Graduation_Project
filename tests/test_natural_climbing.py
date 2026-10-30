@@ -174,3 +174,27 @@ class NaturalClimbingTests(unittest.TestCase):
                        dict(reach_root_target=root, reach_waist_target={**waist, "waist_pitch": True})):
             with self.assertRaises(ValueError):
                 WholeBodyMotion(root, waist, reference_mode="timed", **kwargs)
+
+    def test_timed_body_and_compensated_arm_keep_real_rate_history(self):
+        from boulder_v1.single_hand import _shape_reference
+        from boulder_v1.foot_planning import foot_reference_goal
+        model, _, _, _, seed, _ = make_natural_fixture()
+        joints = model.actuator_trnid[:, 0]
+        qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+        arm = [model.joint("right_" + n).id for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist")]
+        arm_q, elbow = model.jnt_qposadr[arm], model.joint("right_elbow")
+        body_q = np.array([q for q in qi if q not in arm_q])
+        previous, rates = seed.copy(), np.zeros(model.nv)
+        rates[elbow.dofadr[0]] = -.063
+        for _ in range(20):
+            desired = previous.copy()
+            desired[model.joint("waist_yaw").qposadr[0]] += 1e-6
+            desired[elbow.qposadr[0]] += .2
+            shaped, _ = _shape_reference(model, desired, previous, rates, .002)
+            desired[arm_q] = shaped[arm_q]
+            goal, _, _ = foot_reference_goal(model, desired, previous, rates, .002)
+            issued, issued_rates = _shape_reference(model, goal, previous, rates, .002)
+            np.testing.assert_allclose(issued[body_q], desired[body_q], atol=1e-10)
+            self.assertLessEqual(np.max(np.abs(issued_rates[vi] - rates[vi])), .004 + 1e-10)
+            self.assertLessEqual(np.max(np.abs(issued_rates[vi])), .5 + 1e-10)
+            previous, rates = issued, issued_rates

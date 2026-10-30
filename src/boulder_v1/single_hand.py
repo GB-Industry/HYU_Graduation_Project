@@ -348,6 +348,7 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
                     reach_waist_target=dict(whole_body.reach_waist_target or whole_body.waist_target),
                     hand_normal_cone_rad=whole_body.hand_normal_cone_rad,
                     exact_timed_body=True, measured_arm_compensation=True,
+                    timed_reach_scope="Body motors only; free arm uses actual accepted history and bounded online shaping",
                     coordinated_reach=None if reach_plan is None else dict(
                         feasible=reach_plan.feasible, native_knots=len(reach_plan.qpos),
                         failure=reach_plan.failure, metadata=reach_plan.metadata))
@@ -849,8 +850,16 @@ def execute_single_hand(model, data, scene, profile, reference, manager, request
             reach_path = coordinated_reach_path(model, scene, profile, guide.qpos, intent,
                 whole_body, request.limb, request.target, frame, request.reach_s,
                 request.clearance_m, body_frames)
-            reach_plan = plan_timed_preparation(model, reach_path, request.reach_s, dt,
-                last_qref, last_qdref, history_join=True)
+            # Only body motors execute this open-loop clock. The free arm is
+            # measured-body compensated and bounded from its REAL history below;
+            # its hypothetical geometric guide is not an executable motor path.
+            timing_path = [np.asarray(p).copy() for p in reach_path]
+            for pose in timing_path:
+                pose[arm_q] = last_qref[arm_q]
+            body_rates = last_qdref.copy()
+            body_rates[model.jnt_dofadr[arm_joints]] = 0.
+            reach_plan = plan_timed_preparation(model, timing_path, request.reach_s, dt,
+                last_qref, body_rates, history_join=True)
             if not reach_plan.feasible:
                 status, reason = SingleHandStatus.PREPARATION_REFERENCE_INFEASIBLE, reach_plan.reason
                 status_failure = dict(reach_plan.failure)
