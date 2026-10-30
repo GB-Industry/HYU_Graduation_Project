@@ -1,0 +1,67 @@
+{
+  "proposal_id": "macro2-adaptive-natural-cycle-v1",
+  "status": "proposed_not_authorized",
+  "base_commit": "b20be17585041e6558db4be42f48ad0c7bb8a925",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "branch": "feat/adaptive-natural-climbing",
+  "native_authorized": false,
+  "training_authorized": false,
+  "gpu_authorized": false,
+  "scope": "One complete local development/evaluation cycle, not a separate approval per revision or run. Every ceiling is conjunctive; stop at the first exhausted ceiling.",
+  "aggregate_ceilings": {
+    "supervised_job_attempts": 48,
+    "training_attempts_including_bc_and_ablations": 12,
+    "native_episode_starts_including_failed_reset": 2048,
+    "teacher_episode_starts": 16,
+    "evaluation_episode_starts": 192,
+    "policy_decisions": 2000000,
+    "native_intervals_including_source_teacher_evaluation_and_gpu": 40000000,
+    "optimizer_updates": 20000,
+    "supervised_process_group_wall_s": 86400,
+    "summed_cpu_process_time_s": 460800,
+    "gpu_job_wall_s_including_compilation": 3600,
+    "new_artifact_bytes": 10737418240
+  },
+  "hardware_limits": {
+    "local_cpu_only_unless_gpu_pilot": true,
+    "concurrent_process_groups": 1,
+    "max_environment_workers": 4,
+    "max_learner_processes": 1,
+    "max_compute_threads_total": 6,
+    "process_tree_rss_bytes": 8589934592,
+    "gpu_device": "NVIDIA GeForce GTX 1660",
+    "gpu_device_count": 1,
+    "gpu_process_vram_bytes": 3758096384,
+    "gpu_free_reserve_bytes": 1073741824,
+    "gpu_and_cpu_training_concurrent": false
+  },
+  "per_job_wall_s": {
+    "native_validation_or_teacher_batch": 5400,
+    "training": 10800,
+    "gpu_pilot_including_compilation": 1800,
+    "nonphysical_check_or_render": 1800
+  },
+  "estimated_allocation_hours_not_extra_authority": {
+    "baseline_and_exact_teacher": 3,
+    "native_owner_throughput_and_morphology": 4,
+    "learning_nonlearning_and_ablations": 10,
+    "heldout_clock_and_video_evaluation": 5,
+    "optional_gpu_pilot": 1,
+    "contingency": 1
+  },
+  "cost_ceiling_usd": 0,
+  "paid_cloud_gpu_allowed": false,
+  "push_merge_or_destructive_migration_allowed": false,
+  "enforcement_required_before_dispatch": [
+    "Explicit user approval receipt bound to this proposal's exact SHA256; no inherited Macro 1 authority",
+    "Committed source/protocol/checkpoint identities and write-ahead job/episode/optimizer reservations",
+    "One aggregate ledger across workers, resumes, revisions, failures, teacher, benchmarks, evaluation and GPU",
+    "Count source/reset steps; no nstep batching without per-interval fatigue and physical bookkeeping",
+    "For GPU batches count the sum of attempted world-intervals, not merely kernel invocations",
+    "Charge each environment/world episode start and policy decision separately; optimizer updates mean actual optimizer.step calls, not rollout iterations",
+    "External process-tree wall/RSS supervisor plus cooperative native-tick and update checks",
+    "Charge failed/aborted launches; uncertain usage is conservatively charged, never reset/refunded silently",
+    "Complete native interval fatigue/force bookkeeping before honoring a cooperative stop",
+    "Stop all children and retain partial/negative evidence at any cap; return control for additional authority"
+  ]
+}

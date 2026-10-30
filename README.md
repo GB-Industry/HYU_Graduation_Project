@@ -2,6 +2,28 @@
 
 `Prototype v0`의 2D route proof-of-concept 다음 단계로, 승인된 프로젝트 설계의 **M0 Physics Foundation** 일부를 코드 형태로 만든 프로토타입입니다.
 
+## Macro 2 Preparation
+
+This isolated branch starts at `b20be17` and preserves the qualified four-transfer
+controller as a frozen baseline. Macro 2 targets goal-conditioned low-level motor
+learning and capability adaptation, not another high-level transfer selector.
+
+The independent baseline verifier pins historical artifacts without modifying
+them. `motor_skill.py` supplies a preparatory motor/observation/reward ABI and
+nonphysical reference bounds; **it is not yet a live Gym environment or trained
+agent**. No new native campaign, teacher collection, training or GPU physics has
+been run in this worktree. The prior native authority is not inherited.
+
+- [Architecture, experiment design and complete resource proposal](docs/superpowers/plans/2026-10-30-macro2-adaptive-natural-climbing.md).
+- [Proposed resource ceilings, not authorization](configs/macro2_resource_proposal.json).
+- [Preregistered profiles, worlds, comparisons and evaluation allocation](configs/macro2_experiment_protocol.json).
+- [Frozen baseline artifact pins](configs/macro2_baseline.json).
+
+Approval of the consolidated resource proposal is required before the new native
+owner, teacher/training experiments or GPU pilots are executed. Historical
+qualification below is not evidence that the new motor interface already works
+in native physics or improves movement quality.
+
 ## Validated Foundation
 
 The current physical foundation validates model integrity, unilateral frictional

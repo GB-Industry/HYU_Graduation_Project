@@ -1,0 +1,79 @@
+{
+  "protocol_id": "macro2-motor-skills-v1",
+  "status": "preregistered_design_not_executed",
+  "requires_proposal": "macro2-adaptive-natural-cycle-v1",
+  "training_native_dt_s": 0.002,
+  "evaluation_native_dt_s": [0.002, 0.001],
+  "policy_period_s": 0.02,
+  "gamma_per_policy_period": 0.999,
+  "seed_bank": [101, 202, 303],
+  "action": "25 normalized desired motor-reference rates and one designated-hand release/hold/capture request",
+  "motor_reference_limits": {"speed_rad_s": 0.5, "acceleration_rad_s2": 2.0},
+  "physical_limits": {"root_linear_m_s": 0.1, "root_angular_rad_s": 0.5, "hinge_rad_s": 1.0},
+  "success": {
+    "whole_route": "Measured LF RH RF LH target contacts and >=0.08 m actual pelvis rise with no reset",
+    "final_native_readiness_s": 0.5,
+    "foot_target_persistent_support_s": 0.1,
+    "foot_target_loading_evidence_s": 2.0,
+    "hand_capture": "Unchanged native geometry, speed, penetration, facing and fatigue-bounded reaction gates",
+    "hand_source_separation": "Zero applied source contacts and >0.0002 m fresh endpoint gap before free-hand support credit",
+    "continuity": "Skill changes do not reset native state, motor references/rates, fatigue or physical event timers",
+    "loading_timers": "Measured contact persistence can overlap later supported movement; no fabricated elapsed time",
+    "protocol_labels": ["frozen_legacy_per_transfer_readiness", "new_continuous_skill_handoff_final_readiness"]
+  },
+  "comparators": [
+    "frozen_b20be17_reference_impedance",
+    "nonlearning_cached_teacher_or_event_conditioned_motor_baseline",
+    "new_exact_teacher_bc_only",
+    "goal_conditioned_motor_ppo_from_scratch",
+    "goal_conditioned_motor_bc_plus_ppo",
+    "explicit_profile_channel_ablation_actual_motor_limits_remain_visible"
+  ],
+  "profile_scales_relative_to_ClimberProfile_defaults": {
+    "train_baseline": {},
+    "train_compact": {"upper_arm_length": 0.98, "forearm_length": 0.98, "thigh_length": 0.98, "shin_length": 0.98},
+    "train_long_leg": {"thigh_length": 1.02, "shin_length": 1.02},
+    "train_lower_capacity": {"strength_scale": 0.9, "grip_capacity": 0.85},
+    "validation_proportion": {"upper_arm_length": 1.01, "forearm_length": 0.99, "thigh_length": 0.99, "shin_length": 1.01, "strength_scale": 0.95, "grip_capacity": 0.9},
+    "test_arm_ratio": {"upper_arm_length": 1.04, "forearm_length": 0.97},
+    "test_leg_ratio": {"thigh_length": 0.97, "shin_length": 1.04},
+    "test_capacity": {"mass_scale": 1.05, "strength_scale": 0.8, "grip_capacity": 0.65},
+    "known_longer_regression": {"upper_arm_length": 1.05, "forearm_length": 1.05, "thigh_length": 1.05, "shin_length": 1.05}
+  },
+  "worlds_fixed_independently_of_profile": {
+    "train_nominal": {"hand_target_delta_xyz_m": [0, 0, 0], "foot_target_delta_xyz_m": [0, 0, 0], "foot_friction": 0.9, "hand_quality": 1.0},
+    "train_bias": {"hand_target_delta_xyz_m": [0.01, 0, 0], "foot_target_delta_xyz_m": [-0.01, 0, 0], "foot_friction": 0.9, "hand_quality": 0.85},
+    "train_lower": {"hand_target_delta_xyz_m": [0, 0, -0.01], "foot_target_delta_xyz_m": [0, 0, -0.005], "foot_friction": 0.8, "hand_quality": 1.0},
+    "validation_offset": {"hand_target_delta_xyz_m": [-0.005, 0, 0.005], "foot_target_delta_xyz_m": [0.005, 0, 0], "foot_friction": 0.85, "hand_quality": 0.9},
+    "test_high": {"hand_target_delta_xyz_m": [0, 0, 0.02], "foot_target_delta_xyz_m": [0, 0, 0.01], "foot_friction": 0.9, "hand_quality": 1.0},
+    "test_side": {"hand_target_delta_xyz_m": [0.025, 0, 0], "foot_target_delta_xyz_m": [-0.02, 0, 0], "foot_friction": 0.9, "hand_quality": 1.0},
+    "test_contact": {"hand_target_delta_xyz_m": [0, 0, 0], "foot_target_delta_xyz_m": [0, 0, 0], "foot_friction": 0.65, "hand_quality": 0.7}
+  },
+  "heldout_banks": {
+    "profile_only": [["test_arm_ratio", "train_nominal"], ["test_leg_ratio", "train_nominal"], ["test_capacity", "train_nominal"], ["test_leg_ratio", "train_bias"]],
+    "world_only": [["train_baseline", "test_high"], ["train_baseline", "test_side"], ["train_baseline", "test_contact"], ["train_compact", "test_high"]],
+    "joint": [["test_arm_ratio", "test_high"], ["test_leg_ratio", "test_side"], ["test_capacity", "test_contact"], ["test_arm_ratio", "test_contact"]]
+  },
+  "known_regression_training_allowed_not_blind_heldout": true,
+  "evaluation_allocation": {
+    "episode_start_caps": {"baseline_preservation": 4, "validation_selection": 24, "heldout": 96, "known_challenge": 24, "negative_counterexamples": 16, "throughput_or_gpu_parity": 24, "reserve": 4},
+    "heldout_matrix": {"deterministic_families": 2, "cells": 12, "deterministic_clocks": 2, "selected_learned_family": 1, "selected_learned_seeds": 3, "learned_primary_clock_s": 0.002},
+    "learned_1ms_confirmation_cells": [["test_arm_ratio", "train_nominal"], ["train_baseline", "test_high"], ["train_baseline", "test_contact"], ["test_leg_ratio", "test_side"]],
+    "scope": "All six comparator families are validation candidates, NOT a six-family by three-seed by two-clock full heldout cross product. Freeze one learned family using validation; evaluate its three seeds on all 12 cells at 2ms and these four cells at 1ms. Two deterministic families cover all12cells/bothclocks. Total heldout starts 48+36+12=96; failed starts consume the same cap. Partial coverage is reported, never silently reallocated based on heldout outcomes."
+  },
+  "selection": "Validation only, freeze checkpoints before heldout evaluation; no heldout-driven tuning or frame/timestep splits",
+  "report_all_source_admission_failures_and_local_controller_rejections": true,
+  "quality": {
+    "matched_initial_conditions_and_goal_contract_required": true,
+    "duration_improvement_target_fraction": 0.25,
+    "filtered_jerk_rms_improvement_target_fraction": 0.15,
+    "jerk_filter_physical_window_s": 0.05,
+    "report_raw_jerk_and_filter_definition": true,
+    "mechanical_work_increase_target_max_fraction": 0.1,
+    "safety_violations_reported_not_hidden_by_projection": true,
+    "report_native_policy_reset_contact_optimizer_and_wall_throughput_separately": true
+  },
+  "gpu_gate": "CPU MuJoCo remains oracle; require model/grip activation/force-epoch/friction/ROM parity and end-to-end learner throughput including compilation and transfers",
+  "dynamic_skills": "Defer dyno/deadpoint and physical safety-limit expansion; this budget targets safe continuous motor skills first",
+  "fallback": "Select on validation evidence; retain frozen controller if learned/hybrid alternatives do not improve the declared safety-quality tradeoff"
+}
