@@ -533,6 +533,7 @@ class MotorEnv(gym.Env):
                 "duration_s": self.initial_static["duration_s"], "fatigue_intervals": self._fatigue_start},
             handoff_protocol="motor_event_handoff_actual_readiness_0.5s_reference_history_retained", controller_qualified=False,
             terminal_reference_speed_max_rad_s=float(np.max(np.abs(np.asarray(self.qd_ref)[self._vi]))),
+            readiness=asdict(self._tracker.evidence),
             native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None),
             feedforward_scope=getattr(getattr(self.feedforward_provider, "__self__", None), "scope", "external bounded motor prior")
                 if self.feedforward_provider is not None else "cadenced measured-posture support estimate")

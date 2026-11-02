@@ -1,0 +1,315 @@
+"""Small CPU residual BC/PPO model. Native control remains in MotorEnv.
+
+The policy samples residual REQUESTS. The deterministic guide composition and
+native motor projection are environment transforms, not policy likelihoods.
+Only executed causal teacher actions supply BC labels; no sparse torque relabel.
+"""
+import hashlib
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from torch import nn
+from torch.distributions import Normal
+
+from .motor_skill import OBSERVATION_SHAPES, MotorSkillSpec
+from .motor_teacher import CommandGuide
+
+KEYS = tuple(OBSERVATION_SHAPES)
+
+
+def physical_scales():
+    values = {key: np.ones(shape, dtype=np.float32) for key, shape in OBSERVATION_SHAPES.items()}
+    for key in ("joint_position", "reference_position", "joint_ranges"):
+        values[key][...] = math.pi
+    values["gravity_body"][...] = 9.81
+    values["motor_limits"][...] = 200.
+    values["capabilities"][-3:] = (850., .01, .05)
+    values["hand_state"][:, :2] = 850.
+    values["foot_state"][:, 0] = 800.
+    values["foot_state"][:, 1] = .01
+    values["contact_timers"][...] = 10.
+    values["clocks"][...] = (20., 10., 60.)
+    return flatten(values)
+
+
+def flatten(obs):
+    value = np.concatenate([np.asarray(obs[k], dtype=np.float32).ravel() for k in KEYS])
+    if not np.isfinite(value).all():
+        raise ValueError("Nonfinite policy observations")
+    return value
+
+
+class ResidualPolicy(nn.Module):
+    def __init__(self, mean, scale, units=None, feature_mask=None):
+        super().__init__()
+        mean, scale = torch.as_tensor(mean, dtype=torch.float32), torch.as_tensor(scale, dtype=torch.float32)
+        if mean.ndim != 1 or scale.shape != mean.shape or not torch.isfinite(mean).all() or not torch.all(scale > 0):
+            raise ValueError("Invalid frozen training-only normalization")
+        self.register_buffer("obs_mean", mean)
+        self.register_buffer("obs_scale", scale)
+        self.register_buffer("physical_scale", torch.ones_like(mean) if units is None else torch.as_tensor(units, dtype=torch.float32))
+        self.register_buffer("feature_mask", torch.ones_like(mean) if feature_mask is None else torch.as_tensor(feature_mask, dtype=torch.float32))
+        self.actor = nn.Sequential(nn.Linear(len(mean), 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh(), nn.Linear(64, 25))
+        self.critic = nn.Sequential(nn.Linear(len(mean), 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh(), nn.Linear(64, 1))
+        nn.init.zeros_(self.actor[-1].weight)
+        nn.init.zeros_(self.actor[-1].bias)
+        self.log_std = nn.Parameter(torch.full((25,), math.log(.001)))
+
+    def features(self, obs):
+        return torch.clamp((obs / self.physical_scale - self.obs_mean) / self.obs_scale, -10., 10.) * self.feature_mask
+
+    def distribution(self, obs):
+        mean = self.actor(self.features(obs))
+        return Normal(mean, self.log_std.clamp(-9., -2.).exp())
+
+    def value(self, obs):
+        return self.critic(self.features(obs)).squeeze(-1)
+
+    def log_prob(self, obs, latent):
+        correction = 2. * (math.log(2.) - latent - torch.nn.functional.softplus(-2. * latent))
+        return (self.distribution(obs).log_prob(latent) - correction).sum(-1)
+
+    @torch.no_grad()
+    def request(self, obs, *, sample=False):
+        vector = torch.from_numpy(flatten(obs))[None, :]
+        distribution = self.distribution(vector)
+        latent = distribution.sample() if sample else distribution.mean
+        residual = latent.tanh()[0].numpy().copy()
+        return residual, latent[0].numpy().copy(), float(self.log_prob(vector, latent)[0]), float(self.value(vector)[0])
+
+
+def compose(nominal, residual):
+    nominal, residual = np.asarray(nominal, dtype=np.float32), np.asarray(residual, dtype=np.float32)
+    if nominal.shape != (26,) or residual.shape != (25,) or not np.isfinite(residual).all() or np.any(np.abs(residual) > 1.):
+        raise ValueError("Invalid residual request")
+    action = nominal.copy()
+    action[:25] = np.clip(action[:25] + 2. * residual, -1., 1.)
+    action[-1] = 0.  # This learned skill is LF only; hand control is not trained.
+    return action
+
+
+def save(path, policy, metadata):
+    path = Path(path)
+    if path.exists():
+        raise FileExistsError(path)
+    torch.save(dict(format_version="motor_residual_policy_v1", state_dict=policy.state_dict(),
+        metadata=metadata, observation_keys=list(KEYS)), path)
+
+
+def load(path, expected_sha):
+    path = Path(path)
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha:
+            raise ValueError("Checkpoint identity changed")
+    value = torch.load(path, map_location="cpu", weights_only=True)
+    if value["format_version"] != "motor_residual_policy_v1" or tuple(value["observation_keys"]) != KEYS:
+        raise ValueError("Incompatible policy ABI")
+    state = value["state_dict"]
+    policy = ResidualPolicy(state["obs_mean"], state["obs_scale"], state["physical_scale"], state["feature_mask"])
+    policy.load_state_dict(state, strict=True)
+    policy.eval()
+    return policy, value["metadata"]
+
+
+def advantages(rewards, values, discounts, terminals, bootstrap, lam=.98):
+    result = np.zeros(len(rewards), dtype=np.float64)
+    following, carry = float(bootstrap), 0.
+    for i in range(len(rewards) - 1, -1, -1):
+        alive = 0. if terminals[i] else 1.
+        duration_fraction = math.log(discounts[i]) / math.log(.999)
+        delta = rewards[i] + discounts[i] * alive * following - values[i]
+        carry = delta + discounts[i] * (lam ** duration_fraction) * alive * carry
+        result[i], following = carry, values[i]
+    returns = result + np.asarray(values)
+    if not np.isfinite(result).all() or not np.isfinite(returns).all():
+        raise ValueError("Nonfinite duration-consistent GAE")
+    return result, returns
+
+
+def train_bc(job, budget):
+    """Offline fit to ONE executed LF teacher, not environment generalization."""
+    torch.set_num_threads(1)
+    torch.manual_seed(101)
+    config = job["config"]
+    teacher = Path(config["dataset"])
+    protocol = json.loads((Path(__file__).resolve().parents[2] / "configs/macro2_resume_learning_protocol_v2.json").read_text())
+    if teacher.name != protocol["qualified_teacher_job"] or config["dataset_files"]["result.json"] != protocol["teacher_result_sha256"] \
+            or config["dataset_files"]["causal_transitions.npz"] != protocol["teacher_transitions_sha256"]:
+        raise ValueError("BC is bound to the independently qualified causal teacher")
+    result = json.loads((teacher / "result.json").read_text())
+    if (not result.get("complete") or not result.get("sources_unchanged") or not result.get("foot_success")
+            or not result.get("physical_success") or result.get("problems")
+            or result.get("native_steps") != result.get("fatigue_updates")):
+        raise ValueError("No qualified causal LF teacher")
+    for filename, digest in config["dataset_files"].items():
+        with (teacher / filename).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("Teacher data identity changed")
+    baseline = Path(config["guide"])
+    guide = CommandGuide(baseline, expected_sha256=config["guide_sha256"], expected_bundle=config["guide_files"])
+    with np.load(teacher / "causal_transitions.npz", allow_pickle=False) as data:
+        observations = [{key: data["obs__" + key][i] for key in KEYS} for i in range(len(data["actions"]))]
+        x = np.stack([flatten(o) for o in observations])
+        actions = data["actions"].astype(np.float32)
+        rewards = data["rewards"].copy()
+        terminals = data["terminated"].copy()
+    spec = MotorSkillSpec(timestep_s=.002, episode_s=16.)
+    fake = SimpleNamespace(_move_index=0, _task_moves=1, spec=spec, data=SimpleNamespace(time=2.))
+    nominal = []
+    for i, row in enumerate(result["decisions"]):
+        fake.data.time = (result["physical_metrics"]["source"]["end_time_s"] if i == 0
+            else result["decisions"][i - 1]["info"]["native_time_s"])
+        nominal.append(guide.nominal_action(fake))
+    nominal = np.stack(nominal)
+    targets = (actions[:, :25] - nominal[:, :25]) / 2.
+    if len(x) != len(result["decisions"]) or not np.isfinite(targets).all() or np.any(np.abs(targets) > 1.000001):
+        raise ValueError("Causal action/composition label mismatch")
+    reconstructed = np.clip(nominal[:, :25] + 2. * targets, -1., 1.)
+    if not np.allclose(reconstructed, actions[:, :25], rtol=0., atol=2e-7):
+        raise ValueError("Residual labels do not reconstruct executed requests")
+    # Temporal blocks are an imitation diagnostic ONLY, never physical holdouts.
+    validation = (np.arange(len(x)) // 32) % 5 == 0
+    train = ~validation
+    if not terminals[-1] or np.any(terminals[:-1]) or any(not row["info"]["observation_valid"] for row in result["decisions"]):
+        raise ValueError("Require one complete, available causal teacher episode")
+    units = physical_scales()
+    normalized = x / units
+    mean = normalized[train].mean(0)
+    spread = normalized[train].std(0)
+    scale = np.maximum(spread, .05)
+    policy = ResidualPolicy(mean, scale, units, spread >= 1e-6)
+    # Cheap numerical identities precede real optimizer calls.
+    _, check_returns = advantages([1., 2.], [.5, .75], [.999, .9995], [False, True], 99., lam=1.)
+    if not np.allclose(check_returns, [1. + .999 * 2., 2.], rtol=0., atol=1e-10):
+        raise ValueError("Terminal/duration GAE identity failed")
+    # A constant training channel has supplied no evidence for a learned
+    # dependency. Do not generalize via its random, untrained initial weights.
+    constant = torch.from_numpy(spread < 1e-6)
+    with torch.no_grad():
+        policy.actor[0].weight[:, constant] = 0.
+        policy.critic[0].weight[:, constant] = 0.
+    tensor, labels = torch.from_numpy(x), torch.from_numpy(targets)
+    dt = [row["info"]["elapsed_s"] for row in result["decisions"]]
+    discounts = np.array([spec.discount(value) for value in dt])
+    _, returns = advantages(rewards, np.zeros(len(x)), discounts, terminals, 0., lam=1.)
+    returns = torch.tensor(returns, dtype=torch.float32)
+    weights = torch.tensor(np.where(np.linalg.norm(actions[:, :25], axis=1) > .005, 1., .1), dtype=torch.float32)
+    joint_weights = torch.ones(25)
+    joint_weights[[7, 12, 16, 22]] = 5.
+    optimizer = torch.optim.Adam(policy.parameters(), lr=3e-4)
+    rng = np.random.default_rng(101)
+    with torch.no_grad():
+        initial = float(((policy.distribution(tensor).mean.tanh() - labels) ** 2).mean())
+    history, best, best_state, best_step = [], float("inf"), None, 0
+    for update in range(config.get("updates", 2000)):
+        indices = rng.choice(np.flatnonzero(train), size=min(128, int(train.sum())), replace=True)
+        idx = torch.tensor(indices)
+        prediction = policy.distribution(tensor[idx]).mean.tanh()
+        actor_loss = (((prediction - labels[idx]) ** 2) * joint_weights).mean(-1)
+        actor_loss = (actor_loss * weights[idx]).mean()
+        value_loss = ((policy.value(tensor[idx]) - returns[idx]) ** 2).mean()
+        loss = actor_loss + .1 * value_loss
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        if not torch.isfinite(loss) or any(p.grad is not None and not torch.isfinite(p.grad).all() for p in policy.parameters()):
+            raise ValueError("Nonfinite BC gradients/loss")
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.)
+        budget.charge("optimizer_updates")
+        optimizer.step()
+        if update % 100 == 0 or update + 1 == config.get("updates", 2000):
+            with torch.no_grad():
+                error = (policy.distribution(tensor).mean.tanh() - labels) ** 2
+                validation_loss = float(error[validation].mean())
+                history.append(dict(update=update + 1, train_mse=float(error[train].mean()), validation_mse=validation_loss))
+                if validation_loss < best:
+                    best = validation_loss
+                    best_step = update + 1
+                    best_state = {k: v.detach().clone() for k, v in policy.state_dict().items()}
+    policy.load_state_dict(best_state)
+    path = Path(job["output"]) / "policy.pt"
+    metadata = dict(training="residual_bc_plus_supervised_teacher_value", native_training_episodes=0,
+        teacher=str(teacher), guide=str(baseline), updates=budget.actual["optimizer_updates"],
+        selected_update=best_step, constant_input_columns_zeroed=int(constant.sum()),
+        constant_training_capability_channels_are_not_learned=True,
+        skills=["LEFT_FOOT"], physical_generalization_verified=False,
+        action_semantics="tanh Gaussian residual requests; full rate=clip(nominal velocity+2*residual); native projection is environmental")
+    save(path, policy, metadata)
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    restored, _ = load(path, digest)
+    with torch.no_grad():
+        final_predictions = policy.distribution(tensor).mean.tanh()
+        if not torch.equal(final_predictions, restored.distribution(tensor).mean.tanh()):
+            raise ValueError("Checkpoint prediction round trip failed")
+    return dict(complete=True, training=True, kind="BC", initial_residual_mse=initial,
+        final_residual_mse=float(((final_predictions - labels) ** 2).mean()), history=history,
+        output_change_rms=float(torch.sqrt((final_predictions ** 2).mean())),
+        policy_sha256=digest, checkpoint=str(path), metadata=metadata, native_steps=0,
+        scope="One-trajectory supervised fit. Native policy performance and generalization are NOT inferred.")
+
+
+class PPOContinuation:
+    """One continuous native episode; no autoreset to fill a rollout buffer."""
+    def __init__(self, policy, budget):
+        self.policy, self.budget, self.buffer, self.history = policy, budget, [], []
+        self.optimizer = torch.optim.Adam([
+            dict(params=list(policy.actor.parameters()) + [policy.log_std], lr=2e-6),
+            dict(params=policy.critic.parameters(), lr=1e-4)])
+        self.spec = MotorSkillSpec()
+
+    def record(self, observation, latent, logp, value, reward, elapsed, terminal, next_observation):
+        if elapsed <= 0:
+            raise ValueError("No zero-time PPO transition is admitted")
+        self.buffer.append((flatten(observation), latent, logp, value, reward, self.spec.discount(elapsed), terminal))
+        if len(self.buffer) >= 128 or terminal:
+            self.update(next_observation, terminal)
+
+    def update(self, next_observation, terminal):
+        if not self.buffer:
+            return
+        values = np.array([r[3] for r in self.buffer])
+        with torch.no_grad():
+            bootstrap = 0. if terminal else float(self.policy.value(torch.from_numpy(flatten(next_observation))[None, :])[0])
+        adv, returns = advantages([r[4] for r in self.buffer], values, [r[5] for r in self.buffer],
+            [r[6] for r in self.buffer], bootstrap)
+        x = torch.tensor(np.stack([r[0] for r in self.buffer]))
+        z = torch.tensor(np.stack([r[1] for r in self.buffer]), dtype=torch.float32)
+        old = torch.tensor([r[2] for r in self.buffer], dtype=torch.float32)
+        target = torch.tensor(returns, dtype=torch.float32)
+        normalized = torch.tensor((adv - adv.mean()) / max(adv.std(), 1e-6), dtype=torch.float32)
+        with torch.no_grad():
+            replay = float(torch.max(torch.abs(self.policy.log_prob(x, z) - old)))
+        if replay > .02:
+            raise ValueError("On-policy old log probabilities do not reproduce: " + str(replay))
+        updates, max_kl = 0, 0.
+        for _ in range(2):
+            for idx in torch.randperm(len(x)).split(64):
+                ratio = torch.exp(self.policy.log_prob(x[idx], z[idx]) - old[idx])
+                actor_loss = -torch.minimum(ratio * normalized[idx], ratio.clamp(.9, 1.1) * normalized[idx]).mean()
+                value_loss = ((self.policy.value(x[idx]) - target[idx]) ** 2).mean()
+                loss = actor_loss + .5 * value_loss
+                self.optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                if not torch.isfinite(loss) or any(p.grad is not None and not torch.isfinite(p.grad).all() for p in self.policy.parameters()):
+                    raise ValueError("Nonfinite PPO loss/gradients")
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), .5)
+                self.budget.charge("optimizer_updates")
+                self.optimizer.step()
+                updates += 1
+                with torch.no_grad():
+                    log_ratio = self.policy.log_prob(x, z) - old
+                    kl = float(((log_ratio.exp() - 1.) - log_ratio).mean())
+                if not math.isfinite(kl):
+                    raise ValueError("Nonfinite PPO KL")
+                max_kl = max(max_kl, kl)
+                if kl > .02:
+                    break
+            if max_kl > .02:
+                break
+        self.history.append(dict(transitions=len(x), optimizer_calls=updates, old_logp_replay_max_error=replay,
+            maximum_sampled_kl=max_kl, bootstrap=bootstrap, terminal=bool(terminal)))
+        self.buffer.clear()

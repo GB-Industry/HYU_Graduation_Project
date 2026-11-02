@@ -86,6 +86,7 @@ class CommandGuide:
         self.scope = ("current native-pose support torque estimate with explicit unload/load blending"
             if support_feedback else "cached motor torque prior, NOT measured contact forces")
         self._index, self._start = None, None
+        self._source_offset = None
         for array in (self.times, self.positions, self.ff):
             array.flags.writeable = False
 
@@ -105,6 +106,9 @@ class CommandGuide:
     def action(self, env):
         time = self.time(env, env.spec.policy_period_s)
         target = self.sample(self.positions, time)
+        if self._source_offset is None:
+            self._source_offset = np.asarray(env.reference.qpos)[env._qi] - self.positions[0]
+        target = target + self._source_offset
         if self.cartesian_feedback:
             target = self.correct_world_targets(env, target, time)
         action = rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], target,
@@ -114,6 +118,13 @@ class CommandGuide:
             if release is not None and self.time(env) >= release:
                 action[-1] = 1. if env._released else -1.
         return action.astype(np.float32)
+
+    def nominal_action(self, env):
+        """Cheap guide velocity only. No world Jacobian or pose-error teacher."""
+        now = self.time(env)
+        future = self.time(env, env.spec.policy_period_s)
+        rate = (self.sample(self.positions, future) - self.sample(self.positions, now)) / env.spec.policy_period_s
+        return np.r_[np.clip(2. * rate, -1., 1.), 0.].astype(np.float32)
 
     def correct_world_targets(self, env, target, time):
         """One local Jacobian correction, NOT IK admission or root actuation.

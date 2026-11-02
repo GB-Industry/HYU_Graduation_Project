@@ -304,9 +304,10 @@ class Supervisor:
             record = self.get(identity)
             reason = record.get("watchdog_stop") or error
             code = None if worker is None else worker.returncode
+            files = {name: sha(directory / name) for name in ("result.json", "failure.json", "policy.pt") if (directory / name).exists()}
             result = self.close(identity, "succeeded" if code == 0 and not reason else "failed", verified_end=clean,
                 details=dict(returncode=code, reason=reason, peak_total_rss_bytes=record.get("peak_total_rss_bytes", 0),
-                    hard_limit=record.get("hard_limit", False)))
+                    hard_limit=record.get("hard_limit", False), files=files))
             write(directory / "supervisor.json", result)
         return result
 
@@ -403,6 +404,8 @@ class WorkerBudget:
         def step(model, data, *args, **kwargs):
             if args or kwargs:
                 raise ValueError("Only one native interval per owned call")
+            if self.actual["episodes"] <= 0:
+                raise RuntimeError("Native stepping requires a charged episode start")
             self.charge("native_intervals")
             return original(model, data)
         with patch.object(mujoco, "mj_step", step):

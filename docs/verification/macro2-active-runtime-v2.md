@@ -173,3 +173,43 @@ New TOUCHDOWN/NATIVE_SUPPORT/LOAD_COMPLETE events retain the measured evidence;
 a unit counterexample proves that low-force contact does not grant acquisition.
 Forty-five guarded checks pass. No failed teacher is promoted and no learner
 has been trained while the movement gate is unresolved.
+
+## Qualified Motor Skill And Learning Gate
+
+Job `483b5f75b8a94b02933c26505744ce3f` completes the LF motor skill: source
+separation 5.574 s, actual touchdown 10.522 s at 0.566 N, both-epoch support
+above 5 N at 10.828 s, acquisition 10.928 s, and two seconds uninterrupted
+loading plus actual readiness at 12.828 s. All 6,414 native/fatigue intervals
+match; physical audit problems are empty. It uses 144.755 s and slot nine.
+The actual 542 pre-action observation/request transitions are now legitimate
+causal supervision. No sparse torque/action relabeling is used.
+
+Movement duration is 10.828 s versus the frozen LF primitive's 11.556 s, but
+the new event handoff retains a nonzero 0.06493 rad/s reference rather than the
+legacy stopped-reference seam. Actual readiness and stricter continuous >5 N
+loading still hold. The difference is **not evidence of learning benefit,
+whole-route speedup or naturalness**; this successful controller is nonlearning.
+
+`configs/macro2_resume_learning_protocol_v2.json` preregisters the remaining
+three native slots before training: BASE BC validation, one continuous BASE
+BC-initialized PPO collection, then the known +5% regression with the strongest
+qualified candidate selected only from BASE evidence. This is not the old broad
+held-out grid and the known regression is not blind. No thirteenth native start
+is permitted, even if much of the 24-hour compute budget remains.
+
+The CPU policy learns 25 residual rate requests over cached guide velocities.
+No teacher Jacobian is called for learned action selection. Its tanh-Gaussian
+request density is separate from full-rate clipping/native projection. BC uses
+actual executed requests transformed into residual coordinates; temporal blocks
+are imitation-fit diagnostics only. Physical unit scaling and training-only
+normalization mask unvaried channels rather than extrapolating random weights;
+one-profile data cannot establish learned capability-channel conditioning.
+
+The PPO pilot uses actual-duration discount and lambda, checks old log-probability
+replay and finite gradients, and continues one native episode without autoreset
+or physics/reference resets between updates. Optimizer calls are charged before
+execution. Final checkpoint evaluation is distinct from on-policy collection;
+training return is not an independent frozen-policy test. Checkpoint/result file
+hashes are now recorded at supervisor completion for new jobs, without changing
+earlier ledger records. Forty-five guarded owner checks remain passing; neural
+training and native policy performance are still pending at this source freeze.

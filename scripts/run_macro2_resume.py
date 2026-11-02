@@ -125,9 +125,21 @@ def probe(job, budget):
         from dataclasses import replace
         profile = replace(profile, name="known_longer_regression", upper_arm_length=profile.upper_arm_length * 1.05,
             forearm_length=profile.forearm_length * 1.05, thigh_length=profile.thigh_length * 1.05, shin_length=profile.shin_length * 1.05)
-    budget.charge("teacher" if job["kind"] == "teacher" else "evaluation")
+    if job["kind"] != "training":
+        budget.charge("teacher" if job["kind"] == "teacher" else "evaluation")
     env = MotorEnv(budget=budget, profile=profile, spec=MotorSkillSpec(timestep_s=config["dt"], episode_s=16. if config["mode"] == "first_foot" else 60.),
         mode=config["mode"], record_intervals=True, feedforward_provider=None if guide is None else guide.feedforward)
+    policy = ppo = None
+    if config.get("policy"):
+        import torch
+        from boulder_v1.motor_learning import load, compose, PPOContinuation, flatten, save
+        torch.set_num_threads(1)
+        torch.manual_seed(101)
+        policy, policy_metadata = load(config["policy"], config["policy_sha256"])
+        if config["mode"] != "first_foot" or guide is None:
+            raise ValueError("The trained policy is explicitly the LF residual skill only")
+        if config.get("algorithm") == "ppo":
+            ppo = PPOContinuation(policy, budget)
     recorder, audit, meter = SparseRecorder(env), _AuditSession(env), QualityMeter(env)
     rows, info, error = [], {}, None
     observations, next_observations, actions, rewards, terminals = [], [], [], [], []
@@ -144,8 +156,17 @@ def probe(job, budget):
                 with meter.observe("actions", moving_limb=None if env.goal is None else env.goal[0]), \
                         patch.object(owner_module, "compute_pose_control", runtime.compute_pose_control):
                     before = {k: v.copy() for k, v in obs.items()}
-                    action = np.zeros(26) if guide is None else guide.action(env)
+                    latent = old_logp = old_value = residual = None
+                    if policy is not None:
+                        residual, latent, old_logp, old_value = policy.request(obs, sample=ppo is not None)
+                        action = compose(guide.nominal_action(env), residual)
+                    else:
+                        action = np.zeros(26) if guide is None else guide.action(env)
                     obs, reward, terminal, truncated, info = env.step(action)
+                    if policy is not None:
+                        info.update(requested_residual=tuple(residual), latent_request=tuple(latent),
+                            old_log_probability=old_logp, old_value=old_value,
+                            policy_action_scope="Residual request likelihood; clipped full rate and native projection are environment mappings")
                     observations.append(before)
                     next_observations.append({k: v.copy() for k, v in obs.items()})
                     actions.append(action.copy())
@@ -154,6 +175,10 @@ def probe(job, budget):
                     rows.append(dict(index=index, reward=reward, info=value(info)))
                     if not env.observation_space.contains(obs):
                         raise ValueError("Native observation outside declared Gym ABI")
+                    if ppo is not None:
+                        if not info["observation_valid"] or info["elapsed_s"] <= 0.:
+                            raise ValueError("Unavailable or zero-time rollout is not admitted to PPO")
+                        ppo.record(before, latent, old_logp, old_value, reward, info["elapsed_s"], terminal, obs)
                     if terminal or truncated:
                         break
     except Exception as exc:
@@ -179,12 +204,22 @@ def probe(job, budget):
             **{"obs__" + k: np.array([o[k] for o in observations]) for k in observations[0]},
             **{"next__" + k: np.array([o[k] for o in next_observations]) for k in observations[0]},
             actions=np.asarray(actions), rewards=np.asarray(rewards), terminated=np.asarray(terminals))
+    learning = None
+    if ppo is not None:
+        checkpoint = Path(job["output"]) / "policy.pt"
+        save(checkpoint, policy, dict(policy_metadata, continuation="one_episode_on_policy_ppo",
+            optimizer_calls=budget.actual["optimizer_updates"], numerical_error=error))
+        learning = dict(checkpoint=str(checkpoint), policy_sha256=account.sha(checkpoint),
+            optimizer_calls=budget.actual["optimizer_updates"], rollout_updates=ppo.history,
+            scope="On-policy collection is training evidence, not an independent frozen-policy evaluation")
     return value(dict(complete=error is None, physical_success=success, mode=config["mode"], hold_success=success and config["mode"] == "hold",
         climb_success=success and config["mode"] == "route", error=error, problems=problems, final_info=info,
         foot_success=success and config["mode"] == "first_foot", causal_transition_count=len(actions),
+        learning=learning, deployed_policy_metadata=None if policy is None else policy_metadata,
         native_steps=audit._native_steps, fatigue_updates=audit._updates, decisions=rows, events=getattr(env, "events", []),
         physical_metrics=metrics, quality=meter.summary(), scope="New 50Hz motor-owner execution; HOLD/first_foot are not full climbing",
-        guide_scope=None if guide is None else "New requested rate actions were actually executed; cached hinge torque prior is nonlearning control"))
+        guide_scope=None if guide is None else guide.scope,
+        learned_action_scope=None if policy is None else "25 learned residual motor-rate requests over cached guide velocity; no teacher Jacobian in action selection"))
 
 
 def worker(request):
@@ -194,6 +229,10 @@ def worker(request):
     try:
         if job["kind"] == "check":
             result = tests()
+        elif job["kind"] == "training" and job["config"].get("algorithm") == "bc":
+            with budget.native_guard():
+                from boulder_v1.motor_learning import train_bc
+                result = train_bc(job, budget)
         else:
             with budget.native_guard():
                 result = reproduce(job, budget) if job["kind"] == "baseline" else probe(job, budget)
@@ -211,7 +250,7 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--recover", action="store_true")
-    parser.add_argument("--kind", choices=("check", "baseline", "native", "teacher"))
+    parser.add_argument("--kind", choices=("check", "baseline", "native", "teacher", "bc", "ppo"))
     parser.add_argument("--dt", type=float, choices=(.001, .002), default=.002)
     parser.add_argument("--mode", choices=("hold", "route", "first_foot"), default="hold")
     parser.add_argument("--guide", type=Path)
@@ -219,6 +258,9 @@ def main():
     parser.add_argument("--support-feedback", action="store_true")
     parser.add_argument("--cartesian-feedback", action="store_true")
     parser.add_argument("--landing-load", action="store_true")
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--policy", type=Path)
+    parser.add_argument("--updates", type=int, default=4000)
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -236,6 +278,23 @@ def main():
     producer = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     quota = dict.fromkeys(account.COUNTERS, 0)
     config = dict(dt=args.dt, mode=args.mode, longer=args.longer, decisions=args.decisions)
+    if args.kind in ("bc", "ppo"):
+        config["algorithm"] = args.kind
+    if args.dataset:
+        dataset = args.dataset.resolve()
+        if not dataset.is_relative_to(account.RUNS.resolve()):
+            raise ValueError("Use only the fresh causal teacher in this account")
+        config.update(dataset=str(dataset), updates=args.updates,
+            dataset_files={name: account.sha(dataset / name) for name in ("result.json", "causal_transitions.npz")})
+    if args.policy:
+        policy_path = args.policy.resolve()
+        if not policy_path.is_relative_to(account.RUNS.resolve()):
+            raise ValueError("Use a locally produced, provenance-bound policy")
+        record = supervisor.get(policy_path.parent.name)
+        digest = account.sha(policy_path)
+        if record["state"] != "succeeded" or record["details"].get("files", {}).get("policy.pt") != digest:
+            raise ValueError("Policy is not a completed, immutable supervised output")
+        config.update(policy=str(policy_path), policy_sha256=digest)
     if args.guide:
         guide = args.guide.resolve()
         if not guide.is_relative_to(account.RUNS.resolve()):
@@ -244,13 +303,21 @@ def main():
             support_feedback=args.support_feedback, cartesian_feedback=args.cartesian_feedback,
             landing_load=args.landing_load,
             guide_files={name: account.sha(guide / name) for name in ("dense_command_guide.npz", "legacy_command_guide.npz", "model.xml", "result.json")})
-    if args.kind != "check":
+    if args.kind not in ("check", "bc"):
         quota.update(episodes=1, evaluation=1, native_intervals=150000, policy_decisions=args.decisions)
         if args.kind == "teacher":
             quota.update(teacher=1, evaluation=0)
     if args.kind == "baseline":
         config["mode"] = "frozen_route"
-    job = supervisor.reserve(args.kind, config, quota, 1800 if args.kind == "baseline" else 600,
+    if args.kind == "bc":
+        if not args.dataset or not args.guide:
+            raise ValueError("BC needs a qualified causal teacher and pinned guide")
+        quota["optimizer_updates"] = args.updates
+    elif args.kind == "ppo":
+        if not args.policy or not args.guide or args.mode != "first_foot":
+            raise ValueError("PPO continuation needs the validated skill checkpoint and guide")
+        quota.update(evaluation=0, optimizer_updates=1000)
+    job = supervisor.reserve("training" if args.kind in ("bc", "ppo") else args.kind, config, quota, 1800 if args.kind in ("baseline", "bc", "ppo") else 600,
         producer=producer)
     result = supervisor.execute(job, [sys.executable, "-B", str(Path(__file__).resolve()), "--worker", str(Path(job["output"]) / "request.json")])
     print(json.dumps({key: result[key] for key in ("id", "state", "charged_runtime_s", "output", "details")}, indent=2))

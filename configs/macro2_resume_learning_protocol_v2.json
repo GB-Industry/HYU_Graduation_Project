@@ -1,0 +1,29 @@
+{
+  "protocol_id": "macro2-active-v2-single-skill-learning",
+  "authorization_id": "macro2-active-runtime-v2",
+  "scope": "Budget-limited LF motor-residual pilot, not learned four-transfer ascent or broad generalization",
+  "qualified_teacher_job": "483b5f75b8a94b02933c26505744ce3f",
+  "teacher_result_sha256": "978dea250261762029d496da7eb7b61a37ee7b4a329fde48bfb294406cda3b51",
+  "teacher_transitions_sha256": "53aecf050fd2573ab7063664abaa3a201547b8c8154842c2ac338ef507a83b37",
+  "teacher_native_steps": 6414,
+  "teacher_causal_decisions": 542,
+  "seed": 101,
+  "bc_optimizer_calls": 4000,
+  "actor_critic_hidden": [64, 64],
+  "requested_residual_dimensions": 25,
+  "composition": "clip(cached guide velocity + 2*tanh(latent residual)); native projection remains environmental; grip fixed0 for LF",
+  "physical_unit_scaling_and_training_only_normalization": true,
+  "constant_training_input_channels_masked_not_randomly_generalized": true,
+  "bc_validation": "Temporal imitation blocks only, NOT physical/profile/environment holdout evidence",
+  "remaining_native_allocation": [
+    "Slot10: frozen BC checkpoint, original baseline LF task",
+    "Slot11: one continuous BC-initialized on-policy PPO LF episode; no autoreset; 128-decision buffers, twoepochs, minibatch64, actual-duration discount",
+    "Slot12: known+5percent limb regression; use frozen PPO only if BC/native-training/numerical gates qualify, otherwise strongest qualified nonlearning teacher fallback"
+  ],
+  "selection": "Use only baseline validation/collection outcomes before final known-regression case; never tune on its result",
+  "final_case_is_known_not_blind": true,
+  "no_frozen_ppo_baseline_test_claim_from_training_episode": true,
+  "broad_physical_holdouts_unavailable_in_remaining_slots": true,
+  "nonlearning_fallback_source_alignment": "Preserve admitted current-profile source motor angles and apply guide deltas, not absolute baseline posture",
+  "stop_rule": "No thirteenth native start. Preserve all negatives. No RL superiority or naturalness claim from fitting or optimizer execution alone."
+}
