@@ -253,3 +253,9 @@ teacher rows remain separately counted and dominate by weighting; checkpoint
 selection uses actual-row effect error. This addresses closed-loop reference
 drift before the single native BC test, without pretending to add physical
 profiles or environmental holdout data.
+
+The first augmented fit `86bfc9f448544fc58c422aa82c0c8119` fails before ANY
+optimizer/native step because the actual-return vector was incorrectly sized
+to include model queries. Its 11.370 s stays charged. The correction sizes GAE
+only to the 542 actual transitions, with a separate zero value-loss mask for
+unexecuted queries. No synthetic return is used as a real training outcome.

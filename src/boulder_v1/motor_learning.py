@@ -116,6 +116,8 @@ def load(path, expected_sha):
 
 
 def advantages(rewards, values, discounts, terminals, bootstrap, lam=.98):
+    if not len(rewards) == len(values) == len(discounts) == len(terminals):
+        raise ValueError("GAE vectors must share the actual transition count")
     result = np.zeros(len(rewards), dtype=np.float64)
     following, carry = float(bootstrap), 0.
     for i in range(len(rewards) - 1, -1, -1):
@@ -241,7 +243,7 @@ def train_bc(job, budget):
     tensor, labels = torch.from_numpy(x), torch.from_numpy(targets)
     dt = [row["info"]["elapsed_s"] for row in result["decisions"]]
     discounts = np.array([spec.discount(value) for value in dt])
-    _, returns = advantages(rewards, np.zeros(len(x)), discounts, terminals, 0., lam=1.)
+    _, returns = advantages(rewards, np.zeros(actual_count), discounts, terminals, 0., lam=1.)
     returns = torch.tensor(np.r_[returns, np.zeros(len(x) - actual_count)], dtype=torch.float32)
     value_mask = torch.tensor(np.r_[np.ones(actual_count), np.zeros(len(x) - actual_count)], dtype=torch.float32)
     weights = torch.tensor(np.where(np.linalg.norm(actions[:, :25], axis=1) > .005, 1., .1), dtype=torch.float32)
