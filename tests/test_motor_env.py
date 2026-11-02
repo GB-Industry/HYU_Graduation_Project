@@ -572,6 +572,7 @@ class MotorEnvTests(unittest.TestCase):
         guide = CommandGuide.__new__(CommandGuide)
         guide.base_model = env.model
         guide.base_data = mujoco.MjData(env.model)
+        guide.landing_load = False
         guide.times = np.array([0., 1.])
         guide.full_pose = np.array([env.reference.qpos, env.reference.qpos])
         target = np.asarray(env.reference.qpos)[env._qi].copy()
@@ -588,3 +589,28 @@ class MotorEnvTests(unittest.TestCase):
         self.assertLess(error, .0005)
         self.assertEqual(_integration_state(env.model, env.data).tobytes(), before)
         self.assertEqual(env.q_ref, env.reference.qpos)
+
+    def test_low_force_touchdown_may_request_loading_without_support_credit(self):
+        from dataclasses import replace
+        from boulder_v1.motor_teacher import CommandGuide
+        env = self.env(FakeBudget(installed=True), mode="first_foot")
+        self.admit_stub_source(env)
+        env._separated = True
+        guide = CommandGuide.__new__(CommandGuide)
+        guide._index = guide._touch_index = 0
+        guide._touch_start = 0.
+        guide.landing_load = True
+        guide.time = lambda owner: 11.
+        left = self.foot(Limb.LEFT_FOOT, "foot_target")
+        contact = replace(left.contacts[0], normal_force=1., force_world=(0., 0., 1.))
+        left = replace(left, normal_force=1., supporting=False, support_regions=(), contacts=(contact,))
+        feet = {Limb.LEFT_FOOT: left, Limb.RIGHT_FOOT: self.foot(Limb.RIGHT_FOOT, "right_foot")}
+        env.data.time = 1.  # Nonphysical controller-timer fixture only.
+        def estimate(model, scene, profile, pose, contacts, **kwargs):
+            return dict(torques_Nm=dict.fromkeys(env._names, 7. if len(contacts) == 4 else 2.))
+        with patch.object(env.manager.foot_sensor, "measure", return_value=feet), \
+                patch("boulder_v1.motion_support.estimate_support_torques", side_effect=estimate):
+            torques = guide.feedback(env, fresh_data(env.model, env.data))
+        np.testing.assert_allclose(list(torques.values()), 4.5)
+        self.assertFalse(env._acquired)
+        self.assertIsNone(env._support_times[Limb.LEFT_FOOT])

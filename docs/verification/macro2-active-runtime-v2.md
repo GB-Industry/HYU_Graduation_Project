@@ -153,3 +153,23 @@ exactly stopped reference seam. Reference positions/rates are retained and the
 terminal maximum reference speed is recorded; this protocol distinction must
 remain explicit in comparisons. It does not waive actual contact, loading,
 readiness, speed, ROM or actuator gates.
+
+Attempt `2a9119e2b225416589d3301bb9570c90` keeps body pose/ROM bounded and
+tracks the moving foot's reference world pose, but does not establish target
+load before the stance foot touches the neighboring future hold. It is negative
+at 11.986 s, with 5,993 exact native/fatigue intervals; 138.501 s and slot eight
+remain spent. Offline FK shows the new moving foot almost exactly follows the
+zero-force landing reference, while the original foot was physically compressed
+under load. Waiting for >5 N support BEFORE requesting loading creates a control
+bootstrap deadlock; accurate trajectory tracking alone is insufficient.
+
+The loading revision separates low-force native TOUCHDOWN from actual SUPPORT.
+After a real admissible target contact it ramps a requested support torque
+estimate, while a bounded 0.4 mm reference pressure can initiate contact near the
+landing endpoint. This changes a motor command, never native pose or contact
+state. Success still requires measured >5 N support at both force epochs,
+0.1 s acquisition, two seconds uninterrupted loading and actual readiness.
+New TOUCHDOWN/NATIVE_SUPPORT/LOAD_COMPLETE events retain the measured evidence;
+a unit counterexample proves that low-force contact does not grant acquisition.
+Forty-five guarded checks pass. No failed teacher is promoted and no learner
+has been trained while the movement gate is unresolved.

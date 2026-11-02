@@ -182,6 +182,7 @@ class MotorEnv(gym.Env):
                 self._separation_times = {l: None for l in Limb}
                 self._support_times = {l: None for l in Limb}
                 self._release_time = None
+                self._touchdown_time = None
                 self._previous_action = np.zeros(ACTION_SIZE)
                 self._filtered_acceleration = np.zeros(25)
                 self._previous_acceleration = None
@@ -411,6 +412,15 @@ class MotorEnv(gym.Env):
             raise _PhysicalFailure("SOURCE_PEEL exceeded its declared 0.5 s separation deadline")
         since = self._support_times[moving]
         if moving.is_foot:
+            if self._separated and self._touchdown_time is None and any(
+                    c.region_id == target and c.admissible for c in feet[moving].contacts):
+                self._touchdown_time = now
+                self.events.append(dict(event="TOUCHDOWN", limb=moving.value, target=target, time_s=now,
+                    native_step=self._ticks, endpoint_normal_force_N=feet[moving].normal_force))
+            if self._separated and since == now:
+                self.events.append(dict(event="NATIVE_SUPPORT", limb=moving.value, target=target, time_s=now,
+                    native_step=self._ticks, endpoint_normal_force_N=feet[moving].normal_force,
+                    applied_normal_force_N=applied_feet[moving].normal_force))
             acquired = self._separated and since is not None and now - since >= .1 - 1e-12
             if acquired and not self._acquired:
                 self.events.append(dict(event="ACQUIRED", limb=moving.value, target=target, time_s=now))
@@ -424,6 +434,9 @@ class MotorEnv(gym.Env):
         if not loaded or not evidence.ready:
             return False
         self._contacts[moving] = target
+        if moving.is_foot:
+            self.events.append(dict(event="LOAD_COMPLETE", limb=moving.value, target=target, time_s=now,
+                native_step=self._ticks, duration_s=now - since, first_support_time_s=since))
         self.events.append(dict(event="MOVE_READY", move_index=self._move_index, limb=moving.value, target=target, time_s=now))
         self._move_index += 1
         if self._move_index == self._task_moves:
@@ -431,6 +444,7 @@ class MotorEnv(gym.Env):
             return bool(self.mode == "first_foot" or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08)
         self._released = self._separated = self._acquired = False
         self._release_time = None
+        self._touchdown_time = None
         self._enter("SOURCE")
         self._tracker = ReadinessTracker(self.model, self.data, self.manager)
         return False

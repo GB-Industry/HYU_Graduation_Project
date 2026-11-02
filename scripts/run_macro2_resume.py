@@ -119,7 +119,7 @@ def probe(job, budget):
         from boulder_v1.motor_teacher import CommandGuide
         guide = CommandGuide(config["guide"], expected_sha256=config["guide_sha256"], tempo=config.get("tempo", 1.),
             support_feedback=config.get("support_feedback", False), cartesian_feedback=config.get("cartesian_feedback", False),
-            expected_bundle=config.get("guide_files"))
+            expected_bundle=config.get("guide_files"), landing_load=config.get("landing_load", False))
     profile = ClimberProfile("baseline")
     if config.get("longer"):
         from dataclasses import replace
@@ -218,6 +218,7 @@ def main():
     parser.add_argument("--tempo", type=float, default=1.)
     parser.add_argument("--support-feedback", action="store_true")
     parser.add_argument("--cartesian-feedback", action="store_true")
+    parser.add_argument("--landing-load", action="store_true")
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -241,6 +242,7 @@ def main():
             raise ValueError("Use a fresh guide from this authorized account")
         config.update(guide=str(guide), guide_sha256=account.sha(guide / "dense_command_guide.npz"), tempo=args.tempo,
             support_feedback=args.support_feedback, cartesian_feedback=args.cartesian_feedback,
+            landing_load=args.landing_load,
             guide_files={name: account.sha(guide / name) for name in ("dense_command_guide.npz", "legacy_command_guide.npz", "model.xml", "result.json")})
     if args.kind != "check":
         quota.update(episodes=1, evaluation=1, native_intervals=150000, policy_decisions=args.decisions)

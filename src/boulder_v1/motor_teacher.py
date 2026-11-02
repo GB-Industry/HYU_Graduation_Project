@@ -36,7 +36,7 @@ def rate_request(position, velocity, target, *, dt, steps):
 
 class CommandGuide:
     def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False,
-                 cartesian_feedback=False, expected_bundle=None):
+                 cartesian_feedback=False, expected_bundle=None, landing_load=False):
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
@@ -68,6 +68,8 @@ class CommandGuide:
         self.tempo = float(tempo)
         self.support_feedback = support_feedback
         self.cartesian_feedback = cartesian_feedback
+        self.landing_load = landing_load
+        self._touch_start, self._touch_index = None, None
         if cartesian_feedback:
             if expected_bundle is None:
                 raise ValueError("Cartesian teacher requires a pinned full guide bundle")
@@ -159,6 +161,11 @@ class CommandGuide:
             rotation = (site.xmat if limb.is_hand else candidate.geom(name + "_geom").xmat).reshape(3, 3)
             goal_rotation = (goal_site.xmat if limb.is_hand else self.base_data.geom(name + "_geom").xmat).reshape(3, 3)
             goal_position = goal_site.xpos.copy()
+            if limb.is_foot and self.landing_load:
+                load_start = next(e["time_s"] for e in self.events[self._index] if e.get("phase") == "LOAD")
+                b, _ = minimum_jerk(time - load_start, .2)
+                normal = canonical_geometry(env.scene.region(env.goal[1])).foot_surface_frame.normal
+                goal_position -= .0004 * b * np.asarray(normal)
             if limb.is_hand:
                 capture = self.captures[self._index]
                 if capture is not None:
@@ -209,8 +216,13 @@ class CommandGuide:
                 phases = {e["phase"]: e["time_s"] for e in self.events[self._index] if "phase" in e}
                 b, _ = minimum_jerk(time - phases["UNLOAD"], phases["LIFT"] - phases["UNLOAD"])
                 four = {**base, moving: source}
-            elif env._separated and env._valid_foot(snapshot[moving], target):
-                since = env._support_times[moving]
+            elif env._separated and (env._valid_foot(snapshot[moving], target) or self.landing_load and any(
+                    c.region_id == target and c.admissible for c in snapshot[moving].contacts)):
+                # A real low-force touchdown may request loading. It is NOT
+                # credited as >5 N support/acquisition by the native owner.
+                if self._touch_index != env._move_index:
+                    self._touch_index, self._touch_start = env._move_index, float(env.data.time)
+                since = self._touch_start if self.landing_load else env._support_times[moving]
                 load = 0. if since is None else max(0., float(env.data.time) - since)
                 b, _ = minimum_jerk(load, 2.)
                 four = {**base, moving: target}
@@ -220,6 +232,7 @@ class CommandGuide:
                 high = estimate(four)
                 return {n: (1. - b) * low[n] + b * high[n] for n in env._names}
             else:
+                self._touch_start, self._touch_index = None, None
                 return estimate(base)
         else:
             if not env.manager.is_attached(moving):
