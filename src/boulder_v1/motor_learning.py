@@ -21,6 +21,18 @@ from .motor_teacher import CommandGuide, rate_request
 KEYS = tuple(OBSERVATION_SHAPES)
 
 
+def skill_context(obs):
+    """Smooth learned LF authority after ACTUAL separation; support stays prior."""
+    weights = np.zeros(25, dtype=np.float32)
+    if obs["contact_state"][2, 3] != 1.:
+        return weights
+    duration = float(obs["contact_timers"][2, 0])
+    s = np.clip((duration - .1) / .2, 0., 1.)
+    blend = s ** 3 * (10. - 15. * s + 6. * s * s)
+    weights[13:19] = blend
+    return weights
+
+
 def physical_scales():
     values = {key: np.ones(shape, dtype=np.float32) for key, shape in OBSERVATION_SHAPES.items()}
     for key in ("joint_position", "reference_position", "joint_ranges"):
@@ -69,17 +81,19 @@ class ResidualPolicy(nn.Module):
     def value(self, obs):
         return self.critic(self.features(obs)).squeeze(-1)
 
-    def log_prob(self, obs, latent):
+    def log_prob(self, obs, latent, mask=None):
         correction = 2. * (math.log(2.) - latent - torch.nn.functional.softplus(-2. * latent))
-        return (self.distribution(obs).log_prob(latent) - correction).sum(-1)
+        terms = self.distribution(obs).log_prob(latent) - correction
+        return (terms if mask is None else terms * mask).sum(-1)
 
     @torch.no_grad()
-    def request(self, obs, *, sample=False):
+    def request(self, obs, *, sample=False, mask=None):
         vector = torch.from_numpy(flatten(obs))[None, :]
         distribution = self.distribution(vector)
         latent = distribution.sample() if sample else distribution.mean
         residual = latent.tanh()[0].numpy().copy()
-        return residual, latent[0].numpy().copy(), float(self.log_prob(vector, latent)[0]), float(self.value(vector)[0])
+        mask_tensor = None if mask is None else torch.tensor(mask, dtype=torch.float32)[None, :]
+        return residual, latent[0].numpy().copy(), float(self.log_prob(vector, latent, mask_tensor)[0]), float(self.value(vector)[0])
 
 
 def compose(nominal, residual):
@@ -396,10 +410,11 @@ class PPOContinuation:
             dict(params=policy.critic.parameters(), lr=1e-4)])
         self.spec = MotorSkillSpec()
 
-    def record(self, observation, latent, logp, value, reward, elapsed, terminal, next_observation):
+    def record(self, observation, latent, logp, value, reward, elapsed, terminal, next_observation, mask=None):
         if elapsed <= 0:
             raise ValueError("No zero-time PPO transition is admitted")
-        self.buffer.append((flatten(observation), latent, logp, value, reward, self.spec.discount(elapsed), terminal))
+        self.buffer.append((flatten(observation), latent, logp, value, reward, self.spec.discount(elapsed), terminal,
+            np.ones(25, dtype=np.float32) if mask is None else np.asarray(mask, dtype=np.float32)))
         if len(self.buffer) >= 128 or terminal:
             self.update(next_observation, terminal)
 
@@ -414,16 +429,17 @@ class PPOContinuation:
         x = torch.tensor(np.stack([r[0] for r in self.buffer]))
         z = torch.tensor(np.stack([r[1] for r in self.buffer]), dtype=torch.float32)
         old = torch.tensor([r[2] for r in self.buffer], dtype=torch.float32)
+        masks = torch.tensor(np.stack([r[7] for r in self.buffer]))
         target = torch.tensor(returns, dtype=torch.float32)
         normalized = torch.tensor((adv - adv.mean()) / max(adv.std(), 1e-6), dtype=torch.float32)
         with torch.no_grad():
-            replay = float(torch.max(torch.abs(self.policy.log_prob(x, z) - old)))
+            replay = float(torch.max(torch.abs(self.policy.log_prob(x, z, masks) - old)))
         if replay > .02:
             raise ValueError("On-policy old log probabilities do not reproduce: " + str(replay))
         updates, max_kl = 0, 0.
         for _ in range(2):
             for idx in torch.randperm(len(x)).split(64):
-                ratio = torch.exp(self.policy.log_prob(x[idx], z[idx]) - old[idx])
+                ratio = torch.exp(self.policy.log_prob(x[idx], z[idx], masks[idx]) - old[idx])
                 actor_loss = -torch.minimum(ratio * normalized[idx], ratio.clamp(.9, 1.1) * normalized[idx]).mean()
                 value_loss = ((self.policy.value(x[idx]) - target[idx]) ** 2).mean()
                 loss = actor_loss + .5 * value_loss
@@ -436,7 +452,7 @@ class PPOContinuation:
                 self.optimizer.step()
                 updates += 1
                 with torch.no_grad():
-                    log_ratio = self.policy.log_prob(x, z) - old
+                    log_ratio = self.policy.log_prob(x, z, masks) - old
                     kl = float(((log_ratio.exp() - 1.) - log_ratio).mean())
                 if not math.isfinite(kl):
                     raise ValueError("Nonfinite PPO KL")

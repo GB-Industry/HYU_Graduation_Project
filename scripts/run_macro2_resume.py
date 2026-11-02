@@ -132,10 +132,12 @@ def probe(job, budget):
     policy = ppo = None
     if config.get("policy"):
         import torch
-        from boulder_v1.motor_learning import load, compose, offset_action, PPOContinuation, flatten, save
+        from boulder_v1.motor_learning import load, compose, offset_action, skill_context, PPOContinuation, flatten, save
         torch.set_num_threads(1)
         torch.manual_seed(101)
         policy, policy_metadata = load(config["policy"], config["policy_sha256"])
+        if policy_metadata.get("context_mask") and not config.get("context_mask"):
+            raise ValueError("Checkpoint requires its declared skill-context decoder")
         if config["mode"] != "first_foot" or guide is None:
             raise ValueError("The trained policy is explicitly the LF residual skill only")
         if config.get("algorithm") == "ppo":
@@ -158,14 +160,18 @@ def probe(job, budget):
                     before = {k: v.copy() for k, v in obs.items()}
                     latent = old_logp = old_value = residual = None
                     if policy is not None:
-                        residual, latent, old_logp, old_value = policy.request(obs, sample=ppo is not None)
-                        action = offset_action(env, guide, residual) if policy_metadata.get("decoder") == "joint_reference_offset_0.05rad" else compose(guide.nominal_action(env), residual)
+                        authority = skill_context(obs) if config.get("context_mask") else np.ones(25, dtype=np.float32)
+                        mask = (authority > 0.).astype(np.float32)
+                        residual, latent, old_logp, old_value = policy.request(obs, sample=ppo is not None, mask=mask)
+                        applied = residual * authority
+                        action = offset_action(env, guide, applied) if policy_metadata.get("decoder") == "joint_reference_offset_0.05rad" else compose(guide.nominal_action(env), applied)
                     else:
                         action = np.zeros(26) if guide is None else guide.action(env)
                     obs, reward, terminal, truncated, info = env.step(action)
                     if policy is not None:
                         info.update(requested_residual=tuple(residual), latent_request=tuple(latent),
                             old_log_probability=old_logp, old_value=old_value,
+                            policy_context_weights=tuple(authority),
                             policy_action_scope="Policy-request likelihood before the declared decoder and native projection")
                     observations.append(before)
                     next_observations.append({k: v.copy() for k, v in obs.items()})
@@ -178,7 +184,7 @@ def probe(job, budget):
                     if ppo is not None:
                         if not info["observation_valid"] or info["elapsed_s"] <= 0.:
                             raise ValueError("Unavailable or zero-time rollout is not admitted to PPO")
-                        ppo.record(before, latent, old_logp, old_value, reward, info["elapsed_s"], terminal, obs)
+                        ppo.record(before, latent, old_logp, old_value, reward, info["elapsed_s"], terminal, obs, mask=mask)
                     if terminal or truncated:
                         break
     except Exception as exc:
@@ -208,11 +214,20 @@ def probe(job, budget):
     if ppo is not None:
         checkpoint = Path(job["output"]) / "policy.pt"
         save(checkpoint, policy, dict(policy_metadata, continuation="one_episode_on_policy_ppo",
-            optimizer_calls=budget.actual["optimizer_updates"], numerical_error=error))
+            optimizer_calls=budget.actual["optimizer_updates"], numerical_error=error, context_mask=config.get("context_mask", False)))
         learning = dict(checkpoint=str(checkpoint), policy_sha256=account.sha(checkpoint),
             optimizer_calls=budget.actual["optimizer_updates"], rollout_updates=ppo.history,
             scope="On-policy collection is training evidence, not an independent frozen-policy evaluation")
+        initial_policy, _ = load(config["policy"], config["policy_sha256"])
+        with torch.no_grad():
+            matrix = torch.tensor(np.stack([flatten(o) for o in observations]))
+            difference = policy.distribution(matrix).mean - initial_policy.distribution(matrix).mean
+            learning["actor_output_change_rms"] = float(torch.sqrt((difference ** 2).mean()))
+            active = torch.tensor(np.stack([(skill_context(o) > 0.) if config.get("context_mask") else np.ones(25) for o in observations]), dtype=torch.float32)
+            learning["actor_active_output_change_rms"] = float(torch.sqrt((difference ** 2 * active).sum() / active.sum().clamp(min=1.)))
+            learning["actor_parameters_changed"] = any(not torch.equal(a, b) for a, b in zip(policy.actor.parameters(), initial_policy.actor.parameters()))
     return value(dict(complete=error is None, physical_success=success, mode=config["mode"], hold_success=success and config["mode"] == "hold",
+        training=ppo is not None, policy_role="on_policy_continuation" if ppo is not None else "frozen_learned" if policy is not None else "controller_only",
         climb_success=success and config["mode"] == "route", error=error, problems=problems, final_info=info,
         foot_success=success and config["mode"] == "first_foot", causal_transition_count=len(actions),
         learning=learning, deployed_policy_metadata=None if policy is None else policy_metadata,
@@ -220,7 +235,8 @@ def probe(job, budget):
         physical_metrics=metrics, quality=meter.summary(), scope="New 50Hz motor-owner execution; HOLD/first_foot are not full climbing",
         guide_scope=None if guide is None else guide.scope,
         learned_action_scope=None if policy is None else dict(decoder=policy_metadata.get("decoder", "rate_residual"),
-            teacher_jacobian_in_action_selection=False, native_state_adoption=False)))
+            teacher_jacobian_in_action_selection=False, native_state_adoption=False,
+            actual_separation_swing_landing_mask=config.get("context_mask", False))))
 
 
 def worker(request):
@@ -265,6 +281,7 @@ def main():
     parser.add_argument("--effect-fit", action="store_true")
     parser.add_argument("--offset-fit", action="store_true")
     parser.add_argument("--reference-augmentation", type=int, default=0)
+    parser.add_argument("--context-mask", action="store_true")
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -282,6 +299,7 @@ def main():
     producer = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     quota = dict.fromkeys(account.COUNTERS, 0)
     config = dict(dt=args.dt, mode=args.mode, longer=args.longer, decisions=args.decisions)
+    config["context_mask"] = args.context_mask
     if args.kind in ("bc", "ppo"):
         config["algorithm"] = args.kind
     if args.dataset:

@@ -275,3 +275,28 @@ accumulating open-loop. No teacher Jacobian is used during learned deployment.
 The censored last partial action retains its real return but does not supervise
 a full-window reference target. Native state is never assigned by this decoder;
 the first native policy-validation slot is still unused at this revision.
+
+Offset-fit job `2f9eac7481b1476791daae43b8a364c1` completes 8,000 optimizer
+calls in 40.287 s. Normalized offset MSE decreases from 0.00044596 to 0.000000698;
+teacher reference replay remains exact. It is selected without physical-test
+feedback. Native BC validation `0eefd27a4de4488caacdd933284b1213` then FAILS:
+premature LF separation at 5.386 s is followed by actual loaded source recontact
+at 5.564 s. The 2,782 native/fatigue intervals match and no scalar limits are
+waived; 59.022 s and slot ten remain spent. In-sample accuracy is not sufficient
+for a stable hybrid contact transition.
+
+The preregistered amendment `macro2_resume_learning_amendment_v3.json` narrows
+learned authority to the six actual LF swing/landing motors. Qualified nominal
+source/support-body control stays nonlearning. Learned authority ramps C2 from
+0.1 to 0.3 native seconds after measured separation, avoiding a discontinuous
+handoff near the 0.2 mm source-clearance threshold. Contact semantics are NOT
+changed; no source recontact is allowed. The PPO request likelihood includes
+only active dimensions; inactive source decisions still train value but cannot
+introduce actor gradient through an ignored command.
+
+Slot eleven will collect one on-policy episode of this amended hybrid. Masking
+and PPO are confounded relative to ungated BC, so any success cannot establish
+a causal PPO gain. Slot twelve remains a known-regression evaluation candidate
+selected only from BASE results, or the qualified nonlearning fallback. Broad
+blind holdouts and an independent masked-BC ablation do not fit the remaining
+native allowance. The frozen full-ascent baseline remains preserved.

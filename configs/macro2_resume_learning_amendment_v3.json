@@ -1,0 +1,17 @@
+{
+  "protocol_id": "macro2-active-v2-context-masked-pilot",
+  "parent": "macro2-active-v2-single-skill-learning",
+  "reason": "Ungated BC failed BASE validation by premature source-foot separation and recontact. Do not relax contact semantics or spend a training episode around an undefined transition.",
+  "resource_accounting_changed": false,
+  "native_slots_remaining_before_execution": 2,
+  "hybrid_decoder": "Qualified nominal source/support-body control; learned offsets only for the six LF motors after actual separation, with C2 authority ramp starting0.1s and ending0.3s after separation",
+  "ppo_probability": "Likelihood over active requested offset dimensions before deterministic authority/decoder/native projection. Inactive dimensions contribute zero likelihood/actor gradient, value training still includes them.",
+  "native_success_semantics_changed": false,
+  "no_teacher_jacobian_in_learned_action_selection": true,
+  "slot11": "One BC-initialized on-policy episode of this new hybrid; small updates. Mask change and PPO are confounded, so no causal PPO-benefit claim.",
+  "slot12": "Frozen PPO candidate on known+5percent limbs only if slot11 physically completes and numerical checks pass; otherwise strongest qualified nonlearning teacher on same known regression",
+  "selection_before_final_case": true,
+  "final_known_regression_not_blind": true,
+  "missing_comparisons": ["No independent masked-BC-only native ablation", "No independent frozen PPO BASE test if finalcaseis+5", "No broad physical/environment holdout matrix"],
+  "scope": "Pilot learned swing/landing component, not full-body learned climbing or completed Macro2"
+}
