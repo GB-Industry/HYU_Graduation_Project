@@ -510,3 +510,38 @@ class MotorEnvTests(unittest.TestCase):
         self.assertEqual(env.model.opt.timestep, .001)
         self.assertEqual(env.data.time, 0.)
         self.assertEqual(budget.calls, [])
+
+    def test_explicit_first_foot_does_not_claim_a_route_or_advance_to_a_hand(self):
+        env = self.env(FakeBudget(installed=True), mode="first_foot")
+        self.admit_stub_source(env)
+        self.assertEqual(env._task_moves, 1)
+        self.assertEqual(env.goal, ROUTE[0])
+        env._move_index = 1
+        env._contacts[Limb.LEFT_FOOT] = "foot_target"
+        self.assertEqual(env.goal, ROUTE[0])
+        self.assertEqual(set(env._required_contacts()), set(Limb))
+        info = env._info(observation_valid=True, success=True)
+        self.assertTrue(info["foot_success"])
+        self.assertFalse(info["climb_success"])
+
+    def test_cached_motor_prior_is_finite_bounded_and_nonmutating(self):
+        env = self.env(FakeBudget(installed=True), feedforward_provider=lambda owner, endpoint: dict.fromkeys(owner._names, 0.))
+        self.admit_stub_source(env)
+        before = _integration_state(env.model, env.data).tobytes()
+        history = env.q_ref, env.qd_ref
+        env._set_feedforward(fresh_data(env.model, env.data))
+        self.assertEqual(set(env._feedforward), set(env._names))
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), before)
+        self.assertEqual((env.q_ref, env.qd_ref), history)
+        env.feedforward_provider = lambda owner, endpoint: dict.fromkeys(owner._names, 1e9)
+        with self.assertRaisesRegex(ValueError, "compiled capabilities"):
+            env._set_feedforward(fresh_data(env.model, env.data))
+
+    def test_rate_teacher_fits_new_requests_not_sparse_torques(self):
+        from boulder_v1.motor_teacher import rate_request
+        position, velocity = np.zeros(25), np.full(25, .1)
+        action = rate_request(position, velocity, np.full(25, .002), dt=.002, steps=10)
+        np.testing.assert_allclose(action[:25], .2, atol=5e-6)
+        self.assertEqual(action[-1], 0.)
+        saturated = rate_request(position, np.zeros(25), np.ones(25), dt=.002, steps=10)
+        self.assertTrue(np.all(np.abs(saturated) <= 1.))

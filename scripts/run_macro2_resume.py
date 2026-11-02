@@ -114,16 +114,21 @@ def probe(job, budget):
     from scripts.ppo_pilot_support import PilotEnv
     from scripts.evaluation_support import QualityMeter
     config = job["config"]
+    guide = None
+    if config.get("guide"):
+        from boulder_v1.motor_teacher import CommandGuide
+        guide = CommandGuide(config["guide"], expected_sha256=config["guide_sha256"], tempo=config.get("tempo", 1.))
     profile = ClimberProfile("baseline")
     if config.get("longer"):
         from dataclasses import replace
         profile = replace(profile, name="known_longer_regression", upper_arm_length=profile.upper_arm_length * 1.05,
             forearm_length=profile.forearm_length * 1.05, thigh_length=profile.thigh_length * 1.05, shin_length=profile.shin_length * 1.05)
-    budget.charge("evaluation")
-    env = MotorEnv(budget=budget, profile=profile, spec=MotorSkillSpec(timestep_s=config["dt"]),
-        mode=config["mode"], record_intervals=True)
+    budget.charge("teacher" if job["kind"] == "teacher" else "evaluation")
+    env = MotorEnv(budget=budget, profile=profile, spec=MotorSkillSpec(timestep_s=config["dt"], episode_s=16. if config["mode"] == "first_foot" else 60.),
+        mode=config["mode"], record_intervals=True, feedforward_provider=None if guide is None else guide.feedforward)
     recorder, audit, meter = SparseRecorder(env), _AuditSession(env), QualityMeter(env)
     rows, info, error = [], {}, None
+    observations, next_observations, actions, rewards, terminals = [], [], [], [], []
     recorder.capture()
     try:
         with PilotEnv._audit_native(audit), patch.object(mujoco, "mj_step", recorder.tap(mujoco.mj_step)):
@@ -133,11 +138,17 @@ def probe(job, budget):
             # QualityMeter's legacy module list does not contain the new owner.
             # Route its unchanged impedance call through the already-tapped
             # runtime entry so command/interval epochs remain one-to-one.
-            with meter.observe("actions"), patch.object(owner_module, "compute_pose_control", runtime.compute_pose_control):
-                for index in range(config["decisions"]):
+            for index in range(config["decisions"]):
+                with meter.observe("actions", moving_limb=None if env.goal is None else env.goal[0]), \
+                        patch.object(owner_module, "compute_pose_control", runtime.compute_pose_control):
                     before = {k: v.copy() for k, v in obs.items()}
-                    action = np.zeros(26)
+                    action = np.zeros(26) if guide is None else guide.action(env)
                     obs, reward, terminal, truncated, info = env.step(action)
+                    observations.append(before)
+                    next_observations.append({k: v.copy() for k, v in obs.items()})
+                    actions.append(action.copy())
+                    rewards.append(reward)
+                    terminals.append(terminal)
                     rows.append(dict(index=index, reward=reward, info=value(info)))
                     if not env.observation_space.contains(obs):
                         raise ValueError("Native observation outside declared Gym ABI")
@@ -161,10 +172,17 @@ def probe(job, budget):
         problems.append("native/fatigue/recorder mismatch")
     success = not error and not problems and bool(info.get("physical_success"))
     recorder.save(Path(job["output"]), "SUCCESS" if success else "NEGATIVE", dict(timestep=config["dt"], foot_reference_mode="motor", profile=asdict(profile)))
+    if observations:
+        np.savez_compressed(Path(job["output"]) / "causal_transitions.npz",
+            **{"obs__" + k: np.array([o[k] for o in observations]) for k in observations[0]},
+            **{"next__" + k: np.array([o[k] for o in next_observations]) for k in observations[0]},
+            actions=np.asarray(actions), rewards=np.asarray(rewards), terminated=np.asarray(terminals))
     return value(dict(complete=error is None, physical_success=success, mode=config["mode"], hold_success=success and config["mode"] == "hold",
         climb_success=success and config["mode"] == "route", error=error, problems=problems, final_info=info,
+        foot_success=success and config["mode"] == "first_foot", causal_transition_count=len(actions),
         native_steps=audit._native_steps, fatigue_updates=audit._updates, decisions=rows, events=getattr(env, "events", []),
-        physical_metrics=metrics, quality=meter.summary(), scope="New 50Hz motor-owner native probe; HOLD is not climbing"))
+        physical_metrics=metrics, quality=meter.summary(), scope="New 50Hz motor-owner execution; HOLD/first_foot are not full climbing",
+        guide_scope=None if guide is None else "New requested rate actions were actually executed; cached hinge torque prior is nonlearning control"))
 
 
 def worker(request):
@@ -191,9 +209,11 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--recover", action="store_true")
-    parser.add_argument("--kind", choices=("check", "baseline", "native"))
+    parser.add_argument("--kind", choices=("check", "baseline", "native", "teacher"))
     parser.add_argument("--dt", type=float, choices=(.001, .002), default=.002)
-    parser.add_argument("--mode", choices=("hold", "route"), default="hold")
+    parser.add_argument("--mode", choices=("hold", "route", "first_foot"), default="hold")
+    parser.add_argument("--guide", type=Path)
+    parser.add_argument("--tempo", type=float, default=1.)
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -211,8 +231,15 @@ def main():
     producer = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     quota = dict.fromkeys(account.COUNTERS, 0)
     config = dict(dt=args.dt, mode=args.mode, longer=args.longer, decisions=args.decisions)
+    if args.guide:
+        guide = args.guide.resolve()
+        if not guide.is_relative_to(account.RUNS.resolve()):
+            raise ValueError("Use a fresh guide from this authorized account")
+        config.update(guide=str(guide), guide_sha256=account.sha(guide / "dense_command_guide.npz"), tempo=args.tempo)
     if args.kind != "check":
         quota.update(episodes=1, evaluation=1, native_intervals=150000, policy_decisions=args.decisions)
+        if args.kind == "teacher":
+            quota.update(teacher=1, evaluation=0)
     if args.kind == "baseline":
         config["mode"] = "frozen_route"
     job = supervisor.reserve(args.kind, config, quota, 1800 if args.kind == "baseline" else 600,

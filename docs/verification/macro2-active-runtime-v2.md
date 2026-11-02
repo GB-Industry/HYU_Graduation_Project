@@ -86,3 +86,20 @@ the next command/interval boundary. Its 1,002 native/fatigue intervals still
 match; no HOLD qualification is claimed. The 11.639 s runtime and episode slot
 remain spent. The correction routes the owner's unchanged impedance function
 through the existing tapped runtime entry; no physical threshold is changed.
+
+The corrected HOLD jobs `9911d38b6b34488e925e28b2ddd59f19` (2 ms) and
+`ed0dbfc7355a4fa495da9a32057a453c` (1 ms) pass source plus fresh 0.5 s HOLD:
+1,251 / 2,501 native intervals with identical fatigue counts, valid observations,
+and zero physical audit problems. Charged runtimes are 16.865 / 33.075 s.
+These certify the tested stationary owner path, not a transfer or learned policy.
+
+The next explicit task is `first_foot`: LF separation, named-target acquisition,
+0.1 s support persistence, two seconds uninterrupted native loading and fresh
+readiness. Its success flag cannot claim a full route. A dense-command guide
+teacher fits a new constant rate request through the acceleration ramp at 50 Hz;
+the native motor adapter remains authoritative. Optional cached **hinge torque**
+feedforward is clearly labeled a nonlearning prior, never measured/injected
+contact support. The provider is checked for bounded values and no state/history
+mutation. Actual per-interval contact, fatigue, ROM/torque and speed guards remain.
+Only its actual new execution can supply causal observation/action transitions.
+The expanded guarded interface selection passes 42 checks before that experiment.

@@ -83,7 +83,7 @@ class MotorEnv(gym.Env):
     metadata = {"render_modes": []}
 
     def __init__(self, *, budget, profile=None, spec=None, mode="hold",
-                 execution_mode="training", record_intervals=False):
+                  execution_mode="training", record_intervals=False, feedforward_provider=None):
         super().__init__()
         if budget is None or not callable(getattr(budget, "charge", None)):
             raise TypeError("A live budget with charge(counter, amount=1) is required")
@@ -92,13 +92,17 @@ class MotorEnv(gym.Env):
         spec = MotorSkillSpec() if spec is None else spec
         if not isinstance(spec, MotorSkillSpec) or spec.policy_period_s != .02:
             raise ValueError("MotorEnv requires MotorSkillSpec with a 50 Hz policy clock")
-        if mode not in ("hold", "route"):
-            raise ValueError("mode must be 'hold' or 'route'")
+        if mode not in ("hold", "route", "first_foot"):
+            raise ValueError("mode must be hold, route or explicit first_foot skill")
+        if feedforward_provider is not None and not callable(feedforward_provider):
+            raise ValueError("Motor feedforward provider must be callable")
         if type(record_intervals) is not bool:
             raise TypeError("record_intervals must be boolean")
         ExecutionContext(execution_mode)
         self.budget, self.spec, self.mode = budget, spec, mode
         self.execution_mode, self.record_intervals = execution_mode, record_intervals
+        self.feedforward_provider = feedforward_provider
+        self._task_moves = 1 if mode == "first_foot" else 4
         self.model, self.data, self.scene, self.profile, self._seed, self.fixture_inputs = make_natural_fixture(
             profile, spec.timestep_s, fixture="high_reach")
         self.limbs = tuple(Limb)
@@ -132,7 +136,7 @@ class MotorEnv(gym.Env):
 
     @property
     def goal(self):
-        return None if self.mode == "hold" else ROUTE[min(getattr(self, "_move_index", 0), len(ROUTE) - 1)]
+        return None if self.mode == "hold" else ROUTE[min(getattr(self, "_move_index", 0), self._task_moves - 1)]
 
     def reset(self, *, seed=None, options=None):
         if options:
@@ -214,7 +218,7 @@ class MotorEnv(gym.Env):
 
     def _required_contacts(self):
         required = dict(self._contacts)
-        if self.goal is not None:
+        if self.goal is not None and self._move_index < self._task_moves:
             moving, target = self.goal
             if moving.is_foot or self._released and not self.manager.is_attached(moving):
                 required.pop(moving, None)
@@ -315,6 +319,21 @@ class MotorEnv(gym.Env):
                 raise _PhysicalFailure("Moving limb lost its positive source geometry gap")
 
     def _set_feedforward(self, endpoint):
+        if self.feedforward_provider is not None:
+            before = _integration_state(self.model, self.data).tobytes()
+            history = self.q_ref, self.qd_ref
+            values = self.feedforward_provider(self, endpoint)
+            if before != _integration_state(self.model, self.data).tobytes() or history != (self.q_ref, self.qd_ref):
+                raise _PhysicalFailure("Motor prior changed native state/reference history")
+            if set(values) != set(self._names) or not np.isfinite(list(values.values())).all():
+                raise _PhysicalFailure("Motor prior must supply complete finite hinge torques")
+            if np.any(np.abs([values[n] for n in self._names]) > self._limits + 1e-8):
+                raise _PhysicalFailure("Motor prior exceeds compiled capabilities")
+            self._feedforward = dict(values)
+            self._ff_signature = tuple(self._required_contacts().items())
+            self._ff_hand_loads = {}
+            self._ff_contact_epoch = self._contact_epoch(endpoint)
+            return
         contacts = self._required_contacts()
         feet = self.manager.foot_sensor.measure(self.model, endpoint, self.scene, fresh=False)
         points = {}
@@ -374,9 +393,9 @@ class MotorEnv(gym.Env):
                 self._support_times[limb]) if valid_target else None
         if self.goal is None:
             return bool(self._tracker.sample_after_step(before).ready)
-        if self._move_index == len(ROUTE):
+        if self._move_index == self._task_moves:
             return bool(self._tracker.sample_after_step(before).ready
-                and endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08)
+                and (self.mode == "first_foot" or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08))
         moving, target = self.goal
         if not self._separated and self._separation_times[moving] is not None:
             if moving.is_hand and not self._released:
@@ -405,9 +424,9 @@ class MotorEnv(gym.Env):
         self._contacts[moving] = target
         self.events.append(dict(event="MOVE_READY", move_index=self._move_index, limb=moving.value, target=target, time_s=now))
         self._move_index += 1
-        if self._move_index == len(ROUTE):
+        if self._move_index == self._task_moves:
             self._enter("READY")
-            return bool(endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08)
+            return bool(self.mode == "first_foot" or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08)
         self._released = self._separated = self._acquired = False
         self._release_time = None
         self._enter("SOURCE")
@@ -418,6 +437,8 @@ class MotorEnv(gym.Env):
         pelvis = endpoint.body("pelvis").xpos
         if self.mode == "hold":
             distance = float(np.linalg.norm(pelvis - self._initial_pelvis))
+        elif self.mode == "first_foot":
+            distance = float(np.linalg.norm(endpoint.site("left_foot_site").xpos - endpoint.site("site_step_foot_target").xpos))
         else:
             distance = sum(float(np.linalg.norm(endpoint.site(l.value.lower() + "_site").xpos -
                 endpoint.site(("site_" if l.is_hand else "site_step_") + h).xpos)) for l, h in ROUTE) / 4.
@@ -484,6 +505,7 @@ class MotorEnv(gym.Env):
     def _info(self, *, observation_valid, success=False, failure=None):
         return dict(mode=self.mode, goal=self.goal, phase=self.phase, completed_moves=self._move_index,
             physical_success=bool(success), hold_success=bool(success and self.mode == "hold"),
+            foot_success=bool(success and self.mode == "first_foot" and self._move_index == 1),
             climb_success=bool(success and self.mode == "route" and self._move_index == 4),
             physical_failure=failure is not None, error=failure, observation_valid=observation_valid,
             native_intervals=self._ticks, policy_decisions=self._decisions,
@@ -494,7 +516,8 @@ class MotorEnv(gym.Env):
                 "reason": self.last_initialization["reason"], "native_intervals": self.initial_static["steps"],
                 "duration_s": self.initial_static["duration_s"], "fatigue_intervals": self._fatigue_start},
             handoff_protocol="legacy_per_transfer_readiness_0.5s", controller_qualified=False,
-            native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None))
+            native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None),
+            feedforward_scope="cached motor torque prior, NOT measured contact forces" if self.feedforward_provider is not None else "cadenced measured-posture support estimate")
 
     def step(self, action):
         if self._done:
@@ -539,7 +562,7 @@ class MotorEnv(gym.Env):
                         # skill's hand before the policy has observed that goal.
                         if self.goal == decision_goal:
                             self._grip_intent(knot.grip_request)
-                        if interval == 0:
+                        if interval == 0 or self.feedforward_provider is not None:
                             # One allocation per decision, AFTER its initial hand
                             # event, using real sole points and remaining capacity.
                             self._set_feedforward(fresh_data(self.model, self.data))
@@ -600,7 +623,7 @@ class MotorEnv(gym.Env):
                         if any(not d.maintain for d in decisions.values()):
                             raise _PhysicalFailure("Applied/endpoint native grasp guard failed")
                         endpoint = fresh_data(self.model, self.data)
-                        if self._contact_epoch(endpoint) != self._ff_contact_epoch:
+                        if self.feedforward_provider is None and self._contact_epoch(endpoint) != self._ff_contact_epoch:
                             self._feedforward = {}
                         self._guard_physics(endpoint)
                         self._audit_contacts(self.data, endpoint, allowed)
