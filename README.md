@@ -4,6 +4,11 @@
 
 ## Macro 2 Preparation
 
+The new active-runtime continuation at `998ba88` is separately authorized.
+Its [versioned supervisor and current evidence](docs/verification/macro2-active-runtime-v2.md)
+exclude idle calendar time, preserve the expired account, and enforce one shared
+24-hour/twelve-native-start budget. The old stop below remains historical.
+
 The subsequently approved integrated cycle stopped at its conservative cumulative
 wall ceiling **before the first supervised test worker was launched**. New native
 episodes, training updates and GPU jobs are all zero. The environment/supervisor

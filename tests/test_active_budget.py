@@ -1,0 +1,197 @@
+"""Lightweight accounting tests. Child probes sleep/fork only; no physics or RL."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sys
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from scripts import active_budget as account
+
+
+class ActiveBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.auth = self.root / "authorization.json"
+        self.rules = json.loads(account.AUTH.read_text())
+        self.auth.write_text(json.dumps(self.rules))
+        self.supervisor = account.Supervisor(self.root / "jobs", self.auth)
+        self.sequence = 0
+
+    def reserve(self, episodes=0, cap=5):
+        self.sequence += 1
+        quota = dict.fromkeys(account.COUNTERS, 0)
+        quota["episodes"] = episodes
+        return self.supervisor.reserve("check", dict(case=self.sequence), quota, cap, frozen_sources={})
+
+    def set_job(self, job, **values):
+        with self.supervisor.db() as db:
+            row = dict(job)
+            row.update(values)
+            self.supervisor._put(db, row)
+
+    def test_idle_calendar_cannot_consume_runtime(self):
+        with patch.object(account, "clock", return_value=100.), patch.object(account.time, "time", return_value=1.):
+            job = self.reserve()
+        with patch.object(account, "clock", return_value=10_000_000.), patch.object(account.time, "time", return_value=1e12):
+            state = self.supervisor.status()
+            self.assertEqual(state["completed_runtime_s"], 0.)
+            self.assertEqual(state["running_runtime_s"], 0.)
+            self.supervisor.cancel(job["id"])
+            self.assertEqual(self.supervisor.status()["completed_runtime_s"], 0.)
+
+    def test_completed_time_is_not_recomputed_from_today(self):
+        job = self.reserve()
+        self.set_job(job, state="running", started_clock=100.)
+        with patch.object(account, "clock", return_value=102.):
+            final = self.supervisor.close(job["id"], "failed", verified_end=True)
+        self.assertEqual(final["charged_runtime_s"], 2.)
+        with patch.object(account, "clock", return_value=1e9):
+            self.assertEqual(self.supervisor.status()["completed_runtime_s"], 2.)
+
+    def test_overlapping_durations_are_summed(self):
+        first, second = self.reserve(cap=10), self.reserve(cap=10)
+        self.set_job(first, state="running", started_clock=100.)
+        self.set_job(second, state="running", started_clock=101.)
+        with patch.object(account, "clock", return_value=104.):
+            self.assertEqual(self.supervisor.status()["running_runtime_s"], 7.)
+            self.supervisor.close(first["id"], "succeeded", verified_end=True)
+            self.supervisor.close(second["id"], "succeeded", verified_end=True)
+        self.assertEqual(self.supervisor.status()["completed_runtime_s"], 7.)
+
+    def test_atomic_worker_and_time_reservations(self):
+        first, second = self.reserve(), self.reserve()
+        with self.assertRaisesRegex(RuntimeError, "Worker reservation"):
+            self.reserve()
+        self.supervisor.cancel(first["id"])
+        self.supervisor.cancel(second["id"])
+        self.rules["aggregate_runtime_s"] = 6
+        self.auth.write_text(json.dumps(self.rules))
+        with self.assertRaisesRegex(ValueError, "cannot change"):
+            self.supervisor.status()
+
+    def test_episode_slots_are_not_refunded_after_cancel_or_failure(self):
+        for index in range(12):
+            job = self.reserve(episodes=1)
+            self.supervisor.cancel(job["id"])
+        self.assertEqual(self.supervisor.status()["episode_slots_spent"], 12)
+        with self.assertRaisesRegex(RuntimeError, "episode slots"):
+            self.reserve(episodes=1)
+
+    def test_duplicate_identity_does_not_leave_an_orphan_directory(self):
+        job = self.reserve()
+        self.supervisor.cancel(job["id"])
+        before = set(self.supervisor.directory.iterdir())
+        with self.assertRaisesRegex(RuntimeError, "Equivalent"):
+            self.supervisor.reserve("check", job["config"], job["quota"], 5, frozen_sources={})
+        self.assertEqual(before, set(self.supervisor.directory.iterdir()))
+
+    def test_unknown_start_is_conservatively_charged_and_closed_to_retries(self):
+        job = self.reserve()
+        self.set_job(job, state="launching", launch_intent_clock=100.)
+        with patch.object(account, "clock", return_value=108.):
+            final = self.supervisor.close(job["id"], "failed", verified_end=False)
+        self.assertEqual(final["state"], "uncertain")
+        self.assertEqual(final["charged_runtime_s"], 8.)
+        with self.assertRaises(RuntimeError):
+            self.reserve()
+
+    def test_recovery_cleans_known_start_without_resetting_slots(self):
+        job = self.reserve(episodes=1)
+        self.set_job(job, state="running", started_clock=100., owner_pid=99999999, owner_start=0.)
+        with patch.object(account, "clock", return_value=102.):
+            state = self.supervisor.recover()
+        self.assertEqual(state["completed_runtime_s"], 2.)
+        self.assertEqual(state["episode_slots_spent"], 1)
+        self.assertEqual(state["jobs"][0]["state"], "failed")
+
+    def test_hard_limits_cannot_be_increased_by_configuration(self):
+        for key, value in (("max_workers", 3), ("per_job_runtime_s", 10801), ("native_episode_starts", 13),
+                           ("aggregate_runtime_s", 86401), ("aggregate_cpu_tree_rss_bytes", 4294967297)):
+            self.auth.write_text(json.dumps(self.rules | {key: value}))
+            with self.assertRaises(ValueError):
+                account.Supervisor(self.root / "new", self.auth)
+
+    def test_real_process_runtime_excludes_post_job_idle(self):
+        job = self.reserve()
+        final = self.supervisor.execute(job, [sys.executable, "-B", "-c", "import time; time.sleep(.2)"])
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertGreater(final["charged_runtime_s"], .15)
+        self.assertLess(final["charged_runtime_s"], 5.)
+        with patch.object(account, "clock", return_value=1e12):
+            self.assertEqual(self.supervisor.status()["completed_runtime_s"], final["charged_runtime_s"])
+        self.assertFalse(self.supervisor.members(final, exhaustive=True))
+
+    def test_leader_exit_cannot_leave_a_sleeping_descendant(self):
+        job = self.reserve()
+        command = "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)'])"
+        final = self.supervisor.execute(job, [sys.executable, "-B", "-c", command])
+        self.assertEqual(final["state"], "failed", final)
+        self.assertIn("descendants", final["details"]["reason"])
+        self.assertFalse(self.supervisor.members(final, exhaustive=True))
+
+    def test_watchdog_enforces_runtime_and_cleans_group(self):
+        job = self.reserve(cap=3)
+        final = self.supervisor.execute(job, [sys.executable, "-B", "-c", "import time;time.sleep(20)"])
+        self.assertEqual(final["state"], "failed", final)
+        self.assertIn("deadline", final["details"]["reason"])
+        self.assertLess(final["charged_runtime_s"], 3.)
+        self.assertFalse(self.supervisor.members(final, exhaustive=True))
+
+    def test_real_concurrent_jobs_charge_separate_runtimes(self):
+        jobs = [self.reserve(), self.reserve()]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            finals = list(pool.map(lambda job: self.supervisor.execute(job,
+                [sys.executable, "-B", "-c", "import time;time.sleep(.3)"]), jobs))
+        self.assertTrue(all(j["state"] == "succeeded" for j in finals), finals)
+        self.assertGreaterEqual(self.supervisor.status()["completed_runtime_s"], .6)
+
+    def test_rss_hard_limit_stops_the_shared_account(self):
+        self.rules["aggregate_cpu_tree_rss_bytes"] = 1
+        self.auth.write_text(json.dumps(self.rules))
+        self.supervisor = account.Supervisor(self.root / "jobs", self.auth)
+        job = self.reserve()
+        final = self.supervisor.execute(job, [sys.executable, "-B", "-c", "import time;time.sleep(20)"])
+        self.assertEqual(final["state"], "failed")
+        self.assertTrue(final["details"]["hard_limit"])
+        self.assertIn("RSS", self.supervisor.status()["halt_reason"])
+        with self.assertRaises(RuntimeError):
+            self.reserve()
+
+    def test_watchdog_survives_launcher_death(self):
+        job = self.reserve()
+        code = ("import sys;sys.path.insert(0," + repr(str(account.ROOT)) + ");"
+            "from scripts.active_budget import Supervisor;"
+            "s=Supervisor(" + repr(str(self.supervisor.directory)) + "," + repr(str(self.auth)) + ");"
+            "j=s.get(" + repr(job["id"]) + ");"
+            "s.execute(j,[sys.executable,'-B','-c','import time;time.sleep(20)'])")
+        launcher = subprocess.Popen([sys.executable, "-B", "-c", code])
+        try:
+            deadline = time.monotonic() + 4.
+            while not self.supervisor.get(job["id"]).get("watchdog_ready"):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.03)
+            launcher.kill()
+            launcher.wait(timeout=2.)
+            while self.supervisor.get(job["id"])["state"] not in account.FINAL:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.03)
+            final = self.supervisor.get(job["id"])
+            self.assertEqual(final["state"], "failed", final)
+            self.assertIn("Supervisor died", final["details"]["reason"])
+            self.assertGreater(final["charged_runtime_s"], 0.)
+            self.assertFalse(self.supervisor.members(final, exhaustive=True))
+        finally:
+            if launcher.poll() is None:
+                launcher.kill()
+                launcher.wait()
+            self.supervisor.cleanup(self.supervisor.get(job["id"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+{
+  "authorization_id": "macro2-active-runtime-v2",
+  "starting_commit": "998ba885c369b4cf4c4b467dd8205a84d9e11389",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "branch": "feat/adaptive-natural-climbing",
+  "accounting_contract": "Sum actual elapsed runtimes of supervised expensive process groups from verified process start through termination and cleanup. Include in-process waiting. Exclude all time with no supervised job running. Overlapping groups contribute their separate durations. Unknown execution is charged conservatively and blocks further launches until reconciled.",
+  "aggregate_runtime_s": 86400,
+  "native_episode_starts": 12,
+  "max_workers": 2,
+  "aggregate_cpu_tree_rss_bytes": 4294967296,
+  "gpu_vram_bytes": 5368709120,
+  "per_job_runtime_s": 10800,
+  "cost_usd": 0,
+  "native_authorized": true,
+  "training_authorized_after_foundational_gates": true,
+  "gpu_physics_backend_migration_authorized": false,
+  "push_merge_destructive_migration_authorized": false,
+  "episode_accounting": "Conservatively reserve/consume every native episode start, including teacher/training/reset failures, in the same twelve-slot account. No campaign, branch, failure or retry creates extra slots.",
+  "prior_authorization": "Closed and unchanged. This is a separate new authorization, not a refund or reinterpretation.",
+  "user_grant": "This prompt grants one new Macro 2 local development budget. Routine source editing, documentation, and lightweight static/unit testing are permitted without consuming expensive-job hours. Stop heavy execution if the new budget is genuinely exhausted or a hard resource limit is reached. Proceed autonomously through Macro 2 within the new authorization."
+}
