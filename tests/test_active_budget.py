@@ -112,7 +112,7 @@ class ActiveBudgetTests(unittest.TestCase):
 
     def test_hard_limits_cannot_be_increased_by_configuration(self):
         for key, value in (("max_workers", 3), ("per_job_runtime_s", 10801), ("native_episode_starts", 13),
-                           ("aggregate_runtime_s", 86401), ("aggregate_cpu_tree_rss_bytes", 4294967297)):
+                           ("aggregate_runtime_s", 86401), ("aggregate_cpu_tree_rss_bytes", 4294967297), ("gpu_vram_bytes", 5368709121)):
             self.auth.write_text(json.dumps(self.rules | {key: value}))
             with self.assertRaises(ValueError):
                 account.Supervisor(self.root / "new", self.auth)

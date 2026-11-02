@@ -300,3 +300,28 @@ a causal PPO gain. Slot twelve remains a known-regression evaluation candidate
 selected only from BASE results, or the qualified nonlearning fallback. Broad
 blind holdouts and an independent masked-BC ablation do not fit the remaining
 native allowance. The frozen full-ascent baseline remains preserved.
+
+## On-Policy Result And Final Selection
+
+PPO job `d308a0b67e8d45c7800181ded3589ab8` completes 14 actual Adam calls from
+405 on-policy decisions in one uninterrupted native episode. All 5,048 native
+intervals have exact fatigue callbacks. Replay errors are <=0.000504 log units,
+sampled KL reaches 0.02026 and stops further updates. Actor parameters change;
+active-output RMS change is 0.0001332. No autorestart or physical-state reset
+fills the buffer. Source separation now matches the teacher at 5.574 s.
+
+The task nevertheless FAILS at 10.096 s on an actual LF endpoint foot/friction/
+slip guard, before qualified landing. Runtime 113.737 s and slot eleven remain
+spent. Numerical PPO operation and changed weights do not qualify the policy.
+No RL superiority, learned capability adaptation or naturalness is established.
+Per the pre-final selection rule, the last known +5% case uses the qualified
+NONLEARNING teacher fallback, not this unsuccessful learned checkpoint.
+
+Publication exports are supervised zero-episode jobs from literal saved states.
+Integration/actor guards and encoder/probe child restrictions remain enabled.
+Graphics VRAM is checked for availability and monitored against a conservative
+5 GiB TOTAL-device ceiling (including other graphics users); CPU process-tree
+RSS includes supervisor/watchdog helper children. Graphics export is not GPU
+physics migration or learner GPU execution. Historical input bytes are pinned;
+negative clips remain explicitly negative recordings, never demonstrations of
+task success. Preparation/calendar idle time still never enters active runtime.

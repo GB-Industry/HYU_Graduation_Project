@@ -56,6 +56,16 @@ def sources():
         for p in sorted((ROOT / name).rglob("*")) if p.is_file() and p.suffix in (".py", ".json", ".lock", ".in")}
 
 
+def graphics_vram():
+    """Conservative total-device usage, including unrelated graphics processes."""
+    output = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        text=True, timeout=2.)
+    values = [int(line.strip()) * 1048576 for line in output.splitlines() if line.strip()]
+    if not values:
+        raise RuntimeError("Cannot verify graphics VRAM")
+    return sum(values)
+
+
 def write(path, value):
     with Path(path).open("x", encoding="ascii") as stream:
         json.dump(value, stream, sort_keys=True, indent=2, allow_nan=False)
@@ -69,7 +79,7 @@ class Supervisor:
         if self.rules["authorization_id"] != "macro2-active-runtime-v2" or not self.rules["native_authorized"]:
             raise ValueError("Wrong or missing new authorization")
         for key, maximum in (("aggregate_runtime_s", 86400), ("native_episode_starts", 12),
-                ("max_workers", 2), ("aggregate_cpu_tree_rss_bytes", 4294967296), ("per_job_runtime_s", 10800)):
+                ("max_workers", 2), ("aggregate_cpu_tree_rss_bytes", 4294967296), ("gpu_vram_bytes", 5368709120), ("per_job_runtime_s", 10800)):
             if type(self.rules[key]) is not int or not 0 < self.rules[key] <= maximum:
                 raise ValueError("Authorization exceeds granted hard limit: " + key)
         if self.rules.get("cost_usd") != 0 or self.rules.get("gpu_physics_backend_migration_authorized") is not False:
@@ -142,6 +152,8 @@ class Supervisor:
         if kind not in ("check", "baseline", "native", "teacher", "training", "evaluation", "render"):
             raise ValueError("GPU physics backend dispatch is not authorized")
         snapshot = sources() if frozen_sources is None else frozen_sources
+        if kind == "render" and graphics_vram() >= self.rules["gpu_vram_bytes"]:
+            raise RuntimeError("Graphics device VRAM not available within the grant")
         fingerprint = hashlib.sha256(json.dumps(dict(kind=kind, config=config, sources=snapshot), sort_keys=True).encode()).hexdigest()
         with self.db() as db:
             status = self._status(db)
@@ -294,11 +306,14 @@ class Supervisor:
                     clean = False
             # Guardian is supervisor-owned, not a native/learner worker.
             if guardian is not None:
-                guardian.terminate()
+                try:
+                    os.killpg(guardian.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 try:
                     guardian.wait(timeout=2.)
                 except subprocess.TimeoutExpired:
-                    guardian.kill()
+                    os.killpg(guardian.pid, signal.SIGKILL)
                     guardian.wait()
             log.close()
             record = self.get(identity)
@@ -307,6 +322,7 @@ class Supervisor:
             files = {name: sha(directory / name) for name in ("result.json", "failure.json", "policy.pt") if (directory / name).exists()}
             result = self.close(identity, "succeeded" if code == 0 and not reason else "failed", verified_end=clean,
                 details=dict(returncode=code, reason=reason, peak_total_rss_bytes=record.get("peak_total_rss_bytes", 0),
+                    peak_device_vram_bytes=record.get("peak_device_vram_bytes", 0),
                     hard_limit=record.get("hard_limit", False), files=files))
             write(directory / "supervisor.json", result)
         return result
@@ -335,7 +351,8 @@ class Supervisor:
                 for key in ("owner_pid", "watchdog_pid"):
                     if other.get(key):
                         try:
-                            candidates.append(psutil.Process(other[key]))
+                            supervisor_process = psutil.Process(other[key])
+                            candidates.extend([supervisor_process, *supervisor_process.children(recursive=True)])
                         except psutil.Error:
                             pass
                 for process in candidates:
@@ -347,9 +364,18 @@ class Supervisor:
                         pass
             if rss > self.rules["aggregate_cpu_tree_rss_bytes"]:
                 reason, hard = "Aggregate process-tree RSS hard limit", True
+            vram = 0
+            if job["kind"] == "render":
+                try:
+                    vram = graphics_vram()
+                    if vram > self.rules["gpu_vram_bytes"]:
+                        reason, hard = "Total-device graphics VRAM hard limit", True
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    reason = "Graphics VRAM monitor unavailable; fail closed"
             with self.db() as db:
                 current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
                 current["peak_total_rss_bytes"] = max(rss, current.get("peak_total_rss_bytes", 0))
+                current["peak_device_vram_bytes"] = max(vram, current.get("peak_device_vram_bytes", 0))
                 if reason:
                     current.update(watchdog_stop=reason, hard_limit=hard)
                 self._put(db, current)

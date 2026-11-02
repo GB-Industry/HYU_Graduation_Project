@@ -246,6 +246,24 @@ def worker(request):
     try:
         if job["kind"] == "check":
             result = tests()
+        elif job["kind"] == "render":
+            from scripts.run_reliability_tests import install_guards
+            guards = install_guards()
+            import imageio_ffmpeg
+            allowed = {Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve(), Path("/usr/bin/ffprobe").resolve()}
+            def display_children(event, args):
+                if event == "subprocess.Popen" and Path(args[0]).resolve() not in allowed:
+                    guards.deny("Non-display child in offline export")
+            sys.addaudithook(display_children)
+            from scripts.render_skill_sequence import render_sequence
+            config = job["config"]
+            if any(account.sha(Path(config["record"]) / name) != digest for name, digest in config["input_files"].items()):
+                raise ValueError("Offline display inputs changed")
+            display = render_sequence(config["record"], Path(job["output"]) / (config["view"] + ".mp4"),
+                scene_only=True, view=config["view"])
+            result = dict(complete=not guards.violations, native_steps=0, training=False,
+                scope="Offline literal-state display; no physics or force replay. Negative input remains a failure recording.",
+                display=display, video_sha256=account.sha(Path(job["output"]) / (config["view"] + ".mp4")), guard_violations=guards.violations)
         elif job["kind"] == "training" and job["config"].get("algorithm") == "bc":
             with budget.native_guard():
                 from boulder_v1.motor_learning import train_bc
@@ -254,6 +272,8 @@ def worker(request):
             with budget.native_guard():
                 result = reproduce(job, budget) if job["kind"] == "baseline" else probe(job, budget)
         result.update(actual_resources=budget.actual, sources_unchanged=job["sources"] == account.sources())
+        if not result["sources_unchanged"]:
+            result.update(complete=False, physical_success=False, error="Frozen source inventory changed during job")
         account.write(Path(job["output"]) / "result.json", result)
         return 0
     except BaseException as exc:
@@ -267,7 +287,7 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--recover", action="store_true")
-    parser.add_argument("--kind", choices=("check", "baseline", "native", "teacher", "bc", "ppo"))
+    parser.add_argument("--kind", choices=("check", "baseline", "native", "teacher", "bc", "ppo", "render"))
     parser.add_argument("--dt", type=float, choices=(.001, .002), default=.002)
     parser.add_argument("--mode", choices=("hold", "route", "first_foot"), default="hold")
     parser.add_argument("--guide", type=Path)
@@ -282,6 +302,8 @@ def main():
     parser.add_argument("--offset-fit", action="store_true")
     parser.add_argument("--reference-augmentation", type=int, default=0)
     parser.add_argument("--context-mask", action="store_true")
+    parser.add_argument("--record", type=Path)
+    parser.add_argument("--view", choices=("rear", "side", "front"), default="rear")
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -325,7 +347,7 @@ def main():
             support_feedback=args.support_feedback, cartesian_feedback=args.cartesian_feedback,
             landing_load=args.landing_load,
             guide_files={name: account.sha(guide / name) for name in ("dense_command_guide.npz", "legacy_command_guide.npz", "model.xml", "result.json")})
-    if args.kind not in ("check", "bc"):
+    if args.kind not in ("check", "bc", "render"):
         quota.update(episodes=1, evaluation=1, native_intervals=150000, policy_decisions=args.decisions)
         if args.kind == "teacher":
             quota.update(teacher=1, evaluation=0)
@@ -339,6 +361,11 @@ def main():
         if not args.policy or not args.guide or args.mode != "first_foot":
             raise ValueError("PPO continuation needs the validated skill checkpoint and guide")
         quota.update(evaluation=0, optimizer_updates=1000)
+    elif args.kind == "render":
+        if args.record is None or not args.record.resolve().is_relative_to(account.RUNS.resolve()):
+            raise ValueError("Offline exports require a recording from this account")
+        config.update(record=str(args.record.resolve()), view=args.view,
+            input_files={name: account.sha(args.record / name) for name in ("model.xml", "trajectory.npz", "record.json")})
     job = supervisor.reserve("training" if args.kind in ("bc", "ppo") else args.kind, config, quota, 1800 if args.kind in ("baseline", "bc", "ppo") else 600,
         producer=producer)
     result = supervisor.execute(job, [sys.executable, "-B", str(Path(__file__).resolve()), "--worker", str(Path(job["output"]) / "request.json")])
