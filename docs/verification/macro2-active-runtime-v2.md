@@ -103,3 +103,20 @@ contact support. The provider is checked for bounded values and no state/history
 mutation. Actual per-interval contact, fatigue, ROM/torque and speed guards remain.
 Only its actual new execution can supply causal observation/action transitions.
 The expanded guarded interface selection passes 42 checks before that experiment.
+
+Teacher attempt `366afdb7772041ee907a5aa2f16789b1` is retained as a physical
+negative: 4,964 native/fatigue intervals, actual LF separation but no landing.
+At native time 9.928 s the stance right knee crosses its lower ROM boundary by
+0.000417 rad, despite a legal approximately 0.699 rad knee reference. Root
+posture drifts away from the reference run. The 397 causal transitions are
+failed-teacher evidence, not successful imitation labels. No training follows.
+Its 93.194 s and fifth episode slot stay spent.
+
+The feedback revision replaces open-loop cached torque replay with current
+native-pose support estimates, blending four/three-contact unloading and genuine
+target-loading torque estimates. Actual contacts still determine support
+validity; planned loads are not physical evidence. The rate action interface
+does not invoke task-space IK or a whole-transfer reference planner. This is
+an explicitly hybrid low-level controller, not proof that learned rates alone
+stabilize the body. Forty-three guarded algebra/owner checks pass; physical
+qualification of this correction remains required before dependent learning.

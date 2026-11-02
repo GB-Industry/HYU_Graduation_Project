@@ -545,3 +545,22 @@ class MotorEnvTests(unittest.TestCase):
         self.assertEqual(action[-1], 0.)
         saturated = rate_request(position, np.zeros(25), np.ones(25), dt=.002, steps=10)
         self.assertTrue(np.all(np.abs(saturated) <= 1.))
+
+    def test_feedback_teacher_blends_estimated_torques_not_contact_evidence(self):
+        from boulder_v1.motor_teacher import CommandGuide
+        env = self.env(FakeBudget(installed=True), mode="first_foot")
+        self.admit_stub_source(env)
+        guide = CommandGuide.__new__(CommandGuide)
+        guide._index = 0
+        guide.events = [[dict(phase="UNLOAD", time_s=2.), dict(phase="LIFT", time_s=5.)]]
+        guide.time = lambda owner: 3.5
+        feet = {l: self.foot(l, env._contacts[l]) for l in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT)}
+        endpoint = fresh_data(env.model, env.data)
+        def estimate(model, scene, profile, pose, contacts, **kwargs):
+            return dict(torques_Nm=dict.fromkeys(env._names, 7. if len(contacts) == 4 else 2.))
+        with patch.object(env.manager.foot_sensor, "measure", return_value=feet), \
+                patch("boulder_v1.motion_support.estimate_support_torques", side_effect=estimate):
+            torques = guide.feedback(env, endpoint)
+        np.testing.assert_allclose(list(torques.values()), 4.5)
+        self.assertFalse(env._separated)
+        self.assertFalse(env._acquired)

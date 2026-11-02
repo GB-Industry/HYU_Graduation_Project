@@ -117,7 +117,8 @@ def probe(job, budget):
     guide = None
     if config.get("guide"):
         from boulder_v1.motor_teacher import CommandGuide
-        guide = CommandGuide(config["guide"], expected_sha256=config["guide_sha256"], tempo=config.get("tempo", 1.))
+        guide = CommandGuide(config["guide"], expected_sha256=config["guide_sha256"], tempo=config.get("tempo", 1.),
+            support_feedback=config.get("support_feedback", False))
     profile = ClimberProfile("baseline")
     if config.get("longer"):
         from dataclasses import replace
@@ -214,6 +215,7 @@ def main():
     parser.add_argument("--mode", choices=("hold", "route", "first_foot"), default="hold")
     parser.add_argument("--guide", type=Path)
     parser.add_argument("--tempo", type=float, default=1.)
+    parser.add_argument("--support-feedback", action="store_true")
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -235,7 +237,8 @@ def main():
         guide = args.guide.resolve()
         if not guide.is_relative_to(account.RUNS.resolve()):
             raise ValueError("Use a fresh guide from this authorized account")
-        config.update(guide=str(guide), guide_sha256=account.sha(guide / "dense_command_guide.npz"), tempo=args.tempo)
+        config.update(guide=str(guide), guide_sha256=account.sha(guide / "dense_command_guide.npz"), tempo=args.tempo,
+            support_feedback=args.support_feedback)
     if args.kind != "check":
         quota.update(episodes=1, evaluation=1, native_intervals=150000, policy_decisions=args.decisions)
         if args.kind == "teacher":

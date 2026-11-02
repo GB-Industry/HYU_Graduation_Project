@@ -517,7 +517,8 @@ class MotorEnv(gym.Env):
                 "duration_s": self.initial_static["duration_s"], "fatigue_intervals": self._fatigue_start},
             handoff_protocol="legacy_per_transfer_readiness_0.5s", controller_qualified=False,
             native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None),
-            feedforward_scope="cached motor torque prior, NOT measured contact forces" if self.feedforward_provider is not None else "cadenced measured-posture support estimate")
+            feedforward_scope=getattr(getattr(self.feedforward_provider, "__self__", None), "scope", "external bounded motor prior")
+                if self.feedforward_provider is not None else "cadenced measured-posture support estimate")
 
     def step(self, action):
         if self._done:

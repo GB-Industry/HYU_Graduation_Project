@@ -35,7 +35,7 @@ def rate_request(position, velocity, target, *, dt, steps):
 
 
 class CommandGuide:
-    def __init__(self, directory, *, expected_sha256, tempo=1.):
+    def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False):
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
@@ -57,7 +57,11 @@ class CommandGuide:
             raise ValueError("Invalid dense guide")
         self.windows = [(m["initial_integration_state"][0], m["final_integration_state"][0]) for m in result["moves"]]
         self.releases = [m.get("release_time_s") for m in result["moves"]]
+        self.events = [m["events"] for m in result["moves"]]
         self.tempo = float(tempo)
+        self.support_feedback = support_feedback
+        self.scope = ("current native-pose support torque estimate with explicit unload/load blending"
+            if support_feedback else "cached motor torque prior, NOT measured contact forces")
         self._index, self._start = None, None
         for array in (self.times, self.positions, self.ff):
             array.flags.writeable = False
@@ -87,5 +91,57 @@ class CommandGuide:
         return action.astype(np.float32)
 
     def feedforward(self, env, endpoint):
+        if self.support_feedback:
+            return self.feedback(env, endpoint)
         values = self.sample(self.ff, self.time(env))
         return dict(zip(env._names, values))
+
+    def feedback(self, env, endpoint):
+        from .motion_support import estimate_support_torques
+        from .single_hand import minimum_jerk
+        moving, target = env.goal
+        time = self.time(env)
+        snapshot = env.manager.foot_sensor.measure(env.model, endpoint, env.scene, fresh=False)
+        actual = {l: h for l, h in env.manager.contact_configuration().items() if l.is_hand}
+        for limb, hold in env._contacts.items():
+            if limb.is_foot and limb != moving and env._valid_foot(snapshot[limb], hold):
+                actual[limb] = hold
+        base = {l: h for l, h in actual.items() if l != moving}
+        def estimate(contacts):
+            points = {l: np.mean([c.point for c in snapshot[l].contacts if c.admissible and c.region_id == h], axis=0)
+                for l, h in contacts.items() if l.is_foot}
+            return estimate_support_torques(env.model, env.scene, env.profile, endpoint.qpos, contacts,
+                foot_points=points, **env.manager._capacity_kwargs(contacts), allocation_mode="constrained")["torques_Nm"]
+        if moving.is_foot:
+            source = env._sources[moving]
+            if not env._separated and env._valid_foot(snapshot[moving], source):
+                phases = {e["phase"]: e["time_s"] for e in self.events[self._index] if "phase" in e}
+                b, _ = minimum_jerk(time - phases["UNLOAD"], phases["LIFT"] - phases["UNLOAD"])
+                four = {**base, moving: source}
+            elif env._separated and env._valid_foot(snapshot[moving], target):
+                since = env._support_times[moving]
+                load = 0. if since is None else max(0., float(env.data.time) - since)
+                b, _ = minimum_jerk(load, 2.)
+                four = {**base, moving: target}
+                low = estimate(base)
+                if b <= 0.:
+                    return low
+                high = estimate(four)
+                return {n: (1. - b) * low[n] + b * high[n] for n in env._names}
+            else:
+                return estimate(base)
+        else:
+            if not env.manager.is_attached(moving):
+                return estimate(base)
+            four = {**base, moving: actual[moving]}
+            if env._released:
+                return estimate(four)
+            phases = {e["phase"]: e["time_s"] for e in self.events[self._index] if "phase" in e}
+            b, _ = minimum_jerk(time - phases["LOAD_TRANSFER"], phases["RELEASE_CLEARANCE"] - phases["LOAD_TRANSFER"])
+        if b <= 0.:
+            return estimate(four)
+        low = estimate(base)
+        if b >= 1.:
+            return low
+        high = estimate(four)
+        return {n: (1. - b) * high[n] + b * low[n] for n in env._names}
