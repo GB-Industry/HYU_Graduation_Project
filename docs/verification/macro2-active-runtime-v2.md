@@ -325,3 +325,21 @@ RSS includes supervisor/watchdog helper children. Graphics export is not GPU
 physics migration or learner GPU execution. Historical input bytes are pinned;
 negative clips remain explicitly negative recordings, never demonstrations of
 task success. Preparation/calendar idle time still never enters active runtime.
+
+Exports `94599915e803499c869dacf1c60d4e34` (fresh full baseline rear),
+`bbf43612e0244aa6bfc5530fe59bfc7a` (qualified new LF teacher rear), and
+`19eb0ad524f24d2a970f0ce6c21ab493` (FAILED PPO side) pass literal-state/timing
+checks with zero native steps. Active runtimes are 11.976 / 3.825 / 4.049 s.
+Conservative total-device VRAM peaks are <=1,239,416,832 bytes, well below 5 GiB;
+these are display graphics, not physics migration or GPU learning.
+
+Before the final known +5% test, nonphysical source construction confirms
+different actual source joint angles (wrists approximately -0.854 rad, knees
+0.971 rad), not a renamed BASE profile. The fallback preserves these admitted
+source angles and uses guide deltas with current-profile support feedback and
+moving-limb kinematics, keeping world holds fixed. A declared 2 mm commanded
+source-clearance floor after actual separation prevents asking a newly free
+foot to return to the source plane during a shifted event transition. It is a
+reference command only, not physical separation/support credit. The new-profile
+branch remains experimental until that last native result; no blind-case claim
+or learned capability attribution is permitted.

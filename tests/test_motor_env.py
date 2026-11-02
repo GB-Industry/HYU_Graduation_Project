@@ -573,6 +573,7 @@ class MotorEnvTests(unittest.TestCase):
         guide.base_model = env.model
         guide.base_data = mujoco.MjData(env.model)
         guide.landing_load = False
+        guide.source_clearance = 0.
         guide.times = np.array([0., 1.])
         guide.full_pose = np.array([env.reference.qpos, env.reference.qpos])
         target = np.asarray(env.reference.qpos)[env._qi].copy()

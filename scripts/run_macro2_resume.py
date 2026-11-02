@@ -120,6 +120,7 @@ def probe(job, budget):
         guide = CommandGuide(config["guide"], expected_sha256=config["guide_sha256"], tempo=config.get("tempo", 1.),
             support_feedback=config.get("support_feedback", False), cartesian_feedback=config.get("cartesian_feedback", False),
             expected_bundle=config.get("guide_files"), landing_load=config.get("landing_load", False))
+        guide.source_clearance = config.get("source_clearance", 0.)
     profile = ClimberProfile("baseline")
     if config.get("longer"):
         from dataclasses import replace
@@ -302,6 +303,7 @@ def main():
     parser.add_argument("--offset-fit", action="store_true")
     parser.add_argument("--reference-augmentation", type=int, default=0)
     parser.add_argument("--context-mask", action="store_true")
+    parser.add_argument("--source-clearance", type=float, default=0.)
     parser.add_argument("--record", type=Path)
     parser.add_argument("--view", choices=("rear", "side", "front"), default="rear")
     parser.add_argument("--longer", action="store_true")
@@ -316,6 +318,8 @@ def main():
         return 0
     if args.kind is None:
         parser.error("Require --kind, --status or --recover")
+    if not math.isfinite(args.source_clearance) or not 0 <= args.source_clearance <= .01:
+        parser.error("Source-clearance command floor must be finite and within 0..10mm")
     if args.kind != "check" and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True):
         raise ValueError("Commit native execution sources first")
     producer = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -346,6 +350,7 @@ def main():
         config.update(guide=str(guide), guide_sha256=account.sha(guide / "dense_command_guide.npz"), tempo=args.tempo,
             support_feedback=args.support_feedback, cartesian_feedback=args.cartesian_feedback,
             landing_load=args.landing_load,
+            source_clearance=args.source_clearance,
             guide_files={name: account.sha(guide / name) for name in ("dense_command_guide.npz", "legacy_command_guide.npz", "model.xml", "result.json")})
     if args.kind not in ("check", "bc", "render"):
         quota.update(episodes=1, evaluation=1, native_intervals=150000, policy_decisions=args.decisions)

@@ -69,6 +69,7 @@ class CommandGuide:
         self.support_feedback = support_feedback
         self.cartesian_feedback = cartesian_feedback
         self.landing_load = landing_load
+        self.source_clearance = 0.
         self._touch_start, self._touch_index = None, None
         if cartesian_feedback:
             if expected_bundle is None:
@@ -172,6 +173,11 @@ class CommandGuide:
             rotation = (site.xmat if limb.is_hand else candidate.geom(name + "_geom").xmat).reshape(3, 3)
             goal_rotation = (goal_site.xmat if limb.is_hand else self.base_data.geom(name + "_geom").xmat).reshape(3, 3)
             goal_position = goal_site.xpos.copy()
+            if limb.is_foot and self.source_clearance > 0.:
+                source = canonical_geometry(env.scene.region(env._sources[limb]))
+                normal = np.asarray(source.foot_surface_frame.normal)
+                height = float(normal @ (goal_position - source.foot_frame.position))
+                goal_position += max(0., self.source_clearance - height) * normal
             if limb.is_foot and self.landing_load:
                 load_start = next(e["time_s"] for e in self.events[self._index] if e.get("phase") == "LOAD")
                 b, _ = minimum_jerk(time - load_start, .2)
