@@ -71,3 +71,18 @@ claiming a broad comparison from a few episodes. Do not count HOLD success as
 ascent, known +5% challenges as blind holdouts, or a failed local planner as
 global physical impossibility. Stop dependent learning if the executable owner
 or teacher fails its physical gate; investigate without blindly spending slots.
+
+## Fresh Execution
+
+Job `8059b992173343c8aa76ef7b95ee9004` freshly reproduces the frozen 2 ms
+four-transfer ascent: 23,926 native/fatigue intervals, 88.959371 mm pelvis rise,
+exact boundaries and target contacts, zero physical validation problems and
+50.656 mm minimum visible wall clearance. Its charged active runtime is
+619.424 s. The observed dense command guide is not relabeled as policy actions.
+
+Job `58e42ddb1afb4af9a8105abe8bcbfda3` is a negative HOLD probe: source succeeds,
+then the legacy QualityMeter misses the new owner's control entry and rejects
+the next command/interval boundary. Its 1,002 native/fatigue intervals still
+match; no HOLD qualification is claimed. The 11.639 s runtime and episode slot
+remain spent. The correction routes the owner's unchanged impedance function
+through the existing tapped runtime entry; no physical threshold is changed.

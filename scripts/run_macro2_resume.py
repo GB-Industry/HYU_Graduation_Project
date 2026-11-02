@@ -106,6 +106,7 @@ def probe(job, budget):
     import numpy as np
     from unittest.mock import patch
     from boulder_v1.motor_env import MotorEnv
+    from boulder_v1 import motor_env as owner_module, runtime
     from boulder_v1.motor_skill import MotorSkillSpec
     from boulder_v1.schema import ClimberProfile
     from scripts.functional_climbing_support import SparseRecorder, value
@@ -129,7 +130,10 @@ def probe(job, budget):
             with meter.observe("source"):
                 obs, info = env.reset(seed=101)
             recorder.boundary(0, limb="HOLD" if env.goal is None else env.goal[0].value, target="source" if env.goal is None else env.goal[1])
-            with meter.observe("actions"):
+            # QualityMeter's legacy module list does not contain the new owner.
+            # Route its unchanged impedance call through the already-tapped
+            # runtime entry so command/interval epochs remain one-to-one.
+            with meter.observe("actions"), patch.object(owner_module, "compute_pose_control", runtime.compute_pose_control):
                 for index in range(config["decisions"]):
                     before = {k: v.copy() for k, v in obs.items()}
                     action = np.zeros(26)
