@@ -235,3 +235,21 @@ All teacher rows are used for this in-sample effect fit; temporal block scores
 are explicitly no longer independent validation, and never physical holdouts.
 No native policy test has informed this revision. All optimizer calls and runtime
 remain in the same account; the first checkpoint/negative fitting evidence stay.
+
+Effect-fit job `3dba946b1a6e4f858bfa3625d88a0f21` completes another 4,000
+optimizer calls in 29.444 s without native steps. Approximately 1.085% of request
+coordinates have a conservative equivalent interval. Recorded teacher reference
+replay matches EXACTLY (0 rad error). Cloned one-decision reference error RMS is
+0.0000666 rad, worst 0.000459 rad; this remains a reference-math diagnostic,
+not a physical rollout. The physical validation slot has not been used yet.
+
+A further offline robustness hypothesis perturbs ONLY controller reference
+position/rate around the actual observations and queries a bounded constant
+rate aimed at the recorded next reference. These are explicitly UNEXECUTED
+model-generated requests, not actual teacher actions or successful trajectories.
+They carry no synthetic rewards/outcomes and do not supervise the value model.
+Incoming histories are screened by the deterministic motor bounds. Actual
+teacher rows remain separately counted and dominate by weighting; checkpoint
+selection uses actual-row effect error. This addresses closed-loop reference
+drift before the single native BC test, without pretending to add physical
+profiles or environmental holdout data.

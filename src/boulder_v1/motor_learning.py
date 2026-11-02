@@ -16,7 +16,7 @@ from torch import nn
 from torch.distributions import Normal
 
 from .motor_skill import OBSERVATION_SHAPES, MotorSkillSpec
-from .motor_teacher import CommandGuide
+from .motor_teacher import CommandGuide, rate_request
 
 KEYS = tuple(OBSERVATION_SHAPES)
 
@@ -171,8 +171,53 @@ def train_bc(job, budget):
     reconstructed = np.clip(nominal[:, :25] + 2. * targets, -1., 1.)
     if not np.allclose(reconstructed, actions[:, :25], rtol=0., atol=2e-7):
         raise ValueError("Residual labels do not reconstruct executed requests")
+    actual_count = len(x)
+    parent_rows = list(range(actual_count))
+    augmented, queried, rejected_queries = [], [], 0
+    augmentations = config.get("reference_augmentation", 0)
+    if type(augmentations) is not int or not 0 <= augmentations <= 32:
+        raise ValueError("Reference-query augmentation must be an explicit bounded integer")
+    if augmentations:
+        import mujoco
+        from .reference_control import next_motor_bounds
+        model = mujoco.MjModel.from_xml_path(str(teacher / "model.xml"))
+        qi = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+        vi = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+        ranges = model.jnt_range[model.actuator_trnid[:, 0]]
+        with np.load(baseline / "legacy_command_guide.npz", allow_pickle=False) as data:
+            initial = data["reference"][0].copy()
+        random = np.random.default_rng(202)
+        for _ in range(augmentations):
+            for i, row in enumerate(result["decisions"]):
+                source = initial.copy() if i == 0 else np.array(result["decisions"][i - 1]["info"]["issued_q_ref"])
+                velocity = np.zeros(model.nv) if i == 0 else np.array(result["decisions"][i - 1]["info"]["issued_qd_ref"])
+                source[qi] = np.clip(source[qi] + random.normal(0., .0005, 25), ranges[:, 0] + 1e-5, ranges[:, 1] - 1e-5)
+                velocity[vi] = np.clip(velocity[vi] + random.normal(0., .005, 25), -.5, .5)
+                try:
+                    next_motor_bounds(model, source, velocity, spec.timestep_s)
+                except ValueError:
+                    rejected_queries += 1
+                    continue
+                endpoint = np.array(row["info"]["issued_q_ref"])[qi]
+                request = rate_request(source[qi], velocity[vi], endpoint, dt=spec.timestep_s,
+                    steps=round(row["info"]["elapsed_s"] / spec.timestep_s)).astype(np.float32)
+                observation_query = {k: np.asarray(v).copy() for k, v in observations[i].items()}
+                observation_query["reference_position"] = source[qi].astype(np.float32)
+                observation_query["reference_velocity"] = velocity[vi].astype(np.float32)
+                augmented.append(observation_query)
+                queried.append(request)
+                parent_rows.append(i)
+        if augmented:
+            observations.extend(augmented)
+            x = np.concatenate((x, np.stack([flatten(o) for o in augmented])))
+            actions = np.concatenate((actions, np.asarray(queried)))
+            nominal = nominal[np.asarray(parent_rows)]
+            targets = (actions[:, :25] - nominal[:, :25]) / 2.
+            np.savez_compressed(Path(job["output"]) / "counterfactual_reference_queries.npz",
+                observations=np.stack([flatten(o) for o in augmented]), requested_actions=np.asarray(queried),
+                parent_rows=np.asarray(parent_rows[actual_count:]))
     # Temporal blocks are an imitation diagnostic ONLY, never physical holdouts.
-    validation = (np.arange(len(x)) // 32) % 5 == 0
+    validation = (np.asarray(parent_rows) // 32) % 5 == 0
     effect_fit = config.get("effect_fit", False)
     train = np.ones(len(x), dtype=bool) if effect_fit else ~validation
     if not terminals[-1] or np.any(terminals[:-1]) or any(not row["info"]["observation_valid"] for row in result["decisions"]):
@@ -197,10 +242,12 @@ def train_bc(job, budget):
     dt = [row["info"]["elapsed_s"] for row in result["decisions"]]
     discounts = np.array([spec.discount(value) for value in dt])
     _, returns = advantages(rewards, np.zeros(len(x)), discounts, terminals, 0., lam=1.)
-    returns = torch.tensor(returns, dtype=torch.float32)
+    returns = torch.tensor(np.r_[returns, np.zeros(len(x) - actual_count)], dtype=torch.float32)
+    value_mask = torch.tensor(np.r_[np.ones(actual_count), np.zeros(len(x) - actual_count)], dtype=torch.float32)
     weights = torch.tensor(np.where(np.linalg.norm(actions[:, :25], axis=1) > .005, 1., .1), dtype=torch.float32)
+    weights[actual_count:] *= .2
     prior_rates = np.stack([o["reference_velocity"] for o in observations])
-    duration = np.asarray(dt)[:, None]
+    duration = np.asarray(dt)[np.asarray(parent_rows)][:, None]
     lo, hi = actions[:, :25].copy(), actions[:, :25].copy()
     upper_ramp = 2. * (prior_rates + 2. * duration + 2e-8)
     lower_ramp = 2. * (prior_rates - 2. * duration - 2e-8)
@@ -227,7 +274,7 @@ def train_bc(job, budget):
         errors = effect_error(prediction, idx) if effect_fit else (prediction - labels[idx]) ** 2
         actor_loss = (errors * joint_weights).mean(-1)
         actor_loss = (actor_loss * weights[idx]).mean()
-        value_loss = ((policy.value(tensor[idx]) - returns[idx]) ** 2).mean()
+        value_loss = (((policy.value(tensor[idx]) - returns[idx]) ** 2) * value_mask[idx]).sum() / value_mask[idx].sum().clamp(min=1.)
         loss = actor_loss + .1 * value_loss
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -242,7 +289,7 @@ def train_bc(job, budget):
                 error = effect_error(predictions, torch.arange(len(x))) if effect_fit else (predictions - labels) ** 2
                 validation_loss = float(error[validation].mean())
                 history.append(dict(update=update + 1, train_mse=float(error[train].mean()), validation_mse=validation_loss))
-                selection = float(error[train].mean()) if effect_fit else validation_loss
+                selection = float(error[:actual_count].mean()) if effect_fit else validation_loss
                 if selection < best:
                     best = selection
                     best_step = update + 1
@@ -255,6 +302,9 @@ def train_bc(job, budget):
         fit_objective="all-row conservative action-effect equivalence" if effect_fit else "requested residual MSE with temporal diagnostic validation",
         temporal_blocks_are_training_data=bool(effect_fit),
         constant_training_capability_channels_are_not_learned=True,
+        actual_causal_teacher_rows=actual_count, counterfactual_reference_queries=len(augmented),
+        rejected_model_histories=rejected_queries,
+        model_query_scope="Unexecuted controller-state perturbations aimed at recorded next references; no synthetic rewards, outcomes or physical success labels",
         skills=["LEFT_FOOT"], physical_generalization_verified=False,
         action_semantics="tanh Gaussian residual requests; full rate=clip(nominal velocity+2*residual); native projection is environmental")
     save(path, policy, metadata)
@@ -301,7 +351,7 @@ def train_bc(job, budget):
         action_effect_equivalence_mse=float(effect_error(final_predictions, torch.arange(len(x))).mean()),
         nonidentifiable_request_fraction=float(np.mean(positive | negative)), reference_replay=diagnostic,
         policy_sha256=digest, checkpoint=str(path), metadata=metadata, native_steps=0,
-        scope="One-trajectory supervised fit. Native policy performance and generalization are NOT inferred.")
+        scope="One physical teacher trajectory plus explicitly labeled model queries if configured. Native policy performance and generalization are NOT inferred.")
 
 
 class PPOContinuation:
