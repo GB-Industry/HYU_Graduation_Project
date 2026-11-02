@@ -1,0 +1,16 @@
+{
+  "format_version": "macro2_integrated_authorization_v1",
+  "proposal_id": "macro2-adaptive-natural-cycle-v1",
+  "proposal_sha256": "eb688387162a588e613b3004ab0bd00698396ca8386c6c215ccf7bb6795841ee",
+  "authorized_base": "aa869db3b2c1ae754c50008e2656c953bd0b27a5",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "branch": "feat/adaptive-natural-climbing",
+  "accounting_started_utc": "2026-10-31T11:01:18+00:00",
+  "native_authorized": true,
+  "training_authorized": true,
+  "optional_local_gpu_authorized": true,
+  "paid_cost_usd": 0,
+  "push_merge_destructive_migration_authorized": false,
+  "user_authorization": "Approved to execute the full Macro 2 development, training, and evaluation cycle autonomously under proposal macro2-adaptive-natural-cycle-v1. All preparation, execution, failures, retries, evaluation, and publication count toward these limits. Stop when any ceiling is reached. If a foundational gate cannot be validated, stop dependent training, investigate within scope, and report the blocker rather than spending the remaining budget blindly.",
+  "enforcement": "The immutable proposal supplies conjunctive limits. This separate approval does not rewrite its proposed_not_authorized status or inherit any prior ledger. Wall exposure includes all elapsed time from accounting_started_utc, a conservative bound on preparation/publication as well as supervised jobs."
+}

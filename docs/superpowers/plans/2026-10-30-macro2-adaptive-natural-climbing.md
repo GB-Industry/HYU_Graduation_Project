@@ -1,5 +1,11 @@
 # Macro 2: Adaptive Natural Motor Control
 
+The historical pre-approval plan below was subsequently authorized at `aa869db`.
+The integrated cycle then stopped at its conservative cumulative wall ceiling
+before any supervised worker launch. See
+`docs/verification/macro2-integrated-development-stop.md`; the new native owner
+and resource supervisor remain unverified drafts, and no learning was run.
+
 ## Authority And Current State
 
 Base: `b20be17585041e6558db4be42f48ad0c7bb8a925`.

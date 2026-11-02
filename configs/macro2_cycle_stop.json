@@ -1,0 +1,15 @@
+{
+  "format_version": "macro2_sticky_stop_v1",
+  "proposal_id": "macro2-adaptive-natural-cycle-v1",
+  "state": "STOPPED_RESOURCE_CEILING",
+  "observed_utc": "2026-11-02T00:21:24+00:00",
+  "accounting_started_utc": "2026-10-31T11:01:18+00:00",
+  "elapsed_wall_s_at_stop": 134406,
+  "wall_ceiling_s": 86400,
+  "admitted_jobs": 0,
+  "denied_dispatches": 1,
+  "native_intervals": 0,
+  "optimizer_updates": 0,
+  "resume_allowed_under_this_authorization": false,
+  "reason": "The conservative all-preparation elapsed-wall admission check exceeded the approved 24-hour cap before the first check worker launch. Preserve this stop; do not reset the clock or reinterpret accounting to resume."
+}

@@ -4,6 +4,12 @@
 
 ## Macro 2 Preparation
 
+The subsequently approved integrated cycle stopped at its conservative cumulative
+wall ceiling **before the first supervised test worker was launched**. New native
+episodes, training updates and GPU jobs are all zero. The environment/supervisor
+drafts are unverified, not a completed agent or motion-quality improvement.
+See [the resource-stop report](docs/verification/macro2-integrated-development-stop.md).
+
 This isolated branch starts at `b20be17` and preserves the qualified four-transfer
 controller as a frozen baseline. Macro 2 targets goal-conditioned low-level motor
 learning and capability adaptation, not another high-level transfer selector.
@@ -19,8 +25,10 @@ been run in this worktree. The prior native authority is not inherited.
 - [Preregistered profiles, worlds, comparisons and evaluation allocation](configs/macro2_experiment_protocol.json).
 - [Frozen baseline artifact pins](configs/macro2_baseline.json).
 
-Approval of the consolidated resource proposal is required before the new native
-owner, teacher/training experiments or GPU pilots are executed. Historical
+The original pre-approval preparation below was followed by the separate user
+authorization and resource stop linked above. A new continuation authorization
+is now required before the native owner, teacher/training experiments or GPU
+pilots are executed. Historical
 qualification below is not evidence that the new motor interface already works
 in native physics or improves movement quality.
 
