@@ -92,6 +92,17 @@ def compose(nominal, residual):
     return action
 
 
+def offset_action(env, guide, request):
+    """A learned JOINT-reference offset, never a native-state assignment."""
+    request = np.asarray(request, dtype=np.float32)
+    if request.shape != (25,) or not np.isfinite(request).all() or np.any(np.abs(request) > 1.):
+        raise ValueError("Invalid offset request")
+    profile_offset = np.asarray(env.reference.qpos)[env._qi] - guide.positions[0]
+    goal = guide.sample(guide.positions, guide.time(env, env.spec.policy_period_s)) + profile_offset + .05 * request
+    return rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], goal,
+        dt=env.spec.timestep_s, steps=env.spec.frame_skip).astype(np.float32)
+
+
 def save(path, policy, metadata):
     path = Path(path)
     if path.exists():
@@ -161,11 +172,12 @@ def train_bc(job, budget):
         terminals = data["terminated"].copy()
     spec = MotorSkillSpec(timestep_s=.002, episode_s=16.)
     fake = SimpleNamespace(_move_index=0, _task_moves=1, spec=spec, data=SimpleNamespace(time=2.))
-    nominal = []
+    nominal, anchors = [], []
     for i, row in enumerate(result["decisions"]):
         fake.data.time = (result["physical_metrics"]["source"]["end_time_s"] if i == 0
             else result["decisions"][i - 1]["info"]["native_time_s"])
         nominal.append(guide.nominal_action(fake))
+        anchors.append(guide.sample(guide.positions, guide.time(fake, spec.policy_period_s)))
     nominal = np.stack(nominal)
     targets = (actions[:, :25] - nominal[:, :25]) / 2.
     if len(x) != len(result["decisions"]) or not np.isfinite(targets).all() or np.any(np.abs(targets) > 1.000001):
@@ -174,6 +186,15 @@ def train_bc(job, budget):
     if not np.allclose(reconstructed, actions[:, :25], rtol=0., atol=2e-7):
         raise ValueError("Residual labels do not reconstruct executed requests")
     actual_count = len(x)
+    offset_fit = config.get("offset_fit", False)
+    if offset_fit:
+        if config.get("reference_augmentation", 0):
+            raise ValueError("Offset cloning uses only the actually executed command targets")
+        q_indices = np.asarray(result["physical_metrics"]["model"]["qpos_indices"])
+        produced = np.stack([np.asarray(row["info"]["issued_q_ref"])[q_indices] for row in result["decisions"]])
+        targets = (produced - np.stack(anchors)) / .05
+        if np.any(np.abs(targets) > 1.):
+            raise ValueError("Observed next-reference offsets exceed declared decoder range")
     parent_rows = list(range(actual_count))
     augmented, queried, rejected_queries = [], [], 0
     augmentations = config.get("reference_augmentation", 0)
@@ -220,7 +241,7 @@ def train_bc(job, budget):
                 parent_rows=np.asarray(parent_rows[actual_count:]))
     # Temporal blocks are an imitation diagnostic ONLY, never physical holdouts.
     validation = (np.asarray(parent_rows) // 32) % 5 == 0
-    effect_fit = config.get("effect_fit", False)
+    effect_fit = config.get("effect_fit", False) or offset_fit
     train = np.ones(len(x), dtype=bool) if effect_fit else ~validation
     if not terminals[-1] or np.any(terminals[:-1]) or any(not row["info"]["observation_valid"] for row in result["decisions"]):
         raise ValueError("Require one complete, available causal teacher episode")
@@ -248,6 +269,8 @@ def train_bc(job, budget):
     value_mask = torch.tensor(np.r_[np.ones(actual_count), np.zeros(len(x) - actual_count)], dtype=torch.float32)
     weights = torch.tensor(np.where(np.linalg.norm(actions[:, :25], axis=1) > .005, 1., .1), dtype=torch.float32)
     weights[actual_count:] *= .2
+    if offset_fit:
+        weights[np.asarray(dt) < spec.policy_period_s - 1e-12] = 0.  # Censored final command window; retain actual returns.
     prior_rates = np.stack([o["reference_velocity"] for o in observations])
     duration = np.asarray(dt)[np.asarray(parent_rows)][:, None]
     lo, hi = actions[:, :25].copy(), actions[:, :25].copy()
@@ -273,7 +296,7 @@ def train_bc(job, budget):
         indices = rng.choice(np.flatnonzero(train), size=min(128, int(train.sum())), replace=True)
         idx = torch.tensor(indices)
         prediction = policy.distribution(tensor[idx]).mean.tanh()
-        errors = effect_error(prediction, idx) if effect_fit else (prediction - labels[idx]) ** 2
+        errors = effect_error(prediction, idx) if effect_fit and not offset_fit else (prediction - labels[idx]) ** 2
         actor_loss = (errors * joint_weights).mean(-1)
         actor_loss = (actor_loss * weights[idx]).mean()
         value_loss = (((policy.value(tensor[idx]) - returns[idx]) ** 2) * value_mask[idx]).sum() / value_mask[idx].sum().clamp(min=1.)
@@ -288,10 +311,13 @@ def train_bc(job, budget):
         if update % 100 == 0 or update + 1 == config.get("updates", 2000):
             with torch.no_grad():
                 predictions = policy.distribution(tensor).mean.tanh()
-                error = effect_error(predictions, torch.arange(len(x))) if effect_fit else (predictions - labels) ** 2
+                error = effect_error(predictions, torch.arange(len(x))) if effect_fit and not offset_fit else (predictions - labels) ** 2
                 validation_loss = float(error[validation].mean())
                 history.append(dict(update=update + 1, train_mse=float(error[train].mean()), validation_mse=validation_loss))
-                selection = float(error[:actual_count].mean()) if effect_fit else validation_loss
+                actual_error = error[:actual_count]
+                if offset_fit:
+                    actual_error = actual_error[np.asarray(dt) >= spec.policy_period_s - 1e-12]
+                selection = float(actual_error.mean()) if effect_fit else validation_loss
                 if selection < best:
                     best = selection
                     best_step = update + 1
@@ -301,14 +327,17 @@ def train_bc(job, budget):
     metadata = dict(training="residual_bc_plus_supervised_teacher_value", native_training_episodes=0,
         teacher=str(teacher), guide=str(baseline), updates=budget.actual["optimizer_updates"],
         selected_update=best_step, constant_input_columns_zeroed=int(constant.sum()),
-        fit_objective="all-row conservative action-effect equivalence" if effect_fit else "requested residual MSE with temporal diagnostic validation",
+        fit_objective="observed next-issued-reference offset" if offset_fit else "all-row conservative action-effect equivalence" if effect_fit else "requested residual MSE with temporal diagnostic validation",
+        decoder="joint_reference_offset_0.05rad" if offset_fit else "rate_residual",
         temporal_blocks_are_training_data=bool(effect_fit),
         constant_training_capability_channels_are_not_learned=True,
         actual_causal_teacher_rows=actual_count, counterfactual_reference_queries=len(augmented),
         rejected_model_histories=rejected_queries,
         model_query_scope="Unexecuted controller-state perturbations aimed at recorded next references; no synthetic rewards, outcomes or physical success labels",
         skills=["LEFT_FOOT"], physical_generalization_verified=False,
-        action_semantics="tanh Gaussian residual requests; full rate=clip(nominal velocity+2*residual); native projection is environmental")
+        action_semantics="tanh Gaussian joint-reference offset requests in +/-0.05rad, decoded through bounded rate fitting" if offset_fit
+            else "tanh Gaussian residual requests; full rate=clip(nominal velocity+2*residual); native projection is environmental",
+        supervision_scope="Actual next-issued motor-reference effects, not claimed executed offset requests" if offset_fit else "Executed rate-request coordinate transform")
     save(path, policy, metadata)
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -326,13 +355,15 @@ def train_bc(job, budget):
         vi = model.jnt_dofadr[model.actuator_trnid[:, 0]]
         with np.load(baseline / "legacy_command_guide.npz", allow_pickle=False) as data:
             first = data["reference"][0].copy()
-        predicted_full = np.stack([compose(a, u) for a, u in zip(nominal, final_predictions.numpy())])
+        predicted_full = np.stack([compose(a, u) for a, u in zip(nominal, final_predictions.numpy())]) if not offset_fit else None
         teacher_errors, model_errors = [], []
         for i, row in enumerate(result["decisions"]):
             previous = first if i == 0 else np.array(result["decisions"][i - 1]["info"]["issued_q_ref"])
             previous_rate = np.zeros(model.nv) if i == 0 else np.array(result["decisions"][i - 1]["info"]["issued_qd_ref"])
             endpoints = []
-            for action in (actions[i], predicted_full[i]):
+            predicted_request = predicted_full[i] if not offset_fit else rate_request(previous[qi], previous_rate[vi],
+                anchors[i] + .05 * final_predictions[i].numpy(), dt=spec.timestep_s, steps=spec.frame_skip).astype(np.float32)
+            for action in (actions[i], predicted_request):
                 pose, velocity = previous.copy(), previous_rate.copy()
                 for _ in range(round(row["info"]["elapsed_s"] / spec.timestep_s)):
                     knot = motor_knot(model, pose, velocity, action, dt=spec.timestep_s)
@@ -350,7 +381,7 @@ def train_bc(job, budget):
     return dict(complete=True, training=True, kind="BC", initial_residual_mse=initial,
         final_residual_mse=float(((final_predictions - labels) ** 2).mean()), history=history,
         output_change_rms=float(torch.sqrt((final_predictions ** 2).mean())),
-        action_effect_equivalence_mse=float(effect_error(final_predictions, torch.arange(len(x))).mean()),
+        action_effect_equivalence_mse=None if offset_fit else float(effect_error(final_predictions, torch.arange(len(x))).mean()),
         nonidentifiable_request_fraction=float(np.mean(positive | negative)), reference_replay=diagnostic,
         policy_sha256=digest, checkpoint=str(path), metadata=metadata, native_steps=0,
         scope="One physical teacher trajectory plus explicitly labeled model queries if configured. Native policy performance and generalization are NOT inferred.")

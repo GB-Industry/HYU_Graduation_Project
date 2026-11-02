@@ -132,7 +132,7 @@ def probe(job, budget):
     policy = ppo = None
     if config.get("policy"):
         import torch
-        from boulder_v1.motor_learning import load, compose, PPOContinuation, flatten, save
+        from boulder_v1.motor_learning import load, compose, offset_action, PPOContinuation, flatten, save
         torch.set_num_threads(1)
         torch.manual_seed(101)
         policy, policy_metadata = load(config["policy"], config["policy_sha256"])
@@ -159,14 +159,14 @@ def probe(job, budget):
                     latent = old_logp = old_value = residual = None
                     if policy is not None:
                         residual, latent, old_logp, old_value = policy.request(obs, sample=ppo is not None)
-                        action = compose(guide.nominal_action(env), residual)
+                        action = offset_action(env, guide, residual) if policy_metadata.get("decoder") == "joint_reference_offset_0.05rad" else compose(guide.nominal_action(env), residual)
                     else:
                         action = np.zeros(26) if guide is None else guide.action(env)
                     obs, reward, terminal, truncated, info = env.step(action)
                     if policy is not None:
                         info.update(requested_residual=tuple(residual), latent_request=tuple(latent),
                             old_log_probability=old_logp, old_value=old_value,
-                            policy_action_scope="Residual request likelihood; clipped full rate and native projection are environment mappings")
+                            policy_action_scope="Policy-request likelihood before the declared decoder and native projection")
                     observations.append(before)
                     next_observations.append({k: v.copy() for k, v in obs.items()})
                     actions.append(action.copy())
@@ -219,7 +219,8 @@ def probe(job, budget):
         native_steps=audit._native_steps, fatigue_updates=audit._updates, decisions=rows, events=getattr(env, "events", []),
         physical_metrics=metrics, quality=meter.summary(), scope="New 50Hz motor-owner execution; HOLD/first_foot are not full climbing",
         guide_scope=None if guide is None else guide.scope,
-        learned_action_scope=None if policy is None else "25 learned residual motor-rate requests over cached guide velocity; no teacher Jacobian in action selection"))
+        learned_action_scope=None if policy is None else dict(decoder=policy_metadata.get("decoder", "rate_residual"),
+            teacher_jacobian_in_action_selection=False, native_state_adoption=False)))
 
 
 def worker(request):
@@ -262,6 +263,7 @@ def main():
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--updates", type=int, default=4000)
     parser.add_argument("--effect-fit", action="store_true")
+    parser.add_argument("--offset-fit", action="store_true")
     parser.add_argument("--reference-augmentation", type=int, default=0)
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
@@ -286,7 +288,7 @@ def main():
         dataset = args.dataset.resolve()
         if not dataset.is_relative_to(account.RUNS.resolve()):
             raise ValueError("Use only the fresh causal teacher in this account")
-        config.update(dataset=str(dataset), updates=args.updates, effect_fit=args.effect_fit, reference_augmentation=args.reference_augmentation,
+        config.update(dataset=str(dataset), updates=args.updates, effect_fit=args.effect_fit, offset_fit=args.offset_fit, reference_augmentation=args.reference_augmentation,
             dataset_files={name: account.sha(dataset / name) for name in ("result.json", "causal_transitions.npz")})
     if args.policy:
         policy_path = args.policy.resolve()

@@ -259,3 +259,19 @@ optimizer/native step because the actual-return vector was incorrectly sized
 to include model queries. Its 11.370 s stays charged. The correction sizes GAE
 only to the 542 actual transitions, with a separate zero value-loss mask for
 unexecuted queries. No synthetic return is used as a real training outcome.
+
+The corrected augmented job `f760d2bf62af4e058e3918d1e1da68fc` executes 8,000
+optimizer calls in 48.474 s, with 542 actual rows and 4,336 explicitly model-only
+queries. Its actual one-decision reference replay gets WORSE (0.000154 rad RMS),
+so it is not selected for native deployment. Counterfactual augmentation is not
+assumed beneficial merely because it increased dataset size.
+
+The next representation clones observed NEXT-ISSUED motor-reference offsets
+instead of velocity-request residuals. A bounded +/-0.05 rad learned offset is
+decoded through the same held-rate fitter and native motor adapter. These are
+effect targets derived from actual low-level commands, not claimed historical
+offset requests. The decoded reference anchor prevents small rate biases from
+accumulating open-loop. No teacher Jacobian is used during learned deployment.
+The censored last partial action retains its real return but does not supervise
+a full-window reference target. Native state is never assigned by this decoder;
+the first native policy-validation slot is still unused at this revision.
