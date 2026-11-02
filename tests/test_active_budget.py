@@ -19,6 +19,7 @@ class ActiveBudgetTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.auth = self.root / "authorization.json"
         self.rules = json.loads(account.AUTH.read_text())
+        self.rules["unit_test_only"] = True
         self.auth.write_text(json.dumps(self.rules))
         self.supervisor = account.Supervisor(self.root / "jobs", self.auth)
         self.sequence = 0
@@ -191,6 +192,45 @@ class ActiveBudgetTests(unittest.TestCase):
                 launcher.kill()
                 launcher.wait()
             self.supervisor.cleanup(self.supervisor.get(job["id"]))
+
+    def test_real_grant_cannot_be_reused_at_a_new_account_path(self):
+        rules = json.loads(account.AUTH.read_text())
+        self.auth.write_text(json.dumps(rules))
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            account.Supervisor(self.root / "another-campaign", self.auth)
+
+    def test_worker_cannot_expand_its_persisted_quota_or_change_protocol(self):
+        job = self.reserve()
+        account.WorkerBudget.verify_request(job, dict(job, state="running", pid=1))
+        for field, value in (("quota", dict(job["quota"], episodes=99)), ("config", {"tampered": True}),
+                             ("runtime_cap_s", 9999), ("sources", {"foreign": "file"})):
+            with self.assertRaisesRegex(RuntimeError, field):
+                account.WorkerBudget.verify_request(dict(job, **{field: value}), job)
+
+    def test_native_cap_also_blocks_zero_episode_expensive_jobs(self):
+        self.rules.pop("unit_test_only")
+        self.auth.write_text(json.dumps(self.rules))
+        with patch.multiple(account, AUTH=self.auth, RUNS=self.supervisor.directory):
+            self.supervisor = account.Supervisor(self.supervisor.directory, self.auth)
+            for _ in range(12):
+                job = self.reserve(episodes=1)
+                self.supervisor.cancel(job["id"])
+            before = set(self.supervisor.directory.iterdir())
+            with patch.object(account, "graphics_vram") as vram:
+                for kind in ("native", "training", "render"):
+                    with self.assertRaisesRegex(RuntimeError, "episode slots"):
+                        self.supervisor.reserve(kind, {}, dict.fromkeys(account.COUNTERS, 0), 3, frozen_sources={})
+                vram.assert_not_called()
+            self.assertEqual(before, set(self.supervisor.directory.iterdir()))
+            self.assertEqual(len(self.supervisor.status()["jobs"]), 12)
+            self.supervisor.cancel(self.reserve()["id"])
+
+    def test_closeout_audit_rejects_optimized_python_before_reading_evidence(self):
+        result = subprocess.run([sys.executable, "-O", "-B", "-c",
+            "from scripts.audit_macro2_active_v2 import audit; audit(None)"],
+            cwd=account.ROOT, capture_output=True, text=True, timeout=10.)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Closeout audit requires assertions", result.stderr)
 
 
 if __name__ == "__main__":

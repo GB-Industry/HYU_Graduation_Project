@@ -78,6 +78,9 @@ class Supervisor:
         self.rules = json.loads(self.authorization.read_text())
         if self.rules["authorization_id"] != "macro2-active-runtime-v2" or not self.rules["native_authorized"]:
             raise ValueError("Wrong or missing new authorization")
+        if not self.rules.get("unit_test_only") and (self.authorization.resolve() != AUTH.resolve()
+                or self.directory.resolve() != RUNS.resolve() or self.rules["worktree"] != str(ROOT)):
+            raise ValueError("The real grant has one canonical worktree/account; no campaign/branch reset")
         for key, maximum in (("aggregate_runtime_s", 86400), ("native_episode_starts", 12),
                 ("max_workers", 2), ("aggregate_cpu_tree_rss_bytes", 4294967296), ("gpu_vram_bytes", 5368709120), ("per_job_runtime_s", 10800)):
             if type(self.rules[key]) is not int or not 0 < self.rules[key] <= maximum:
@@ -151,9 +154,9 @@ class Supervisor:
             raise ValueError("Episode tags cannot exceed episode reservation")
         if kind not in ("check", "baseline", "native", "teacher", "training", "evaluation", "render"):
             raise ValueError("GPU physics backend dispatch is not authorized")
+        if self.rules.get("unit_test_only") and kind != "check":
+            raise ValueError("Synthetic accounts cannot dispatch expensive experiments")
         snapshot = sources() if frozen_sources is None else frozen_sources
-        if kind == "render" and graphics_vram() >= self.rules["gpu_vram_bytes"]:
-            raise RuntimeError("Graphics device VRAM not available within the grant")
         fingerprint = hashlib.sha256(json.dumps(dict(kind=kind, config=config, sources=snapshot), sort_keys=True).encode()).hexdigest()
         with self.db() as db:
             status = self._status(db)
@@ -164,10 +167,13 @@ class Supervisor:
                 raise RuntimeError("Worker reservation limit")
             if any(j["fingerprint"] == fingerprint for j in status["jobs"]):
                 raise RuntimeError("Equivalent attempt already reserved/spent")
-            if status["episode_slots_spent"] + quota["episodes"] > self.rules["native_episode_starts"]:
+            if (kind != "check" and status["episode_slots_spent"] >= self.rules["native_episode_starts"]
+                    or status["episode_slots_spent"] + quota["episodes"] > self.rules["native_episode_starts"]):
                 raise RuntimeError("Native episode slots exhausted")
             if runtime_cap_s > status["remaining_unreserved_runtime_s"]:
                 raise RuntimeError("Active-runtime budget exhausted")
+            if kind == "render" and graphics_vram() >= self.rules["gpu_vram_bytes"]:
+                raise RuntimeError("Graphics device VRAM not available within the grant")
             identity = uuid.uuid4().hex
             job = dict(id=identity, state="reserved", kind=kind, config=config, quota=quota,
                 runtime_cap_s=float(runtime_cap_s), fingerprint=fingerprint, sources=snapshot, producer_git=producer,
@@ -388,6 +394,13 @@ class Supervisor:
 
 
 class WorkerBudget:
+    @staticmethod
+    def verify_request(job, live):
+        for field in ("id", "kind", "config", "quota", "runtime_cap_s", "fingerprint", "sources", "producer_git",
+                "output", "authorization_sha256", "boot_id"):
+            if job.get(field) != live.get(field):
+                raise RuntimeError("Worker request differs from atomic reservation: " + field)
+
     def __init__(self, job, supervisor):
         import ctypes
         # A dying launcher cannot leave a native worker alive while its watchdog
@@ -395,6 +408,7 @@ class WorkerBudget:
         ctypes.CDLL(None).prctl(1, signal.SIGTERM)
         self.supervisor, self.job = supervisor, job
         owner = supervisor.get(job["id"])
+        self.verify_request(job, owner)
         if os.getppid() != owner.get("owner_pid"):
             raise RuntimeError("Launcher died during worker startup")
         deadline = time.monotonic() + 10.
@@ -424,6 +438,8 @@ class WorkerBudget:
 
     @contextmanager
     def native_guard(self):
+        if self.supervisor.rules.get("unit_test_only"):
+            raise RuntimeError("Synthetic test accounts cannot integrate native physics")
         import mujoco
         from unittest.mock import patch
         original = mujoco.mj_step

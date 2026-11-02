@@ -2,40 +2,57 @@
 
 `Prototype v0`의 2D route proof-of-concept 다음 단계로, 승인된 프로젝트 설계의 **M0 Physics Foundation** 일부를 코드 형태로 만든 프로토타입입니다.
 
-## Macro 2 Preparation
+## Macro 2 Status
 
-The new active-runtime continuation at `998ba88` is separately authorized.
-Its [versioned supervisor and current evidence](docs/verification/macro2-active-runtime-v2.md)
-exclude idle calendar time, preserve the expired account, and enforce one shared
-24-hour/twelve-native-start budget. The old stop below remains historical.
+**The active-runtime cycle is closed at 12/12 native starts; Macro 2 is incomplete.**
+This isolated branch preserves the frozen `b20be17` four-transfer reference-
+impedance controller. A fresh BASE 2 ms run reproduces its 88.959 mm pelvis rise.
+The new 50 Hz motor owner passes stationary HOLD at 2 ms and 1 ms. Its nonlearning
+hybrid LF skill succeeds at 2 ms for BASE and the known +5% limb-length regression,
+with the same world holds and actual contact/loading/readiness gates.
 
-The subsequently approved integrated cycle stopped at its conservative cumulative
-wall ceiling **before the first supervised test worker was launched**. New native
-episodes, training updates and GPU jobs are all zero. The environment/supervisor
-drafts are unverified, not a completed agent or motion-quality improvement.
-See [the resource-stop report](docs/verification/macro2-integrated-development-stop.md).
+Real CPU training executes 24,000 BC and 14 PPO optimizer calls, but the tested
+BC and BC-initialized PPO policies both fail native contact guards. There is no
+qualified learned transfer, learned whole-route climb, demonstrated learning
+advantage, blind morphology generalization or certified naturalness improvement.
+The strongest whole-route controller remains the frozen nonlearning baseline.
 
-This isolated branch starts at `b20be17` and preserves the qualified four-transfer
-controller as a frozen baseline. Macro 2 targets goal-conditioned low-level motor
-learning and capability adaptation, not another high-level transfer selector.
+The [closeout and chronological evidence](docs/verification/macro2-active-runtime-v2.md)
+record 28 closed jobs, 68,557 native/fatigue intervals and **1,754.482 s of active
+runtime**, excluding idle calendar time. The twelve-start ceiling ends heavy
+execution despite unused runtime; post-cap native, training and render admissions
+are rejected. No paid compute, GPU learning or GPU physics migration occurred.
+The [machine-readable audit](outputs/macro2-active-v2-closeout-v2.json) checks
+historical integrity, producer snapshots, recording hashes, resource totals and
+denied admissions without stepping physics or evaluating actors.
 
-The independent baseline verifier pins historical artifacts without modifying
-them. `motor_skill.py` supplies a preparatory motor/observation/reward ABI and
-nonphysical reference bounds; **it is not yet a live Gym environment or trained
-agent**. No new native campaign, teacher collection, training or GPU physics has
-been run in this worktree. The prior native authority is not inherited.
+Existing literal-state 1x clips: [fresh full baseline](outputs/macro2-active-v2/94599915e803499c869dacf1c60d4e34/rear.mp4),
+[successful BASE LF hybrid](outputs/macro2-active-v2/bbf43612e0244aa6bfc5530fe59bfc7a/rear.mp4),
+and [FAILED PPO prefix](outputs/macro2-active-v2/19eb0ad524f24d2a970f0ce6c21ab493/side.mp4).
+These local ignored artifacts must be present; a video export is not a new
+physical qualification. The +5% result has a saved trajectory, not a new clip.
+
+## Macro 2 History
+
+The earlier calendar-accounted cycle stopped before any supervised worker was
+launched; its zero-run result and expired authority remain unchanged in the
+[historical resource-stop report](docs/verification/macro2-integrated-development-stop.md).
+The separate grant at `998ba88` authorized the active-runtime cycle above, not a
+refund or reinterpretation of that earlier account. The following preparation
+documents describe the original larger proposal, not achieved evaluation coverage:
 
 - [Architecture, experiment design and complete resource proposal](docs/superpowers/plans/2026-10-30-macro2-adaptive-natural-climbing.md).
 - [Proposed resource ceilings, not authorization](configs/macro2_resource_proposal.json).
 - [Preregistered profiles, worlds, comparisons and evaluation allocation](configs/macro2_experiment_protocol.json).
 - [Frozen baseline artifact pins](configs/macro2_baseline.json).
 
-The original pre-approval preparation below was followed by the separate user
-authorization and resource stop linked above. A new continuation authorization
-is now required before the native owner, teacher/training experiments or GPU
-pilots are executed. Historical
-qualification below is not evidence that the new motor interface already works
-in native physics or improves movement quality.
+Further heavy experiments require new explicit authority; changing campaign,
+branch or output directory cannot restore the spent native slots. The older
+foundation/version sections below are archival and do not override the current
+qualification scope or grant permission to run their native commands.
+The [consolidated follow-up resource proposal](docs/superpowers/plans/2026-11-02-macro2-followup-resource-proposal.md)
+requests one CPU-first whole-route development/evaluation cycle; it is **not
+approved**, does not reopen either old account, and launches no jobs.
 
 ## Validated Foundation
 

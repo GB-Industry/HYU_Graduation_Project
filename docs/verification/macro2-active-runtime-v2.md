@@ -1,5 +1,28 @@
 # Macro 2 Active-Runtime Continuation
 
+## Final Qualification
+
+**Closed at twelve of twelve native starts. Macro 2's learned, natural,
+capability-adaptive whole-route goal is NOT complete.** No heavy job remains
+active, and no further native, training or rendering job may use this grant.
+Unused active runtime does not restore the consumed episode allowance.
+
+| Candidate | Verified outcome | Scope and limits |
+| --- | --- | --- |
+| Frozen reference impedance baseline | Fresh BASE 2 ms four-transfer success, 88.959 mm pelvis rise | Strongest qualified whole-route controller; not a learned controller |
+| New motor-owner zero action | HOLD success at 2 ms and 1 ms | Stationary owner path only |
+| Nonlearning hybrid teacher | LF success for BASE and known +5% limbs at 2 ms | One foot skill, fixed world, current-profile feedback; known regression, not blind generalization |
+| Frozen offset BC | Failed loaded source recontact | Good in-sample reference fit does not qualify contact transitions |
+| Masked BC-initialized PPO | Failed endpoint foot/friction/slip guard after 14 optimizer calls | On-policy training, not independent frozen evaluation; no RL advantage |
+
+The supervisor/accounting tests now pass 19 lightweight checks, including the
+post-cap zero-episode training/render denial and rejection of optimized Python
+for assertion-based auditing. Nineteen baseline-verifier checks and a fresh
+closeout rerun of the 45 guarded motor-owner checks also pass. These are not the
+entire repository suite or new native qualification of untested skills. The chronological sections
+below retain what was known before each attempt; the closeout sections at the
+end give final results, metrics and coverage limits.
+
 ## New Authority
 
 Starting commit: `998ba885c369b4cf4c4b467dd8205a84d9e11389`.
@@ -343,3 +366,188 @@ foot to return to the source plane during a shifted event transition. It is a
 reference command only, not physical separation/support credit. The new-profile
 branch remains experimental until that last native result; no blind-case claim
 or learned capability attribution is permitted.
+
+## Known Morphology Result
+
+Final native job `199e2d542cbe46348bca6416d4dfa2bc` succeeds on the known +5%
+limb-length LF case with the NONLEARNING fallback. Actual source separation is
+at 5.586 s with zero applied source contacts and a 0.204973 mm fresh gap.
+Touchdown at 10.536 s has only 0.523 N endpoint load and grants no support credit.
+Both-epoch >5 N support starts at 10.846 s (5.025 / 5.030 N), acquisition at
+10.946 s, and load completion plus actual readiness at 12.846 s after two
+uninterrupted native seconds. All 6,423 native/fatigue intervals match; physical
+problems are empty. Charged runtime is 159.543 s, consuming slot twelve.
+
+The final actual readiness sample reports 2 s duration, root linear/angular
+speed 0.002037 m/s / 0.002853 rad/s, and maximum hinge speed 0.002940 rad/s.
+The result SHA256 is
+`352ab5d47c987220fbcc6f30aa995eca2c6cadc7e9ba7fbd637eae86957a23fd`.
+Its literal `model.xml` / `trajectory.npz` hashes and static world geometry
+match their recorded identities; BASE and longer models retain identical
+world-attached hold geometry. The admitted source posture and body geometry
+really differ. The 2 mm clearance floor is a declared motor-reference change,
+not a relaxation of the unchanged measured 0.2 mm separation gate.
+
+This repairs one known negative with source-aligned guide deltas, current-profile
+kinematics and support/loading feedback. It is NOT a learned adaptation result,
+a full +5% ascent or a blind test. No +5% video was exported after slot twelve.
+
+## Recorded Quality
+
+The closeout auditor reads native action-phase metrics without re-simulating.
+"Action duration" excludes the initial 2 s source hold and includes native
+loading/readiness before the final handoff. Work is the sum over joints of
+absolute mechanical actuator work. Jerk is actual hinge acceleration's native
+finite difference, not the reference-rate constraint or a visual rating.
+
+| Case and scope | Action duration (s) | Absolute work (J) | Maximum joint RMS raw jerk (rad/s^3) | Maximum joint RMS filtered jerk (rad/s^3) |
+| --- | ---: | ---: | ---: | ---: |
+| Frozen BASE, all four transfers | 45.852 | 200.824 | 951.031 | Not available from equivalent saved interval rows |
+| Nonlearning BASE, LF only | 10.828 | 54.425 | 119.923 | 7.880 |
+| Nonlearning known +5%, LF only | 10.846 | 63.350 | 126.117 | 9.359 |
+| BC, FAILED prefix | 3.564 | 35.259 | 899.696 | 38.928 |
+| BC+PPO, FAILED prefix | 8.096 | 68.918 | 141.991 | 20.439 |
+
+The added filtered diagnostic uses a 50 ms exponential acceleration filter and
+then a 2 ms derivative, initialized to zero at action start. It covers every
+saved successful action interval (5,414 / 5,423); the BC / PPO failure traces
+omit the last failed frame (1,781 of 1,782 / 4,047 of 4,048), while raw physical
+metrics retain it. This is a post-hoc diagnostic, not a preregistered acceptance
+criterion. Raw jerk peaks for BASE / longer LF remain 2,787.857 / 2,312.939
+rad/s^3; filtering does not erase those physical measurements.
+
+Full-route and LF-only metrics are different workloads; failed prefixes are not
+successful energy or smoothness comparisons. The BASE LF duration differs from
+the frozen 11.556 s primitive under a different reference handoff seam, as noted
+above. No matched first-foot work/jerk advantage or learned speedup is claimed.
+Inspection of the existing BASE LF first/final PNGs confirms visible whole-body
+framing and the changed left-foot placement, not continuous visual naturalness,
+force reconstruction or a completed human-motion assessment.
+
+## Resource Closeout
+
+| Quantity | Audited usage / limit |
+| --- | --- |
+| Native starts, including failures | 12 / 12; no refunds |
+| Supervised jobs | 28 closed, zero active or uncertain |
+| Aggregate active runtime | 1,754.4822809025645 / 86,400 s (29 min 14.482 s) |
+| Unused runtime | 84,645.51771909744 s; unavailable for further heavy work after native cap |
+| Native intervals / fatigue callbacks | 68,557 / 68,557 |
+| Actual policy decisions | 3,245 |
+| Optimizer calls | 24,014: 24,000 BC + 14 PPO |
+| Highest sampled aggregate CPU-tree RSS | 1,041,203,200 / 4,294,967,296 bytes |
+| Highest sampled total-device graphics VRAM | 1,239,416,832 / 5,368,709,120 bytes |
+| Longest actual job | Fresh baseline, 619.424 s; every job within its reservation and 10,800 s ceiling |
+| Paid cost / learner GPU jobs / GPU physics jobs | $0 / 0 / 0 |
+
+The 28 jobs comprise eight guarded checks, twelve native attempts (six teachers,
+five evaluations and one PPO collection), five offline BC attempts (one fails
+before updating), and three offline graphics exports. A normal process exit is
+not a physical success; negative task receipts remain negative. Peak resource
+figures are watchdog samples, not continuous hardware peak measurements. No
+recorded hard-limit violation occurred. Lightweight closeout tests/auditing,
+editing and idle calendar time are outside expensive-job hours as authorized.
+
+Final supervisor hardening binds the real grant to its canonical account and
+worktree and compares worker requests to their atomic persisted reservations.
+Synthetic test accounts cannot dispatch expensive kinds or use native stepping.
+Reaching the native ceiling also rejects zero-episode training and rendering,
+not only a thirteenth rollout. The auditor tests those three denials against the
+actual canonical account without creating a job/directory or changing a ledger
+byte. Thus runtime remaining alone cannot silently extend this cycle.
+
+## Throughput And Runtime
+
+Recorded native counts divided by each job's verified active runtime give the
+following end-to-end rates; this calculation runs no additional physics:
+
+| Job | Native intervals / active second | Simulated seconds / active second |
+| --- | ---: | ---: |
+| Fresh frozen four-transfer BASE | 38.626 | 0.0773 |
+| Qualified BASE hybrid LF | 44.309 | 0.0886 |
+| Failed on-policy PPO LF | 44.383 | 0.0888 |
+| Qualified known-longer hybrid LF | 40.259 | 0.0805 |
+
+These rates include startup, source hold, control, native contact/fatigue audits,
+recording and cleanup; PPO also includes its optimizer work. Different workloads
+are not a controlled speed comparison. The current owner has no completed
+component-time breakdown or MJWarp/MJX-Warp parity/throughput benchmark. The
+historical raw-step timing in the architecture plan is not such a benchmark.
+GPU migration is therefore not selected as an evidence-supported optimization.
+
+The read-only runtime is Python 3.12.13, MuJoCo 3.14.0, NumPy 2.5.3,
+Gymnasium 1.4.0, Torch 2.10.0+cpu, psutil 7.2.2, imageio 2.38.0 and
+imageio-ffmpeg 0.6.0. `requirements-ppo.in` / `requirements-ppo.lock` pin the
+CPU learning/native/render stack; no environment installation was done during
+closeout. Exact experiment sources are the per-job `request.json` producer Git
+commit and its full inventory, NOT a claim that every old receipt was produced
+by the current HEAD. Guide/dataset/checkpoint identities are recorded alongside
+those requests. Physical replay would require a newly approved account; offline
+auditing and literal-state display are not dynamics restarts or policy tests.
+
+## Closeout Audit
+
+`scripts/audit_macro2_active_v2.py` verifies historical artifact/controller pins,
+the expired authority/stop/proposal/supervisor/report against `998ba88`, every
+request's reservation fields, non-check producer Git snapshots, completed output
+hashes, native recording payload/XML/trajectory hashes, count quotas and actual
+resource totals. Nonintegrating static kinematics checks the fixed world across
+the BASE/longer models. Native integration and actor imports are guarded; no
+checkpoint evaluation or training is performed. The canonical admission probes
+leave the ledger and job directories unchanged.
+
+The final exclusive local report is
+[`outputs/macro2-active-v2-closeout-v2.json`](../../outputs/macro2-active-v2-closeout-v2.json),
+SHA256 `7b71f5f901506891d125918592c20350521630ac0712fecd4652fa3c0e86b57c`.
+Its ledger SHA256 is
+`c2f62cf282c527b220223ccc1069d6b0ab257c9ba72c580181f41d7a389f8bd3`.
+The earlier v1 audit remains as a narrower historical report; v2 adds native
+recording hashes, per-job quota/cap checks and zero-episode post-cap denials.
+Ignored local output bundles must be present to reproduce either artifact audit.
+A fresh `outputs/macro2-active-v2-closeout-confirmation-v1.json` audit produces
+the identical report SHA256 without changing the ledger. Optimized Python
+(`-O` / `PYTHONOPTIMIZE`) is explicitly rejected before evidence access so that
+disabled assertions cannot produce an apparent audit pass.
+
+Lightweight verification commands, with the read-only Stage6 Python environment:
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 MUJOCO_GL=egl TMPDIR=/tmp/opencode
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+PY=/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/bin/python
+"$PY" -B -m unittest tests.test_active_budget tests.test_macro2_baseline -v
+"$PY" -B -c 'from scripts.run_macro2_resume import tests; result=tests(); assert result["complete"], result'
+"$PY" -B scripts/audit_macro2_active_v2.py --output outputs/macro2-active-v2-closeout-v2.json
+```
+
+The combined budget/baseline-verifier tests pass 38/38; the separately guarded
+motor-contract tests pass 45/45 with no failures, errors, skips or guard
+violations. The audit command
+passed with no native/actor guard violations and wrote the report above;
+rerunning it requires a NEW output
+filename because existing reports are never overwritten. The historical frozen
+worktree remains clean at `b20be17585041e6558db4be42f48ad0c7bb8a925`.
+The older closed Macro 1 ledger independently retains SHA256
+`7d71762f7a521e4b002c8b38fd20c3ce452f1e7a2cecc0b29ff17ba90f621185`.
+
+## Remaining Limits
+
+There is no scratch-PPO comparison, independent frozen PPO BASE evaluation,
+matched masked-BC-only native ablation, broad blind profile/environment matrix,
+learned hand/right-foot skill, new 1 ms moving-skill qualification or new-owner
+whole-route success. Masking and PPO changes are confounded; one-profile constant
+channels were masked, so learned capability conditioning is unproven. Historical
+full regression is not a fresh full-suite result for this branch.
+
+The evidence supports keeping frozen impedance as the whole-route baseline and
+retaining the nonlearning hybrid as a qualified, limited LF extension. It does
+not support deploying either learned checkpoint as a successful climber. Further
+heavy development needs separate explicit authority, not a renamed account or
+reuse of the expired grant. This closeout changes no physical success threshold
+and promotes no negative recording into success.
+
+The [follow-up resource proposal](../superpowers/plans/2026-11-02-macro2-followup-resource-proposal.md)
+defines one complete CPU-first cycle with explicit attempt, time, hardware and
+cost ceilings and protected independent evaluation capacity. It is unapproved;
+the renewed mission permits this planning/local commit, not a numeric budget
+reset. No new experiment or new ledger was started for that proposal.
