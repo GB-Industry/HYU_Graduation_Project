@@ -294,8 +294,9 @@ class MotorEnv(gym.Env):
     def _audit_contacts(self, applied, endpoint, allowed):
         required = self._required_contacts()
         for epoch, sample in (("applied", applied), ("endpoint", endpoint)):
-            if _unexpected_loaded_contacts(self.model, sample, allowed):
-                raise _PhysicalFailure("Unexpected loaded contact in " + epoch + " native solve")
+            unexpected = _unexpected_loaded_contacts(self.model, sample, allowed)
+            if unexpected:
+                raise _PhysicalFailure("Unexpected loaded contact in " + epoch + " native solve: " + repr(unexpected))
             feet = self.manager.foot_sensor.measure(self.model, sample, self.scene, fresh=False)
             for limb, foot in feet.items():
                 if not foot.measurement_valid or foot.slipping or any(

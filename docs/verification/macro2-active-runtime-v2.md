@@ -120,3 +120,21 @@ does not invoke task-space IK or a whole-transfer reference planner. This is
 an explicitly hybrid low-level controller, not proof that learned rates alone
 stabilize the body. Forty-three guarded algebra/owner checks pass; physical
 qualification of this correction remains required before dependent learning.
+
+Attempt `a6d8dd9aff0d48e6b06615019f584578` removes the ROM/root runaway but is
+still a negative: at 11.990 s an unintended stance-foot/future-hold contact
+terminates the skill before landing. It has 5,995 exact native/fatigue intervals
+and no scalar speed/ROM/motor audit violations. A nonintegrating scratch endpoint
+reconstruction identifies `right_foot_geom` / `geom_right_foot_target`; its force
+is a fresh reconstructed solve, not claimed historical applied-force evidence.
+The sixth slot and 130.767 s remain spent; the data are not successful teaching.
+
+The next teacher adds one damped Jacobian correction at each 50 Hz decision,
+using guide WORLD tasks computed with the pinned baseline model and current
+profile kinematics. This is not a local-search admission oracle and never writes
+the native root or accepted history. Stance tasks correct tangential creep and
+orientation while leaving nominal normal-direction leg push intact. Moving-foot
+tasks track full pose; native motor bounds/contacts remain authoritative. All
+guide input files are byte-pinned, and held-world targets do not scale with
+morphology. Forty-four guarded checks pass, including scratch error reduction
+without state/reference adoption. No dependent training has started.

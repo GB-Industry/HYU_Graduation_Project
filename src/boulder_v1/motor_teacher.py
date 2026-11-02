@@ -35,13 +35,19 @@ def rate_request(position, velocity, target, *, dt, steps):
 
 
 class CommandGuide:
-    def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False):
+    def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False,
+                 cartesian_feedback=False, expected_bundle=None):
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if actual != expected_sha256:
             raise ValueError("Guide bytes changed")
+        if expected_bundle is not None:
+            for name, digest in expected_bundle.items():
+                with (directory / name).open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                        raise ValueError("Guide bundle identity changed: " + name)
         result = json.loads((directory / "result.json").read_text())
         if result.get("physical_success") is not True or len(result["moves"]) != 4:
             raise ValueError("Require a successful fresh baseline guide")
@@ -58,8 +64,23 @@ class CommandGuide:
         self.windows = [(m["initial_integration_state"][0], m["final_integration_state"][0]) for m in result["moves"]]
         self.releases = [m.get("release_time_s") for m in result["moves"]]
         self.events = [m["events"] for m in result["moves"]]
+        self.captures = [m.get("capture_time_s") for m in result["moves"]]
         self.tempo = float(tempo)
         self.support_feedback = support_feedback
+        self.cartesian_feedback = cartesian_feedback
+        if cartesian_feedback:
+            if expected_bundle is None:
+                raise ValueError("Cartesian teacher requires a pinned full guide bundle")
+            import mujoco
+            self.base_model = mujoco.MjModel.from_xml_path(str(directory / "model.xml"))
+            self.base_data = mujoco.MjData(self.base_model)
+            with np.load(directory / "legacy_command_guide.npz", allow_pickle=False) as arrays:
+                self.full_pose = arrays["reference"].copy()
+                full_times = arrays["time_s"].copy()
+            if self.full_pose.shape != (len(self.times), self.base_model.nq) or not np.array_equal(full_times, self.times):
+                raise ValueError("Inconsistent full legacy reference guide")
+            if not np.isfinite(self.full_pose).all():
+                raise ValueError("Nonfinite guide pose")
         self.scope = ("current native-pose support torque estimate with explicit unload/load blending"
             if support_feedback else "cached motor torque prior, NOT measured contact forces")
         self._index, self._start = None, None
@@ -82,6 +103,8 @@ class CommandGuide:
     def action(self, env):
         time = self.time(env, env.spec.policy_period_s)
         target = self.sample(self.positions, time)
+        if self.cartesian_feedback:
+            target = self.correct_world_targets(env, target, time)
         action = rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], target,
             dt=env.spec.timestep_s, steps=env.spec.frame_skip)
         if env.goal is not None and env.goal[0].is_hand:
@@ -89,6 +112,78 @@ class CommandGuide:
             if release is not None and self.time(env) >= release:
                 action[-1] = 1. if env._released else -1.
         return action.astype(np.float32)
+
+    def correct_world_targets(self, env, target, time):
+        """One local Jacobian correction, NOT IK admission or root actuation.
+
+        Guide world tasks use the BASE model, so a changed morphology does not
+        relocate holds or scale world goals. Both FK states are owned scratch.
+        The native root, joints, fatigue and accepted reference are untouched.
+        """
+        import mujoco
+        from .contact_ik import _rotation_error
+        from .contact_geometry import canonical_geometry
+        from .single_hand import minimum_jerk
+        model = env.model
+        desired = self.sample(self.full_pose, time)
+        desired[3:7] /= np.linalg.norm(desired[3:7])
+        self.base_data.qpos[:] = desired
+        self.base_data.eq_active[:] = False
+        mujoco.mj_forward(self.base_model, self.base_data)
+        candidate = mujoco.MjData(model)
+        candidate.qpos[:] = env.data.qpos
+        candidate.qpos[env._qi] = target
+        for name in ("waist_yaw", "waist_pitch", "waist_roll"):
+            q = int(model.joint(name).qposadr[0])
+            candidate.qpos[q] = env.data.qpos[q]
+        candidate.eq_active[:] = False
+        mujoco.mj_forward(model, candidate)
+        tasks = [l for l in env.limbs if l.is_foot]
+        if env.goal is not None and env.goal[0].is_hand:
+            tasks.append(env.goal[0])
+        joint_ids = []
+        errors, jacobians = [], []
+        for limb in tasks:
+            side = "left" if limb.value.startswith("LEFT") else "right"
+            suffixes = (("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist") if limb.is_hand
+                else ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"))
+            joint_ids.extend(model.joint(side + "_" + suffix).id for suffix in suffixes)
+        vi, qi = model.jnt_dofadr[joint_ids], model.jnt_qposadr[joint_ids]
+        for limb in tasks:
+            name = limb.value.lower()
+            site = candidate.site(name + "_site")
+            goal_site = self.base_data.site(name + "_site")
+            rotation = (site.xmat if limb.is_hand else candidate.geom(name + "_geom").xmat).reshape(3, 3)
+            goal_rotation = (goal_site.xmat if limb.is_hand else self.base_data.geom(name + "_geom").xmat).reshape(3, 3)
+            goal_position = goal_site.xpos.copy()
+            if limb.is_hand:
+                capture = self.captures[self._index]
+                if capture is not None:
+                    b, _ = minimum_jerk(time - (capture - .4), .4)
+                    canonical = canonical_geometry(env.scene.region(env.goal[1])).hand_frame
+                    goal_position = (1. - b) * goal_position + b * np.asarray(canonical.position)
+                    if b >= 1.:
+                        goal_rotation = np.asarray(canonical.rotation)
+            jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+            mujoco.mj_jacSite(model, candidate, jp, jr, model.site(name + "_site").id)
+            basis = rotation[:, :2].T if limb.is_hand else np.eye(3)
+            if limb.is_foot and limb != env.goal[0]:
+                # Preserve nominal stance-leg push in the normal direction;
+                # remove tangential creep rather than canceling body extension.
+                surface = canonical_geometry(env.scene.region(env._contacts[limb])).foot_surface_frame
+                tangent = np.asarray(surface.rotation)[:, :2].T
+            else:
+                tangent = np.eye(3)
+            errors.extend((tangent @ (goal_position - site.xpos), .12 * basis @ _rotation_error(rotation, goal_rotation, limb.is_hand)))
+            jacobians.extend((tangent @ jp[:, vi], .12 * basis @ jr[:, vi]))
+        matrix, error = np.vstack(jacobians), np.concatenate(errors)
+        delta = np.linalg.solve(matrix.T @ matrix + 1e-6 * np.eye(len(vi)), matrix.T @ error)
+        delta *= min(1., .10 / max(np.max(np.abs(delta)), 1e-12))
+        corrected = target.copy()
+        motor_indices = {int(q): i for i, q in enumerate(env._qi)}
+        for q, change in zip(qi, delta):
+            corrected[motor_indices[int(q)]] += change
+        return corrected
 
     def feedforward(self, env, endpoint):
         if self.support_feedback:

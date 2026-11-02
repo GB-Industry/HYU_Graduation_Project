@@ -564,3 +564,25 @@ class MotorEnvTests(unittest.TestCase):
         np.testing.assert_allclose(list(torques.values()), 4.5)
         self.assertFalse(env._separated)
         self.assertFalse(env._acquired)
+
+    def test_one_jacobian_correction_reduces_world_error_without_state_adoption(self):
+        from boulder_v1.motor_teacher import CommandGuide
+        env = self.env(FakeBudget(installed=True), mode="first_foot")
+        self.admit_stub_source(env)
+        guide = CommandGuide.__new__(CommandGuide)
+        guide.base_model = env.model
+        guide.base_data = mujoco.MjData(env.model)
+        guide.times = np.array([0., 1.])
+        guide.full_pose = np.array([env.reference.qpos, env.reference.qpos])
+        target = np.asarray(env.reference.qpos)[env._qi].copy()
+        env.data.qpos[0] += .005  # Explicit nonphysical observation perturbation.
+        before = _integration_state(env.model, env.data).tobytes()
+        corrected = guide.correct_world_targets(env, target, .5)
+        scratch = mujoco.MjData(env.model)
+        scratch.qpos[:] = env.data.qpos
+        scratch.qpos[env._qi] = corrected
+        mujoco.mj_kinematics(env.model, scratch)
+        error = np.linalg.norm(scratch.site("left_foot_site").xpos - guide.base_data.site("left_foot_site").xpos)
+        self.assertLess(error, .0005)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), before)
+        self.assertEqual(env.q_ref, env.reference.qpos)
