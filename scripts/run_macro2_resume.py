@@ -261,6 +261,7 @@ def main():
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--updates", type=int, default=4000)
+    parser.add_argument("--effect-fit", action="store_true")
     parser.add_argument("--longer", action="store_true")
     parser.add_argument("--decisions", type=int, default=100)
     args = parser.parse_args()
@@ -284,7 +285,7 @@ def main():
         dataset = args.dataset.resolve()
         if not dataset.is_relative_to(account.RUNS.resolve()):
             raise ValueError("Use only the fresh causal teacher in this account")
-        config.update(dataset=str(dataset), updates=args.updates,
+        config.update(dataset=str(dataset), updates=args.updates, effect_fit=args.effect_fit,
             dataset_files={name: account.sha(dataset / name) for name in ("result.json", "causal_transitions.npz")})
     if args.policy:
         policy_path = args.policy.resolve()

@@ -213,3 +213,25 @@ training return is not an independent frozen-policy test. Checkpoint/result file
 hashes are now recorded at supervisor completion for new jobs, without changing
 earlier ledger records. Forty-five guarded owner checks remain passing; neural
 training and native policy performance are still pending at this source freeze.
+
+## Offline BC Pilot
+
+Job `7dc8d8e165ab474c8ca147bfb6a63672` completes 4,000 real Adam calls with
+zero native episodes/steps, using only the qualified causal teacher. Raw residual
+MSE decreases from 0.0028340 to 0.0013319; the temporal diagnostic selects update
+301, not necessarily the last optimizer state. Checkpoint save/load predictions
+match exactly. Active runtime is 16.995 s, peak RSS 963,919,872 bytes. This is
+imitation evidence only, not native policy success or capability generalization.
+
+The next offline fit addresses a concrete identifiability issue before spending
+a native validation slot: under the fixed acceleration ramp, many distinct
+requests produce the same issued reference path. For example, from zero rate
+over 20 ms, all positive requests above 0.08 normalized saturate the same
+acceleration ramp. The conservative set-valued loss retains the ACTUAL labels
+but accepts only request intervals proven equivalent under that ramp; it never
+relabels unexecuted torques/actions as historical requests. One-decision
+reference replay must reproduce the recorded teacher knots before deployment.
+All teacher rows are used for this in-sample effect fit; temporal block scores
+are explicitly no longer independent validation, and never physical holdouts.
+No native policy test has informed this revision. All optimizer calls and runtime
+remain in the same account; the first checkpoint/negative fitting evidence stay.

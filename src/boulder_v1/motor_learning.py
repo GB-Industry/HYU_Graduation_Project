@@ -173,7 +173,8 @@ def train_bc(job, budget):
         raise ValueError("Residual labels do not reconstruct executed requests")
     # Temporal blocks are an imitation diagnostic ONLY, never physical holdouts.
     validation = (np.arange(len(x)) // 32) % 5 == 0
-    train = ~validation
+    effect_fit = config.get("effect_fit", False)
+    train = np.ones(len(x), dtype=bool) if effect_fit else ~validation
     if not terminals[-1] or np.any(terminals[:-1]) or any(not row["info"]["observation_valid"] for row in result["decisions"]):
         raise ValueError("Require one complete, available causal teacher episode")
     units = physical_scales()
@@ -198,6 +199,20 @@ def train_bc(job, budget):
     _, returns = advantages(rewards, np.zeros(len(x)), discounts, terminals, 0., lam=1.)
     returns = torch.tensor(returns, dtype=torch.float32)
     weights = torch.tensor(np.where(np.linalg.norm(actions[:, :25], axis=1) > .005, 1., .1), dtype=torch.float32)
+    prior_rates = np.stack([o["reference_velocity"] for o in observations])
+    duration = np.asarray(dt)[:, None]
+    lo, hi = actions[:, :25].copy(), actions[:, :25].copy()
+    upper_ramp = 2. * (prior_rates + 2. * duration + 2e-8)
+    lower_ramp = 2. * (prior_rates - 2. * duration - 2e-8)
+    positive = actions[:, :25] > upper_ramp
+    negative = actions[:, :25] < lower_ramp
+    lo[positive], hi[positive] = upper_ramp[positive], 1.
+    lo[negative], hi[negative] = -1., lower_ramp[negative]
+    lower, upper = torch.tensor(lo, dtype=torch.float32), torch.tensor(hi, dtype=torch.float32)
+    nominal_tensor = torch.from_numpy(nominal[:, :25])
+    def effect_error(prediction, index):
+        full = (nominal_tensor[index] + 2. * prediction).clamp(-1., 1.)
+        return torch.relu(lower[index] - full) ** 2 + torch.relu(full - upper[index]) ** 2
     joint_weights = torch.ones(25)
     joint_weights[[7, 12, 16, 22]] = 5.
     optimizer = torch.optim.Adam(policy.parameters(), lr=3e-4)
@@ -209,7 +224,8 @@ def train_bc(job, budget):
         indices = rng.choice(np.flatnonzero(train), size=min(128, int(train.sum())), replace=True)
         idx = torch.tensor(indices)
         prediction = policy.distribution(tensor[idx]).mean.tanh()
-        actor_loss = (((prediction - labels[idx]) ** 2) * joint_weights).mean(-1)
+        errors = effect_error(prediction, idx) if effect_fit else (prediction - labels[idx]) ** 2
+        actor_loss = (errors * joint_weights).mean(-1)
         actor_loss = (actor_loss * weights[idx]).mean()
         value_loss = ((policy.value(tensor[idx]) - returns[idx]) ** 2).mean()
         loss = actor_loss + .1 * value_loss
@@ -222,11 +238,13 @@ def train_bc(job, budget):
         optimizer.step()
         if update % 100 == 0 or update + 1 == config.get("updates", 2000):
             with torch.no_grad():
-                error = (policy.distribution(tensor).mean.tanh() - labels) ** 2
+                predictions = policy.distribution(tensor).mean.tanh()
+                error = effect_error(predictions, torch.arange(len(x))) if effect_fit else (predictions - labels) ** 2
                 validation_loss = float(error[validation].mean())
                 history.append(dict(update=update + 1, train_mse=float(error[train].mean()), validation_mse=validation_loss))
-                if validation_loss < best:
-                    best = validation_loss
+                selection = float(error[train].mean()) if effect_fit else validation_loss
+                if selection < best:
+                    best = selection
                     best_step = update + 1
                     best_state = {k: v.detach().clone() for k, v in policy.state_dict().items()}
     policy.load_state_dict(best_state)
@@ -234,6 +252,8 @@ def train_bc(job, budget):
     metadata = dict(training="residual_bc_plus_supervised_teacher_value", native_training_episodes=0,
         teacher=str(teacher), guide=str(baseline), updates=budget.actual["optimizer_updates"],
         selected_update=best_step, constant_input_columns_zeroed=int(constant.sum()),
+        fit_objective="all-row conservative action-effect equivalence" if effect_fit else "requested residual MSE with temporal diagnostic validation",
+        temporal_blocks_are_training_data=bool(effect_fit),
         constant_training_capability_channels_are_not_learned=True,
         skills=["LEFT_FOOT"], physical_generalization_verified=False,
         action_semantics="tanh Gaussian residual requests; full rate=clip(nominal velocity+2*residual); native projection is environmental")
@@ -245,9 +265,41 @@ def train_bc(job, budget):
         final_predictions = policy.distribution(tensor).mean.tanh()
         if not torch.equal(final_predictions, restored.distribution(tensor).mean.tanh()):
             raise ValueError("Checkpoint prediction round trip failed")
+    diagnostic = None
+    if effect_fit:
+        import mujoco
+        from .motor_skill import motor_knot
+        model = mujoco.MjModel.from_xml_path(str(teacher / "model.xml"))
+        qi = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+        vi = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+        with np.load(baseline / "legacy_command_guide.npz", allow_pickle=False) as data:
+            first = data["reference"][0].copy()
+        predicted_full = np.stack([compose(a, u) for a, u in zip(nominal, final_predictions.numpy())])
+        teacher_errors, model_errors = [], []
+        for i, row in enumerate(result["decisions"]):
+            previous = first if i == 0 else np.array(result["decisions"][i - 1]["info"]["issued_q_ref"])
+            previous_rate = np.zeros(model.nv) if i == 0 else np.array(result["decisions"][i - 1]["info"]["issued_qd_ref"])
+            endpoints = []
+            for action in (actions[i], predicted_full[i]):
+                pose, velocity = previous.copy(), previous_rate.copy()
+                for _ in range(round(row["info"]["elapsed_s"] / spec.timestep_s)):
+                    knot = motor_knot(model, pose, velocity, action, dt=spec.timestep_s)
+                    pose, velocity = np.array(knot.q_ref), np.array(knot.qd_ref)
+                endpoints.append(pose[qi])
+            actual = np.array(row["info"]["issued_q_ref"])[qi]
+            teacher_errors.append(np.max(np.abs(endpoints[0] - actual)))
+            model_errors.append(np.max(np.abs(endpoints[1] - actual)))
+        if max(teacher_errors) > 1e-9:
+            raise ValueError("Teacher motor-reference replay does not match executed history")
+        diagnostic = dict(scope="One-decision reference math replay only, NOT physical rollout", native_steps=0,
+            teacher_replay_max_error_rad=float(max(teacher_errors)),
+            cloned_one_decision_reference_max_error_rad=float(max(model_errors)),
+            cloned_one_decision_reference_error_rms_rad=float(np.sqrt(np.mean(np.square(model_errors)))))
     return dict(complete=True, training=True, kind="BC", initial_residual_mse=initial,
         final_residual_mse=float(((final_predictions - labels) ** 2).mean()), history=history,
         output_change_rms=float(torch.sqrt((final_predictions ** 2).mean())),
+        action_effect_equivalence_mse=float(effect_error(final_predictions, torch.arange(len(x))).mean()),
+        nonidentifiable_request_fraction=float(np.mean(positive | negative)), reference_replay=diagnostic,
         policy_sha256=digest, checkpoint=str(path), metadata=metadata, native_steps=0,
         scope="One-trajectory supervised fit. Native policy performance and generalization are NOT inferred.")
 
