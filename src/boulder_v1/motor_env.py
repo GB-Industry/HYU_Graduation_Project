@@ -12,8 +12,9 @@ Construction builds geometry/scratch only. reset performs explicit source
 admission and the baseline 2 s preloaded hold, with fatigue enabled. HOLD then
 requires a NEW 0.5 s native readiness window and reports hold_success, not a
 climb. Route mode requires LF/RH/RF/LH, 0.1 s persistent foot acquisition, 2 s
-uninterrupted foot loading and legacy 0.5 s readiness at EACH transfer. Continuous
-handoff is deliberately not implemented. Episode deadlines are intrinsic task
+uninterrupted foot loading and 0.5 s actual readiness at EACH transfer. Motor
+history is retained rather than requiring the legacy stopped-reference seam.
+Fully continuous handoff is not implemented. Episode deadlines are intrinsic task
 failures, not TimeLimit truncations. Route potential uses all four fixed goals
 and pelvis rise, so advancing a skill cannot introduce a potential jump.
 
@@ -516,7 +517,8 @@ class MotorEnv(gym.Env):
                 "success": self.last_initialization["success"], "status": self.last_initialization["status"],
                 "reason": self.last_initialization["reason"], "native_intervals": self.initial_static["steps"],
                 "duration_s": self.initial_static["duration_s"], "fatigue_intervals": self._fatigue_start},
-            handoff_protocol="legacy_per_transfer_readiness_0.5s", controller_qualified=False,
+            handoff_protocol="motor_event_handoff_actual_readiness_0.5s_reference_history_retained", controller_qualified=False,
+            terminal_reference_speed_max_rad_s=float(np.max(np.abs(np.asarray(self.qd_ref)[self._vi]))),
             native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None),
             feedforward_scope=getattr(getattr(self.feedforward_provider, "__self__", None), "scope", "external bounded motor prior")
                 if self.feedforward_provider is not None else "cadenced measured-posture support estimate")

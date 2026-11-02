@@ -575,6 +575,8 @@ class MotorEnvTests(unittest.TestCase):
         guide.times = np.array([0., 1.])
         guide.full_pose = np.array([env.reference.qpos, env.reference.qpos])
         target = np.asarray(env.reference.qpos)[env._qi].copy()
+        np.testing.assert_array_equal(guide.correct_world_targets(env, target, .5), target)
+        env._separated = True  # Synthetic swing phase, not native separation evidence.
         env.data.qpos[0] += .005  # Explicit nonphysical observation perturbation.
         before = _integration_state(env.model, env.data).tobytes()
         corrected = guide.correct_world_targets(env, target, .5)

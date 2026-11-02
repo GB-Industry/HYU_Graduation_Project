@@ -138,3 +138,18 @@ tasks track full pose; native motor bounds/contacts remain authoritative. All
 guide input files are byte-pinned, and held-world targets do not scale with
 morphology. Forty-four guarded checks pass, including scratch error reduction
 without state/reference adoption. No dependent training has started.
+
+Attempt `637dfc127a1d4ed9925931c22915508a` is also negative: applying feedback to
+planted legs interferes with the nominal support-body extension. At 4.516 s the
+left wrist exceeds ROM by 0.0000217 rad; all 2,258 native/fatigue intervals match.
+The seventh slot and 46.744 s remain spent. The next correction applies local
+world feedback ONLY to the actually separated moving limb, retaining the nominal
+support-body push. It is no longer an all-foot pose correction. Tests still
+require error reduction and unchanged native/reference state. Training remains
+gated on a real successful skill, not these failed teacher trajectories.
+
+Motor-event handoff retains 0.5 s actual readiness but does not assert the old
+exactly stopped reference seam. Reference positions/rates are retained and the
+terminal maximum reference speed is recorded; this protocol distinction must
+remain explicit in comparisons. It does not waive actual contact, loading,
+readiness, speed, ROM or actuator gates.

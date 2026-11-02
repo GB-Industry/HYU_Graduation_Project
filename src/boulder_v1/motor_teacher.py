@@ -124,6 +124,11 @@ class CommandGuide:
         from .contact_ik import _rotation_error
         from .contact_geometry import canonical_geometry
         from .single_hand import minimum_jerk
+        # The support body's nominal extension is already coupled to both
+        # planted limbs. Correcting it at the measured root cancels the push.
+        # Apply local world feedback only to the actually separated swing limb.
+        if not env._separated or env.goal is None:
+            return target.copy()
         model = env.model
         desired = self.sample(self.full_pose, time)
         desired[3:7] /= np.linalg.norm(desired[3:7])
@@ -138,9 +143,7 @@ class CommandGuide:
             candidate.qpos[q] = env.data.qpos[q]
         candidate.eq_active[:] = False
         mujoco.mj_forward(model, candidate)
-        tasks = [l for l in env.limbs if l.is_foot]
-        if env.goal is not None and env.goal[0].is_hand:
-            tasks.append(env.goal[0])
+        tasks = [env.goal[0]]
         joint_ids = []
         errors, jacobians = [], []
         for limb in tasks:
@@ -167,15 +170,8 @@ class CommandGuide:
             jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
             mujoco.mj_jacSite(model, candidate, jp, jr, model.site(name + "_site").id)
             basis = rotation[:, :2].T if limb.is_hand else np.eye(3)
-            if limb.is_foot and limb != env.goal[0]:
-                # Preserve nominal stance-leg push in the normal direction;
-                # remove tangential creep rather than canceling body extension.
-                surface = canonical_geometry(env.scene.region(env._contacts[limb])).foot_surface_frame
-                tangent = np.asarray(surface.rotation)[:, :2].T
-            else:
-                tangent = np.eye(3)
-            errors.extend((tangent @ (goal_position - site.xpos), .12 * basis @ _rotation_error(rotation, goal_rotation, limb.is_hand)))
-            jacobians.extend((tangent @ jp[:, vi], .12 * basis @ jr[:, vi]))
+            errors.extend((goal_position - site.xpos, .12 * basis @ _rotation_error(rotation, goal_rotation, limb.is_hand)))
+            jacobians.extend((jp[:, vi], .12 * basis @ jr[:, vi]))
         matrix, error = np.vstack(jacobians), np.concatenate(errors)
         delta = np.linalg.solve(matrix.T @ matrix + 1e-6 * np.eye(len(vi)), matrix.T @ error)
         delta *= min(1., .10 / max(np.max(np.abs(delta)), 1e-12))
