@@ -211,6 +211,15 @@ class SyntheticSession(gym.Env):
         self.readiness = ReadinessEvidence(True, .75, time=.5)
 
 
+class SyntheticMotorSession(SyntheticSession, evaluation.motor_env.MotorEnv):
+    """Exercise MotorEnv's real read-only goal/intent API with no native model."""
+
+    def __init__(self):
+        SyntheticSession.__init__(self)
+        self.mode, self._move_index, self._task_moves = "route", 0, 4
+        self._contacts = dict(self.reference.contact_intent)
+
+
 class QualityMeterTests(unittest.TestCase):
     def setUp(self):
         self.base = SyntheticSession()
@@ -252,7 +261,8 @@ class QualityMeterTests(unittest.TestCase):
             self.calls["readiness"] += 1
             return self.base.readiness
 
-        for module in (evaluation.runtime, evaluation.static_control, evaluation.single_hand, evaluation.foot_transfer, evaluation.rl_env):
+        for module in (evaluation.runtime, evaluation.static_control, evaluation.single_hand, evaluation.foot_transfer,
+                       evaluation.rl_env, evaluation.motor_env):
             self.stack.enter_context(patch.object(module, "compute_pose_control", control))
         for owner, name, replacement in ((mujoco, "mj_step", native_step),
                 (evaluation.GraspManager, "completed_native_step", complete),
@@ -346,6 +356,44 @@ class QualityMeterTests(unittest.TestCase):
         with self.meter.observe("source"):
             self.interval()
         self.assertEqual(self.meter.summary()["source"]["contacts"]["endpoint"]["required_stance_valid_fraction"], 0.)
+
+    def test_motor_owner_uses_current_intent_and_current_goal_each_interval_across_route(self):
+        self.base = SyntheticMotorSession()
+        self.meter = evaluation.QualityMeter(self.base)
+        source, before = self.base.reference, dict(self.base.reference.contact_intent)
+        with self.meter.observe("actions", Limb.LEFT_FOOT):
+            for index, (moving, target) in enumerate(evaluation.motor_env.ROUTE):
+                self.base._move_index = index
+                if moving.is_foot:
+                    self.base.feet[moving] = FootSupportState()
+                self.interval(applied=True)
+                self.assertEqual(self.meter._pending["moving"], moving)
+                self.assertEqual(self.meter._pending["intent"], self.base._contacts)
+                # Later intent changes must not rewrite the preceding interval.
+                interval_intent = dict(self.meter._pending["intent"])
+                self.base._contacts[moving] = target
+                self.assertEqual(self.meter._pending["intent"], interval_intent)
+                if moving.is_foot:
+                    self.base.feet[moving] = foot(target)
+                else:
+                    self.base.hands[moving] = replace(self.base.hands[moving], region_id=target)
+        result = self.meter.summary()["actions"]
+        self.assertEqual(result["native_intervals"], 4)
+        for epoch in ("applied", "endpoint"):
+            self.assertEqual(result["contacts"][epoch]["required_stance_valid_fraction"], 1.)
+            self.assertEqual(result["contacts"][epoch]["raw_both_feet_support_fraction"], .5)
+        self.assertIs(self.base.reference, source)
+        self.assertEqual(dict(source.contact_intent), before)
+
+    def test_motor_hold_goal_none_overrides_stale_observe_moving_limb(self):
+        self.base = SyntheticMotorSession()
+        self.base.mode = "hold"
+        self.base.feet[Limb.LEFT_FOOT] = FootSupportState()
+        self.meter = evaluation.QualityMeter(self.base)
+        with self.meter.observe("actions", Limb.LEFT_FOOT):
+            self.interval()
+            self.assertIsNone(self.meter._pending["moving"])
+        self.assertEqual(self.meter.summary()["actions"]["contacts"]["endpoint"]["required_stance_valid_fraction"], 0.)
 
     def test_applied_and_endpoint_coverage_separate_and_worst_query_fold(self):
         with self.meter.observe():
@@ -492,7 +540,8 @@ class QualityMeterTests(unittest.TestCase):
         self.assertFalse(result["contacts"]["applied"]["available"])
 
     def test_all_control_aliases_tapped_and_restored_even_exception(self):
-        modules = (evaluation.runtime, evaluation.static_control, evaluation.single_hand, evaluation.foot_transfer, evaluation.rl_env)
+        modules = (evaluation.runtime, evaluation.static_control, evaluation.single_hand, evaluation.foot_transfer,
+                   evaluation.rl_env, evaluation.motor_env)
         originals = [m.compute_pose_control for m in modules]
         methods = ((mujoco, "mj_step"), (evaluation.GraspManager, "completed_native_step"),
                    (evaluation.GraspManager, "contact_snapshot"), (evaluation.FootSupportSensor, "measure"),
@@ -505,8 +554,8 @@ class QualityMeterTests(unittest.TestCase):
                 raise ValueError("stop")
         self.assertEqual([m.compute_pose_control for m in modules], originals)
         self.assertEqual([getattr(owner, name) for owner, name in methods], original_methods)
-        self.assertEqual(self.calls["control"], 5)
-        self.assertEqual(self.meter.summary()["actions"]["counts"]["control_queries"], 5)
+        self.assertEqual(self.calls["control"], 6)
+        self.assertEqual(self.meter.summary()["actions"]["counts"]["control_queries"], 6)
 
     def test_detached_hands_excluded_and_owner_readiness_not_recertified(self):
         self.base.hands[Limb.RIGHT_HAND] = HandGraspState(False, None, (0., 0., 0.), 0., None, None, False, False)

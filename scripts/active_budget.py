@@ -267,6 +267,10 @@ class Supervisor:
                     process_group_stopped=gone, recovered=True))
         return self.status()
 
+    def watcher_command(self, identity):
+        return [sys.executable, "-B", str(Path(__file__).resolve()), "--watch", identity,
+            "--directory", str(self.directory), "--authorization", str(self.authorization)]
+
     def execute(self, job, command):
         import psutil
         identity, directory = job["id"], Path(job["output"])
@@ -290,8 +294,7 @@ class Supervisor:
                 self._put(db, current)
             guard_env = dict(os.environ)
             guard_env.pop("MACRO2_ACTIVE_JOB_TOKEN", None)
-            guardian = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--watch", identity,
-                "--directory", str(self.directory), "--authorization", str(self.authorization)], env=guard_env,
+            guardian = subprocess.Popen(self.watcher_command(identity), env=guard_env,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             while worker.poll() is None:
                 if guardian.poll() is not None:

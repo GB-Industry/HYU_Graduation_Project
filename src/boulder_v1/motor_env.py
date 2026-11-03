@@ -1,4 +1,4 @@
-"""Experimental 50 Hz motor owner, NOT a qualified climbing controller.
+"""Experimental 20 ms motor owner, NOT a qualified climbing controller.
 
 An injected, live budget is mandatory. It implements ``charge(name, amount=1)``
 and exposes ``native_guard_installed is True`` only while the supervisor's GLOBAL
@@ -14,8 +14,10 @@ requires a NEW 0.5 s native readiness window and reports hold_success, not a
 climb. Route mode requires LF/RH/RF/LH, 0.1 s persistent foot acquisition, 2 s
 uninterrupted foot loading and 0.5 s actual readiness at EACH transfer. Motor
 history is retained rather than requiring the legacy stopped-reference seam.
-Fully continuous handoff is not implemented. Episode deadlines are intrinsic task
-failures, not TimeLimit truncations. Route potential uses all four fixed goals
+Opt-in move interrupts end a held action at the actual handoff endpoint; decisions
+then last at most 20 ms, with event-interrupted partial decisions declared in info.
+This is not physical qualification of continuous handoff. Episode deadlines are
+intrinsic task failures, not TimeLimit truncations. Route potential uses all four fixed goals
 and pelvis rise, so advancing a skill cannot introduce a potential jump.
 
 Only direct motor impedance and designated-hand events run inside step. Fresh
@@ -73,7 +75,9 @@ class MotorEnv(gym.Env):
     ``budget`` has no default and remains supervisor-owned. Merely passing a
     budget does not install its global native meter. Flag/charge exceptions are
     operational aborts: they propagate, leave the owner stopped and cannot be
-    used as RL transitions. ``spec`` must retain the 20 ms policy clock.
+    used as RL transitions. ``spec`` must retain the 20 ms maximum policy period.
+    ``interrupt_on_move=True`` returns after a native move-index change, before
+    the held old action can request the next segment's feedforward or grip.
 
     The observation ABI requires a one-hot goal even for HOLD. Its LEFT_HAND
     slot is an explicit placeholder in that mode; info['goal'] is None and all
@@ -84,7 +88,8 @@ class MotorEnv(gym.Env):
     metadata = {"render_modes": []}
 
     def __init__(self, *, budget, profile=None, spec=None, mode="hold",
-                  execution_mode="training", record_intervals=False, feedforward_provider=None):
+                  execution_mode="training", record_intervals=False, feedforward_provider=None,
+                  interrupt_on_move=False):
         super().__init__()
         if budget is None or not callable(getattr(budget, "charge", None)):
             raise TypeError("A live budget with charge(counter, amount=1) is required")
@@ -99,10 +104,13 @@ class MotorEnv(gym.Env):
             raise ValueError("Motor feedforward provider must be callable")
         if type(record_intervals) is not bool:
             raise TypeError("record_intervals must be boolean")
+        if type(interrupt_on_move) is not bool:
+            raise TypeError("interrupt_on_move must be boolean")
         ExecutionContext(execution_mode)
         self.budget, self.spec, self.mode = budget, spec, mode
         self.execution_mode, self.record_intervals = execution_mode, record_intervals
         self.feedforward_provider = feedforward_provider
+        self.interrupt_on_move = interrupt_on_move
         self._task_moves = 1 if mode == "first_foot" else 4
         self.model, self.data, self.scene, self.profile, self._seed, self.fixture_inputs = make_natural_fixture(
             profile, spec.timestep_s, fixture="high_reach")
@@ -139,6 +147,13 @@ class MotorEnv(gym.Env):
     def goal(self):
         return None if self.mode == "hold" else ROUTE[min(getattr(self, "_move_index", 0), self._task_moves - 1)]
 
+    @property
+    def contact_intent(self):
+        """Copied current intent, never an alias of the admitted source reference."""
+        if hasattr(self, "_contacts"):
+            return dict(self._contacts)
+        return dict(self.reference.contact_intent if self.reference is not None else self.scene.start_configuration)
+
     def reset(self, *, seed=None, options=None):
         if options:
             raise ValueError("No implicit curriculum/reset-state options are supported")
@@ -159,6 +174,7 @@ class MotorEnv(gym.Env):
                     raise _PhysicalFailure("Source geometry rejected: " + geometry.reason)
                 self.reference, self.manager = initialize_static_reference(
                     self.model, self.data, self.scene, self.profile, self._seed, self.scene.start_configuration)
+                self._contacts = dict(self.reference.contact_intent)
                 self.manager.enable_fatigue()
                 self._native_guard()
                 self.initial_static = execute_static_hold(
@@ -532,6 +548,8 @@ class MotorEnv(gym.Env):
                 "reason": self.last_initialization["reason"], "native_intervals": self.initial_static["steps"],
                 "duration_s": self.initial_static["duration_s"], "fatigue_intervals": self._fatigue_start},
             handoff_protocol="motor_event_handoff_actual_readiness_0.5s_reference_history_retained", controller_qualified=False,
+            interrupt_on_move=self.interrupt_on_move, policy_period_max_s=self.spec.policy_period_s,
+            policy_timing="max20ms_event_interrupted_partial_decisions" if self.interrupt_on_move else "fixed20ms_except_terminal",
             terminal_reference_speed_max_rad_s=float(np.max(np.abs(np.asarray(self.qd_ref)[self._vi]))),
             readiness=asdict(self._tracker.evidence),
             native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None),
@@ -548,6 +566,7 @@ class MotorEnv(gym.Env):
             raise ValueError("action requires 26 finite real channels in [-1, 1]")
         value = value.astype(float, copy=True)
         start_ticks, previous_distance = self._ticks, self._distance
+        decision_move = self._move_index
         decision_goal = self.goal
         previous_action = self._previous_action.copy()
         costs = dict(work_absolute_J=0., acceleration_sq_integral=0., slip_exposure_s=0., fatigue_risk_integral=0.)
@@ -655,7 +674,7 @@ class MotorEnv(gym.Env):
                             rows.append(dict(time_s=float(self.data.time), q_ref=self.q_ref, qd_ref=self.qd_ref,
                                 torque_Nm=command.commanded_Nm, raw_acceleration=tuple(acceleration), raw_jerk=raw_jerk,
                                 phase=self.phase, fatigue={l.value: asdict(f) for l, f in self.manager.fatigue_snapshot().items()}))
-                        if success:
+                        if success or self.interrupt_on_move and self._move_index != decision_move:
                             break
                     except (ValueError, FloatingPointError, AttachmentStateError, mujoco.FatalError) as error:
                         raise _PhysicalFailure(str(error)) from error
@@ -708,6 +727,8 @@ class MotorEnv(gym.Env):
             measured_costs={k: v if math.isfinite(v) else None for k, v in costs.items()},
             requested_action=tuple(value), events=tuple(dict(e) for e in self.events[event_start:]),
             requested_grip_goal=decision_goal,
+            move_interrupted=bool(self.interrupt_on_move and self._move_index != decision_move),
+            partial_decision=elapsed < self.spec.policy_period_s - 1e-12,
             projected_rate_rms_rad_s=tuple(projections), issued_q_ref=self.q_ref, issued_qd_ref=self.qd_ref,
             observation_time_s=float(self.data.time) if valid else None)
         if self.record_intervals:

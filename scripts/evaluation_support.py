@@ -22,7 +22,7 @@ import mujoco
 import numpy as np
 
 from scripts.ppo_pilot_support import PilotEnv, evidence_value
-from boulder_v1 import foot_transfer, rl_env, runtime, single_hand, static_control
+from boulder_v1 import foot_transfer, motor_env, rl_env, runtime, single_hand, static_control
 from boulder_v1.grasp import GraspManager
 from boulder_v1.pretraining import BoundedGripEnv
 from boulder_v1.rl_env import BoulderEnv
@@ -216,8 +216,10 @@ class QualityMeter:
         self._previous_end = float(data.time)
         self._previous_acceleration, self._previous_torque = acceleration, torque
         bucket["counts"]["native_intervals"] += 1
+        intent = base.contact_intent if hasattr(base, "contact_intent") else base.reference.contact_intent
+        moving = (None if self._phase == "source" or base.goal is None else base.goal[0]) if isinstance(base, motor_env.MotorEnv) else self._moving
         self._pending = {"time": float(data.time), "before": before, "dt": dt, "fatigue": False,
-                         "intent": dict(base.reference.contact_intent), "moving": self._moving,
+                         "intent": dict(intent), "moving": moving,
                          "endpoint": {}, "applied": {}, "readiness": {}}
 
     def _fatigue(self, manager, before):
@@ -396,7 +398,7 @@ class QualityMeter:
         QualityMeter._active = self
         try:
             with ExitStack() as stack:
-                for module in (runtime, static_control, single_hand, foot_transfer, rl_env):
+                for module in (runtime, static_control, single_hand, foot_transfer, rl_env, motor_env):
                     stack.enter_context(patch.object(module, "compute_pose_control", control_tap(module.compute_pose_control)))
                 for owner, name, replacement in (
                     (mujoco, "mj_step", native_step), (GraspManager, "completed_native_step", completed),
@@ -432,8 +434,9 @@ class QualityMeter:
                              "applied_foot_sensor": "existing live sensor: preintegration force/geometry, endpoint qvel"},
                   "command_coverage": "Last existing live command paired with its integrated interval; "
                                       "nonintegrated requests counted only in control_queries",
-                  "stance_rule": "Moving foot excluded throughout foot primitive, not phase certification; "
-                                 "hand/WAIT/source require both reference-intended stance feet",
+                  "stance_rule": "Moving foot excluded, not phase certification; MotorEnv uses its current goal per interval "
+                                 "and copied current intent; legacy owners use observe moving_limb and reference intent; "
+                                 "hand goals, HOLD and legacy WAIT/source require both intended stance feet",
                   "work_definition": "native joint torque * midpoint generalized hinge velocity * dt; not metabolic"}
         for phase, bucket in self._phases.items():
             counts = bucket["counts"]

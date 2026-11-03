@@ -5,6 +5,9 @@ stubs below advance ONLY time, not physics. These are bookkeeping tests, never
 HOLD/route qualification or evidence that a fake source is physically supported.
 """
 from types import SimpleNamespace
+import hashlib
+import io
+import json
 import unittest
 from unittest.mock import patch
 
@@ -101,6 +104,7 @@ class MotorEnvTests(unittest.TestCase):
 
     def test_only_50hz_policy_and_explicit_modes_are_admitted(self):
         for kwargs in (dict(mode="climb"), dict(record_intervals=1),
+                       dict(interrupt_on_move=1), dict(interrupt_on_move=None),
                        dict(spec=MotorSkillSpec(policy_period_s=.04)), dict(spec=object())):
             with self.assertRaises((TypeError, ValueError)):
                 self.env(**kwargs)
@@ -182,6 +186,36 @@ class MotorEnvTests(unittest.TestCase):
         np.testing.assert_array_equal(obs["required_support"], [1., 1., 0., 1.])
         self.assertEqual(env.goal, ROUTE[0])
         self.assertEqual(_integration_state(env.model, env.data).tobytes(), before)
+
+    def test_contact_intent_is_read_only_copied_and_not_the_frozen_source(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        initial = dict(env.scene.start_configuration)
+        self.assertEqual(env.contact_intent, initial)
+        env.contact_intent.clear()
+        self.assertEqual(env.contact_intent, initial)
+        with self.assertRaises(AttributeError):
+            env.contact_intent = {}
+        self.admit_stub_source(env)
+        source = env.reference
+        del env._contacts
+        self.assertEqual(env.contact_intent, source.contact_intent)
+        env._contacts = dict(source.contact_intent)
+        for moving, target in ROUTE:
+            env._contacts[moving] = target
+            copied = env.contact_intent
+            self.assertEqual(copied[moving], target)
+            copied.clear()
+            self.assertEqual(env._contacts[moving], target)
+        self.assertIs(env.reference, source)
+        self.assertEqual(dict(source.contact_intent), initial)
+        # A new explicit reset must expose the new source, not the previous route,
+        # while the source hold is being observed.
+        def hold(*args, **kwargs):
+            self.assertEqual(env.contact_intent, initial)
+            return dict(success=True, reason="NONPHYSICAL source", steps=0, duration_s=0.)
+        with patch.object(motor_env, "execute_static_hold", side_effect=hold), \
+                patch.object(env, "_guard_physics"), patch.object(env, "_audit_contacts"):
+            env.reset()
 
     def test_real_impedance_on_scratch_never_writes_root_or_live_data(self):
         env = self.env()
@@ -373,6 +407,69 @@ class MotorEnvTests(unittest.TestCase):
         self.assertFalse(terminal)
         self.assertEqual(info["requested_grip_goal"], ROUTE[0])
         self.assertEqual(info["goal"], ROUTE[1])
+        self.assertEqual(clock.calls, 10)  # Default remains the original fixed-period owner.
+        self.assertFalse(info["interrupt_on_move"])
+        self.assertFalse(info["move_interrupted"])
+        self.assertFalse(info["partial_decision"])
+
+    def test_interrupts_lf_rh_rf_lh_joins_before_old_action_gets_new_prior(self):
+        budget = FakeBudget(installed=True)
+        prior_moves = []
+        def prior(owner, endpoint):
+            prior_moves.append(owner._move_index)
+            return dict.fromkeys(owner._names, 0.)
+        env = self.env(budget, mode="route", interrupt_on_move=True, feedforward_provider=prior, record_intervals=True)
+        self.admit_stub_source(env)
+        clock = ClockStub(budget)
+        qpos, qvel = env.data.qpos.copy(), env.data.qvel.copy()
+        source, manager = env.reference, env.manager
+        action = np.full(26, .2)
+        action[-1] = -1.
+        def advance_goal(before, endpoint):
+            if env._ticks % 3 == 0:
+                moving, target = env.goal
+                env._contacts[moving] = target
+                env._move_index += 1  # Synthetic event, NOT physical readiness.
+                env._released = env._separated = env._acquired = False
+            return False
+        def control(model, data, *args, **kwargs):
+            return SimpleNamespace(commanded_Nm=tuple(data.qfrc_actuator[env._vi]))
+        with patch.object(motor_env, "mujoco", clock), patch.object(env, "_guard_physics"), \
+                patch.object(env, "_audit_contacts"), patch.object(motor_env, "compute_pose_control", side_effect=control), \
+                patch.object(motor_env, "_unexpected_loaded_contacts", return_value=()), \
+                patch.object(env, "_sample_events", side_effect=advance_goal), \
+                patch.object(env.manager, "detach", return_value=True) as detach, \
+                patch.object(env.manager, "evaluate_and_update", return_value={}), \
+                patch.object(env.manager, "completed_native_step", wraps=env.manager.completed_native_step) as fatigue:
+            for index in range(4):
+                incoming_q, incoming_v = env.q_ref, env.qd_ref
+                expected_q, expected_v = incoming_q, incoming_v
+                for _ in range(3):
+                    knot = motor_knot(env.model, expected_q, expected_v, action, dt=.002)
+                    expected_q, expected_v = knot.q_ref, knot.qd_ref
+                _, _, terminal, truncated, info = env.step(action)
+                self.assertFalse(terminal or truncated, info["error"])
+                self.assertEqual(prior_moves, [i for i in range(index + 1) for _ in range(3)])
+                self.assertEqual(env.q_ref, expected_q)
+                self.assertEqual(env.qd_ref, expected_v)
+                self.assertGreater(np.max(np.abs(np.asarray(env.qd_ref)[env._vi])), 0.)
+                self.assertEqual(info["requested_grip_goal"], ROUTE[index])
+                self.assertEqual(info["completed_moves"], index + 1)
+                self.assertTrue(info["move_interrupted"] and info["partial_decision"])
+                self.assertEqual(info["policy_period_max_s"], .02)
+                self.assertIn("event_interrupted_partial", info["policy_timing"])
+                self.assertAlmostEqual(info["elapsed_s"], .006)
+                self.assertEqual(len(info["intervals"]), 3)
+                self.assertEqual(fatigue.call_count, 3 * (index + 1))
+                self.assertIs(env.reference, source)
+                self.assertIs(env.manager, manager)
+            self.assertEqual([c.args[0] for c in detach.call_args_list], [Limb.RIGHT_HAND, Limb.LEFT_HAND])
+        self.assertEqual(clock.calls, 12)
+        self.assertEqual(budget.calls.count(("episodes", 1)), 1)
+        self.assertEqual(budget.calls.count(("policy_decisions", 1)), 4)
+        self.assertEqual(env.manager._fatigue_step_count, 12)
+        np.testing.assert_array_equal(env.data.qpos, qpos)
+        np.testing.assert_array_equal(env.data.qvel, qvel)
 
     def test_unavailable_terminal_measurement_returns_marked_last_observation(self):
         env = self.env(FakeBudget(installed=True))
@@ -424,6 +521,9 @@ class MotorEnvTests(unittest.TestCase):
     def test_foot_requires_applied_separation_and_persistent_acquisition_loading(self):
         env = self.env(FakeBudget(installed=True), mode="route")
         self.admit_stub_source(env)
+        knot = motor_knot(env.model, env.q_ref, env.qd_ref, np.full(26, .2), dt=.002)
+        env.q_ref, env.qd_ref = knot.q_ref, knot.qd_ref
+        history, source = (env.q_ref, env.qd_ref), env.reference
         endpoint = fresh_data(env.model, env.data)
         feet = {Limb.LEFT_FOOT: self.foot(Limb.LEFT_FOOT, "foot_target"),
                 Limb.RIGHT_FOOT: self.foot(Limb.RIGHT_FOOT, env._sources[Limb.RIGHT_FOOT])}
@@ -461,6 +561,13 @@ class MotorEnvTests(unittest.TestCase):
                 self.assertFalse(env._sample_events(2.106, endpoint))
                 self.assertEqual(env._move_index, 1)
                 self.assertEqual(env.goal, ROUTE[1])
+                self.assertIs(env.q_ref, history[0])
+                self.assertIs(env.qd_ref, history[1])
+                self.assertGreater(np.max(np.abs(np.asarray(env.qd_ref)[env._vi])), 0.)
+                self.assertIs(env.reference, source)
+                self.assertEqual(env._support_times[Limb.LEFT_FOOT], .108)
+                self.assertEqual(env._separation_times[Limb.LEFT_FOOT], .004)
+                self.assertFalse(env._tracker.evidence.ready)  # New transfer needs its own native window.
 
     def test_peel_deadline_is_measured_from_detach_and_not_restarted_by_actions(self):
         env = self.env(FakeBudget(installed=True), mode="route")
@@ -570,6 +677,7 @@ class MotorEnvTests(unittest.TestCase):
         env = self.env(FakeBudget(installed=True), mode="first_foot")
         self.admit_stub_source(env)
         guide = CommandGuide.__new__(CommandGuide)
+        guide.event_guidance = False
         guide.base_model = env.model
         guide.base_data = mujoco.MjData(env.model)
         guide.landing_load = False
@@ -615,3 +723,177 @@ class MotorEnvTests(unittest.TestCase):
         np.testing.assert_allclose(list(torques.values()), 4.5)
         self.assertFalse(env._acquired)
         self.assertIsNone(env._support_times[Limb.LEFT_FOOT])
+
+    def guide(self, *, event_guidance=True):
+        """Construct through the real API using only in-memory synthetic priors."""
+        from boulder_v1.motor_teacher import CommandGuide
+        times = np.arange(17, dtype=float)
+        positions = self.bundle[4][self.bundle[0].jnt_qposadr[self.bundle[0].actuator_trnid[:, 0]]]
+        positions = positions[None, :] - .03 + .01 * times[:, None]
+        moves = [dict(initial_integration_state=[4. * i], final_integration_state=[4. * i + 4.],
+            release_time_s=4. * i + 1. if limb.is_hand else None,
+            capture_time_s=4. * i + 2. if limb.is_hand else None,
+            events=[dict(phase="LOAD", time_s=4. * i + 2.)]) for i, (limb, _) in enumerate(ROUTE)]
+        content = b"synthetic guide bytes, not a native recording"
+        with patch("boulder_v1.motor_teacher.Path.open", return_value=io.BytesIO(content)), \
+                patch("boulder_v1.motor_teacher.Path.read_text", return_value=json.dumps(dict(physical_success=True, moves=moves))), \
+                patch("boulder_v1.motor_teacher.np.load") as arrays:
+            arrays.return_value.__enter__.return_value = dict(time_s=times, target_position=positions,
+                feedforward_Nm=np.broadcast_to(times[:, None], positions.shape) * .1)
+            return CommandGuide("synthetic", expected_sha256=hashlib.sha256(content).hexdigest(), event_guidance=event_guidance)
+
+    def test_event_guidance_is_explicit_boolean_and_default_schedule_is_unchanged(self):
+        from boulder_v1.motor_teacher import CommandGuide
+        import inspect
+        self.assertIs(inspect.signature(CommandGuide).parameters["event_guidance"].default, False)
+        for value in (1, None, "true"):
+            with self.assertRaisesRegex(TypeError, "event_guidance"):
+                CommandGuide("never opened", expected_sha256="", event_guidance=value)
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        guide = self.guide(event_guidance=False)
+        self.assertEqual(guide.time(env), 0.)
+        env.data.time = 3.
+        self.assertEqual(guide.time(env), 3.)  # No opt-in landing gate.
+        env._move_index = 1
+        self.assertEqual(guide.time(env), 4.)
+        self.assertEqual(guide.time(env, .02), 4.02)
+
+    def test_event_seams_match_incoming_nonzero_references_without_accumulating_source_offset(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        guide = self.guide()
+        source = env.reference
+        native = _integration_state(env.model, env.data).tobytes()
+        for index in range(4):
+            # Accepted reference history can be moving at a handoff. This fixture
+            # constructs that history without native integration or source edits.
+            for _ in range(5):
+                knot = motor_knot(env.model, env.q_ref, env.qd_ref, np.full(26, .2), dt=.002)
+                env.q_ref, env.qd_ref = knot.q_ref, knot.qd_ref
+            env._move_index = index
+            history = env.q_ref, env.qd_ref
+            target, time = guide._target(env)
+            self.assertEqual(time, 4. * index)
+            np.testing.assert_allclose(target, np.asarray(env.q_ref)[env._qi], atol=1e-15)
+            eps = 1e-6
+            future, _ = guide._target(env, eps)
+            np.testing.assert_allclose((future - target) / eps, np.asarray(env.qd_ref)[env._vi], atol=2e-6)
+            np.testing.assert_allclose(guide._source_offset, .03, atol=1e-15)
+            self.assertGreaterEqual(guide._seam_duration, .5)
+            self.assertLessEqual(guide._seam_duration, 2.)
+            final, final_time = guide._target(env, guide._seam_duration)
+            np.testing.assert_allclose(final, guide.sample(guide.positions, final_time) + guide._source_offset, atol=1e-15)
+            guide.action(env)
+            guide.feedforward(env, fresh_data(env.model, env.data))
+            self.assertEqual((env.q_ref, env.qd_ref), history)
+            self.assertEqual(_integration_state(env.model, env.data).tobytes(), native)
+            self.assertIs(env.reference, source)
+            self.assertFalse(guide.positions.flags.writeable)
+        np.testing.assert_array_equal(source.qpos, self.bundle[4])
+
+    def test_event_contact_gates_use_native_evidence_and_bounded_native_wait_not_guide_load_credit(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        guide = self.guide()
+        for index, (moving, target) in enumerate(ROUTE):
+            env._move_index = index
+            env._released = env._separated = env._acquired = False
+            env._support_times[moving] = None
+            start = float(env.data.time)
+            self.assertEqual(guide.time(env), 4. * index)
+            gate = 4. * index + 2.
+            env.data.time = start + 2.
+            self.assertEqual(guide.time(env, .02), gate)
+            env.data.time = start + 3.
+            self.assertEqual(guide.time(env, .02), gate)
+            self.assertFalse(env._acquired)
+            self.assertIsNone(env._support_times[moving])
+            env._separated = True
+            if moving.is_hand:
+                env._released = env._acquired = True
+                env._contacts[moving] = target
+            else:
+                env._support_times[moving] = float(env.data.time)
+            with patch.object(env.manager, "is_attached", return_value=moving.is_hand):
+                self.assertEqual(guide.time(env), gate)
+                env.data.time += .02
+                self.assertAlmostEqual(guide.time(env), gate + .02)
+            if moving.is_foot:
+                self.assertAlmostEqual(env.data.time - env._support_times[moving], .02)
+                self.assertFalse(env._acquired)
+        guide = self.guide()
+        env._move_index = 0
+        env._support_times[Limb.LEFT_FOOT] = None
+        start = env.data.time
+        guide.time(env)
+        env.data.time = start + 2.
+        guide.time(env)
+        for _ in range(20):
+            self.assertEqual(guide.time(env, .02), 2.)  # Queries cannot buy native time.
+        env.data.time = start + 4.002
+        with self.assertRaisesRegex(ValueError, "2 s native-time deadline"):
+            guide.time(env)
+
+    def test_released_arm_peel_is_local_nonmutating_and_issued_rates_remain_bounded(self):
+        from boulder_v1.contact_geometry import canonical_geometry
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index = 1
+        guide = self.guide()
+        target = np.asarray(env.q_ref)[env._qi].copy()
+        guide.time(env)
+        np.testing.assert_array_equal(guide.correct_world_targets(env, target, 4.), target)
+        env._released, env._release_time = True, 0.
+        native, history = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref)
+        with patch.object(env.manager, "is_attached", return_value=True):
+            np.testing.assert_array_equal(guide.correct_world_targets(env, target, 4.), target)
+        with patch.object(env.manager, "is_attached", return_value=False):
+            corrected = guide.correct_world_targets(env, target, 4.)
+            with patch.object(guide, "correct_world_targets", wraps=guide.correct_world_targets) as correction:
+                action = guide.action(env)  # Peel does not require cartesian_feedback/full BASE guide.
+                correction.assert_called_once()
+        arm = [i for i, name in enumerate(env._names) if name.startswith("right_") and any(
+            part in name for part in ("shoulder", "elbow", "wrist"))]
+        unchanged = [i for i in range(25) if i not in arm]
+        np.testing.assert_array_equal(corrected[unchanged], target[unchanged])
+        self.assertGreater(np.max(np.abs(corrected - target)), 0.)
+        self.assertLessEqual(np.max(np.abs(corrected - target)), .10 + 1e-12)
+        scratch = mujoco.MjData(env.model)
+        scratch.qpos[:] = env.data.qpos
+        mujoco.mj_kinematics(env.model, scratch)
+        source = canonical_geometry(env.scene.region(env._sources[Limb.RIGHT_HAND])).hand_frame
+        goal = np.asarray(source.position) + .01 * np.asarray(source.normal)
+        before = np.linalg.norm(scratch.site("right_hand_site").xpos - goal)
+        scratch.qpos[env._qi] = corrected
+        mujoco.mj_kinematics(env.model, scratch)
+        self.assertLess(np.linalg.norm(scratch.site("right_hand_site").xpos - goal), before)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), native)
+        self.assertEqual((env.q_ref, env.qd_ref), history)
+        self.assertEqual(env._release_time, 0.)
+        self.assertFalse(env._separated)
+        self.assertEqual(action[-1], 0.)  # Release schedule has not yet reached t=5.
+        q, v = history
+        for _ in range(env.spec.frame_skip):
+            knot = motor_knot(env.model, q, v, action, dt=.002)
+            rates = np.asarray(knot.qd_ref)[env._vi]
+            self.assertLessEqual(np.max(np.abs(rates)), .5 + 1e-10)
+            self.assertLessEqual(np.max(np.abs(rates - np.asarray(v)[env._vi])), 2. * .002 + 1e-10)
+            q, v = knot.q_ref, knot.qd_ref
+
+    def test_event_hand_intents_release_then_capture_without_claiming_grip_learning(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        guide = self.guide()
+        for index in (1, 3):
+            env._move_index = index
+            env._released = env._separated = env._acquired = False
+            start = env.data.time
+            self.assertEqual(guide.action(env)[-1], 0.)
+            env.data.time = start + 1.
+            self.assertEqual(guide.action(env)[-1], -1.)
+            env._released = True
+            with patch.object(env.manager, "is_attached", return_value=False):
+                self.assertEqual(guide.action(env)[-1], 1.)
+            self.assertFalse(env._acquired)
+            self.assertIn("unqualified", guide.scope)

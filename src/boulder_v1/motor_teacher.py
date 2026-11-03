@@ -1,8 +1,12 @@
 """Cached command-guide teacher; labels exist only after its actual execution.
 
 Legacy reference/torque arrays are control priors, not actions or native restart
-states. This teacher emits a new 20 ms rate request and bounded motor-only prior.
+states. This teacher emits a new max-20 ms rate request and bounded motor-only prior.
 No IK, contact-force injection, state adoption or training happens here.
+Opt-in event guidance adds per-move reference seams, a 2 s native-time contact
+gate at recorded foot LOAD/hand capture, and local released-arm peel feedback.
+Guide time never certifies native loading/readiness; this route candidate is
+unqualified, and the rest of each segment remains a recorded schedule.
 """
 import hashlib
 import json
@@ -36,7 +40,9 @@ def rate_request(position, velocity, target, *, dt, steps):
 
 class CommandGuide:
     def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False,
-                 cartesian_feedback=False, expected_bundle=None, landing_load=False):
+                 cartesian_feedback=False, expected_bundle=None, landing_load=False, event_guidance=False):
+        if type(event_guidance) is not bool:
+            raise TypeError("event_guidance must be boolean")
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
@@ -69,6 +75,7 @@ class CommandGuide:
         self.support_feedback = support_feedback
         self.cartesian_feedback = cartesian_feedback
         self.landing_load = landing_load
+        self.event_guidance = event_guidance
         self.source_clearance = 0.
         self._touch_start, self._touch_index = None, None
         if cartesian_feedback:
@@ -88,11 +95,66 @@ class CommandGuide:
             if support_feedback else "cached motor torque prior, NOT measured contact forces")
         self._index, self._start = None, None
         self._source_offset = None
+        self._owner = self._source_reference = None
+        if event_guidance:
+            self.scope += "; unqualified event-guided route: 0.5..2s quintic motor seam, 2s native contact gate, released-arm peel only"
         for array in (self.times, self.positions, self.ff):
             array.flags.writeable = False
 
     def time(self, env, future=0.):
         index = min(env._move_index, env._task_moves - 1)
+        if self.event_guidance:
+            if env.goal is None:
+                raise ValueError("Event guidance requires a moving-limb task")
+            now = float(env.data.time)
+            new_source = self._owner is not env or self._source_reference is not env.reference
+            if new_source or self._index != index:
+                if new_source:
+                    self._source_offset = np.asarray(env.reference.qpos)[env._qi] - self.positions[0]
+                    self._owner, self._source_reference = env, env.reference
+                self._index, self._start = index, now
+                begin, end = self.windows[index]
+                self._guide_time, self._last_native_time = begin, now
+                initial = self.sample(self.positions, begin) + self._source_offset
+                rate = (self.sample(self.positions, begin + self.tempo * env.spec.timestep_s)
+                    + self._source_offset - initial) / env.spec.timestep_s
+                self._seam_position = np.asarray(env.q_ref)[env._qi] - initial
+                self._seam_velocity = np.asarray(env.qd_ref)[env._vi] - rate
+                self._seam_duration = min(2., max(.5, 4. * np.max(np.abs(self._seam_position)),
+                    2. * np.max(np.abs(self._seam_velocity))))
+                self._touch_start, self._touch_index = None, None
+                moving = env.goal[0]
+                self._gate = (self.captures[index] if moving.is_hand else
+                    next(e["time_s"] for e in self.events[index] if e.get("phase") == "LOAD"))
+                if self._gate is None or not begin <= self._gate <= end:
+                    raise ValueError("Event guidance requires a recorded landing/capture inside each move")
+                self._gate_wait_start, self._gate_passed = None, False
+            elapsed = now - self._last_native_time
+            if elapsed < -1e-12:
+                raise ValueError("Event guide native clock moved backwards")
+            self._last_native_time = now
+            proposed = self._guide_time + self.tempo * max(0., elapsed)
+            if not self._gate_passed:
+                moving, target = env.goal
+                contact = (env._acquired and env.manager.is_attached(moving)
+                    and env.contact_intent[moving] == target) if moving.is_hand else (
+                    env._separated and env._support_times[moving] is not None)
+                if self._gate_wait_start is not None and now - self._gate_wait_start > 2. + 1e-12:
+                    raise ValueError("Guide contact gate exceeded its declared 2 s native-time deadline")
+                if proposed >= self._gate:
+                    if contact:
+                        # Never retroactively advance by time spent waiting.
+                        self._gate_passed = True
+                        proposed = self._gate
+                    else:
+                        if self._gate_wait_start is None:
+                            self._gate_wait_start = now
+                        proposed = self._gate
+            begin, end = self.windows[index]
+            self._guide_time = min(end - env.spec.timestep_s, proposed)
+            return min(end - env.spec.timestep_s,
+                self._guide_time + self.tempo * future if self._gate_passed else
+                min(self._gate, self._guide_time + self.tempo * future))
         if self._index != index:
             self._index, self._start = index, float(env.data.time)
         begin, end = self.windows[index]
@@ -104,13 +166,26 @@ class CommandGuide:
         b = np.clip((time - self.times[left]) / (self.times[right] - self.times[left]), 0., 1.)
         return (1. - b) * values[left] + b * values[right]
 
-    def action(self, env):
-        time = self.time(env, env.spec.policy_period_s)
+    def _target(self, env, future=0.):
+        time = self.time(env, future)
         target = self.sample(self.positions, time)
         if self._source_offset is None:
             self._source_offset = np.asarray(env.reference.qpos)[env._qi] - self.positions[0]
         target = target + self._source_offset
-        if self.cartesian_feedback:
+        if self.event_guidance:
+            s = np.clip((float(env.data.time) - self._start + future) / self._seam_duration, 0., 1.)
+            # Quintic Hermite offset: accepted incoming position/rate at s=0,
+            # zero correction/rate/acceleration at s=1. Only targets change;
+            # motor_knot still bounds every issued native reference interval.
+            target += ((1. - 10. * s ** 3 + 15. * s ** 4 - 6. * s ** 5) * self._seam_position
+                + self._seam_duration * (s - 6. * s ** 3 + 8. * s ** 4 - 3. * s ** 5) * self._seam_velocity)
+        return target, time
+
+    def action(self, env):
+        target, time = self._target(env, env.spec.policy_period_s)
+        peel = (self.event_guidance and env.goal is not None and env.goal[0].is_hand
+            and env._released and not env._separated)
+        if self.cartesian_feedback or peel:
             target = self.correct_world_targets(env, target, time)
         action = rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], target,
             dt=env.spec.timestep_s, steps=env.spec.frame_skip)
@@ -122,6 +197,10 @@ class CommandGuide:
 
     def nominal_action(self, env):
         """Cheap guide velocity only. No world Jacobian or pose-error teacher."""
+        if self.event_guidance:
+            now, _ = self._target(env)
+            future, _ = self._target(env, env.spec.policy_period_s)
+            return np.r_[np.clip(2. * (future - now) / env.spec.policy_period_s, -1., 1.), 0.].astype(np.float32)
         now = self.time(env)
         future = self.time(env, env.spec.policy_period_s)
         rate = (self.sample(self.positions, future) - self.sample(self.positions, now)) / env.spec.policy_period_s
@@ -140,15 +219,18 @@ class CommandGuide:
         from .single_hand import minimum_jerk
         # The support body's nominal extension is already coupled to both
         # planted limbs. Correcting it at the measured root cancels the push.
-        # Apply local world feedback only to the actually separated swing limb.
-        if not env._separated or env.goal is None:
+        # Only the swing limb, or the actually detached arm still needing peel.
+        peel = (self.event_guidance and env.goal is not None and env.goal[0].is_hand
+            and env._released and not env._separated and not env.manager.is_attached(env.goal[0]))
+        if env.goal is None or not env._separated and not peel:
             return target.copy()
         model = env.model
-        desired = self.sample(self.full_pose, time)
-        desired[3:7] /= np.linalg.norm(desired[3:7])
-        self.base_data.qpos[:] = desired
-        self.base_data.eq_active[:] = False
-        mujoco.mj_forward(self.base_model, self.base_data)
+        if not peel:
+            desired = self.sample(self.full_pose, time)
+            desired[3:7] /= np.linalg.norm(desired[3:7])
+            self.base_data.qpos[:] = desired
+            self.base_data.eq_active[:] = False
+            mujoco.mj_forward(self.base_model, self.base_data)
         candidate = mujoco.MjData(model)
         candidate.qpos[:] = env.data.qpos
         candidate.qpos[env._qi] = target
@@ -169,10 +251,15 @@ class CommandGuide:
         for limb in tasks:
             name = limb.value.lower()
             site = candidate.site(name + "_site")
-            goal_site = self.base_data.site(name + "_site")
             rotation = (site.xmat if limb.is_hand else candidate.geom(name + "_geom").xmat).reshape(3, 3)
-            goal_rotation = (goal_site.xmat if limb.is_hand else self.base_data.geom(name + "_geom").xmat).reshape(3, 3)
-            goal_position = goal_site.xpos.copy()
+            if peel:
+                source = canonical_geometry(env.scene.region(env._sources[limb])).hand_frame
+                goal_position = np.asarray(source.position) + .01 * np.asarray(source.normal)
+                goal_rotation = np.asarray(source.rotation)
+            else:
+                goal_site = self.base_data.site(name + "_site")
+                goal_rotation = (goal_site.xmat if limb.is_hand else self.base_data.geom(name + "_geom").xmat).reshape(3, 3)
+                goal_position = goal_site.xpos.copy()
             if limb.is_foot and self.source_clearance > 0.:
                 source = canonical_geometry(env.scene.region(env._sources[limb]))
                 normal = np.asarray(source.foot_surface_frame.normal)
@@ -183,7 +270,7 @@ class CommandGuide:
                 b, _ = minimum_jerk(time - load_start, .2)
                 normal = canonical_geometry(env.scene.region(env.goal[1])).foot_surface_frame.normal
                 goal_position -= .0004 * b * np.asarray(normal)
-            if limb.is_hand:
+            if limb.is_hand and not peel:
                 capture = self.captures[self._index]
                 if capture is not None:
                     b, _ = minimum_jerk(time - (capture - .4), .4)

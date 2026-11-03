@@ -4,6 +4,11 @@
 
 ## Macro 2 Status
 
+The [whole-route follow-up](docs/verification/macro2-followup-v1.md) is now
+separately approved at `75eda8e`. Its new account preserves protected evaluation
+capacity; native/controller outcomes will be recorded there. The closed-cycle
+results below remain historical and are not reset by this approval.
+
 **The active-runtime cycle is closed at 12/12 native starts; Macro 2 is incomplete.**
 This isolated branch preserves the frozen `b20be17` four-transfer reference-
 impedance controller. A fresh BASE 2 ms run reproduces its 88.959 mm pelvis rise.
@@ -51,8 +56,9 @@ branch or output directory cannot restore the spent native slots. The older
 foundation/version sections below are archival and do not override the current
 qualification scope or grant permission to run their native commands.
 The [consolidated follow-up resource proposal](docs/superpowers/plans/2026-11-02-macro2-followup-resource-proposal.md)
-requests one CPU-first whole-route development/evaluation cycle; it is **not
-approved**, does not reopen either old account, and launches no jobs.
+has a separate explicit approval receipt for one CPU-first whole-route cycle;
+the proposal's original unapproved status is retained as historical text. It
+does not reopen either old account.
 
 ## Validated Foundation
 
