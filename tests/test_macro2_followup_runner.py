@@ -385,6 +385,7 @@ class FollowupRunnerTests(unittest.TestCase):
                 patch.object(ppo_pilot_support.PilotEnv, "_audit_native", return_value=nullcontext()), \
                 patch.object(ppo_pilot_support.PilotEnv, "_measure", return_value=dict(pelvis_world_m=[0., 0., 0.])), \
                 patch.object(runner, "save_recording"), patch.object(Path, "open", return_value=io.BytesIO()), \
+                patch.object(runner, "partial_recording", return_value=lambda: None), \
                 patch.object(np, "savez_compressed") as save:
             result = runner.probe(dict(kind="teacher", config=config, output="/unused"), budget)
         self.assertEqual(env.reset_seeds, [303])
@@ -408,6 +409,32 @@ class FollowupRunnerTests(unittest.TestCase):
         self.assertFalse(result["physical_success"])
         self.assertFalse(result["climb_success"])
         self.assertNotIn("boulder_v1.motor_learning", sys.modules)
+
+    def test_partial_sparse_trace_is_bounded_literal_and_never_a_success_receipt(self):
+        import numpy as np
+        from tempfile import TemporaryDirectory
+        data = SimpleNamespace(qpos=np.array([.1234567890123456]), qvel=np.array([.2]),
+            ctrl=np.array([.3]), eq_active=np.array([True]))
+        env = SimpleNamespace(data=data, fixture_inputs=dict(mjcf_xml="<mujoco/>"))
+        rows = []
+        recorder = SimpleNamespace(rows=rows, capture=lambda: rows.append(dict(time_s=.02 * len(rows),
+            move_index=0, **{k: getattr(data, k).copy() for k in ("qpos", "qvel", "ctrl", "eq_active")})))
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            flush = runner.partial_recording(env, recorder, directory, max_rows=2)
+            recorder.capture()
+            data.qpos[0] = -.1234567890123456
+            recorder.capture()
+            flush()
+            array = np.load(directory / "partial_trajectory.npy", allow_pickle=False)
+            np.testing.assert_array_equal(array[:, 0], [1., 2.])
+            np.testing.assert_array_equal(array[:, 3], [.1234567890123456, -.1234567890123456])
+            metadata = json.loads((directory / "partial_record.json").read_text())
+            self.assertFalse(metadata["complete"])
+            self.assertFalse(metadata["physical_success"])
+            self.assertFalse(metadata["full_dynamics_checkpoint"])
+            with self.assertRaisesRegex(RuntimeError, "cap exhausted"):
+                recorder.capture()
 
     def run_mock_worker(self, *, kind="check", result=None, error=None, drift=False, malformed=False, finish_error=False, profiling=False):
         config = self.config("--kind", kind)

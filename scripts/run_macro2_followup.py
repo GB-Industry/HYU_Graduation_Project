@@ -338,6 +338,42 @@ def reproduce(job, budget):
         return frozen_reproduce(job, budget)
 
 
+def partial_recording(env, recorder, directory, *, max_rows=4000):
+    """Bounded, flushed literal sparse trace, never a qualification/restart receipt."""
+    import numpy as np
+    directory = Path(directory)
+    fields = ("qpos", "qvel", "ctrl", "eq_active")
+    widths = [len(getattr(env.data, name)) for name in fields]
+    columns = 3 + sum(widths)
+    frames = np.lib.format.open_memmap(directory / "partial_trajectory.npy", mode="w+",
+        dtype=np.float64, shape=(max_rows, columns))
+    xml = env.fixture_inputs["mjcf_xml"].encode()
+    with (directory / "partial_model.xml").open("xb") as stream:
+        stream.write(xml)
+    account.base.write(directory / "partial_record.json", dict(complete=False,
+        physical_success=False, full_dynamics_checkpoint=False, interpolation=False,
+        model_xml_sha256=hashlib.sha256(xml).hexdigest(), dtype="float64", maximum_rows=max_rows,
+        columns=["committed_row_marker", "time_s", "move_index", *fields], field_widths=[1, 1, 1, *widths],
+        scope="Provisional sparse literal observations, including pre-admission; marker=index+1 written last, zero rows unused; repeated native clocks retain last observation; no physics resume or success claim"))
+    original, count = recorder.capture, 0
+
+    def capture():
+        nonlocal count
+        original()
+        if count >= max_rows:
+            raise RuntimeError("Partial sparse recording cap exhausted; no silent truncation")
+        row = recorder.rows[-1]
+        frames[count, 1:] = np.concatenate(([row["time_s"], row["move_index"]],
+            *(np.asarray(row[name], dtype=np.float64) for name in fields)))
+        frames[count, 0] = count + 1
+        count += 1
+        if count % 32 == 1:
+            frames.flush()
+
+    recorder.capture = capture
+    return frames.flush
+
+
 def probe(job, budget):
     import mujoco
     import numpy as np
@@ -372,6 +408,7 @@ def probe(job, budget):
     profile = env.profile
 
     recorder, audit, meter = SparseRecorder(env), _AuditSession(env), QualityMeter(env)
+    flush_partial = partial_recording(env, recorder, directory)
     rows, transitions = [], []
     info, initial, final, error = {}, None, None, None
     terminated = truncated = False
@@ -434,6 +471,8 @@ def probe(job, budget):
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         info = dict(info, traceback=traceback.format_exc(), initialization=value(env.last_initialization))
+    finally:
+        flush_partial()
     result = value(dict(complete=error is None and terminated and not truncated, physical_success=bool(info.get("physical_success")),
         error=error, mode=config["mode"], final_info=info, final_measurement=final,
         actual_pelvis_rise_m=None if initial is None or final is None else final["pelvis_world_m"][2] - initial["pelvis_world_m"][2],

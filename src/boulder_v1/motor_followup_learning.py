@@ -787,6 +787,13 @@ def train_bc(job, budget):
         actor_loss = (error * mask[idx]).sum() / mask[idx].sum().clamp(min=1.)
         value_loss = (policy.value(x[idx]) - target[idx]).square().mean()
         _step(torch, policy, optimizer, actor_loss + .1 * value_loss, budget, 1.)
+        if (update + 1) % 1000 == 0 and update + 1 < updates:
+            save(Path(job["output"]) / f"partial-policy-{update + 1:05d}.pt", policy,
+                dict(seed=config["seed"], training="causal_route_BC_partial", complete=False,
+                    native_qualified=False, full_training_resume_checkpoint=False, optimizer_state_saved=False,
+                    optimizer_calls_completed=budget.actual["optimizer_updates"] - before,
+                    producer_git=job["producer_git"], proposal_sha256=PROPOSAL_SHA256,
+                    scope="Provisional weights for failure analysis only; not a completed training receipt or qualified policy"))
         if update % 100 == 0 or update + 1 == updates:
             history.append(dict(update=update + 1, imitation_mse=float(actor_loss.detach()), value_mse=float(value_loss.detach())))
     with torch.no_grad():

@@ -195,3 +195,60 @@ reached -0.126497 / +0.102150 rad relative to guide plus profile offset. These
 are command effects, not fabricated historical offset requests. Native motor
 rate, acceleration, ROM and torque bounds remain authoritative. The offline BC
 driver validates causal receipts before admission; no actor/optimizer has run yet.
+
+## Accounting Interruption
+
+Fresh stronger-schema BASE 2 ms teacher
+`1956778df2aa47d1aebde24d32e75263` succeeds identically (23,466 exact native/
+fatigue intervals, 89.201895 mm rise, 608.847 s). Its read-only learning preflight
+passes with 2,249 causal rows, 2,245 full windows and four censored partial
+windows. The known +5% whole-route attempt `6b62f9ea20b34497ac6070035bfe4281`
+retains LF success but fails to capture RH by the intrinsic 60 s action deadline:
+31,000 native/fatigue intervals, 761.390 s, no whole-route success. Endpoint-only
+reconstruction finds approximately 1.367 mm palm-position error at the unchanged
+1 mm gate. That local tracking failure is not physical impossibility.
+
+Parallel BASE 1 ms teacher `221763862f93400ab269eaf81aeadfa2` and first offline
+BC `311195eab8b344b89c6466aa6a12b914` are interrupted by the exact watchdog
+stop `Resource accounting unavailable; fail closed: database is locked`.
+The companion BC is terminated in the same cleanup cohort, approximately 0.229 s
+before the primary. UTC receipt start/cleanup differences are about 684 / 678 s,
+below each 1,800 s cap, and peak aggregate sampled RSS is 916,938,752 bytes,
+below 4 GiB. This is an accounting availability fault, not a verified physical
+failure, completed BC result or hardware-ceiling measurement.
+
+Both attempts consume FULL upper reservations: 1,800 s runtime, 3,600 CPU-bound
+seconds and 1 GiB artifacts EACH. The native attempt additionally consumes one
+start, 62,000 native intervals and 3,004 decisions; BC consumes 12,000 optimizer
+charges. Only 4,217 optimizer precharges were durably reported, so the exact
+actual call total is UNKNOWN and no final checkpoint or BC qualification is
+claimed. There is no refund to the persisted partial counters. Heavy execution
+stops while the account is halted/uncertain. Before any reconciliation, its
+totals are 13 attempts, eleven native starts, 8,319.936648382805 charged active
+seconds, 250,052 charged native intervals and 12,000 upper-charged updates;
+independent evaluation remains entirely protected.
+
+The fix separates query-only reads from write transactions, decodes payloads
+after releasing read locks, and reduces durable progress writes to the first
+charge plus every 64 optimizer calls / 256 native intervals and exact finish.
+Every operation is still precharged against its already atomically reserved
+full quota. Watchdogs keep bounded busy retry, 250 ms polling and immediate
+stop recording, rather than competing for a full-payload write on every sample.
+Unknown jobs still consume full reservations. No WAL/data migration occurs.
+
+Explicit reconciliation is restricted to this SQLite-lock cause and its tightly
+bounded, same-source/same-boot/concurrent SIGTERM cleanup cohort. It requires
+dead original identities, a complete token-process census, immutable supervisor
+receipt hashes, sub-cap cleanup attestations, committed/tested fixes and safe
+conservative totals/escrow. It appends original/new payloads and proof atomically,
+never rewrites old supervisor receipts or changes any charge/attempt total.
+It cannot clear actual RSS, VRAM, runtime, storage or unrelated unknown halts.
+
+Future native probes also keep a flushed, bounded float64 sparse partial stream
+and exact model XML. It includes provisional/pre-admission observations and is
+explicitly NOT success evidence, a training episode, interpolation or a dynamics
+restart. Future BC writes separate provisional weights every 1,000 completed
+updates; without optimizer state or final receipts they are not exact training
+restart/qualification checkpoints. These additions do not backfill either lost
+attempt. Partial-recording and dispatcher/owner/case/learning checks pass 176
+guarded nonphysical tests. The budget suites separately pass 90 lightweight tests.

@@ -7,12 +7,14 @@ I/O or launch unsupervised helpers. File envelopes reserve worst-case storage;
 the watchdog is a fail-closed backstop, not an instantaneous filesystem quota.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import resource
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -48,6 +50,35 @@ PROTECTED = {"request.json", "supervisor.json", "worker.log"}
 THREAD_ENV = dict.fromkeys(("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
     "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "OMP_THREAD_LIMIT"), "1")
 _WORKER_LIMITS = None
+SQLITE_ACCOUNTING_HALT = "Resource accounting unavailable; fail closed: database is locked"
+UNKNOWN_EXPOSURE_REASON = "Runtime/artifact reservation overrun or unknown exposure"
+COHORT_CLEANUP_S = 2.
+DB_RETRY_S = 2.
+_DB_DEADLINE = ContextVar("followup_db_deadline", default=None)
+WATCH_POLL_S = .25
+WATCH_WRITE_S = 2.
+PROGRESS_BATCH = {"optimizer_updates": 64, "native_intervals": 256}
+TOTAL_FIELDS = ("spent_counts", "completed_runtime_s", "open_reserved_runtime_s",
+    "remaining_unreserved_runtime_s", "episode_slots_spent", "accounted_runtime_s",
+    "accounted_cpu_s", "accounted_artifact_bytes", "pool_native_starts",
+    "evaluation_protected_remainder", "attempts", "training_attempts", "render_attempts", "render_runtime_s")
+
+
+def sql(db, statement, parameters=()):
+    """Short, bounded busy retries, not a longer unobservable SQLite wait."""
+    deadline = _DB_DEADLINE.get()
+    if deadline is None:
+        deadline = time.monotonic() + DB_RETRY_S
+    attempt = 0
+    while True:
+        try:
+            return db.execute(statement, parameters)
+        except sqlite3.OperationalError as exc:
+            if ((getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or time.monotonic() >= deadline):
+                raise
+            attempt += 1
+            time.sleep(min(.01 * attempt + os.getpid() % 7 * .001, .05, max(0, deadline - time.monotonic())))
 
 
 def valid_counts(counts, quota):
@@ -102,6 +133,51 @@ def configure_torch(torch_module):
         raise RuntimeError("Torch thread accounting unavailable")
 
 
+def reconciliation_process_proof(jobs):
+    """Read-only proof; never kill/recover anything during reconciliation."""
+    import psutil
+    current_boot = base.boot()
+    identities = []
+    for job in jobs:
+        if job.get("started_clock") is not None and (type(job.get("started_at_utc")) not in (int, float)
+                or not math.isfinite(job["started_at_utc"]) or job["started_at_utc"] <= 0):
+            raise RuntimeError("Original launch time missing/unverifiable for token census")
+        for pid_key, start_key in (("pid", "process_start"), ("owner_pid", "owner_start"), ("watchdog_pid", "watchdog_start")):
+            pid = job.get(pid_key)
+            if pid is None:
+                if job["state"] == "uncertain":
+                    raise RuntimeError("Original process identity missing: " + pid_key)
+                continue
+            start = job.get(start_key)
+            if type(pid) is not int or pid <= 0 or type(start) not in (int, float) or not math.isfinite(start) or start < 0:
+                raise RuntimeError("Original process identity unverifiable")
+            try:
+                if job["boot_id"] == current_boot and abs(base.process_start(pid) - start) < .00001:
+                    if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                        raise RuntimeError("Original process identity still alive: " + pid_key)
+            except (FileNotFoundError, ProcessLookupError, psutil.NoSuchProcess):
+                pass
+            except (OSError, psutil.AccessDenied) as exc:
+                raise RuntimeError("Cannot verify original process death") from exc
+            identities.append(dict(job_id=job["id"], role=pid_key, pid=pid, start=start, boot_id=job["boot_id"], dead=True))
+    # Trusted workers cannot pass tokens to older unrelated processes. Ignore
+    # pre-launch processes and other UIDs, but never hide unreadable candidates.
+    earliest = min((j["started_at_utc"] for j in jobs if j.get("started_at_utc") is not None), default=time.time()) - 1.
+    tokens = {j["id"] for j in jobs}
+    for process in psutil.process_iter():
+        try:
+            if (process.uids().real != os.getuid() or process.status() == psutil.STATUS_ZOMBIE
+                    or process.create_time() < earliest):
+                continue
+            if process.environ().get("MACRO2_ACTIVE_JOB_TOKEN") in tokens:
+                raise RuntimeError("Token-owned process still alive")
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            pass
+        except (OSError, psutil.AccessDenied) as exc:
+            raise RuntimeError("Token census unavailable; reconciliation refused") from exc
+    return dict(identities=identities, token_census="No live same-UID post-launch token-owned processes", boot_id=current_boot)
+
+
 class Supervisor(base.Supervisor):
     def __init__(self, directory=RUNS, authorization=AUTH):
         self.directory, self.authorization = Path(directory).resolve(), Path(authorization).resolve()
@@ -133,22 +209,95 @@ class Supervisor(base.Supervisor):
             raise ValueError("Paid/GPU physics/learner GPU or missing graphics reserve")
         if not rules.get("unit_test_only") and rules["evaluation_escrow"] != ESCROW:
             raise ValueError("Real evaluation escrow cannot be reduced")
+        self._authorization_sha256 = base.sha(self.authorization)
 
     @contextmanager
-    def db(self):
+    def db(self, *, write=True):
+        """No WAL migration. Only writers initialize schema/authority metadata.
+
+        Query-only snapshots fetch raw strings and release their shared lock BEFORE
+        JSON decoding. Admission and lifecycle mutations still serialize with
+        BEGIN IMMEDIATE; rollback-journal durability/synchronous settings remain.
+        Read connections permit SQLite's internal hot-journal recovery after a
+        killed writer, but query_only forbids application SQL mutations.
+        """
         access = _WORKER_LIMITS[2] if _WORKER_LIMITS and self.directory == _WORKER_LIMITS[1] else None
         if access is not None:
             access[0] += 1
+        db = None
+        token = _DB_DEADLINE.set(time.monotonic() + DB_RETRY_S)
         try:
-            with super().db() as db:
-                yield db
+            if base.sha(self.authorization) != self._authorization_sha256:
+                raise ValueError("An active account cannot change its authorization")
+            path = self.directory / "ledger.sqlite3"
+            if write:
+                self.directory.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(path) if write else path.as_uri() + "?mode=rw",
+                uri=not write, timeout=.025, isolation_level=None)
+            if not write:
+                db.execute("PRAGMA query_only=ON")
+            sql(db, "BEGIN IMMEDIATE" if write else "BEGIN")
+            if write and not getattr(self, "_schema_ready", False):
+                db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            old = sql(db, "SELECT value FROM metadata WHERE key='authorization_sha256'").fetchone()
+            if old and old[0] != self._authorization_sha256:
+                raise ValueError("An active account cannot change its authorization")
+            if not old:
+                if not write:
+                    raise ValueError("Account authority metadata missing")
+                db.execute("INSERT INTO metadata VALUES('authorization_sha256',?)", (self._authorization_sha256,))
+                # Keep initialization even if the first admission is refused.
+                sql(db, "COMMIT")
+                sql(db, "BEGIN IMMEDIATE")
+            if write:
+                self._schema_ready = True
+            yield db
+            sql(db, "COMMIT")
+        except BaseException:
+            if db is not None and db.in_transaction:
+                db.rollback()
+            raise
         finally:
+            _DB_DEADLINE.reset(token)
+            if db is not None:
+                db.close()
             if access is not None:
                 access[0] -= 1
 
+    def _jobs(self, db):
+        return [json.loads(row[0]) for row in sql(db, "SELECT payload FROM jobs ORDER BY rowid").fetchall()]
+
+    def get(self, identity):
+        with self.db(write=False) as db:
+            row = sql(db, "SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown job")
+        return json.loads(row[0])
+
+    def status(self):
+        if not (self.directory / "ledger.sqlite3").exists():
+            return self._summary([], None)
+        with self.db(write=False) as db:
+            rows = sql(db, "SELECT payload FROM jobs ORDER BY rowid").fetchall()
+            halt = sql(db, "SELECT value FROM metadata WHERE key='halt'").fetchone()
+        return self._summary([json.loads(row[0]) for row in rows], None if halt is None else halt[0])
+
     def _status(self, db):
-        status = super()._status(db)
-        jobs = status["jobs"]
+        jobs = self._jobs(db)
+        halt = sql(db, "SELECT value FROM metadata WHERE key='halt'").fetchone()
+        return self._summary(jobs, None if halt is None else halt[0])
+
+    def _summary(self, jobs, halt):
+        used = sum(j["charged_runtime_s"] for j in jobs if j["state"] in FINAL)
+        reserved = sum(j["runtime_cap_s"] for j in jobs if j["state"] not in FINAL)
+        live = sum(max(0., base.clock() - j["started_clock"]) for j in jobs
+            if j["state"] not in FINAL and j.get("started_clock") is not None and j["boot_id"] == base.boot())
+        status = dict(authorization_id=self.rules["authorization_id"], jobs=jobs, running_runtime_s=live,
+            completed_runtime_s=used, open_reserved_runtime_s=reserved,
+            remaining_unreserved_runtime_s=max(0., self.rules["aggregate_runtime_s"] - used - reserved),
+            episode_slots_spent=sum(j["quota"]["episodes"] for j in jobs), halt_reason=halt,
+            accounting="Sum verified process-start to cleanup durations; no idle calendar charge")
         counts = {k: sum(j.get("charged_counts", j["quota"])[k] for j in jobs) for k in COUNTERS}
         runtime = status["completed_runtime_s"] + status["open_reserved_runtime_s"]
         cpu = sum(j.get("charged_cpu_s", 2 * j["runtime_cap_s"]) for j in jobs)
@@ -263,6 +412,11 @@ class Supervisor(base.Supervisor):
 
     def _put(self, db, job):
         if job["state"] in FINAL and "charged_counts" not in job:
+            if job["state"] != "uncertain" and job.get("started_clock") is not None:
+                # Preserve the verified observation before missing actuals cause
+                # conservative upper charging. Neither field is a refund.
+                job["verified_runtime_s"] = job["charged_runtime_s"]
+                job["verified_cleanup_clock"] = job["started_clock"] + job["charged_runtime_s"]
             unstarted = "launch_intent_clock" not in job and "started_clock" not in job
             zero_check = job["kind"] == "check" and not any(job["quota"].values())
             try:
@@ -285,7 +439,7 @@ class Supervisor(base.Supervisor):
             if size > job["artifact_cap_bytes"] - RECEIPT_HEADROOM or job["charged_runtime_s"] > job["runtime_cap_s"]:
                 details = job.setdefault("details", {})
                 details["hard_limit"] = True
-                details["reason"] = details.get("reason") or "Runtime/artifact reservation overrun or unknown exposure"
+                details["reason"] = details.get("reason") or UNKNOWN_EXPOSURE_REASON
             if job.get("details", {}).get("hard_limit"):
                 db.execute("INSERT OR REPLACE INTO metadata VALUES('halt',?)", (job["details"]["reason"],))
         super()._put(db, job)
@@ -300,6 +454,221 @@ class Supervisor(base.Supervisor):
         for job in self.status()["jobs"]:
             if job["state"] not in FINAL:
                 self.cleanup(job)
+
+    def reconcile_accounting_failure(self, job_ids, *, expected_authorization_sha256,
+            fix_commit, verification, legacy_cleanup=None):
+        """EXPLICIT maintenance only, after the fix is committed and tested.
+
+        No refund, relaunch, cleanup or generic halt reset. At least one uncertain
+        job must have EXACTLY the SQLite-lock stop. A generic missing-final-counter
+        companion additionally needs the same producer/inventory/boot, overlapping
+        lifetimes and cleanup within 2 s of an uncertain exact-lock primary. This
+        is recorded as bounded cohort inference, not direct signal provenance.
+        Every job still needs fully charged reservations and all cleanup proofs.
+        The caller supplies HEAD's 40-character fix_commit and a nonempty test
+        verification attestation. Both implementation/test files must be clean.
+
+        Legacy rows lacking verified_runtime_s additionally require, per ID:
+        {supervisor_sha256, process_group_stopped: True, verified_runtime_s,
+        evidence: <Main's original cleanup evidence>}. The attested duration must
+        agree with receipt timestamps within 1 s, with 1 s cap headroom. This is
+        explicit trusted-local evidence, NOT a recovered monotonic measurement.
+        Missing evidence, unreadable process census or graphics jobs refuse.
+
+        One FULL-synchronous rollback-journal transaction appends an immutable
+        accounting_reconciliations row (raw before/after payloads, receipt hashes,
+        proofs and unchanged totals), marks uncertain -> failed, and removes ONLY
+        the matching lock halt. Existing supervisor.json files are never written.
+        """
+        if (not isinstance(job_ids, (list, tuple)) or not job_ids or any(not isinstance(i, str) for i in job_ids)
+                or len(set(job_ids)) != len(job_ids) or not isinstance(verification, str) or not verification.strip()
+                or not isinstance(fix_commit, str) or len(fix_commit) != 40
+                or any(c not in "0123456789abcdef" for c in fix_commit)):
+            raise ValueError("Explicit job IDs, committed fix and test verification required")
+        if expected_authorization_sha256 != self._authorization_sha256 or base.sha(self.authorization) != expected_authorization_sha256:
+            raise ValueError("Reconciliation authority changed")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        dirty = subprocess.check_output(["git", "status", "--porcelain", "--", "scripts/followup_budget.py",
+            "tests/test_followup_budget.py"], cwd=ROOT, text=True)
+        if head != fix_commit or dirty.strip():
+            raise RuntimeError("Commit the accounting fix and tests before explicit reconciliation")
+        with self.db(write=False) as db:
+            rows = db.execute("SELECT id,payload FROM jobs ORDER BY rowid").fetchall()
+            halt = db.execute("SELECT value FROM metadata WHERE key='halt'").fetchone()
+        if halt != (SQLITE_ACCOUNTING_HALT,):
+            raise RuntimeError("Only the exact SQLite accounting-lock halt is eligible")
+        jobs = [json.loads(payload) for _, payload in rows]
+        if any(j["state"] not in FINAL for j in jobs):
+            raise RuntimeError("Every job must be closed before reconciliation")
+        if set(job_ids) != {j["id"] for j in jobs if j["state"] == "uncertain"}:
+            raise RuntimeError("Explicit IDs must identify ALL and ONLY uncertain jobs")
+        primaries = [j for j in jobs if j["id"] in job_ids and j.get("watchdog_stop") == SQLITE_ACCOUNTING_HALT
+            and j.get("details", {}).get("reason") == SQLITE_ACCOUNTING_HALT]
+        if not primaries:
+            raise RuntimeError("At least one uncertain exact SQLite-lock primary is required")
+        for job in jobs:
+            valid_counts(job["quota"], job["quota"])
+            valid_counts(job.get("charged_counts"), job["quota"])
+            if job["charged_counts"]["episodes"] != job["quota"]["episodes"]:
+                raise RuntimeError("Historical native reservations must never refund")
+            for field in ("charged_runtime_s", "charged_cpu_s", "charged_artifact_bytes"):
+                value = job.get(field)
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                    raise RuntimeError("Historical conservative charges are invalid")
+        before = self._summary(jobs, SQLITE_ACCOUNTING_HALT)
+        totals = {key: before[key] for key in TOTAL_FIELDS}
+        for label, used, cap in (
+                ("jobs", before["attempts"], self.rules["jobs"]),
+                ("training jobs", before["training_attempts"], self.rules["training_jobs"]),
+                ("render jobs", before["render_attempts"], self.rules["render_jobs"]),
+                ("runtime", before["accounted_runtime_s"], self.rules["aggregate_runtime_s"]),
+                ("CPU", before["accounted_cpu_s"], self.rules["aggregate_cpu_s"]),
+                ("storage", before["accounted_artifact_bytes"], self.rules["artifact_bytes"]),
+                ("render runtime", before["render_runtime_s"], self.rules["render_runtime_s"]),
+                *((k, before["spent_counts"][k], self.rules["native_episode_starts"] if k == "episodes" else self.rules[k])
+                    for k in ("episodes", "native_intervals", "policy_decisions", "optimizer_updates")),
+                *(("native pool " + k, before["pool_native_starts"][k], v) for k, v in self.rules["pool_native_starts"].items())):
+            if not math.isfinite(used) or used < 0 or used >= cap:
+                raise RuntimeError("Exhausted/invalid conservative hard cap: " + label)
+        for name, used, cap in (("episodes", before["spent_counts"]["episodes"], self.rules["native_episode_starts"]),
+                ("native_intervals", before["spent_counts"]["native_intervals"], self.rules["native_intervals"]),
+                ("runtime_s", before["accounted_runtime_s"], self.rules["aggregate_runtime_s"])):
+            if used + before["evaluation_protected_remainder"][name] > cap:
+                raise RuntimeError("Protected evaluation escrow unavailable")
+        identity = uuid.uuid4().hex
+        evidence, updates = [], {}
+        legacy_cleanup = {} if legacy_cleanup is None else legacy_cleanup
+        for job, (_, raw) in zip(jobs, rows):
+            details = job.get("details", {})
+            stop_basis = dict(kind="exact_sqlite_accounting_halt")
+            companion = job["id"] in job_ids and job not in primaries
+            if companion:
+                if (details.get("reason") != UNKNOWN_EXPOSURE_REASON
+                        or job.get("watchdog_stop") not in (None, SQLITE_ACCOUNTING_HALT)
+                        or details.get("accounting_error") != "Missing final worker counters"):
+                    raise RuntimeError("Generic companion has a different resource/watchdog/unknown cause")
+                producer, inventory = job.get("producer_git"), job.get("sources")
+                if (not isinstance(producer, str) or len(producer) != 40 or any(c not in "0123456789abcdef" for c in producer)
+                        or not isinstance(inventory, dict) or not inventory):
+                    raise RuntimeError("Companion cohort source identity missing")
+                matches = []
+                for primary in primaries:
+                    if (primary.get("producer_git") != producer or primary.get("sources") != inventory
+                            or not isinstance(job.get("boot_id"), str) or not job["boot_id"]
+                            or primary.get("boot_id") != job["boot_id"]):
+                        continue
+                    if not all(type(j.get(k)) in (int, float) and math.isfinite(j[k]) and j[k] > 0
+                            for j in (job, primary) for k in ("started_at_utc", "ended_at_utc")):
+                        continue
+                    overlap = min(job["ended_at_utc"], primary["ended_at_utc"]) - max(job["started_at_utc"], primary["started_at_utc"])
+                    delta = job["ended_at_utc"] - primary["ended_at_utc"]
+                    if overlap > 0 and abs(delta) <= COHORT_CLEANUP_S:
+                        matches.append(dict(primary_job_id=primary["id"], overlap_s=overlap, completion_delta_s=delta))
+                if not matches:
+                    raise RuntimeError("No same-source/boot overlapping primary within companion cleanup bound")
+                stop_basis = dict(kind="propagated_sqlite_cohort_cleanup", initiating_cause=SQLITE_ACCOUNTING_HALT,
+                    producer_git=producer, boot_id=job["boot_id"], frozen_inventory_matches=True,
+                    completion_bound_s=COHORT_CLEANUP_S, primaries=matches,
+                    evidence="Bounded receipt cohort inference from stop_owned_groups; legacy signal sender is not recorded")
+            if (job.get("authorization_sha256") != expected_authorization_sha256
+                    or job.get("proposal_sha256") != PROPOSAL_SHA256):
+                raise ValueError("Historical job authority changed")
+            for cause in (job.get("watchdog_stop"), details.get("reason")):
+                allowed = (None, SQLITE_ACCOUNTING_HALT, UNKNOWN_EXPOSURE_REASON) if companion else (None, SQLITE_ACCOUNTING_HALT)
+                if (job.get("hard_limit") or details.get("hard_limit")) and cause not in allowed:
+                    raise RuntimeError("A different hardware/resource/unknown hard halt must not be cleared")
+            for field, cap in (("peak_total_rss_bytes", self.rules["aggregate_cpu_tree_rss_bytes"]),
+                    ("peak_device_vram_bytes", self.rules["gpu_vram_bytes"])):
+                for value in (job.get(field, 0), details.get(field, 0)):
+                    if type(value) is not int or value < 0 or value > cap:
+                        raise RuntimeError("Actual RSS/VRAM cap evidence forbids reconciliation")
+            if (job["charged_runtime_s"] > job["runtime_cap_s"]
+                    or job.get("charged_cpu_s", 0) > 2 * job["runtime_cap_s"]
+                    or job.get("charged_artifact_bytes", 0) > job["artifact_cap_bytes"]
+                    or Path(job["output"]) != self.directory / job["id"]
+                    or artifact_bytes(job["output"]) > job["artifact_cap_bytes"]):
+                raise RuntimeError("Historical per-job runtime/CPU/storage cap cannot be overridden")
+            if job["id"] not in job_ids:
+                continue
+            if (details.get("accounting_error") not in (None, "Missing final worker counters")
+                    or details.get("returncode") != -15 or job.get("actual_complete", False) is not False
+                    or job["kind"] == "render"):
+                raise RuntimeError("Unknown/non-lock failure or graphics cleanup is not eligible")
+            valid_counts(job["quota"], job["quota"])
+            if (job.get("charged_counts") != job["quota"] or job.get("charged_runtime_s") != job["runtime_cap_s"]
+                    or job.get("charged_cpu_s") != 2 * job["runtime_cap_s"]
+                    or job.get("charged_artifact_bytes") != job["artifact_cap_bytes"]):
+                raise RuntimeError("Full conservative upper charges must already be present, without overruns")
+            if job.get("actual") is not None:
+                valid_counts(job["actual"], job["quota"])
+            output = Path(job["output"])
+            if output != self.directory / job["id"] or artifact_bytes(output) > job["artifact_cap_bytes"] - RECEIPT_HEADROOM:
+                raise RuntimeError("Artifact reservation/identity is unsafe")
+            receipt_path = output / "supervisor.json"
+            receipt_bytes = receipt_path.read_bytes()
+            receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+            if json.loads(receipt_bytes) != job:
+                raise RuntimeError("Original supervisor receipt differs from historical payload")
+            duration = job.get("verified_runtime_s")
+            runtime_evidence = dict(basis="Recorded verified start-through-cleanup monotonic duration")
+            if duration is None:
+                attestation = legacy_cleanup.get(job["id"], {})
+                duration = attestation.get("verified_runtime_s")
+                if (attestation.get("supervisor_sha256") != receipt_sha or attestation.get("process_group_stopped") is not True
+                        or not isinstance(attestation.get("evidence"), str) or not attestation["evidence"].strip()
+                        or type(duration) not in (int, float) or not math.isfinite(duration)
+                        or not all(type(job.get(k)) in (int, float) and math.isfinite(job[k]) for k in ("ended_at_utc", "started_at_utc"))
+                        or abs(duration - (job["ended_at_utc"] - job["started_at_utc"])) > 1.
+                        or duration + 1. > job["runtime_cap_s"]):
+                    raise RuntimeError("Legacy verified cleanup attestation missing/insufficient")
+                runtime_evidence = dict(basis="Explicit legacy cleanup attestation, timestamp cross-check, 1 s margin", attestation=attestation)
+            elif (type(duration) not in (int, float) or not math.isfinite(duration)
+                    or job.get("verified_cleanup_clock") != job.get("started_clock", 0) + duration):
+                raise RuntimeError("Recorded verified cleanup proof is inconsistent")
+            if not 0 <= duration < job["runtime_cap_s"]:
+                raise RuntimeError("Actual per-job runtime cap cannot be overridden")
+            runtime_evidence["verified_runtime_s"] = duration
+            after = json.loads(raw)
+            after.update(state="failed", actual_complete=False, reconciled_from_uncertain=dict(
+                reconciliation_id=identity, cause=details["reason"], stop_basis=stop_basis, full_upper_charges_retained=True))
+            after_raw = json.dumps(after, allow_nan=False)
+            updates[job["id"]] = after_raw
+            evidence.append(dict(job_id=job["id"], before_payload=raw, after_payload=after_raw,
+                before_payload_sha256=hashlib.sha256(raw.encode()).hexdigest(), supervisor_receipt_sha256=receipt_sha,
+                runtime_evidence=runtime_evidence, stop_basis=stop_basis))
+        processes = reconciliation_process_proof(jobs)
+        after_status = self._summary([json.loads(updates.get(i, payload)) for i, payload in rows], None)
+        if {key: after_status[key] for key in TOTAL_FIELDS} != totals:
+            raise RuntimeError("Reconciliation must not change ANY resource/attempt/escrow total")
+        receipt = dict(id=identity, type="sqlite-accounting-lock-reconciliation-v1", created_at_utc=time.time(),
+            authorization_sha256=expected_authorization_sha256, proposal_sha256=PROPOSAL_SHA256,
+            fix_commit=fix_commit, verification=verification, process_proof=processes, jobs=evidence,
+            before=dict(halt=SQLITE_ACCOUNTING_HALT, totals=totals), after=dict(halt=None, totals=totals))
+        encoded = json.dumps(receipt, allow_nan=False)
+        # New evidence consumes existing metadata headroom, never a usage refund.
+        evidence_allowance = 2 * len(encoded.encode()) + RECEIPT_HEADROOM
+        if ((self.directory / "ledger.sqlite3").stat().st_size + evidence_allowance > METADATA_HEADROOM
+                or artifact_bytes(self.directory) + evidence_allowance > self.rules["artifact_bytes"] - METADATA_HEADROOM):
+            raise RuntimeError("Insufficient storage headroom for durable reconciliation evidence")
+        with self.db() as db:
+            if (db.execute("SELECT id,payload FROM jobs ORDER BY rowid").fetchall() != rows
+                    or db.execute("SELECT value FROM metadata WHERE key='halt'").fetchone() != (SQLITE_ACCOUNTING_HALT,)):
+                raise RuntimeError("Account changed during reconciliation; retry explicit review")
+            if db.execute("PRAGMA synchronous").fetchone()[0] < 2:
+                raise RuntimeError("Durable reconciliation requires FULL synchronous accounting")
+            for entry in evidence:
+                if base.sha(self.directory / entry["job_id"] / "supervisor.json") != entry["supervisor_receipt_sha256"]:
+                    raise RuntimeError("Original receipt changed during reconciliation")
+            db.execute("CREATE TABLE IF NOT EXISTS accounting_reconciliations(id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
+            for operation in ("UPDATE", "DELETE"):
+                db.execute(f"CREATE TRIGGER IF NOT EXISTS reconciliation_no_{operation.lower()} BEFORE {operation} ON accounting_reconciliations BEGIN SELECT RAISE(ABORT, 'Reconciliation evidence is append-only'); END")
+            db.execute("CREATE TRIGGER IF NOT EXISTS reconciliation_no_replace BEFORE INSERT ON accounting_reconciliations WHEN EXISTS(SELECT 1 FROM accounting_reconciliations WHERE id=NEW.id) BEGIN SELECT RAISE(ABORT, 'Reconciliation evidence is append-only'); END")
+            db.execute("INSERT INTO accounting_reconciliations VALUES(?,?)", (identity, encoded))
+            for key, payload in updates.items():
+                db.execute("UPDATE jobs SET payload=? WHERE id=?", (payload, key))
+            if db.execute("DELETE FROM metadata WHERE key='halt' AND value=?", (SQLITE_ACCOUNTING_HALT,)).rowcount != 1:
+                raise RuntimeError("Matching accounting halt disappeared")
+        return receipt
 
     def _graphics(self):
         used, capacity = graphics_usage()
@@ -376,6 +745,8 @@ class Supervisor(base.Supervisor):
     def watch(self, identity):
         # Do not publish readiness until every external monitor has succeeded.
         known_jobs = []
+        reason, hard = None, False
+        last_write, peak_rss, peak_vram = 0., 0, 0
         try:
             while True:
                 status = self.status()
@@ -388,7 +759,8 @@ class Supervisor(base.Supervisor):
                     reason = "Supervisor died; watchdog closed owned group"
                 elif status["halt_reason"]:
                     reason, hard = status["halt_reason"], True
-                elif base.clock() - job["started_clock"] >= job["runtime_cap_s"] - 2.:
+                elif base.clock() - job["started_clock"] >= job["runtime_cap_s"] - min(
+                        job["runtime_cap_s"] - 1., 2. + DB_RETRY_S + (2. if job["kind"] == "render" else 0.)):
                     reason = "Job runtime deadline including cleanup reserve"
                     hard = True
                 rss = self._resources(status["jobs"])
@@ -407,18 +779,21 @@ class Supervisor(base.Supervisor):
                     if max(used, live_used * (2 if name == "CPU bound" else 1)) > cap:
                         reason, hard = "Aggregate " + name + " hard limit", True
                 vram = self._graphics() if job["kind"] == "render" else 0
-                with self.db() as db:
-                    current = next(j for j in self._jobs(db) if j["id"] == identity)
-                    if current["state"] in FINAL:
-                        return
-                    current.update(watchdog_ready=True, watchdog_pid=os.getpid(), watchdog_start=base.process_start(os.getpid()),
-                        peak_total_rss_bytes=max(rss, current.get("peak_total_rss_bytes", 0)),
-                        peak_device_vram_bytes=max(vram, current.get("peak_device_vram_bytes", 0)))
-                    if reason:
-                        current.update(watchdog_stop=reason, hard_limit=hard)
-                        if hard:
-                            db.execute("INSERT OR REPLACE INTO metadata VALUES('halt',?)", (reason,))
-                    self._put(db, current)
+                peak_rss, peak_vram = max(peak_rss, rss), max(peak_vram, vram)
+                if reason or not job.get("watchdog_ready") or time.monotonic() - last_write >= WATCH_WRITE_S:
+                    with self.db() as db:
+                        current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
+                        if current["state"] in FINAL:
+                            return
+                        current.update(watchdog_ready=True, watchdog_pid=os.getpid(), watchdog_start=base.process_start(os.getpid()),
+                            peak_total_rss_bytes=max(peak_rss, current.get("peak_total_rss_bytes", 0)),
+                            peak_device_vram_bytes=max(peak_vram, current.get("peak_device_vram_bytes", 0)))
+                        if reason:
+                            current.update(watchdog_stop=reason, hard_limit=hard)
+                            if hard:
+                                db.execute("INSERT OR REPLACE INTO metadata VALUES('halt',?)", (reason,))
+                        self._put(db, current)
+                    last_write = time.monotonic()
                 if reason:
                     clean = self.cleanup(job)
                     if hard:
@@ -426,12 +801,14 @@ class Supervisor(base.Supervisor):
                     if not base.alive(job["owner_pid"], job["owner_start"]):
                         self.close(identity, "failed", verified_end=clean, details=dict(reason=reason, hard_limit=hard))
                     return
-                time.sleep(.05)
+                time.sleep(WATCH_POLL_S)
         except Exception as exc:
-            reason = "Resource accounting unavailable; fail closed: " + str(exc)
+            # Never conceal an already observed hardware/deadline stop behind a
+            # later SQLite error while trying to record that stop.
+            reason = reason or "Resource accounting unavailable; fail closed: " + str(exc)
             try:
                 with self.db() as db:
-                    current = next(j for j in self._jobs(db) if j["id"] == identity)
+                    current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
                     current.update(watchdog_stop=reason, hard_limit=True)
                     self._put(db, current)
                     db.execute("INSERT OR REPLACE INTO metadata VALUES('halt',?)", (reason,))
@@ -511,7 +888,7 @@ class WorkerBudget(base.WorkerBudget):
         if not base.alive(live["watchdog_pid"], live["watchdog_start"]):
             raise RuntimeError("Live watchdog proof missing")
         with supervisor.db() as db:
-            live = next(j for j in supervisor._jobs(db) if j["id"] == job["id"])
+            live = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
             if live.get("worker_budget_claimed") or live["state"] != "running":
                 raise RuntimeError("Only one WorkerBudget may own a worker reservation")
             live["worker_budget_claimed"] = True
@@ -525,14 +902,19 @@ class WorkerBudget(base.WorkerBudget):
             raise RuntimeError("Only the proved worker leader may charge/report; no forked budget copies")
         valid_counts(self.actual, self.job["quota"])
         with self.supervisor.db() as db:
-            live = next(j for j in self.supervisor._jobs(db) if j["id"] == self.job["id"])
+            live = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (self.job["id"],)).fetchone()[0])
             if live["state"] != "running" or live.get("actual_complete"):
                 raise RuntimeError("Worker counters already closed or job stopped")
+            if live.get("watchdog_stop") or db.execute("SELECT value FROM metadata WHERE key='halt'").fetchone():
+                raise RuntimeError("Account/watchdog stopped before worker progress report")
             if any(self.actual[k] < live.get("actual", {}).get(k, 0) for k in COUNTERS):
                 raise RuntimeError("Consumed counters never refund")
             live.update(actual=dict(self.actual), actual_complete=final)
             self.supervisor._put(db, live)
         self._finished = final
+        # A rapid symbolic/offline loop must yield a small gap to queued readers
+        # and watchdogs instead of immediately reacquiring the writer lock.
+        time.sleep(.005)
 
     def charge(self, counter, amount=1):
         if os.getpid() != self._worker_pid:
@@ -541,9 +923,18 @@ class WorkerBudget(base.WorkerBudget):
             raise RuntimeError("Worker counters already finalized")
         if self.supervisor.rules.get("unit_test_only") and counter in ("episodes", "native_intervals", "optimizer_updates"):
             raise RuntimeError("Synthetic accounts cannot perform expensive/native work")
+        previous = self.actual.get(counter, 0)
         super().charge(counter, amount)
-        if counter in ("episodes", "optimizer_updates"):
+        # Each RAM precharge still precedes work and cannot exceed the globally
+        # reserved per-job quota. Progress is telemetry, NOT refundable usage:
+        # report the first charged call, each batch boundary, every episode and
+        # exact finish. A killed/unsealed worker still consumes its FULL quotas.
+        batch = PROGRESS_BATCH.get(counter)
+        if amount and (counter == "episodes" or batch and (previous == 0 or self.actual[counter] // batch > previous // batch)):
             self.report_actual()
+            # The bounded durable report itself consumed runtime; do not start
+            # work on a precharge whose deadline expired while waiting for it.
+            super().charge(counter, 0)
 
     def finish(self):
         """Seal ALL actual counters after final work, including handled failures."""

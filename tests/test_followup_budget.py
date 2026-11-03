@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,562 @@ class FollowupBudgetTests(unittest.TestCase):
             f"s=Supervisor({str(self.directory)!r},{str(self.auth)!r});"
             f"j=json.loads(Path({str(Path(job['output']) / 'request.json')!r}).read_text());"
             "b=WorkerBudget(j,s);" + body)
+
+    def symbolic_worker(self, job):
+        worker = object.__new__(account.WorkerBudget)
+        worker.supervisor, worker.job = self.supervisor, job
+        worker.actual, worker._finished, worker._started_clock, worker._worker_pid = quota(), False, 100., os.getpid()
+        self.update(job, state="running", started_clock=100., launch_intent_clock=100.)
+        return worker
+
+    def lock_failure(self, *, legacy=False, counts=None, kind="check", pool="diagnostic", job=None):
+        if job is None:
+            job = self.reserve(quota(episodes=1, native_intervals=600, policy_decisions=8) if counts is None else counts,
+                kind=kind, pool=pool, cap=8)
+        now, utc = old.clock(), time.time()
+        self.update(job, state="running", started_clock=now - 2., launch_intent_clock=now - 2.1,
+            started_at_utc=utc - 2., actual=quota(episodes=min(1, job["quota"]["episodes"])), actual_complete=False,
+            pid=2000000001, process_start=now - 2., owner_pid=2000000002, owner_start=now - 3.,
+            watchdog_pid=2000000003, watchdog_start=now - 1.9, watchdog_stop=account.SQLITE_ACCOUNTING_HALT, hard_limit=True)
+        with patch.object(old, "clock", return_value=now - 1.), patch.object(old.time, "time", return_value=utc - 1.):
+            final = self.supervisor.close(job["id"], "failed", verified_end=True,
+                details=dict(reason=account.SQLITE_ACCOUNTING_HALT, returncode=-15, hard_limit=True,
+                    peak_total_rss_bytes=1024, peak_device_vram_bytes=0))
+        if legacy:
+            final.pop("verified_runtime_s")
+            final.pop("verified_cleanup_clock")
+            with self.supervisor.db() as db:
+                db.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(final), final["id"]))
+        old.write(Path(final["output"]) / "supervisor.json", final)
+        return final
+
+    def reconcile(self, jobs, **kwargs):
+        params = dict(expected_authorization_sha256=old.sha(self.auth), fix_commit="a" * 40,
+            verification="Synthetic counter/sleep tests passed; explicit test-only reconciliation") | kwargs
+        with patch.object(account.subprocess, "check_output", side_effect=["a" * 40 + "\n", ""]), \
+                patch("psutil.process_iter", return_value=[]):
+            return self.supervisor.reconcile_accounting_failure([j["id"] for j in jobs], **params)
+
+    def raw_account(self):
+        with sqlite3.connect(self.directory / "ledger.sqlite3") as db:
+            return (db.execute("SELECT id,payload FROM jobs ORDER BY rowid").fetchall(),
+                db.execute("SELECT key,value FROM metadata ORDER BY key").fetchall())
+
+    def rewrite_fixture(self, job):
+        with self.supervisor.db() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(job), job["id"]))
+        (Path(job["output"]) / "supervisor.json").write_text(json.dumps(job))
+
+    def cohort_failure(self):
+        primary = self.reserve(quota(episodes=1, teacher=1, native_intervals=62000, policy_decisions=3004), cap=1800)
+        companion = self.reserve(quota(optimizer_updates=12000), pool="training", cap=1800)
+        primary, companion = self.lock_failure(job=primary, legacy=True), self.lock_failure(job=companion, legacy=True)
+        utc, started = time.time() - 1000., old.clock() - 1000.
+        for job, start, end in ((primary, 0., 684.1213439), (companion, 5.91, 683.8929808)):
+            job.update(producer_git="c" * 40, sources={"scripts/followup_budget.py": "d" * 64},
+                started_at_utc=utc + start, ended_at_utc=utc + end, started_clock=started + start,
+                process_start=started + start, owner_start=started - .5, watchdog_start=started + start + .1)
+        companion.pop("watchdog_stop")
+        companion.pop("hard_limit")
+        companion["details"]["reason"] = account.UNKNOWN_EXPOSURE_REASON
+        companion["actual"]["optimizer_updates"] = 4217
+        evidence = {}
+        for job in (primary, companion):
+            self.rewrite_fixture(job)
+            evidence[job["id"]] = dict(supervisor_sha256=old.sha(Path(job["output"]) / "supervisor.json"),
+                process_group_stopped=True, verified_runtime_s=job["ended_at_utc"] - job["started_at_utc"],
+                evidence="Synthetic original cohort cleanup observed; no resource cap reached")
+        return [primary, companion], evidence
+
+    def test_read_snapshots_do_not_take_writer_lock_or_decode_inside_transaction(self):
+        job = self.reserve()
+        path = self.directory / "ledger.sqlite3"
+        with sqlite3.connect(path, isolation_level=None) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.supervisor.get(job["id"])["id"], job["id"])
+            self.assertEqual(self.supervisor.status()["attempts"], 1)
+            writer.rollback()
+        loads, decoded = json.loads, []
+        def outside_transaction(value, *args, **kwargs):
+            with sqlite3.connect(path, timeout=.01, isolation_level=None) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.rollback()
+            decoded.append(True)
+            return loads(value, *args, **kwargs)
+        with patch.object(account.json, "loads", side_effect=outside_transaction):
+            self.supervisor.get(job["id"])
+            self.supervisor.status()
+        self.assertEqual(len(decoded), 2)
+        before = self.raw_account()
+        with self.supervisor.db(write=False) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                db.execute("DELETE FROM jobs")
+        self.assertEqual(before, self.raw_account())
+        self.assertFalse((self.directory / "ledger.sqlite3-wal").exists())
+
+    def test_read_only_empty_status_does_not_create_an_account(self):
+        self.assertEqual(self.supervisor.status()["attempts"], 0)
+        self.assertFalse(self.directory.exists())
+
+    def test_query_only_reader_recovers_hot_journal_after_killed_writer(self):
+        job = self.reserve()
+        before = self.raw_account()
+        code = ("import os,sqlite3;"
+            f"d=sqlite3.connect({str(self.directory / 'ledger.sqlite3')!r});"
+            "d.execute('PRAGMA cache_size=1');d.execute('BEGIN IMMEDIATE');"
+            "d.execute('UPDATE jobs SET payload=payload||?',(' '*65536,));os._exit(0)")
+        subprocess.run([sys.executable, "-B", "-c", code], check=True, timeout=3.)
+        self.assertTrue((self.directory / "ledger.sqlite3-journal").exists())
+        self.assertEqual(self.supervisor.get(job["id"]), job)
+        self.assertEqual(self.raw_account(), before)
+
+    def test_busy_writer_retry_is_bounded_and_does_not_change_reservations(self):
+        first = self.reserve()
+        before = self.raw_account()
+        with sqlite3.connect(self.directory / "ledger.sqlite3", isolation_level=None) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            start = time.monotonic()
+            with patch.object(account, "DB_RETRY_S", .08), self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                self.reserve()
+            self.assertLess(time.monotonic() - start, .5)
+            self.assertEqual(self.supervisor.get(first["id"])["quota"], first["quota"])
+            writer.rollback()
+        self.assertEqual(before, self.raw_account())
+
+    def test_sql_busy_retries_share_one_transaction_deadline(self):
+        busy = sqlite3.OperationalError("database is locked")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        db = Mock()
+        db.execute.side_effect = [busy, "first result", busy]
+        token = account._DB_DEADLINE.set(1.)
+        try:
+            with patch.object(account.time, "monotonic", side_effect=[.9, .95, 1.1]), \
+                    patch.object(account.time, "sleep") as sleep:
+                self.assertEqual(account.sql(db, "first query"), "first result")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    account.sql(db, "second query")
+                self.assertEqual(sleep.call_count, 1)
+        finally:
+            account._DB_DEADLINE.reset(token)
+
+    def test_symbolic_progress_batches_precede_work_and_finish_is_exact(self):
+        self.real_fixture()
+        train = self.reserve(quota(optimizer_updates=130), kind="training", pool="training", cap=8)
+        worker = self.symbolic_worker(train)
+        with patch.object(old, "clock", return_value=100.), patch.object(worker, "report_actual", wraps=worker.report_actual) as report:
+            for count in range(1, 131):
+                worker.charge("optimizer_updates")
+                if count in (1, 64, 128):
+                    self.assertEqual(self.supervisor.get(train["id"])["actual"]["optimizer_updates"], count)
+            self.assertEqual(report.call_count, 3)
+            with self.assertRaisesRegex(RuntimeError, "quota exhausted"):
+                worker.charge("optimizer_updates")
+            worker.finish()
+            self.assertEqual(report.call_count, 4)
+        self.assertEqual(self.supervisor.get(train["id"])["actual"]["optimizer_updates"], 130)
+        self.finish(train, worker.actual)
+        teacher = self.reserve(quota(episodes=1, native_intervals=513), kind="teacher", cap=8)
+        worker = self.symbolic_worker(teacher)
+        with patch.object(old, "clock", return_value=100.), patch.object(worker, "report_actual", wraps=worker.report_actual) as report:
+            worker.charge("episodes")
+            for count in range(1, 514):
+                worker.charge("native_intervals")
+                if count in (1, 256, 512):
+                    self.assertEqual(self.supervisor.get(teacher["id"])["actual"]["native_intervals"], count)
+            self.assertEqual(report.call_count, 4)
+            worker.finish()
+        self.assertEqual(self.supervisor.get(teacher["id"])["actual"], worker.actual)
+
+    def test_failed_first_report_blocks_work_and_unknown_usage_still_charges_full(self):
+        self.real_fixture()
+        job = self.reserve(quota(optimizer_updates=130), kind="training", pool="training", cap=8)
+        worker = self.symbolic_worker(job)
+        with sqlite3.connect(self.directory / "ledger.sqlite3", isolation_level=None) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            work = []
+            with patch.object(old, "clock", return_value=100.), patch.object(account, "DB_RETRY_S", .05), \
+                    self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                worker.charge("optimizer_updates")
+                work.append("would execute optimizer")
+            self.assertEqual(work, [])
+            writer.rollback()
+        self.assertEqual(worker.actual["optimizer_updates"], 1)
+        with patch.object(old, "clock", return_value=100.):
+            for _ in range(128):
+                worker.charge("optimizer_updates")
+        self.assertEqual(self.supervisor.get(job["id"])["actual"]["optimizer_updates"], 128)
+        with patch.object(old, "clock", return_value=101.):
+            final = self.supervisor.close(job["id"], "failed", verified_end=True)
+        self.assertEqual(final["state"], "uncertain")
+        self.assertEqual(final["charged_counts"], job["quota"])
+        self.assertEqual(final["charged_runtime_s"], 8.)
+        self.assertEqual(final["charged_cpu_s"], 16.)
+        self.assertEqual(final["charged_artifact_bytes"], job["artifact_cap_bytes"])
+        self.assertEqual(final["verified_runtime_s"], 1.)
+        self.assertEqual(final["verified_cleanup_clock"], 101.)
+
+    def test_report_delay_or_account_halt_blocks_the_next_symbolic_operation(self):
+        self.real_fixture()
+        job = self.reserve(quota(optimizer_updates=130), kind="training", pool="training", cap=8)
+        worker = self.symbolic_worker(job)
+        with patch.object(old, "clock", side_effect=[100., 106.]), self.assertRaisesRegex(RuntimeError, "deadline"):
+            worker.charge("optimizer_updates")
+        self.assertEqual(self.supervisor.get(job["id"])["actual"]["optimizer_updates"], 1)
+        with self.supervisor.db() as db:
+            db.execute("INSERT INTO metadata VALUES('halt','true hard resource stop')")
+        with patch.object(old, "clock", return_value=100.), self.assertRaisesRegex(RuntimeError, "Account/watchdog stopped"):
+            worker.charge("optimizer_updates", 63)
+        self.assertEqual(self.supervisor.get(job["id"])["actual"]["optimizer_updates"], 1)
+
+    def test_parallel_symbolic_workers_and_read_poller_remain_consistent(self):
+        self.real_fixture()
+        teacher = self.reserve(quota(episodes=1, native_intervals=513), kind="teacher", cap=8)
+        train = self.reserve(quota(optimizer_updates=129), kind="training", pool="training", cap=8)
+        native_worker, learner = self.symbolic_worker(teacher), self.symbolic_worker(train)
+        def run(worker, counter, count):
+            if worker.job["quota"]["episodes"]:
+                worker.charge("episodes")
+            for _ in range(count):
+                worker.charge(counter)
+            worker.finish()
+        def poll():
+            for _ in range(20):
+                self.assertEqual(self.supervisor.status()["spent_counts"], quota(episodes=1, native_intervals=513, optimizer_updates=129))
+                time.sleep(.002)
+        with patch.object(old, "clock", return_value=100.), ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(run, native_worker, "native_intervals", 513),
+                pool.submit(run, learner, "optimizer_updates", 129), pool.submit(poll)]
+            for future in futures:
+                future.result(timeout=5.)
+        self.assertEqual(self.supervisor.get(teacher["id"])["actual"], native_worker.actual)
+        self.assertEqual(self.supervisor.get(train["id"])["actual"], learner.actual)
+
+    def test_watchdog_polls_without_rewriting_payload_every_poll(self):
+        class EndProbe(BaseException):
+            pass
+        job = self.reserve(cap=8)
+        self.update(job, state="running", started_clock=old.clock(), owner_pid=os.getpid(), owner_start=old.process_start(os.getpid()))
+        with patch.object(self.supervisor, "_resources", return_value=1024), patch.object(account, "WATCH_WRITE_S", 60), \
+                patch.object(account.time, "sleep", side_effect=[None, None, EndProbe]), \
+                patch.object(self.supervisor, "_put", wraps=self.supervisor._put) as put, self.assertRaises(EndProbe):
+            self.supervisor.watch(job["id"])
+        self.assertEqual(put.call_count, 1)
+        self.assertEqual(account.WATCH_POLL_S, .25)
+
+    def test_sqlite_recording_error_does_not_mask_observed_rss_hard_stop(self):
+        job = self.reserve(cap=8)
+        self.update(job, state="running", started_clock=old.clock(), owner_pid=os.getpid(), owner_start=old.process_start(os.getpid()))
+        snapshot = self.supervisor.status()
+        write = self.supervisor.db()
+        with patch.object(self.supervisor, "status", return_value=snapshot), \
+                patch.object(self.supervisor, "_resources", return_value=self.rules["aggregate_cpu_tree_rss_bytes"] + 1), \
+                patch.object(self.supervisor, "db", side_effect=[sqlite3.OperationalError("database is locked"), write]):
+            self.supervisor.watch(job["id"])
+        self.assertEqual(self.supervisor.status()["halt_reason"], "Aggregate process-tree RSS hard limit")
+        self.assertNotEqual(self.supervisor.get(job["id"])["watchdog_stop"], account.SQLITE_ACCOUNTING_HALT)
+
+    def test_reconciliation_preserves_all_upper_charges_history_and_receipt_bytes(self):
+        self.real_fixture()
+        teacher = self.reserve(quota(episodes=1, native_intervals=600, policy_decisions=8), kind="teacher", cap=8)
+        train = self.reserve(quota(optimizer_updates=130), kind="training", pool="training", cap=8)
+        teacher = self.lock_failure(job=teacher, legacy=True)
+        train = self.lock_failure(job=train)
+        jobs = [teacher, train]
+        originals = {j["id"]: (Path(j["output"]) / "supervisor.json").read_bytes() for j in jobs}
+        before = self.supervisor.status()
+        legacy = {teacher["id"]: dict(supervisor_sha256=old.sha(Path(teacher["output"]) / "supervisor.json"),
+            process_group_stopped=True, verified_runtime_s=1., evidence="Synthetic original cleanup observed")}
+        receipt = self.reconcile(jobs, legacy_cleanup=legacy)
+        self.assertEqual(receipt["before"]["totals"], receipt["after"]["totals"])
+        after = self.supervisor.status()
+        self.assertIsNone(after["halt_reason"])
+        for key in account.TOTAL_FIELDS:
+            self.assertEqual(before[key], after[key], key)
+        for prior in jobs:
+            current = self.supervisor.get(prior["id"])
+            self.assertEqual(current["state"], "failed")
+            self.assertFalse(current["actual_complete"])
+            self.assertTrue(current["reconciled_from_uncertain"]["full_upper_charges_retained"])
+            for key in ("charged_counts", "charged_runtime_s", "charged_cpu_s", "charged_artifact_bytes", "quota", "actual"):
+                self.assertEqual(current.get(key), prior.get(key), key)
+            self.assertEqual((Path(prior["output"]) / "supervisor.json").read_bytes(), originals[prior["id"]])
+            entry = next(e for e in receipt["jobs"] if e["job_id"] == prior["id"])
+            self.assertEqual(json.loads(entry["before_payload"]), prior)
+        with self.supervisor.db(write=False) as db:
+            stored = json.loads(db.execute("SELECT receipt FROM accounting_reconciliations").fetchone()[0])
+        self.assertEqual(stored, receipt)
+        for operation in ("UPDATE accounting_reconciliations SET receipt='{}'", "DELETE FROM accounting_reconciliations",
+                f"INSERT OR REPLACE INTO accounting_reconciliations VALUES('{receipt['id']}','{{}}')"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "append-only"), self.supervisor.db() as db:
+                db.execute(operation)
+        with self.assertRaisesRegex(RuntimeError, "exact SQLite"):
+            self.reconcile(jobs, legacy_cleanup=legacy)
+        with self.assertRaisesRegex(RuntimeError, "twice"):
+            self.supervisor.execute(teacher, ["not-launched"])
+        fresh = self.reserve()
+        self.assertNotIn(fresh["id"], {j["id"] for j in jobs})
+        self.assertEqual(self.supervisor.status()["attempts"], before["attempts"] + 1)
+
+    def test_reconciliation_allows_only_bounded_companion_cohort_and_preserves_generic_details(self):
+        for stop in ("absent", None, account.SQLITE_ACCOUNTING_HALT):
+            with self.subTest(stop=stop):
+                self.directory = self.root / ("cohort-" + str(self.sequence))
+                self.reset()
+                jobs, legacy = self.cohort_failure()
+                primary, companion = jobs
+                if stop != "absent":
+                    companion["watchdog_stop"] = stop
+                    self.rewrite_fixture(companion)
+                    legacy[companion["id"]]["supervisor_sha256"] = old.sha(Path(companion["output"]) / "supervisor.json")
+                before = self.supervisor.status()
+                rows = dict(self.raw_account()[0])
+                original = {j["id"]: (Path(j["output"]) / "supervisor.json").read_bytes() for j in jobs}
+                receipt = self.reconcile(jobs, legacy_cleanup=legacy)
+                for key in account.TOTAL_FIELDS:
+                    self.assertEqual(before[key], self.supervisor.status()[key], key)
+                for job in jobs:
+                    current = self.supervisor.get(job["id"])
+                    self.assertEqual(current["state"], "failed")
+                    self.assertFalse(current["actual_complete"])
+                    self.assertEqual(current["details"], job["details"])
+                    for field in ("charged_counts", "charged_runtime_s", "charged_cpu_s", "charged_artifact_bytes", "actual", "quota"):
+                        self.assertEqual(current[field], job[field], field)
+                    entry = next(e for e in receipt["jobs"] if e["job_id"] == job["id"])
+                    self.assertEqual(entry["before_payload"], rows[job["id"]])
+                    self.assertEqual(original[job["id"]], (Path(job["output"]) / "supervisor.json").read_bytes())
+                entry = next(e for e in receipt["jobs"] if e["job_id"] == companion["id"])
+                basis = entry["stop_basis"]
+                self.assertEqual(basis["kind"], "propagated_sqlite_cohort_cleanup")
+                self.assertEqual(basis["completion_bound_s"], 2.)
+                self.assertEqual(basis["primaries"][0]["primary_job_id"], primary["id"])
+                self.assertAlmostEqual(basis["primaries"][0]["completion_delta_s"], -.2283631, places=5)
+                self.assertEqual(self.supervisor.get(companion["id"])["reconciled_from_uncertain"]["cause"], account.UNKNOWN_EXPOSURE_REASON)
+
+    def test_companion_reconciliation_refuses_generic_alone_or_historical_primary(self):
+        for historical_primary in (False, True):
+            with self.subTest(historical_primary=historical_primary):
+                self.directory = self.root / ("no-primary-" + str(historical_primary))
+                self.reset()
+                jobs, legacy = self.cohort_failure()
+                primary, companion = jobs
+                if historical_primary:
+                    primary["state"] = "failed"
+                    targets = [companion]
+                else:
+                    primary["watchdog_stop"] = None
+                    primary["details"]["reason"] = account.UNKNOWN_EXPOSURE_REASON
+                    targets = jobs
+                self.rewrite_fixture(primary)
+                before = self.raw_account()
+                with self.assertRaisesRegex(RuntimeError, "uncertain exact SQLite-lock primary"):
+                    self.reconcile(targets, legacy_cleanup=legacy)
+                self.assertEqual(before, self.raw_account())
+
+    def test_companion_reconciliation_refuses_unrelated_cohorts_caps_and_live_processes(self):
+        cases = ("producer", "missing producer", "inventory", "empty inventory", "boot", "completion",
+            "nonoverlap", "missing time", "watchdog", "resource reason", "counter error", "signal",
+            "RSS", "VRAM", "runtime", "storage", "live PID", "missing PID")
+        for case in cases:
+            with self.subTest(case=case):
+                self.directory = self.root / ("unrelated-" + str(self.sequence))
+                self.reset()
+                jobs, legacy = self.cohort_failure()
+                primary, companion = jobs
+                if case == "producer":
+                    companion["producer_git"] = "e" * 40
+                elif case == "missing producer":
+                    primary["producer_git"] = companion["producer_git"] = None
+                    self.rewrite_fixture(primary)
+                elif case == "inventory":
+                    companion["sources"] = {"scripts/followup_budget.py": "e" * 64}
+                elif case == "empty inventory":
+                    primary["sources"] = companion["sources"] = {}
+                    self.rewrite_fixture(primary)
+                elif case == "boot":
+                    companion["boot_id"] = "different-boot"
+                elif case == "completion":
+                    companion["ended_at_utc"] = primary["ended_at_utc"] - 2.001
+                elif case == "nonoverlap":
+                    companion.update(started_at_utc=primary["ended_at_utc"] + .1, ended_at_utc=primary["ended_at_utc"] + .2)
+                elif case == "missing time":
+                    companion.pop("ended_at_utc")
+                elif case == "watchdog":
+                    companion["watchdog_stop"] = "Job runtime deadline including cleanup reserve"
+                elif case == "resource reason":
+                    companion["details"]["reason"] = "Artifact storage/headroom hard limit"
+                elif case == "counter error":
+                    companion["details"]["accounting_error"] = "Invalid resource charge"
+                elif case == "signal":
+                    companion["details"]["returncode"] = -9
+                elif case == "RSS":
+                    companion["peak_total_rss_bytes"] = self.rules["aggregate_cpu_tree_rss_bytes"] + 1
+                elif case == "VRAM":
+                    companion["peak_device_vram_bytes"] = self.rules["gpu_vram_bytes"] + 1
+                elif case == "runtime":
+                    companion.update(verified_runtime_s=1801., verified_cleanup_clock=companion["started_clock"] + 1801.)
+                elif case == "storage":
+                    companion["charged_artifact_bytes"] += 1
+                elif case == "live PID":
+                    companion.update(pid=os.getpid(), process_start=old.process_start(os.getpid()))
+                elif case == "missing PID":
+                    companion.pop("watchdog_start")
+                self.rewrite_fixture(companion)
+                for job in jobs:
+                    legacy[job["id"]]["supervisor_sha256"] = old.sha(Path(job["output"]) / "supervisor.json")
+                before = self.raw_account()
+                originals = {j["id"]: (Path(j["output"]) / "supervisor.json").read_bytes() for j in jobs}
+                with self.assertRaises(RuntimeError):
+                    self.reconcile(jobs, legacy_cleanup=legacy)
+                self.assertEqual(before, self.raw_account())
+                for job in jobs:
+                    self.assertEqual(originals[job["id"]], (Path(job["output"]) / "supervisor.json").read_bytes())
+
+    def test_reconciliation_refuses_other_causes_and_invalid_evidence_without_mutation(self):
+        cases = ("RSS halt", "other watchdog cause", "other details cause", "RSS peak", "VRAM peak", "runtime",
+            "counter refund", "CPU refund", "artifact refund", "complete", "counter error", "graphics", "authority", "receipt", "legacy",
+            "negative runtime", "native refund")
+        for case in cases:
+            with self.subTest(case=case):
+                self.directory = self.root / ("refusal-" + str(self.sequence))
+                self.reset()
+                job = self.lock_failure(legacy=case == "legacy")
+                if case == "RSS halt":
+                    with self.supervisor.db() as db:
+                        db.execute("UPDATE metadata SET value='Aggregate process-tree RSS hard limit' WHERE key='halt'")
+                elif case == "other watchdog cause":
+                    job["watchdog_stop"] = "Job runtime deadline including cleanup reserve"
+                elif case == "other details cause":
+                    job["details"]["reason"] = "Artifact storage/headroom hard limit"
+                elif case == "RSS peak":
+                    job["peak_total_rss_bytes"] = self.rules["aggregate_cpu_tree_rss_bytes"] + 1
+                elif case == "VRAM peak":
+                    job["peak_device_vram_bytes"] = self.rules["gpu_vram_bytes"] + 1
+                elif case == "runtime":
+                    job["verified_runtime_s"] = 9.
+                    job["verified_cleanup_clock"] = job["started_clock"] + 9.
+                elif case == "counter refund":
+                    job["charged_counts"]["native_intervals"] -= 1
+                elif case == "CPU refund":
+                    job["charged_cpu_s"] -= 1
+                elif case == "artifact refund":
+                    job["charged_artifact_bytes"] -= 1
+                elif case == "complete":
+                    job["actual_complete"] = True
+                elif case == "counter error":
+                    job["details"]["accounting_error"] = "Invalid resource charge"
+                elif case == "graphics":
+                    job["kind"] = "render"
+                elif case == "authority":
+                    job["authorization_sha256"] = "0" * 64
+                elif case == "negative runtime":
+                    job["charged_runtime_s"] = -1.
+                elif case == "native refund":
+                    job["charged_counts"]["episodes"] = 0
+                if case not in ("RSS halt", "legacy"):
+                    self.rewrite_fixture(job)
+                if case == "receipt":
+                    (Path(job["output"]) / "supervisor.json").write_text("{}")
+                before = self.raw_account()
+                receipt_bytes = (Path(job["output"]) / "supervisor.json").read_bytes()
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.reconcile([job])
+                self.assertEqual(before, self.raw_account())
+                self.assertEqual(receipt_bytes, (Path(job["output"]) / "supervisor.json").read_bytes())
+
+    def test_reconciliation_requires_all_closed_uncertain_jobs_and_committed_tested_fix(self):
+        first, second = self.reserve(quota(episodes=1), cap=8), self.reserve(quota(episodes=1), cap=8)
+        first, second = self.lock_failure(job=first), self.lock_failure(job=second)
+        before = self.raw_account()
+        with self.assertRaisesRegex(RuntimeError, "ALL and ONLY"):
+            self.reconcile([first])
+        for params in ({"fix_commit": "b" * 40}, {"verification": ""}, {"expected_authorization_sha256": "0" * 64}):
+            with self.assertRaises((ValueError, RuntimeError)):
+                self.reconcile([first, second], **params)
+        with patch.object(account.subprocess, "check_output", side_effect=["a" * 40, " M scripts/followup_budget.py"]), \
+                self.assertRaisesRegex(RuntimeError, "Commit"):
+            self.supervisor.reconcile_accounting_failure([first["id"], second["id"]],
+                expected_authorization_sha256=old.sha(self.auth), fix_commit="a" * 40, verification="passed")
+        self.assertEqual(before, self.raw_account())
+        self.update(second, state="running")
+        with self.assertRaisesRegex(RuntimeError, "Every job must be closed"):
+            self.reconcile([first, second])
+
+    def test_legacy_cleanup_attestation_requires_hash_death_and_bounded_duration(self):
+        job = self.lock_failure(legacy=True)
+        attestation = dict(supervisor_sha256=old.sha(Path(job["output"]) / "supervisor.json"),
+            process_group_stopped=True, verified_runtime_s=1., evidence="Original synthetic cleanup observation")
+        before = self.raw_account()
+        for changes in ({"supervisor_sha256": "0" * 64}, {"process_group_stopped": False},
+                {"verified_runtime_s": 4.}, {"verified_runtime_s": float("nan")}, {"evidence": ""}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "Legacy verified cleanup"):
+                self.reconcile([job], legacy_cleanup={job["id"]: attestation | changes})
+            self.assertEqual(before, self.raw_account())
+
+    def test_reconciliation_refuses_exhausted_caps_or_missing_escrow(self):
+        for key, value in (("jobs", 1), ("aggregate_runtime_s", 8), ("aggregate_cpu_s", 16),
+                ("artifact_bytes", account.METADATA_HEADROOM + 1024**3), ("native_intervals", 600),
+                ("policy_decisions", 8), ("native_episode_starts", 1), ("aggregate_runtime_s", 39607),
+                ("native_intervals", 1600599), ("native_episode_starts", 48)):
+            with self.subTest(key=key, value=value):
+                self.directory = self.root / (key + str(value))
+                self.reset()
+                job = self.lock_failure()
+                before = self.raw_account()
+                original = self.supervisor.rules[key]
+                self.supervisor.rules[key] = value
+                with self.assertRaisesRegex(RuntimeError, "cap|escrow"):
+                    self.reconcile([job])
+                self.supervisor.rules[key] = original
+                self.assertEqual(before, self.raw_account())
+
+    def test_reconciliation_append_and_state_change_roll_back_together(self):
+        job = self.lock_failure()
+        before = self.raw_account()
+        original_sql = account.sql
+        def fail_commit(db, statement, parameters=()):
+            if statement == "COMMIT" and db.total_changes:
+                raise sqlite3.OperationalError("synthetic durability failure")
+            return original_sql(db, statement, parameters)
+        with patch.object(account, "sql", side_effect=fail_commit), self.assertRaisesRegex(sqlite3.OperationalError, "durability"):
+            self.reconcile([job])
+        self.assertEqual(before, self.raw_account())
+        with self.supervisor.db(write=False) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='accounting_reconciliations'").fetchone())
+
+    def test_reconciliation_refuses_halt_changed_during_validation(self):
+        job = self.lock_failure()
+        def different_halt(jobs):
+            with self.supervisor.db() as db:
+                db.execute("UPDATE metadata SET value='true RSS halt' WHERE key='halt'")
+            return {"synthetic": True}
+        with patch.object(account, "reconciliation_process_proof", side_effect=different_halt), self.assertRaisesRegex(RuntimeError, "changed during"):
+            self.reconcile([job])
+        self.assertEqual(self.supervisor.get(job["id"])["state"], "uncertain")
+        self.assertEqual(self.supervisor.status()["halt_reason"], "true RSS halt")
+
+    def test_reconciliation_process_proof_rejects_live_identities_tokens_and_unreadable_census(self):
+        import psutil
+        job = self.lock_failure()
+        live = dict(job, pid=os.getpid(), process_start=old.process_start(os.getpid()))
+        with self.assertRaisesRegex(RuntimeError, "still alive"):
+            account.reconciliation_process_proof([live])
+        missing = dict(job)
+        missing.pop("watchdog_start")
+        with self.assertRaisesRegex(RuntimeError, "unverifiable"):
+            account.reconciliation_process_proof([missing])
+        process = Mock()
+        process.uids.return_value.real = os.getuid()
+        process.status.return_value = psutil.STATUS_SLEEPING
+        process.create_time.return_value = time.time()
+        process.environ.return_value = {"MACRO2_ACTIVE_JOB_TOKEN": job["id"]}
+        with patch.object(psutil, "process_iter", return_value=[process]), self.assertRaisesRegex(RuntimeError, "Token-owned"):
+            account.reconciliation_process_proof([job])
+        process.environ.side_effect = psutil.AccessDenied(123)
+        with patch.object(psutil, "process_iter", return_value=[process]), self.assertRaisesRegex(RuntimeError, "census unavailable"):
+            account.reconciliation_process_proof([job])
+        with patch.object(psutil, "process_iter", return_value=[]):
+            self.assertEqual(len(account.reconciliation_process_proof([job])["identities"]), 3)
 
     def test_approval_binds_exact_proposal_and_starting_commit(self):
         self.assertEqual(old.sha(account.PROPOSAL), account.PROPOSAL_SHA256)
@@ -150,6 +707,7 @@ class FollowupBudgetTests(unittest.TestCase):
         for counts, cap, expected in ((quota(native_intervals=1400001), 5, "native_intervals"),
                 (quota(), 5, "runtime_s")):
             if expected == "runtime_s":
+                self.directory = self.root / "runtime-escrow"
                 self.rules["aggregate_runtime_s"] = 39604
                 self.reset()
             with self.subTest(expected=expected), self.assertRaisesRegex(RuntimeError, "escrow: " + expected):
@@ -298,6 +856,8 @@ class FollowupBudgetTests(unittest.TestCase):
             self.reserve(kind="render")
 
     def test_atomic_worker_cpu_and_environment_admission(self):
+        with self.supervisor.db():
+            pass
         def attempt(index):
             try:
                 return self.supervisor.reserve("check", {"thread": index}, quota(), 5,
