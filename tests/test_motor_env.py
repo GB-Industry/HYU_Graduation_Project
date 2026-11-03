@@ -967,6 +967,28 @@ class MotorEnvTests(unittest.TestCase):
         self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
         self.assertEqual((env.q_ref, env.qd_ref), history)
 
+    def test_completed_refined_foot_keeps_its_reference_seam_as_a_stance_leg(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index = 2
+        guide = self.guide(event_guidance=False)
+        guide.refine_tail = True
+        guide._target(env)
+        offset = guide._source_offset.copy()
+        accepted = np.asarray(env.q_ref).copy()
+        accepted[env._qi[-6:]] += .05
+        env.q_ref = tuple(accepted)
+        env.events.append(dict(event="MOVE_READY", move_index=2, limb="RIGHT_FOOT", target="right_foot_target"))
+        env._move_index = 3
+        state, history = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref)
+        target, time = guide._target(env)
+        np.testing.assert_allclose(target[-6:], accepted[env._qi][-6:], rtol=0., atol=2e-16)
+        future, _ = guide._target(env, .02)
+        np.testing.assert_allclose(future[-6:] - target[-6:], .0002, atol=1e-15)
+        np.testing.assert_array_equal(guide._source_offset, offset)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
+        self.assertEqual((env.q_ref, env.qd_ref), history)
+
     def test_tail_refinement_is_boolean_opt_in_and_requires_cartesian_feedback(self):
         import inspect
         from boulder_v1.motor_teacher import CommandGuide

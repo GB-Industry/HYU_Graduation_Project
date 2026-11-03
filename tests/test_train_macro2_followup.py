@@ -99,7 +99,7 @@ class TrainingDriverTests(unittest.TestCase):
         self.assertEqual(config["preflight"]["imitation_rows"], 4)
         self.assertEqual(config["preflight"]["ignored_source_or_ramp_rows"], 0)
         self.assertFalse(config["preflight"]["source_prep_learning_claim"])
-        self.assertAlmostEqual(config["preflight"]["max_abs_effect_rad"], .12)
+        self.assertAlmostEqual(config["preflight"]["max_abs_effect_rad"], .8 * fixtures.learning.DECODER["offset_rad"])
         self.assertEqual(config["input_manifest_sha256"], driver.manifest_sha(driver.input_manifest(config)))
         self.assertNotIn("torch", sys.modules)
 
@@ -113,7 +113,7 @@ class TrainingDriverTests(unittest.TestCase):
         config = self.config(entries=[entry])
         self.assertEqual(config["preflight"]["ignored_source_or_ramp_rows"], 1)
         self.assertEqual(config["preflight"]["imitation_rows"], 1)
-        self.assertAlmostEqual(config["preflight"]["max_abs_effect_rad"], .12)
+        self.assertAlmostEqual(config["preflight"]["max_abs_effect_rad"], .8 * fixtures.learning.DECODER["offset_rad"])
         data = fixtures.learning.load_dataset(config)
         self.assertEqual(len(data["arrays"]["rewards"]), 4)
         self.assertTrue((data["labels"][0] > 1.).all())

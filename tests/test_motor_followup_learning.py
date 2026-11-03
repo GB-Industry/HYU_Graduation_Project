@@ -365,14 +365,14 @@ class FollowupLearningTests(unittest.TestCase):
 
     def test_versioned_decoder_covers_measured_success_bound_without_clipping(self):
         self.assertEqual(learning.DECODER["version"], "motor_followup_offset_v3")
-        self.assertEqual(learning.DECODER["offset_rad"], .15)
-        effects = np.full((1, 25), -.12649716074826234)
+        self.assertEqual(learning.DECODER["offset_rad"], .25)
+        effects = np.full((1, 25), -.1952450372084203)
         labels, mask = learning.offset_labels(effects, np.zeros_like(effects), np.zeros_like(effects), [.02])
-        np.testing.assert_allclose(labels * .15, effects, rtol=0., atol=6e-9)
+        np.testing.assert_allclose(labels * learning.DECODER["offset_rad"], effects, rtol=0., atol=6e-9)
         self.assertTrue(mask[0])
         self.assertTrue(np.all(np.abs(labels) < 1.))
         with self.assertRaisesRegex(ValueError, "exceed decoder"):
-            learning.offset_labels(np.full((1, 25), .150001), np.zeros_like(effects), np.zeros_like(effects), [.02])
+            learning.offset_labels(np.full((1, 25), learning.DECODER["offset_rad"] + .000001), np.zeros_like(effects), np.zeros_like(effects), [.02])
 
     def test_causal_continuity_and_actual_next_reference_must_match(self):
         for alter in (lambda q, r, a: a["preaction_time_s"].__setitem__(1, 4.),
@@ -504,7 +504,7 @@ class FollowupLearningTests(unittest.TestCase):
         labels, mask = learning.offset_labels(effects, np.zeros_like(effects), np.zeros_like(effects),
             [.02, .02, .02, .002], authorities=[0., .001, 1., 1.])
         np.testing.assert_array_equal(mask, [False, False, True, False])
-        np.testing.assert_allclose(labels, effects / .15, atol=3e-6)
+        np.testing.assert_allclose(labels, effects / learning.DECODER["offset_rad"], atol=3e-6)
 
     def test_active_kl_and_advantages_ignore_source_rows(self):
         np.testing.assert_array_equal(learning.active_advantages([999., 1., 3.], [False, True, True]), [0., -1., 1.])
@@ -522,7 +522,7 @@ class FollowupLearningTests(unittest.TestCase):
         source = ast.unparse(policy)
         self.assertIn("nn.init.zeros_(self.actor[-1].weight)", source)
         self.assertIn("nn.init.zeros_(self.actor[-1].bias)", source)
-        self.assertIn("math.log(0.01)", source)
+        self.assertIn("math.log(0.005)", source)
         ppo = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PPOContinuation")
         flush = next(n for n in ppo.body if isinstance(n, ast.FunctionDef) and n.name == "flush")
         guarded = next(n for n in ast.walk(flush) if isinstance(n, ast.If) and ast.unparse(n.test) == "len(actor_idx)")

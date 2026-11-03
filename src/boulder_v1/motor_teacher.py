@@ -109,9 +109,10 @@ class CommandGuide:
             self.scope += "; one hand Jacobian step from accepted moving reference, not restarted nominal pose"
         if refine_tail:
             self.scope += ("; unqualified later separated-foot refinement: one Jacobian step from accepted moving-leg reference,"
-                " 4/s moving-leg servo; unchanged native bounds, loading/acquisition/readiness and cached world path")
+                " 4/s moving-leg servo and retained completed-leg correction in subsequent stance; unchanged native bounds, loading/acquisition/readiness and cached world path")
         self._index, self._start = None, None
         self._source_offset = None
+        self._tail_stance_offset = np.zeros(25)
         self._owner = self._source_reference = None
         if event_guidance:
             self.scope += "; unqualified event-guided route: 0.5..2s quintic motor seam, 2s native contact gate, released-arm peel only"
@@ -120,6 +121,17 @@ class CommandGuide:
 
     def time(self, env, future=0.):
         index = min(env._move_index, env._task_moves - 1)
+        if self.refine_tail and self._index is not None and index != self._index:
+            completed = next((e for e in reversed(env.events) if e.get("event") == "MOVE_READY"
+                and e.get("move_index") == index - 1), None)
+            if completed is not None and completed["limb"].endswith("FOOT") and index > 1:
+                side = "left_" if completed["limb"].startswith("LEFT") else "right_"
+                joints = [i for i, name in enumerate(env._names) if name.startswith(side)
+                    and any(part in name for part in ("hip", "knee", "ankle"))]
+                nominal = self.sample(self.positions, self.windows[index][0]) + self._source_offset
+                # Retain the accepted moving-leg correction when it becomes a
+                # stance leg; follow subsequent body-guide DELTAS from that seam.
+                self._tail_stance_offset[joints] = np.asarray(env.q_ref)[env._qi][joints] - nominal[joints]
         if self.event_guidance:
             if env.goal is None:
                 raise ValueError("Event guidance requires a moving-limb task")
@@ -189,6 +201,8 @@ class CommandGuide:
         if self._source_offset is None:
             self._source_offset = np.asarray(env.reference.qpos)[env._qi] - self.positions[0]
         target = target + self._source_offset
+        if self.refine_tail:
+            target = target + self._tail_stance_offset
         if self.event_guidance:
             s = np.clip((float(env.data.time) - self._start + future) / self._seam_duration, 0., 1.)
             # Quintic Hermite offset: accepted incoming position/rate at s=0,

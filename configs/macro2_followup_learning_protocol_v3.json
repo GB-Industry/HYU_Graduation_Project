@@ -14,7 +14,8 @@
   "decoder": {
     "version": "motor_followup_offset_v3",
     "actor_dimensions": 25,
-    "offset_rad": 0.15,
+    "offset_rad": 0.25,
+    "bound_evidence": "Successful lower-capacity route d8e6fc0d5f4f417ba22c8ff0c09d9166 has 0.1952450372084203 rad full-window effects; the 0.15 rad preflight correctly refused it before admission. Bound changed on training data only before v3 fitting; native constraints unchanged.",
     "authority": "One C2 scalar for ALL 25 hinges, zero through 0.1 s after actual designated-limb separation and full at 0.3 s; goal-indexed, not LF-only",
     "source_prep_learned": false,
     "grip_learned": false,
@@ -36,7 +37,7 @@
   },
   "ppo": {
     "initializations": ["zero residual actor with shared hybrid prior", "matched v3 BC checkpoint"],
-    "latent_std_initial": 0.01,
+    "latent_std_initial": 0.005,
     "actor_learning_rate": 0.00001,
     "request_log_probability_replay_tolerance": 0.002,
     "kl_stop": 0.02,

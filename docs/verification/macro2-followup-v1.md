@@ -349,3 +349,29 @@ and fail closed; invalid files cannot leave an apparently running orphan job.
 The combined guarded selection passes 246 nonphysical checks; budget suites
 pass 95 lightweight checks. V3 actor/collector numerical and native behavior
 remain unqualified until actually dispatched.
+
+## Additional Capability Evidence
+
+Lower-capacity teacher `d8e6fc0d5f4f417ba22c8ff0c09d9166` succeeds at 2 ms
+with physically compiled strength 0.9 / grip capacity 0.85: 23,563 matching
+native/fatigue intervals, actual rise 89.280996 mm, empty problems, 639.028 s.
+This is genuine nonlearning capability variation, not a renamed BASE profile,
+and not learned adaptation or a blind case. Its command effects reach
+0.195245 rad from the nominal anchor plus profile offset; the old 0.15 rad
+learning-input check correctly REFUSES it before any training admission.
+Before v3 training, the decoder bound is consequently amended to 0.25 rad on
+this TRAINING evidence, with latent standard deviation 0.005 (approximately the
+same initial physical request noise). No incompatible label is clipped and no
+native rate, acceleration, ROM, torque or contact bound changes.
+
+Known +5% tail-refined job `d4f8e148798343f5b914f73354b26c8e` now clears the
+side collision and REALLY completes RF loading/readiness at 36.780 s, after
+touchdown 34.562 s, >5 N support 34.780 s and two actual loading seconds. It then
+fails RF stance slip at 37.004 s, only 0.224 s into LH source/preparation:
+18,502 exact native/fatigue intervals, 464.845 s. Three ready transfers are
+progress, not whole-route success. The next tail revision retains the accepted
+completed-leg motor correction as a constant stance bias while following later
+body-guide DELTAS; the physical initial profile offset remains separate and
+unchanged. This avoids an abrupt reversion to an inappropriate nominal stance
+after local refinement. It changes only motor reference targets and needs new
+native qualification; real stance slip still terminates the route.

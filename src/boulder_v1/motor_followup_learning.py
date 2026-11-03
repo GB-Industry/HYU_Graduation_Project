@@ -62,7 +62,7 @@ REQUIRED_FILES = frozenset(("request.json", "result.json", "supervisor.json",
 REQUEST_FIELDS = ("id", "kind", "config", "quota", "runtime_cap_s", "fingerprint", "sources", "producer_git",
                   "output", "authorization_sha256", "boot_id", "pool", "envs", "cpus", "artifact_cap_bytes",
                   "file_limit_bytes", "worker_file_limit", "proposal_sha256")
-DECODER = dict(version="motor_followup_offset_v3", kind="guide_anchor_plus_actual_profile_offset", offset_rad=.15,
+DECODER = dict(version="motor_followup_offset_v3", kind="guide_anchor_plus_actual_profile_offset", offset_rad=.25,
                actor_size=25, native_action_size=26, probability="Gaussian_latent_tanh_before_decoder",
                policy_period_s=.02, reference_rate_rad_s=.5, reference_acceleration_rad_s2=2.,
                phase_authority=dict(goal="argmax_onehot_goal_limb", source_contact_column=0, separated_column=3,
@@ -666,7 +666,7 @@ def _policy_type():
                                          nn.Tanh(), nn.Linear(64, 1, device="cpu"))
             nn.init.zeros_(self.actor[-1].weight)
             nn.init.zeros_(self.actor[-1].bias)
-            self.log_std = nn.Parameter(torch.full((25,), math.log(.01), device="cpu"))
+            self.log_std = nn.Parameter(torch.full((25,), math.log(.005), device="cpu"))
 
         def features(self, x):
             if x.device.type != "cpu" or not torch.isfinite(x).all():
@@ -674,7 +674,7 @@ def _policy_type():
             return ((x / self.units - self.mean) / self.scale).clamp(-10., 10.) * self.feature_mask
 
         def distribution(self, x):
-            return Normal(self.actor(self.features(x)), self.log_std.clamp(-5., 0.).exp())
+            return Normal(self.actor(self.features(x)), self.log_std.clamp(-6., 0.).exp())
 
         def value(self, x):
             return self.critic(self.features(x)).squeeze(-1)
