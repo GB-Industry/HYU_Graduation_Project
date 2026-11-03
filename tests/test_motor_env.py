@@ -897,3 +897,25 @@ class MotorEnvTests(unittest.TestCase):
                 self.assertEqual(guide.action(env)[-1], 1.)
             self.assertFalse(env._acquired)
             self.assertIn("unqualified", guide.scope)
+
+    def test_free_hand_source_clearance_changes_only_reference_arm_not_native_state(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index = 1
+        env._released = env._separated = True
+        guide = self.guide(event_guidance=False)
+        guide.base_model, guide.base_data = env.model, mujoco.MjData(env.model)
+        guide.full_pose = np.tile(np.asarray(env.q_ref), (len(guide.times), 1))
+        guide.source_clearance = 0.
+        guide.time(env)
+        target = np.asarray(env.q_ref)[env._qi].copy()
+        state, history = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref)
+        corrected = guide.correct_world_targets(env, target, 4.)
+        arm = [i for i, name in enumerate(env._names) if name.startswith("right_") and any(
+            part in name for part in ("shoulder", "elbow", "wrist"))]
+        unchanged = [i for i in range(25) if i not in arm]
+        np.testing.assert_array_equal(corrected[unchanged], target[unchanged])
+        self.assertGreater(np.max(np.abs(corrected - target)), 0.)
+        self.assertLessEqual(np.max(np.abs(corrected - target)), .1 + 1e-12)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
+        self.assertEqual((env.q_ref, env.qd_ref), history)

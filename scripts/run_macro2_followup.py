@@ -390,6 +390,8 @@ def probe(job, budget):
                         context = dict(guide_time_s=guide_time, guide_anchor=guide.sample(guide.positions, guide_time).copy(),
                             profile_offset=guide._source_offset.copy())
                     obs, reward, terminated, truncated, info = env.step(action)
+                row = dict(index=index, move_id=move, reward=reward, info=value(info), guide_context=value(context))
+                rows.append(row)
                 # Never replace an absent issued reference with a requested/guessed one.
                 issued = np.asarray(info.get("issued_q_ref"))
                 issued_rate = np.asarray(info.get("issued_qd_ref"))
@@ -401,12 +403,16 @@ def probe(job, budget):
                         or issued.dtype.kind not in "fi" or issued_rate.dtype.kind not in "fi"
                         or not np.isfinite(issued).all() or not np.isfinite(issued_rate).all()
                         or not np.array_equal(np.asarray(info.get("requested_action")), action)):
+                    if terminated and info.get("physical_failure"):
+                        row["causal_transition_retained"] = False
+                        error = "Native physical failure; terminal transition unavailable: " + str(info.get("error"))
+                        break
                     raise ValueError("Invalid causal transition/actual issued-reference evidence")
                 transitions.append(dict(before=before, after={k: v.copy() for k, v in obs.items()}, action=action.copy(),
                     reward=reward, terminated=terminated, truncated=truncated, elapsed_s=info["elapsed_s"],
                     move_id=move, next_move_id=env._move_index, preaction_time_s=before_time,
                     issued_q_ref=info["issued_q_ref"], issued_qd_ref=info["issued_qd_ref"], **context))
-                rows.append(dict(index=index, move_id=move, reward=reward, info=value(info), guide_context=value(context)))
+                row["causal_transition_retained"] = True
                 if env._move_index != move:
                     next_goal = env.goal
                     recorder.boundary(env._move_index, limb=next_goal[0].value, target=next_goal[1],

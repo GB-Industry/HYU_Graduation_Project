@@ -70,3 +70,66 @@ event-interrupted joins, current-intent quality metering and dispatcher evidence
 contracts. They do not constitute native qualification or a complete repository
 test-suite run. Independent evaluation capacity must not be spent while the
 multi-skill physical/learning gate is unresolved.
+
+## Initial Native Evidence
+
+All following jobs use committed producer `8326ef2`; no previous account changes.
+
+| Job | Result | Native/fatigue | Charged active runtime |
+| --- | --- | ---: | ---: |
+| `9b1f6316119f4043935e20dd4d900137` | Guarded runtime import/compile/storage smoke; no physics | 0 | 2.070 s |
+| `3bd13290b142447598d77cf118fb7da4` | BASE LF regression SUCCESS, 542 causal decisions | 6,414 / 6,414 | 190.426 s |
+| `4fc9918adf2542ebb42668fceb9ae6a6` | Frozen BASE four-transfer 2 ms SUCCESS, actual rise 88.959371 mm | 23,926 / 23,926 | 659.605 s |
+| `058fa34589024ac79b23a429dba239ad` | Frozen BASE four-transfer 1 ms SUCCESS, actual rise 88.965360 mm | 47,846 / 47,846 | 1,124.279 s |
+| `10977549ed0d4b0fbdf5a71c6cf3bef2` | Event-guided route candidate NEGATIVE in LF endpoint foot/friction/slip at 10.408 s | 5,204 / 5,204 | 114.686 s |
+| `56f7ba19c12240ab8e315c10515f0fec` | Legacy-schedule route candidate: LF completes, RH separates then source recontact NEGATIVE at 17.796 s | 8,898 / 8,898 | 212.739 s |
+
+The successful LF retains the previous 10.828 s action-phase duration and actual
+loading/readiness evidence. The first route candidate also adds a 2 mm foot
+clearance command, so its LF failure does not isolate event guidance alone.
+The comparison removes both those unqualified changes and preserves the known
+LF behavior: actual LF handoff is at 12.828 s, RH release at 16.848 s and measured
+separation at 16.868 s. Thus later-skill ownership is exercised without reset,
+but neither route candidate completes RH or a whole route. No negative is
+promoted to qualified teaching.
+
+Both failed final intervals have exact fatigue/native counts. Their original
+dispatcher additionally rejects the unavailable terminal cost as an invalid
+causal transition, retaining only the earlier 420 / 790 usable rows while
+reporting a counter/row mismatch. The native failure remains in `final_info`
+and the raw physical metrics. A subsequent dispatcher revision records every
+attempted decision separately from usable causal rows and preserves the native
+failure reason without inventing terminal cost/reward supervision.
+
+## CPU Findings
+
+The BASE LF profile measures 188.220 s operation wall time / 187.454 s process
+CPU, including profiler overhead. It records exactly 6,414 raw `mj_step` calls
+and 0.461233 s inside them. It also records 54,421 `fresh_data` calls (17.063 s
+cumulative), 63,133 `mj_forward` calls (4.016 s), and 17,330 model serializations
+(0.301 s). Cumulative values overlap; this is not an additive partition or an
+uninstrumented speedup measurement. Some long-lived Python parent frames are
+absent from these profiler statistics, so complete call-tree coverage is NOT
+claimed. The raw integration count is cross-checked with the native auditor.
+The evidence favors CPU control/audit/scratch work before a GPU physics pilot.
+
+## Gated Preparations
+
+`motor_cases.py` constructs protocol-pinned profile/world cases without native
+execution, preserving source holds and applying world changes independently of
+morphology. Its 22 guarded tests cover transforms, compilation/FK and mocked
+source solves, not physical reachability or native case success.
+
+`motor_followup_learning.py` adds lazy-Torch multi-episode BC/PPO interfaces with
+decoder-consistent effect labels, actual profile offsets, duration-aware returns,
+physical split/provenance checks and all-25-hinge authority. Its 28 guarded pure
+math/data tests import no Torch and perform no learning. Real actor/gradient/
+checkpoint paths are untested, and no training dispatcher is enabled while the
+whole-route physical gate remains unresolved.
+
+The next hand-target revision requests 2 mm source-normal clearance immediately
+after actual separation, tapering over 40..80 mm tangential travel so the new
+hold's strict capture position remains reachable. This is motor-reference
+feedback, not native pose adoption or separation credit; actual recontact still
+fails. It leaves the successful LF controller unchanged. The revised combined
+guarded selection passes 141 checks, with no native/actor guard violations.
