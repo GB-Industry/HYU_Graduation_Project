@@ -133,3 +133,17 @@ hold's strict capture position remains reachable. This is motor-reference
 feedback, not native pose adoption or separation credit; actual recontact still
 fails. It leaves the successful LF controller unchanged. The revised combined
 guarded selection passes 141 checks, with no native/actor guard violations.
+
+That 2 mm hand-target revision (`2602aec`, job
+`698c2c2032fb47cbb7aa96fa20bfdb9a`) remains a negative: the same 8,898 exact
+native/fatigue intervals and source recontact at 17.796 s, charged 202.821 s.
+Its dispatcher now retains the failed decision and native reason without a
+counter/row mismatch, while excluding unavailable terminal cost from teaching.
+Nonintegrating reconstruction shows why the small command floor did nothing:
+the BASE guide already asks for approximately 9.5 mm outward palm displacement
+near that clock, while the actual palm returns from 23 mm outward at 17.508 s
+to 0.87 mm inside the source plane at failure. This is a measured/reference
+tracking mismatch, not inadequate nominal 0.2 mm separation credit. The next
+candidate raises only the declared temporary hand reference margin to 15 mm,
+retaining the 40..80 mm tangential fade and every native guard. No outcome for
+that revision is assumed before execution.

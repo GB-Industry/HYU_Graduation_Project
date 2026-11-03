@@ -94,7 +94,7 @@ class CommandGuide:
         self.scope = ("current native-pose support torque estimate with explicit unload/load blending"
             if support_feedback else "cached motor torque prior, NOT measured contact forces")
         if cartesian_feedback:
-            self.scope += "; detached-hand reference clearance 2mm near source, fading over 40..80mm tangential distance"
+            self.scope += "; detached-hand reference clearance 15mm near source, fading over 40..80mm tangential distance"
         self._index, self._start = None, None
         self._source_offset = None
         self._owner = self._source_reference = None
@@ -289,7 +289,7 @@ class CommandGuide:
                     height = float(normal @ delta)
                     tangent = float(np.linalg.norm(delta - height * normal))
                     fade, _ = minimum_jerk(tangent - .04, .04)
-                    goal_position += max(0., .002 * (1. - fade) - height) * normal
+                    goal_position += max(0., .015 * (1. - fade) - height) * normal
             jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
             mujoco.mj_jacSite(model, candidate, jp, jr, model.site(name + "_site").id)
             basis = rotation[:, :2].T if limb.is_hand else np.eye(3)
