@@ -390,3 +390,28 @@ palm tangential progress, not an advancing desired guide point. A lagging palm
 must not lose its outward reference margin merely because its goal has moved.
 The extra scratch query is kinematics only and never adopted into native data;
 actual old-source recontact remains forbidden. No whole +5% success is assumed.
+
+Job `ac1b25ff27e149ce81bc5788feb0f9dd` retains the same negative LH recontact
+despite measured-progress fading (546.859 s). Offline kinematics shows the palm
+already 20.4 mm outward and 40.3 mm tangential from source, but its rotated BOX
+proxy still intersects the source by 6.19 micrometres. A palm-point margin does
+not bound the whole proxy. The refined-hand candidate now accounts for the
+actual box's projected support extent behind the palm, retaining a 15 mm proxy
+margin until measured tangential travel clears the source/proxy bounding span,
+then fading before the new hold. This is reference geometry feedback, not a
+contact exemption; default non-refined behavior and native physics are unchanged.
+
+Pooled v3 BC validation `aa8785eb77b84dbab883149b4972feef` advances beyond
+source separation but fails actual ROM at 7.012 s: 3,506 native/fatigue intervals,
+135.971 s, second validation start. It does not qualify the policy. Matched
+BC-initialized PPO `f3549ad8662340ef8318cfc232d50ff4` then executes FOUR
+scheduled, charged BASE training episodes and 24 actual optimizer calls in
+403.026 s. All four episodes terminate on actual ROM; no training success or
+RL benefit is established. Request logp replay errors stay below 0.000092;
+sampled KL can overshoot 0.02 on an applied minibatch (maximum 0.13935), after
+which further minibatches stop. The history is preserved rather than described
+as a guaranteed trust region. Actor request means change by RMS 0.001018 on
+teacher probes; that is not decoded/native performance. Final checkpoint SHA256
+is `ecbfd6b145d888608e8edac9c1174c8059e1d981d2373e5d9f5d359c9c342e2b`.
+Its independently sealed policy/replay/numerical provenance preflight passes;
+on-policy outcomes are not frozen-checkpoint evaluation.

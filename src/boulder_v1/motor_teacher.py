@@ -345,8 +345,21 @@ class CommandGuide:
                     mujoco.mj_kinematics(model, measured)
                     actual_delta = measured.site(name + "_site").xpos - source.position
                     tangent = float(np.linalg.norm(actual_delta - float(normal @ actual_delta) * normal))
-                    fade, _ = minimum_jerk(tangent - .04, .04)
-                    goal_position += max(0., .015 * (1. - fade) - height) * normal
+                    margin, fade_start, fade_end = .015, .04, .08
+                    if self.refine_hand:
+                        proxy = model.geom(name + "_geom").id
+                        proxy_rotation = measured.geom_xmat[proxy].reshape(3, 3)
+                        extent = float(np.abs(normal @ proxy_rotation) @ model.geom_size[proxy])
+                        behind = float(normal @ (measured.site(name + "_site").xpos - measured.geom_xpos[proxy])) + extent
+                        margin += max(0., behind)
+                        target_delta = np.asarray(canonical_geometry(env.scene.region(env.goal[1])).hand_frame.position) - source.position
+                        target_tangent = float(np.linalg.norm(target_delta - float(normal @ target_delta) * normal))
+                        source_proxy = model.geom("geom_" + env._sources[limb]).id
+                        safe_span = float(model.geom_rbound[proxy] + model.geom_rbound[source_proxy])
+                        fade_start = min(safe_span, max(0., target_tangent - .02))
+                        fade_end = max(fade_start + .005, target_tangent - .005)
+                    fade, _ = minimum_jerk(tangent - fade_start, fade_end - fade_start)
+                    goal_position += max(0., margin * (1. - fade) - height) * normal
             jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
             mujoco.mj_jacSite(model, candidate, jp, jr, model.site(name + "_site").id)
             basis = rotation[:, :2].T if limb.is_hand else np.eye(3)
