@@ -147,3 +147,14 @@ tracking mismatch, not inadequate nominal 0.2 mm separation credit. The next
 candidate raises only the declared temporary hand reference margin to 15 mm,
 retaining the 40..80 mm tangential fade and every native guard. No outcome for
 that revision is assumed before execution.
+
+Job `f6587aa0b4c2428aa798e6cbeb21daea` (`bff96be`, 212.769 s) also fails
+RH source recontact, now at 17.868 s after 8,934 exact native/fatigue intervals.
+At 17.5 s the issued-reference FK at the actual root asks for approximately
+30 mm outward palm displacement, then returns to roughly 1 mm before failure;
+actual joints remain within a few hundredths of a radian of those references.
+The problem therefore includes reference-history oscillation, not just a static
+palm margin. The next candidate changes only actually detached, unacquired
+hand motors to a 4/s position-error reference-rate servo, retaining the native
+0.5 rad/s / 2 rad/s^2 bounds. Feet, attached hands, support-body guidance and all
+physical gates are unchanged. No successful hand transfer is claimed yet.

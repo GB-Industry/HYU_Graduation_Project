@@ -919,3 +919,19 @@ class MotorEnvTests(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(corrected - target)), .1 + 1e-12)
         self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
         self.assertEqual((env.q_ref, env.qd_ref), history)
+
+    def test_free_hand_reference_servo_is_not_full_rate_endpoint_chasing(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index = 1
+        env._released = True
+        guide = self.guide(event_guidance=False)
+        target, _ = guide._target(env, .02)
+        state, history = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref)
+        action = guide.action(env)
+        indices = [i for i, name in enumerate(env._names) if name.startswith("right_")
+            and any(part in name for part in ("shoulder", "elbow", "wrist"))]
+        expected = np.clip(8. * (target - np.asarray(env.q_ref)[env._qi]), -1., 1.)
+        np.testing.assert_allclose(action[indices], expected[indices], rtol=0., atol=2e-8)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
+        self.assertEqual((env.q_ref, env.qd_ref), history)

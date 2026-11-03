@@ -95,6 +95,7 @@ class CommandGuide:
             if support_feedback else "cached motor torque prior, NOT measured contact forces")
         if cartesian_feedback:
             self.scope += "; detached-hand reference clearance 15mm near source, fading over 40..80mm tangential distance"
+        self.scope += "; free-hand reference servo 4/s with unchanged native rate/acceleration bounds"
         self._index, self._start = None, None
         self._source_offset = None
         self._owner = self._source_reference = None
@@ -191,6 +192,14 @@ class CommandGuide:
             target = self.correct_world_targets(env, target, time)
         action = rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], target,
             dt=env.spec.timestep_s, steps=env.spec.frame_skip)
+        if env.goal is not None and env.goal[0].is_hand and env._released and not env._acquired:
+            side = "left_" if env.goal[0].value.startswith("LEFT") else "right_"
+            indices = [i for i, name in enumerate(env._names) if name.startswith(side)
+                and any(part in name for part in ("shoulder", "elbow", "wrist"))]
+            # Endpoint fitting drives tiny Cartesian corrections at full rate,
+            # then cannot brake the accepted history before overshooting.
+            error = target[indices] - np.asarray(env.q_ref)[env._qi][indices]
+            action[indices] = np.clip(8. * error, -1., 1.)
         if env.goal is not None and env.goal[0].is_hand:
             release = self.releases[self._index]
             if release is not None and self.time(env) >= release:
