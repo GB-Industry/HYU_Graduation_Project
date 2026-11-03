@@ -375,3 +375,18 @@ body-guide DELTAS; the physical initial profile offset remains separate and
 unchanged. This avoids an abrupt reversion to an inappropriate nominal stance
 after local refinement. It changes only motor reference targets and needs new
 native qualification; real stance slip still terminates the route.
+
+The pooled v3 BC `a237bf04249e47e996687b6899a9c58a` completes 12,000 real
+updates on BASE at two clocks plus the lower-capacity route (86.727 s), with
+finite gradients/weights and checkpoint roundtrip. Its active-window MSE is
+0.00000245335, on 4,256 imitation windows; 2,489 source/ramp rows remain excluded
+from actor fitting but retained for returns. Native qualification is pending.
+
+Known +5% stance-retention job `5dbc5ade33ba498e99e9503270a01b08` gets past
+the previous RF stance failure but later recontacts the LH source at 44.626 s:
+22,313 matching native/fatigue intervals and 547.169 s, still a negative route.
+The next hand-reference revision bases source-clearance fading on MEASURED
+palm tangential progress, not an advancing desired guide point. A lagging palm
+must not lose its outward reference margin merely because its goal has moved.
+The extra scratch query is kinematics only and never adopted into native data;
+actual old-source recontact remains forbidden. No whole +5% success is assumed.

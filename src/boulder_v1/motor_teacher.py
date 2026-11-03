@@ -340,7 +340,11 @@ class CommandGuide:
                     normal = np.asarray(source.normal)
                     delta = goal_position - source.position
                     height = float(normal @ delta)
-                    tangent = float(np.linalg.norm(delta - height * normal))
+                    measured = mujoco.MjData(model)
+                    measured.qpos[:] = env.data.qpos
+                    mujoco.mj_kinematics(model, measured)
+                    actual_delta = measured.site(name + "_site").xpos - source.position
+                    tangent = float(np.linalg.norm(actual_delta - float(normal @ actual_delta) * normal))
                     fade, _ = minimum_jerk(tangent - .04, .04)
                     goal_position += max(0., .015 * (1. - fade) - height) * normal
             jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
