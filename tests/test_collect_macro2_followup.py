@@ -116,6 +116,89 @@ class CollectionTests(unittest.TestCase):
             collector.policy_binding(Path(proof["policy"]), config)
         self.assertNotIn("torch", sys.modules)
 
+    def bc_job(self):
+        from scripts import evaluate_macro2_followup as evaluation
+        from tests.test_evaluate_macro2_followup import EvaluationDriverTests
+        fixture = EvaluationDriverTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.fixture.root = self.root
+        fixture.fixture.serial = self.fixtures.fixtures.serial
+        self.enterContext(patch.object(collector.account, "RUNS", self.root))
+        policy = fixture.policy()
+        self.fixtures.fixtures.serial = fixture.fixture.serial
+        source = json.loads((policy.parent / "request.json").read_text())["config"]
+        args = SimpleNamespace(dataset=[Path(p) for p in source["dataset"]],
+            gate=Path(source["whole_route_gate"]["directory"]), initial_policy=policy,
+            seed=202, episodes=4, runtime_cap_s=7200)
+        with patch.object(evaluation, "archived_sources", wraps=evaluation.archived_sources) as archived:
+            config = collector.configuration(args)
+        archived.assert_called_once_with("b" * 40, {"producer.py": "c" * 64})
+        job = self.job(config)
+        for name, payload in (("source_snapshot.json", collector.training.snapshot(job)),
+                ("input_manifest.json", collector.training.input_manifest(config))):
+            collector.account.base.write(Path(job["output"]) / name, payload)
+        return job
+
+    def test_worker_revalidates_initial_bc_without_git_helpers_before_and_after_collection(self):
+        from scripts import evaluate_macro2_followup as evaluation
+        job, calls = self.bc_job(), []
+        validate = collector.verify_inputs
+        def verify(actual_job, **kwargs):
+            calls.append(kwargs)
+            validate(actual_job, **kwargs)
+        with patch.object(collector.account.base, "sources", return_value=job["sources"]), \
+                patch.object(evaluation, "archived_sources", side_effect=AssertionError("Worker must not rearchive Git")) as archived, \
+                patch.object(collector.training, "source_identity", side_effect=AssertionError("Parent-only Git identity")), \
+                patch("subprocess.Popen", side_effect=AssertionError("No worker validation helper")) as child:
+            code, events, receipts = self.mock_worker(job=job, verify=verify)
+        self.assertEqual(code, 0, receipts)
+        self.assertEqual(calls, [dict(archived_git=False), dict(archived_git=False)])
+        self.assertEqual(events[-2:], ["finish", "receipt"])
+        archived.assert_not_called()
+        child.assert_not_called()
+        self.assertNotIn("torch", sys.modules)
+
+    def test_local_worker_proof_still_rejects_source_manifest_checkpoint_and_metadata_drift(self):
+        from scripts import evaluate_macro2_followup as evaluation
+        for field in ("sources", "source_snapshot", "input_manifest", "checkpoint_hash", "metadata", "guide"):
+            with self.subTest(field=field):
+                job, calls = self.bc_job(), []
+                validate = collector.verify_inputs
+                sources = deepcopy(job["sources"])
+                proof = job["config"]["initial_policy_proof"]
+                original_sha = collector.account.base.sha
+                def sha(path):
+                    if field == "checkpoint_hash" and len(calls) == 2 and str(path) == proof["policy"]:
+                        return "f" * 64
+                    return original_sha(path)
+                def verify(actual_job, **kwargs):
+                    calls.append(kwargs)
+                    if len(calls) == 2:
+                        if field == "sources":
+                            sources["owned.py"] = "b" * 64
+                        elif field in ("source_snapshot", "input_manifest"):
+                            (Path(job["output"]) / (field + ".json")).write_text("{}")
+                        elif field == "metadata":
+                            path = Path(proof["policy"]).parent / "result.json"
+                            result = json.loads(path.read_text())
+                            result["metadata"]["normalization"]["mean"][0] += 1.
+                            path.write_text(json.dumps(result))
+                        elif field == "guide":
+                            evaluation.native.guide_binding.return_value = dict(proof["guide_binding"], guide_sha256="f" * 64)
+                    validate(actual_job, **kwargs)
+                with patch.object(collector.account.base, "sources", return_value=sources), \
+                        patch.object(collector.account.base, "sha", side_effect=sha), \
+                        patch.object(evaluation, "archived_sources", side_effect=AssertionError("No worker Git archive")) as archived:
+                    code, events, receipts = self.mock_worker(job=job, verify=verify)
+                self.assertEqual(code, 1)
+                self.assertEqual(calls, [dict(archived_git=False), dict(archived_git=False)])
+                self.assertIn("mock-collection", events)
+                self.assertEqual(receipts[0][0], "failure.json")
+                self.assertEqual(events[-2:], ["finish", "receipt"])
+                archived.assert_not_called()
+        self.assertNotIn("torch", sys.modules)
+
     def test_bad_preflight_and_status_never_admit(self):
         bad = self.episode(alter=lambda q, r, a: q["config"].pop("world_config"))
         with patch.object(collector.account, "Supervisor") as supervisor, redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -359,13 +442,14 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(sup.reserve.call_args.kwargs["envs"], 1)
         self.assertEqual(sup.execute.call_args.args[0]["config"]["algorithm"], "ppo")
 
-    def mock_worker(self, *, error=False, drift=False, finish_error=False, kind="training"):
-        job = self.job(self.config(episodes=4))
+    def mock_worker(self, *, error=False, drift=False, finish_error=False, kind="training", job=None, verify=None):
+        job = job or self.job(self.config(episodes=4))
         job["kind"] = kind
         request = Path(job["output"]) / "request.json"
         collector.account.base.write(request, job)
         events, receipts = [], []
         class Budget:
+            verify_request = staticmethod(collector.account.WorkerBudget.verify_request)
             def __init__(self, actual_job, supervisor):
                 events.append("limits-installed")
                 self.job, self.actual = actual_job, dict.fromkeys(collector.account.COUNTERS, 0)
@@ -386,13 +470,15 @@ class CollectionTests(unittest.TestCase):
                 raise RuntimeError("synthetic operational error, batch aborted")
             return dict(complete=True, training=True, physical_success=False, phys_success=False, native_qualified=False,
                 native_steps=44, actual_episode_starts=4, optimizer_updates=2, optimizer_calls_completed=2,
-                episodes=[dict(synthetic=True, complete=True)] * 4, checkpoint=str(request.parent / "policy.pt"), policy_sha256="c" * 64)
+                episodes=[dict(synthetic=True, complete=True)] * 4, checkpoint=str(request.parent / "policy.pt"),
+                policy_sha256=collector.account.base.sha(request.parent / "policy.pt"))
         def write(path, payload):
             events.append("receipt")
             receipts.append((Path(path).name, payload))
         with patch.object(collector.account, "Supervisor", return_value=Mock()), patch.object(collector.account, "WorkerBudget", Budget), \
-                patch.object(collector, "verify_inputs", side_effect=[None, ValueError("input drift")] if drift else None), \
-                patch.object(collector, "run_collection", side_effect=collect), patch.object(collector.account.base, "sha", return_value="c" * 64), \
+                patch.object(collector, "verify_inputs", side_effect=[None, ValueError("input drift")] if drift else verify), \
+                patch.object(collector, "run_collection", side_effect=collect), \
+                (nullcontext() if verify else patch.object(collector.account.base, "sha", return_value="c" * 64)), \
                 patch.object(collector.account.base, "write", side_effect=write):
             code = collector.worker(request)
         return code, events, receipts

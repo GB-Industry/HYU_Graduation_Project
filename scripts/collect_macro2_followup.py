@@ -469,10 +469,11 @@ def worker(request):
         if (job.get("kind") != "training" or job.get("pool") != "training" or job.get("quota") != quota
                 or job.get("runtime_cap_s") != cap or job.get("envs") != envs or job.get("output") != str(request.parent)):
             raise ValueError("PPO reservation differs from bounded pilot")
-        verify_inputs(job)
+        # Parent preflight proved archived Git; workers recheck bytes/provenance without helpers.
+        verify_inputs(job, archived_git=False)
         with budget.native_guard():
             result = run_collection(job, budget)
-        verify_inputs(job)
+        verify_inputs(job, archived_git=False)
         account.valid_counts(budget.actual, quota)
         if (result.get("complete") is not True or result.get("training") is not True
                 or any(result.get(k) is not False for k in ("physical_success", "phys_success", "native_qualified"))

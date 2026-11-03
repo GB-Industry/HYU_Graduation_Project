@@ -4,14 +4,36 @@
 
 ## Macro 2 Status
 
-The [whole-route follow-up](docs/verification/macro2-followup-v1.md) is now
-separately approved at `75eda8e`. Its new account preserves protected evaluation
-capacity; native/controller outcomes will be recorded there. The closed-cycle
-results below remain historical and are not reset by this approval.
-The follow-up now has one qualified BASE 2 ms no-reset four-transfer motor-owner
-run (89.202 mm actual pelvis rise). It is a nonlearning hybrid, not yet a
-changed-profile/1 ms qualification or a learned-policy improvement. Its new
-case/learning paths remain conditional on recorded qualification gates.
+**The approved follow-up is HALTED at the application-worker/descendant ceiling;
+Macro 2 is incomplete.** No owned worker remains live. Unused time or slots do
+not authorize more native work, training or rendering after this stop. The
+[follow-up report](docs/verification/macro2-followup-v1.md) and
+[read-only closeout audit](outputs/macro2-followup-v1-closeout-v1.json) distinguish
+confirmed work from retained upper charges and preserve the halted ledger.
+
+| Native evidence | Actual capability | Limits |
+| --- | --- | --- |
+| Frozen Macro 1 reference impedance | Fresh BASE four-transfer ascent at 2 ms and 1 ms | Preserved functional baseline, not the failed experimental QP |
+| New nonlearning motor-owner hybrid | BASE four-transfer success at both clocks | Different motor handoff/reference history |
+| Lower capacity | Full 2 ms climb with strength 0.9 / grip capacity 0.85 | Known training case, not learned/blind adaptation |
+| +5% arm and leg lengths | Full no-reset climb at 2 ms and 1 ms in the same fixed world | Configuration/version-specific hybrid witnesses, not one uniformly qualified agent |
+| Learned BC / BC+PPO | Genuine fitting and on-policy updates; all completed frozen validations negative | No qualified learned whole-route policy or RL superiority |
+
+Matched BASE hybrid runs are approximately 2% shorter but use slightly more work
+and have WORSE raw jerk than frozen impedance. The older baseline lacks matched
+50 ms filtered-jerk data, so no filtered improvement is claimed. Naturalness,
+broad held-out generalization and the whole Macro 2 target remain unachieved.
+The attempted uniform hybrid configuration also failed BASE; successes from
+different producers/configurations are not merged into a single qualification.
+
+The follow-up books 34 starts across 34 jobs, 24,533.586 seconds of charged active
+runtime, and 60,824 optimizer charges. Only 48,024 updates are sealed confirmed
+actuals (48,000 BC + 24 PPO); 12,800 remain conservative upper charges. Both
+unsealed jobs and the worker-cap halt remain intact. No paid compute, GPU physics,
+learner GPU or follow-up video export occurred. Saved full-climb trajectories
+and source identities remain available; new exports were not run after the stop.
+
+## Earlier Cycle
 
 **The active-runtime cycle is closed at 12/12 native starts; Macro 2 is incomplete.**
 This isolated branch preserves the frozen `b20be17` four-transfer reference-

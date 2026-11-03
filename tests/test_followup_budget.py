@@ -543,6 +543,33 @@ class FollowupBudgetTests(unittest.TestCase):
                 self.assertEqual(before, self.raw_account())
                 self.assertEqual(receipt_bytes, (Path(job["output"]) / "supervisor.json").read_bytes())
 
+    def test_sqlite_reconciliation_never_clears_worker_cap_halt_or_companion(self):
+        reason = "Resource accounting unavailable; fail closed: Aggregate application-worker hard limit including descendants"
+        for location in ("halt", "watchdog_stop", "details", "companion"):
+            with self.subTest(location=location):
+                self.directory = self.root / location
+                self.reset()
+                first, second = self.reserve(quota(episodes=1), cap=8), self.reserve(quota(episodes=1), cap=8)
+                jobs = [self.lock_failure(job=first), self.lock_failure(job=second)]
+                target = jobs[1] if location == "companion" else jobs[0]
+                if location == "halt":
+                    with self.supervisor.db() as db:
+                        db.execute("UPDATE metadata SET value=? WHERE key='halt'", (reason,))
+                elif location == "watchdog_stop":
+                    target["watchdog_stop"] = reason
+                else:
+                    target["details"]["reason"] = reason
+                    if location == "companion":
+                        target["watchdog_stop"] = reason
+                self.rewrite_fixture(target)
+                before = self.raw_account()
+                receipts = [(Path(j["output"]) / "supervisor.json").read_bytes() for j in jobs]
+                with self.assertRaisesRegex(RuntimeError, "SQLite|different|companion"):
+                    self.reconcile(jobs)
+                self.assertEqual(before, self.raw_account())
+                self.assertEqual(receipts, [(Path(j["output"]) / "supervisor.json").read_bytes() for j in jobs])
+                self.assertTrue(all(self.supervisor.get(j["id"])["state"] == "uncertain" for j in jobs))
+
     def test_reconciliation_requires_all_closed_uncertain_jobs_and_committed_tested_fix(self):
         first, second = self.reserve(quota(episodes=1), cap=8), self.reserve(quota(episodes=1), cap=8)
         first, second = self.lock_failure(job=first), self.lock_failure(job=second)
@@ -956,14 +983,115 @@ class FollowupBudgetTests(unittest.TestCase):
 
     def test_live_application_descendants_share_two_worker_limit(self):
         import psutil
-        job = self.reserve()
+        first, second = self.reserve(), self.reserve()
         processes = []
         for identity in (101, 102, 103):
             process = Mock(pid=identity)
             process.status.return_value = psutil.STATUS_SLEEPING
+            process.ppid.return_value = 100
+            process.create_time.return_value = 1234. + identity
+            process.cmdline.return_value = ["/usr/bin/git", "--no-replace-objects", "archive", "--format=tar",
+                "secret-positional", "--api-key=secret-option", "-c", "secret-inline-code"]
+            process.cpu_affinity.return_value = first["cpus"]
+            process.environ.return_value = {"MACRO2_ACTIVE_JOB_TOKEN": first["id"], "SECRET": "secret-environment"}
+            process.threads.return_value = []
+            process.memory_info.return_value.rss = 1024
             processes.append(process)
-        with patch.object(self.supervisor, "members", return_value=processes), self.assertRaisesRegex(RuntimeError, "including descendants"):
+        processes[-1].environ.return_value["MACRO2_ACTIVE_JOB_TOKEN"] = second["id"]
+        with patch.object(self.supervisor, "members", side_effect=[processes[:2], processes[1:]]), \
+                patch.object(os, "getpgid", return_value=100), \
+                self.assertRaisesRegex(account.ApplicationWorkerLimitError, "including descendants") as caught:
+            self.supervisor._resources([first, second])
+        context = caught.exception.context
+        self.assertEqual((context["application_count"], context["max_workers"]), (3, 2))
+        self.assertEqual([p["pid"] for p in context["applications"]], [101, 102, 103])
+        for process, entry in zip(processes, context["applications"]):
+            self.assertEqual((entry["ppid"], entry["create_time"], entry["process_group"]), (100, 1234. + process.pid, 100))
+            self.assertEqual(entry["affinity"], first["cpus"])
+            self.assertEqual(entry["job_token_membership"], second["id"] if process.pid == 103 else first["id"])
+            self.assertEqual(entry["cmdline"][:4], ["git", "--no-replace-objects", "archive", "--format=tar"])
+            self.assertEqual(entry["unavailable_fields"], {})
+        self.assertNotIn("secret", json.dumps(context))
+
+    def test_worker_cap_diagnostics_survive_unreadable_or_exited_process_fields(self):
+        import psutil
+        job = self.reserve()
+        processes = [Mock(pid=pid) for pid in (101, 102, 103)]
+        for process in processes:
+            process.status.return_value = psutil.STATUS_SLEEPING
+            for field in ("ppid", "create_time", "cmdline", "cpu_affinity", "environ"):
+                getattr(process, field).side_effect = psutil.AccessDenied(process.pid)
+        with patch.object(self.supervisor, "members", return_value=processes), \
+                patch.object(os, "getpgid", side_effect=ProcessLookupError), \
+                self.assertRaises(account.ApplicationWorkerLimitError) as caught:
             self.supervisor._resources([job])
+        context = caught.exception.context
+        self.assertEqual(context["application_count"], 3)
+        for entry in context["applications"]:
+            self.assertEqual(len(entry["unavailable_fields"]), 6)
+            self.assertEqual(entry["unavailable_fields"]["process_group"], "ProcessLookupError")
+            self.assertIsNone(entry["cmdline"])
+        json.dumps(context, allow_nan=False)
+
+    def test_watchdog_records_worker_cap_census_before_cleanup_and_retains_it_in_final_details(self):
+        job = self.reserve(cap=8)
+        self.update(job, state="running", started_clock=old.clock(), owner_pid=os.getpid(), owner_start=old.process_start(os.getpid()))
+        context = dict(resource="application_workers", application_count=3, max_workers=2,
+            applications=[dict(pid=pid) for pid in (101, 102, 103)])
+        snapshots = []
+        def cleanup(owned):
+            current = self.supervisor.get(owned["id"])
+            self.assertEqual(current["watchdog_stop_details"], context)
+            self.assertEqual(current["details"]["watchdog_stop_details"], context)
+            self.assertIn("including descendants", self.supervisor.status()["halt_reason"])
+            snapshots.append(current)
+            return True
+        with patch.object(self.supervisor, "_resources", side_effect=account.ApplicationWorkerLimitError(context)), \
+                patch.object(self.supervisor, "cleanup", side_effect=cleanup):
+            self.supervisor.watch(job["id"])
+        self.assertEqual(len(snapshots), 1)
+        with patch.object(self.supervisor, "cleanup", return_value=True):
+            final = self.supervisor.close(job["id"], "failed", verified_end=True,
+                details=dict(reason=snapshots[0]["watchdog_stop"], hard_limit=True))
+        self.assertEqual(final["details"]["watchdog_stop_details"], context)
+        self.assertEqual(final["watchdog_stop_details"], context)
+        self.assertIsNotNone(self.supervisor.status()["halt_reason"])
+
+    def test_worker_cap_ledger_failure_still_stops_cached_groups(self):
+        job = self.reserve(cap=8)
+        self.update(job, state="running", started_clock=old.clock(), owner_pid=os.getpid(), owner_start=old.process_start(os.getpid()))
+        error = account.ApplicationWorkerLimitError(dict(application_count=3, max_workers=2, applications=[]))
+        snapshot = self.supervisor.status()
+        with patch.object(self.supervisor, "status", return_value=snapshot), \
+                patch.object(self.supervisor, "_resources", side_effect=error), \
+                patch.object(self.supervisor, "db", side_effect=sqlite3.OperationalError("database is locked")), \
+                patch.object(self.supervisor, "cleanup", return_value=True) as cleanup, \
+                self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            self.supervisor.watch(job["id"])
+        self.assertEqual(cleanup.call_args.args[0]["id"], job["id"])
+        self.assertEqual(error.context["application_count"], 3)
+
+    def test_sleep_descendants_exceed_worker_cap_and_leave_redacted_process_evidence(self):
+        job = self.reserve(cap=8)
+        code = ("import subprocess,sys,time;"
+            "children=[subprocess.Popen([sys.executable,'-B','-c','import time;time.sleep(20)']) for _ in range(2)];"
+            "time.sleep(20)")
+        final = self.supervisor.execute(job, [sys.executable, "-B", "-c", code])
+        self.assertEqual(final["state"], "failed", final)
+        self.assertTrue(final["details"]["hard_limit"])
+        context = final["watchdog_stop_details"]
+        self.assertEqual(context, final["details"]["watchdog_stop_details"])
+        self.assertEqual((context["application_count"], context["max_workers"]), (3, 2))
+        self.assertIn(final["pid"], {p["pid"] for p in context["applications"]})
+        for entry in context["applications"]:
+            self.assertGreater(entry["ppid"], 0)
+            self.assertGreater(entry["create_time"], 0)
+            self.assertEqual(entry["process_group"], final["pid"])
+            self.assertEqual(entry["affinity"], job["cpus"])
+            self.assertEqual(entry["job_token_membership"], job["id"])
+            self.assertEqual(entry["cmdline"][1:], ["-B", "-c", "<redacted>"])
+        self.assertFalse(self.supervisor.members(final, exhaustive=True))
+        self.assertIn("including descendants", self.supervisor.status()["halt_reason"])
 
     def test_real_sleep_launch_inherits_affinity_and_restores_launcher(self):
         job = self.reserve()

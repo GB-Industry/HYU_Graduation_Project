@@ -1,5 +1,20 @@
 # Macro 2 Approved Whole-Route Follow-Up
 
+## Final Status
+
+**STOPPED: application-worker/descendant hard ceiling. Macro 2 is incomplete.**
+All 34 jobs are closed, including two uncertain jobs; no owned worker remains.
+The grant permits ordinary closeout/source fixes, NOT further heavy execution
+after the hard stop. Remaining numeric capacity is blocked. The worker-cap halt
+is NOT reconciled or cleared, and no old/new reservations are refunded.
+
+The strongest preserved whole-route BASE controller is frozen reference
+impedance. The new hybrid has genuine full-route BASE, lower-capacity and +5%
+limb witnesses, including both clocks for BASE and +5%, but not one uniformly
+qualified configuration. Learned candidates remain unqualified. Motion-quality
+targets and blind profile/world evaluation are not achieved. The sections below
+are chronological; the final closeout sections govern current status.
+
 The user approved `macro2-whole-route-followup-v1` by replying `\u3131\u3131`
 to the approval question naming proposal SHA256
 `0ea10120b76175b76b2dbb757a0b403f7efc21eb88e0ed9df82b756d50b736af`.
@@ -415,3 +430,168 @@ teacher probes; that is not decoded/native performance. Final checkpoint SHA256
 is `ecbfd6b145d888608e8edac9c1174c8059e1d981d2373e5d9f5d359c9c342e2b`.
 Its independently sealed policy/replay/numerical provenance preflight passes;
 on-policy outcomes are not frozen-checkpoint evaluation.
+
+## Known Morphology Full Success
+
+At producer `a382e03`, known +5% job `286c7c6989634a148c3fdb01bfe4313c`
+completes LF/RH/RF/LH at 2 ms with 24,535 exact native/fatigue intervals,
+94.260440 mm measured pelvis rise, real final target contacts/readiness and no
+physical problems. Runtime is 612.430 s; action duration is 47.070 s plus the
+unchanged 2 s source. The 1 ms confirmation `0633216f40c5418d931dcaa100ee51bd`
+also succeeds, with 47.151 s action duration / 49,151 exact native/fatigue
+intervals and 1,185.059 s charged runtime. Both retain the same fixed world.
+This resolves the known local +5% failure with a NONLEARNING hybrid, not learned
+generalization or physical impossibility claims about earlier failed planners.
+
+Witness result hashes: 2 ms
+`a8235f71ca2ec8a059c04c94f5ddfa7ebf0c3ba938364e774cdbd526c63941ca`;
+1 ms `a4fc1589144d0bd2b1ed9e4f175e1ee9796f0ec9989fa47cb08227fbcca3c89d`.
+Producer/configuration details and literal saved states are pinned by the audit.
+These options do NOT qualify BASE uniformly: the explicit all-options BASE
+trial `72730142fede41b2a82a6c465cd2059f` fails LF slip at 10.408 s after 5,204
+exact intervals (117.275 s). Its failed prefix is not an efficiency comparator.
+
+## Learning Comparison
+
+Pooled v3 BC seeds 202 / 303 (`53ddd62d90634034b5b60a559771fa8f` /
+`f94ca627a6534343937e80b005d8b53c`) each complete 12,000 actual optimizer calls
+and numerical roundtrip in 86.461 / 82.219 s. Together with seed 101, they use
+the SAME three actual teacher episodes and matched v3 decoder/authority masks.
+Their frozen BASE validations `dbbf0f718a444797b2a8443a8785a734` /
+`63b03cd72e0043ca9ae654dbccff4a42` remain physical negatives. All three pooled
+BC seeds and seed-101 BC+PPO fail actual ROM in completed frozen validation;
+training fit/changed weights therefore establish no successful learned climber.
+
+Seed-202 BC+PPO `b9cb6fc529ab4fe2affdc171cafa15eb` writes four physical
+negative episode summaries and an artifact-reported 26 optimizer calls, but is
+hard-stopped BEFORE final counters/result. Its `policy.pt` is NOT a successful
+final checkpoint and is not deployed or counted as confirmed sealed training.
+Remaining BC+PPO seeds and PPO-from-scratch are unrun, not silently replaced.
+No profile-channel ablation or blind learned matrix is claimed.
+
+## Full-Route Quality
+
+Successful BASE action phases only, excluding 2 s source, matched profile/world/
+compiled XML/native clock and the SAME midpoint-velocity mechanical-work and
+raw native finite-difference jerk definitions:
+
+| Clock / Controller | Duration (s) | Absolute Work (J) | Max Joint RMS Raw Jerk (rad/s^3) | Raw Peak (rad/s^3) |
+| --- | ---: | ---: | ---: | ---: |
+| 2 ms frozen impedance | 45.852 | 200.824 | 951.031 | 78,331.209 |
+| 2 ms motor hybrid | 44.932 | 202.994 | 1,668.458 | 197,759.327 |
+| 1 ms frozen impedance | 45.846 | 200.771 | 1,583.636 | 151,749.120 |
+| 1 ms motor hybrid | 44.955 | 201.700 | 1,835.242 | 310,028.587 |
+
+Hybrid duration decreases 2.01% / 1.94%, work increases 1.08% / 0.46%, and raw
+max-joint RMS jerk increases 75.44% / 15.89%. Raw peaks increase 152.47% /
+104.30%. Consequently the hybrid is NOT selected as a smoother BASE replacement.
+Different reference-seam protocols/producers remain explicit; this is not an
+unchanged stopped-reference contract or a causal learning comparison. All
+compared successes retain genuine native contact/loading/readiness guards.
+
+The hybrid's common 50 ms filtered max-joint jerk RMS is 45.387 / 36.739
+rad/s^3, but the earlier fresh frozen witnesses have no corresponding filtered
+metric. The attempted fresh matched baseline was interrupted below, so the
+15% filtered improvement target is UNRESOLVED, never inferred from smoothing
+only one side. Raw impulses are retained. Known +5% absolute work is 231.977 /
+232.745 J at 2/1 ms; no successful frozen +5% full route exists for an efficiency
+ratio. Known-profile success does not certify natural-looking motion.
+
+## Worker-Cap Stop
+
+While a frozen baseline diagnostic and the seed-202 PPO worker were live, the
+watchdog stopped on:
+`Resource accounting unavailable; fail closed: Aggregate application-worker hard limit including descendants`.
+The extra PID was NOT captured by the historical receipt. Source inspection
+does find a defect consistent with this: collector worker pre/post validation
+used `archived_git=True`, allowing a token-inheriting `git archive` descendant.
+It is a cause hypothesis, not a claim to have identified the historical process.
+That descendant is not retroactively exempted from the approved worker cap.
+
+The fix keeps archived-Git proof in the launcher and uses hash/manifest/source
+validation without child processes inside the worker. Future cap diagnostics
+retain counted PID/PPID/start/command/group/affinity/token context. Limits and
+the existing SQLite-only reconciliation are unchanged; tests require refusal to
+clear this actual worker-cap halt. No heavy job tests the fix in this account.
+
+PPO `b9cb6fc529ab4fe2affdc171cafa15eb` and baseline
+`085ac4ee5889498e870681d81fdddc87` remain UNCERTAIN. Their full reserved runtime
+(7,200 / 1,800 s), CPU bounds, artifact allowances, starts and count quotas stay
+charged despite shorter observed cleanup durations. Original supervisor files
+are immutable. The earlier SQLite reconciliation remains a separate preserved
+history and does not authorize clearing a worker-cap stop.
+
+## Audited Closeout
+
+Read-only report: [`outputs/macro2-followup-v1-closeout-v1.json`](../../outputs/macro2-followup-v1-closeout-v1.json),
+SHA256 `93bf853b7f8d2cabe8aef8e1bdfa62df35c12a4f8354e30f718c0a43e3d99dec`.
+It verifies all 34 requests/producers, sealed artifact hashes, native/fatigue
+receipts, retained upper charges, append-only SQLite reconciliation and original
+supervisor bytes. It independently checks the 32 historical artifacts / 45
+Macro 1 controller sources and proves all three ledger byte hashes unchanged.
+It performs NO admission, cancellation, reconciliation, actor deserialization,
+native/FK, fitting, render, GPU or installation. Checks remain enabled under `-O`.
+
+| Quantity | Confirmed Sealed Actual | Retained Unknown Upper Bound | Charged Total |
+| --- | ---: | ---: | ---: |
+| Native starts/reservations | 28 | 6 | 34 / 160 |
+| Native intervals | 447,130 | 217,000 | 664,130 / 3,000,000 |
+| Optimizer calls | 48,024 | 12,800 | 60,824 / 100,000 |
+
+Confirmed updates are 48,000 BC + 24 PPO. The unsealed seed-202 PPO's 26
+artifact-reported calls are NOT added to sealed actuals, nor substituted for
+its 800 upper charges. There are 34 attempts, seven training attempts, native
+pools 21 diagnostic / eight training / five evaluation, zero open jobs, zero
+render jobs and zero paid/GPU compute. Charged runtime is 24,533.58551824279 s
+(6 h 48 min 53.586 s), including upper bounds, NOT all measured process runtime.
+The conservative CPU bound is 49,067.171 s and artifact charge 4,792,737,021
+bytes. Nominal remaining 61,866.414 s and all remaining pool capacity are
+BLOCKED by the hard halt, not available for silent retries or a renamed account.
+
+The new blind profile/world matrix, scratch PPO, remaining frozen PPO seeds,
+ablations, matched filtered baseline and new demonstration exports are missing.
+Existing v2 videos remain clearly labeled baseline / LF success / PPO failure;
+no new +5% movie is claimed from a saved trajectory alone. Source fixes and
+static auditing do not restore execution authority. Any future heavy continuation
+needs explicit authorization bound to this closeout and repaired source, with
+retained charges and an agreed complete remaining cycle, not per-run exceptions.
+
+## Final Verification
+
+The post-stop source fix passes 249 guarded owner/case/learning/collector/evaluator
+checks with zero native/actor guard violations. Accounting/source tests pass
+100 lightweight checks, including descendant enforcement and refusal to apply
+SQLite reconciliation to this worker-cap halt. The closeout auditor separately
+passes 29 synthetic byte/ledger tests normally AND under `-O`. These are 378
+distinct selected nonphysical tests, not a complete repository regression run.
+The auditor's byte-only checkpoint hashing tests run separately from the actor
+I/O fence; no checkpoint is deserialized or evaluated by those tests.
+
+A second exclusive `macro2-followup-v1-closeout-confirmation-v1.json` report has
+the SAME SHA256 as the first. Ledger SHA256 values remain:
+
+- Follow-up: `5797551717191edd976d9181ade31761b75e2b823cc391bf132ed65caed79bdd`.
+- Closed active v2: `c2f62cf282c527b220223ccc1069d6b0ab257c9ba72c580181f41d7a389f8bd3`.
+- Expired calendar account: `02c71cc85527c9546e970766501928642c0ec66ae0552790acf6136b6654828c`.
+- Earlier closed Macro 1 journal: `7d71762f7a521e4b002c8b38fd20c3ce452f1e7a2cecc0b29ff17ba90f621185`.
+
+The frozen functional worktree remains clean at `b20be17`; its physical controller
+sources are not replaced by the motor-learning modules. Negative/success witnesses
+remain at their recorded producers, not relabeled as executions of the final HEAD.
+
+Recommended next decisions, only with new explicit heavy-execution authority:
+
+1. Requalify the repaired no-helper worker path and predeclared concurrency on
+   tiny supervised probes before a complete continuation. Keep every old charge
+   and both uncertain attempts; do not repurpose the SQL-only reconciliation.
+2. Address actual ROM robustness and request-space KL overshoot before scaling
+   PPO. Do not lower actual physical gates or treat more iterations as evidence
+   of learning benefit. Preserve matched BC/PPO initialization, masks and decoder.
+3. Select one supported configuration family using validation and qualify its
+   source/contact joins across the declared cases before a frozen held-out bank.
+   Preserve the stronger frozen BASE motion-quality baseline and the distinct
+   lower-capacity/+5% hybrid extensions until such a unified family exists.
+4. Obtain matched native filtered-jerk measurements, inspect full saved motion,
+   and export new literal-state demonstrations within the approved graphics
+   budget. No filtered comparison, visual naturalness, blind generalization or
+   dynamic climbing achievement follows from the current sparse recordings alone.

@@ -65,6 +65,12 @@ TOTAL_FIELDS = ("spent_counts", "completed_runtime_s", "open_reserved_runtime_s"
     "evaluation_protected_remainder", "attempts", "training_attempts", "render_attempts", "render_runtime_s")
 
 
+class ApplicationWorkerLimitError(RuntimeError):
+    def __init__(self, context):
+        super().__init__("Aggregate application-worker hard limit including descendants")
+        self.context = context
+
+
 def sql(db, statement, parameters=()):
     """Short, bounded busy retries, not a longer unobservable SQLite wait."""
     deadline = _DB_DEADLINE.get()
@@ -422,6 +428,8 @@ class Supervisor(base.Supervisor):
         return job
 
     def _put(self, db, job):
+        if job.get("watchdog_stop_details") is not None:
+            job.setdefault("details", {})["watchdog_stop_details"] = job["watchdog_stop_details"]
         if job["state"] in FINAL and "charged_counts" not in job:
             if job["state"] != "uncertain" and job.get("started_clock") is not None:
                 # Preserve the verified observation before missing actuals cause
@@ -727,7 +735,7 @@ class Supervisor(base.Supervisor):
 
     def _resources(self, jobs):
         import psutil
-        seen, applications, rss = set(), set(), 0
+        seen, applications, rss = set(), {}, 0
         for job in jobs:
             if job["state"] in FINAL:
                 continue
@@ -742,11 +750,36 @@ class Supervisor(base.Supervisor):
             for process in processes:
                 try:
                     if process.status() != psutil.STATUS_ZOMBIE:
-                        applications.add(process.pid)
+                        applications[process.pid] = process
                 except psutil.NoSuchProcess:
                     pass
             if len(applications) > self.rules["max_workers"]:
-                raise RuntimeError("Aggregate application-worker hard limit including descendants")
+                census = []
+                for pid, process in sorted(applications.items()):
+                    entry = dict(pid=pid, ppid=None, create_time=None, cmdline=None, process_group=None,
+                        affinity=None, job_token_membership=None, unavailable_fields={})
+                    for field, observe in (("ppid", process.ppid), ("create_time", process.create_time),
+                            ("cmdline", process.cmdline), ("process_group", lambda: os.getpgid(pid)),
+                            ("affinity", process.cpu_affinity), ("job_token_membership", process.environ)):
+                        try:
+                            value = observe()
+                            if field == "cmdline":
+                                # Allow only known command structure, never arbitrary flags, values or inline code.
+                                executables = ("git", "python", "python3", f"python{sys.version_info.major}.{sys.version_info.minor}")
+                                safe = ("--no-replace-objects", "archive", "--format=tar", "-B", "-c", "-m", "--worker")
+                                value = ([Path(value[0]).name if Path(value[0]).name in executables else "<redacted executable>"]
+                                    + [arg if arg in safe else "<redacted>" for arg in value[1:]]) if value else []
+                            elif field == "job_token_membership":
+                                token = value.get("MACRO2_ACTIVE_JOB_TOKEN")
+                                value = token if token in {j["id"] for j in jobs} else None
+                            elif field == "affinity":
+                                value = sorted(value)
+                            entry[field] = value
+                        except (psutil.Error, OSError) as exc:
+                            entry["unavailable_fields"][field] = type(exc).__name__
+                    census.append(entry)
+                raise ApplicationWorkerLimitError(dict(resource="application_workers", application_count=len(applications),
+                    max_workers=self.rules["max_workers"], applications=census))
             for key in ("owner_pid", "watchdog_pid"):
                 if job.get(key) and base.alive(job[key], job[key.replace("pid", "start")]):
                     processes.append(psutil.Process(job[key]))
@@ -830,6 +863,8 @@ class Supervisor(base.Supervisor):
                 with self.db() as db:
                     current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
                     current.update(watchdog_stop=reason, hard_limit=True)
+                    if isinstance(exc, ApplicationWorkerLimitError):
+                        current["watchdog_stop_details"] = exc.context
                     self._put(db, current)
                     db.execute("INSERT OR REPLACE INTO metadata VALUES('halt',?)", (reason,))
             finally:
