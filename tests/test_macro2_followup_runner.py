@@ -134,6 +134,14 @@ class FollowupRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.config("--kind", "native", "--profile", "not_declared")
 
+    def test_training_worlds_are_explicit_and_do_not_enable_heldout_profiles(self):
+        world = self.config("--kind", "native", "--world", "train_bias")
+        self.assertEqual(world["world_config"]["hand_target_delta_xyz_m"], [.01, 0, 0])
+        with self.assertRaises(ValueError):
+            self.config("--kind", "native", "--profile", "test_arm_ratio")
+        with self.assertRaises(ValueError):
+            self.config("--kind", "baseline", "--world", "train_bias")
+
     def test_resource_quotas_include_source_and_separate_tags_from_pools(self):
         for dt in (.001, .002):
             for mode, horizon in (("hold", 16), ("first_foot", 16), ("route", 60)):
@@ -324,6 +332,7 @@ class FollowupRunnerTests(unittest.TestCase):
                 self._move_index, self._task_moves = 0, 4
                 self.observation_space = SimpleNamespace(contains=lambda o: True)
                 self.events, self.reset_seeds = [], []
+                self.profile = runner.scaled_profile(ClimberProfile("baseline"), config["profile"], config["profile_scales"])
 
             @property
             def goal(self):

@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields, replace
+import math
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -117,7 +118,7 @@ class _Moments:
 _METRICS = (
     "root_generalized_linear_speed_m_s", "root_generalized_angular_speed_rad_s",
     "hinge_velocity_rad_s", "applied_native_qacc_rad_s2", "fd_acceleration_rad_s2",
-    "fd_jerk_rad_s3", "applied_torque_Nm", "torque_variation_Nm", "torque_rate_Nm_s",
+    "fd_jerk_rad_s3", "filtered_jerk_rad_s3", "applied_torque_Nm", "torque_variation_Nm", "torque_rate_Nm_s",
     "work_positive_J", "work_negative_J", "work_absolute_J", "requested_torque_Nm",
     "commanded_torque_Nm", "command_limits_Nm", "requested_clipped", "applied_at_limit",
     "external_force_max_abs", "root_actuator_force_max_abs", "native_warning_count",
@@ -151,6 +152,7 @@ class QualityMeter:
             }
         self._pending = self._command = None
         self._previous_acceleration = self._previous_torque = self._previous_end = None
+        self._filtered_acceleration = None
         self._joint_names, self._dofs = (), None
         self._timestep = None
         self._error = None
@@ -186,12 +188,16 @@ class QualityMeter:
             raise RuntimeError("Discontinuous native quality clock")
         after, torque = data.qvel.copy(), data.qfrc_actuator[vi].copy()
         acceleration = (after[vi] - velocity[vi]) / dt
+        filtered_before = np.zeros_like(acceleration) if self._filtered_acceleration is None else self._filtered_acceleration
+        filtered = filtered_before + (-math.expm1(-dt / .05)) * (acceleration - filtered_before)
+        filtered_jerk = (filtered - filtered_before) / dt
+        self._filtered_acceleration = filtered
         metrics = bucket["metrics"]
         values = {
             "root_generalized_linear_speed_m_s": np.linalg.norm(after[self._root:self._root + 3]),
             "root_generalized_angular_speed_rad_s": np.linalg.norm(after[self._root + 3:self._root + 6]),
             "hinge_velocity_rad_s": after[vi], "applied_native_qacc_rad_s2": data.qacc[vi],
-            "fd_acceleration_rad_s2": acceleration, "applied_torque_Nm": torque,
+            "fd_acceleration_rad_s2": acceleration, "filtered_jerk_rad_s3": filtered_jerk, "applied_torque_Nm": torque,
             "applied_at_limit": np.abs(torque) >= self._limits,
             "external_force_max_abs": max(float(np.max(np.abs(data.qfrc_applied), initial=0.)),
                                            float(np.max(np.abs(data.xfrc_applied), initial=0.))),
@@ -228,7 +234,15 @@ class QualityMeter:
             raise RuntimeError("Missing or duplicate quality fatigue interval")
         pending["fatigue"] = True
         bucket["counts"]["fatigue_updates"] += 1
-        for limb, state in manager.fatigue_snapshot().items():
+        states = manager.fatigue_snapshot()
+        attached = [state for state in states.values() if state.attached]
+        if set(states) == set(HANDS) and attached and all(
+                state.force_epoch == "applied_preintegration_solve" and state.time == float(manager.data.time)
+                and state.interval_start_time == before and state.effective_capacity is not None
+                and math.isfinite(state.effective_capacity) and state.effective_capacity > 0
+                and math.isfinite(state.load) and 0 <= state.load <= state.effective_capacity for state in attached):
+            bucket["counts"]["applied_hand_load_checked_intervals"] += 1
+        for limb, state in states.items():
             if not state.attached:
                 bucket["counts"]["detached_hand_intervals"] += 1
                 continue
@@ -437,7 +451,9 @@ class QualityMeter:
                   "stance_rule": "Moving foot excluded, not phase certification; MotorEnv uses its current goal per interval "
                                  "and copied current intent; legacy owners use observe moving_limb and reference intent; "
                                  "hand goals, HOLD and legacy WAIT/source require both intended stance feet",
-                  "work_definition": "native joint torque * midpoint generalized hinge velocity * dt; not metabolic"}
+                  "work_definition": "native joint torque * midpoint generalized hinge velocity * dt; not metabolic",
+                  "filtered_jerk_definition": "50ms exponential filter of actual native finite-difference acceleration, then native derivative; zero initial source filter, continuous across source/actions and skills; failed final intervals retained",
+                  "applied_hand_load_evidence": "Once-per-native applied reaction/capacity fatigue snapshots; not invented contact-sensor queries"}
         for phase, bucket in self._phases.items():
             counts = bucket["counts"]
             native = counts["native_intervals"]
@@ -461,8 +477,8 @@ class QualityMeter:
                 "native_intervals": native, "duration_s": native * self._timestep if self._timestep is not None else 0.,
                 "fatigue_updates": counts["fatigue_updates"],
                 "fatigue_duration_s": counts["fatigue_updates"] * self._timestep if self._timestep is not None else 0.,
-                "counts": {k: counts[k] for k in ("native_intervals", "fatigue_updates", "control_queries",
-                    "observed_unavailable_intervals", "detached_hand_intervals",
+                 "counts": {k: counts[k] for k in ("native_intervals", "fatigue_updates", "control_queries",
+                    "observed_unavailable_intervals", "detached_hand_intervals", "applied_hand_load_checked_intervals",
                     "endpoint_queries_without_interval", "applied_queries_without_interval")},
                 "metrics": {k: v.summary() for k, v in bucket["metrics"].items()},
                 "contacts": contacts,

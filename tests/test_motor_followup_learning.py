@@ -50,7 +50,7 @@ class FollowupLearningTests(unittest.TestCase):
         values["reference_position"][:] = i * .0001
         return values
 
-    def fixture(self, *, name="train_base", scales=None, seed=101, world_name="train_nominal", friction=.9, alter=None):
+    def fixture(self, *, name="train_baseline", scales=None, seed=101, world_name="train_nominal", friction=.9, alter=None):
         """Fabricate a provenance-consistent tiny route; no native/model operations."""
         self.serial += 1
         directory = self.root / f"episode-{self.serial}"
@@ -86,7 +86,7 @@ class FollowupLearningTests(unittest.TestCase):
             terminated=np.array([False, False, False, True]), truncated=np.zeros(4, dtype=bool),
             elapsed_s=elapsed, preaction_time_s=times, move_id=np.arange(4), next_move_id=np.arange(1, 5),
             issued_q_ref=issued, issued_qd_ref=np.zeros((4, 31)), guide_time_s=np.array([1., 2., 3., 4.]),
-            guide_anchor=issued[:, 7:] - offsets - .05 * intended, profile_offset=offsets)
+            guide_anchor=issued[:, 7:] - offsets - learning.DECODER["offset_rad"] * intended, profile_offset=offsets)
         action_ticks = round(elapsed.sum() / .002)
         count = 1000 + action_ticks
         actual = dict(episodes=1, native_intervals=count, optimizer_updates=0, policy_decisions=4, teacher=1, evaluation=0)
@@ -102,9 +102,14 @@ class FollowupLearningTests(unittest.TestCase):
                 "root_actuation_max_abs", "motor_violation_max_Nm", "rom_violation_max_rad", "root_linear_speed_max_m_s",
                 "root_angular_speed_max_rad_s", "hinge_speed_max_rad_s")})
             quality[phase] = dict(native_intervals=ticks, fatigue_updates=ticks,
-                counts=dict(observed_unavailable_intervals=0), contacts={epoch: dict(sampled_intervals=ticks,
-                    required_stance_valid_fraction=1., feet_measurement_valid_fraction=1., attached_hands_valid_fraction=1.)
+                counts=dict(observed_unavailable_intervals=0, applied_hand_load_checked_intervals=ticks),
+                contacts={epoch: dict(sampled_intervals=ticks,
+                    required_stance_valid_fraction=1., feet_measurement_valid_fraction=1.,
+                    attached_hands_valid_fraction=1. if epoch == "endpoint" else None)
                     for epoch in ("applied", "endpoint")})
+            if phase == "source":
+                quality[phase]["contacts"]["applied"].update(sampled_intervals=0,
+                    required_stance_valid_fraction=None, feet_measurement_valid_fraction=None)
             quality[phase]["metrics"] = {field: dict(samples=ticks - int(phase == "source" and field in
                 ("fd_jerk_rad_s3", "torque_variation_Nm", "torque_rate_Nm_s")), max_abs=[0.] * 25) for field in
                 ("hinge_velocity_rad_s", "fd_acceleration_rad_s2", "applied_torque_Nm", "applied_native_qacc_rad_s2",
@@ -161,14 +166,15 @@ class FollowupLearningTests(unittest.TestCase):
         offset = np.full((2, 25), .021)
         anchor = np.full((2, 25), -.13)
         expected = np.tile(np.linspace(-.9, .9, 25), (2, 1))
-        labels, mask = learning.offset_labels(anchor + offset + .05 * expected, anchor, offset, [.02, .02])
+        bound = learning.DECODER["offset_rad"]
+        labels, mask = learning.offset_labels(anchor + offset + bound * expected, anchor, offset, [.02, .02])
         np.testing.assert_allclose(labels, expected, atol=3e-8, rtol=0.)
         self.assertTrue(mask.all())
-        self.assertFalse(np.allclose((anchor + offset + .05 * expected - anchor) / .05, labels))
+        self.assertFalse(np.allclose((anchor + offset + bound * expected - anchor) / bound, labels))
 
     def test_partial_windows_censored_not_removed_and_full_outliers_rejected(self):
         issued = np.zeros((3, 25))
-        issued[1] = .1
+        issued[1] = 2. * learning.DECODER["offset_rad"]
         labels, mask = learning.offset_labels(issued, np.zeros_like(issued), np.zeros_like(issued), [.02, .002, .02])
         np.testing.assert_array_equal(mask, [True, False, True])
         np.testing.assert_array_equal(labels[1], np.full(25, 2.))
@@ -309,6 +315,56 @@ class FollowupLearningTests(unittest.TestCase):
             with self.subTest(alter=alter), self.assertRaises((ValueError, KeyError)):
                 learning.load_dataset(self.config([entry]))
 
+    def test_applied_hand_load_counter_is_direct_complete_and_not_a_foot_fraction(self):
+        for phase in ("source", "actions"):
+            for count in (None, 0, -1, True, 999999):
+                def alter(q, r, a):
+                    counts = r["quality"][phase]["counts"]
+                    if count is None:
+                        counts.pop("applied_hand_load_checked_intervals")
+                    else:
+                        counts["applied_hand_load_checked_intervals"] = count
+                    r["quality"][phase]["contacts"]["applied"]["attached_hands_valid_fraction"] = 1.
+                entry = self.fixture(alter=alter)
+                with self.subTest(phase=phase, count=count), self.assertRaisesRegex(ValueError, "hand load"):
+                    learning.load_dataset(self.config([entry]))
+            entry = self.fixture(alter=lambda q, r, a: r["quality"][phase]["counts"].update(
+                applied_hand_load_checked_intervals=r["quality"][phase]["native_intervals"] - 1))
+            with self.assertRaisesRegex(ValueError, "hand load"):
+                learning.load_dataset(self.config([entry]))
+
+    def test_source_applied_foot_query_coverage_can_be_reported_partial_not_invented(self):
+        for sampled in (0, 500, 1000):
+            def alter(q, r, a):
+                r["quality"]["source"]["contacts"]["applied"].update(sampled_intervals=sampled,
+                    required_stance_valid_fraction=1. if sampled else None,
+                    feet_measurement_valid_fraction=1. if sampled else None)
+            entry = self.fixture(alter=alter)
+            self.assertEqual(len(learning.load_dataset(self.config([entry]))["x"]), 4)
+        for phase, epoch in (("source", "endpoint"), ("actions", "applied"), ("actions", "endpoint")):
+            entry = self.fixture(alter=lambda q, r, a: r["quality"][phase]["contacts"][epoch].update(sampled_intervals=0))
+            with self.subTest(phase=phase, epoch=epoch), self.assertRaisesRegex(ValueError, "foot coverage"):
+                learning.load_dataset(self.config([entry]))
+        entry = self.fixture(alter=lambda q, r, a: r["quality"]["actions"]["contacts"]["endpoint"].update(attached_hands_valid_fraction=None))
+        with self.assertRaisesRegex(ValueError, "endpoint attached hand"):
+            learning.load_dataset(self.config([entry]))
+
+    def test_missing_world_config_is_not_backfilled_from_manifest(self):
+        entry = self.fixture(alter=lambda q, r, a: q["config"].pop("world_config"))
+        with self.assertRaisesRegex(ValueError, "traincase"):
+            learning.load_dataset(self.config([entry]))
+
+    def test_versioned_decoder_covers_measured_success_bound_without_clipping(self):
+        self.assertEqual(learning.DECODER["version"], "motor_followup_offset_v2")
+        self.assertEqual(learning.DECODER["offset_rad"], .15)
+        effects = np.full((1, 25), -.12649716074826234)
+        labels, mask = learning.offset_labels(effects, np.zeros_like(effects), np.zeros_like(effects), [.02])
+        np.testing.assert_allclose(labels * .15, effects, rtol=0., atol=6e-9)
+        self.assertTrue(mask[0])
+        self.assertTrue(np.all(np.abs(labels) < 1.))
+        with self.assertRaisesRegex(ValueError, "exceed decoder"):
+            learning.offset_labels(np.full((1, 25), .150001), np.zeros_like(effects), np.zeros_like(effects), [.02])
+
     def test_causal_continuity_and_actual_next_reference_must_match(self):
         for alter in (lambda q, r, a: a["preaction_time_s"].__setitem__(1, 4.),
                       lambda q, r, a: a["next_move_id"].__setitem__(1, 1),
@@ -440,7 +496,8 @@ class FollowupLearningTests(unittest.TestCase):
     def test_missing_or_negative_whole_route_gate_fails_without_torch(self):
         entry = self.fixture()
         job = json.loads((Path(entry[0]) / "request.json").read_text())
-        job.update(kind="bc", pool="training")
+        job.update(kind="training", pool="training")
+        job["config"]["algorithm"] = "bc"
         rules = dict(proposal_sha256=learning.PROPOSAL_SHA256, native_episode_starts=160, optimizer_updates=100000,
                      evaluation_escrow=dict(episodes=48), learner_gpu_authorized=False)
         supervisor = SimpleNamespace(rules=rules, get=lambda identity: dict(job, state="running", actual_complete=False))
@@ -449,9 +506,42 @@ class FollowupLearningTests(unittest.TestCase):
             learning._approved_job(job, budget)
         job["config"]["whole_route_gate"] = dict(directory=entry[0], files=entry[1], physical_traincase=entry[2])
         learning._approved_job(job, budget)
+        for alias in ("bc", "ppo"):
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "approved"):
+                learning._approved_job(dict(job, kind=alias), budget)
         negative = self.fixture(alter=lambda q, r, a: r.update(climb_success=False))
         job["config"]["whole_route_gate"] = dict(directory=negative[0], files=negative[1], physical_traincase=negative[2])
         with self.assertRaisesRegex(ValueError, "Negative"):
+            learning._approved_job(job, budget)
+        self.assertNotIn("torch", sys.modules)
+
+    def test_optimizer_path_does_not_import_torch_optim_or_dynamo(self):
+        import ast
+        tree = ast.parse(Path(learning.__file__).read_text())
+        imports = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+        attributes = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Attribute)]
+        self.assertFalse(any("torch.optim" in n or "torch._dynamo" in n for n in imports + attributes))
+        self.assertNotIn("torch", sys.modules)
+
+    def test_ppo_authority_uses_persisted_training_kind_and_algorithm_without_alias(self):
+        entry = self.fixture()
+        job = json.loads((Path(entry[0]) / "request.json").read_text())
+        job.update(kind="training", pool="training")
+        job["config"].update(algorithm="ppo", collection_cases=[entry[2]],
+            split_manifest=self.config([entry])["split_manifest"],
+            whole_route_gate=dict(directory=entry[0], files=entry[1], physical_traincase=entry[2]))
+        live = dict(deepcopy(job), state="running", actual_complete=False)
+        rules = dict(proposal_sha256=learning.PROPOSAL_SHA256, native_episode_starts=160, optimizer_updates=100000,
+                     evaluation_escrow=dict(episodes=48), learner_gpu_authorized=False)
+        budget = SimpleNamespace(job=deepcopy(job), supervisor=SimpleNamespace(rules=rules, get=lambda identity: live),
+                                 charge=lambda *a: self.fail("No resource charges in pure tests"))
+        learning._approved_job(job, budget)
+        forged = deepcopy(job)
+        forged["config"]["algorithm"] = "bc"
+        with self.assertRaisesRegex(ValueError, "approved"):
+            learning._approved_job(forged, budget)
+        live["config"]["algorithm"] = "bc"
+        with self.assertRaisesRegex(ValueError, "request-bound"):
             learning._approved_job(job, budget)
         self.assertNotIn("torch", sys.modules)
 

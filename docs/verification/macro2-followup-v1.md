@@ -158,3 +158,40 @@ palm margin. The next candidate changes only actually detached, unacquired
 hand motors to a 4/s position-error reference-rate servo, retaining the native
 0.5 rad/s / 2 rad/s^2 bounds. Feet, attached hands, support-body guidance and all
 physical gates are unchanged. No successful hand transfer is claimed yet.
+
+## Qualified Whole Route
+
+Job `ebd45138ea95417580d6f7a378d04ce9` at `f68edb9` succeeds on the BASE
+2 ms no-reset LF/RH/RF/LH route: 23,466 matching native/fatigue intervals,
+2,249 actual causal decisions, four measured MOVE_READY events, final actual
+target contacts, 89.201895 mm pelvis rise and empty physical problems. Charged
+runtime is 630.304 s. Native final time is 46.932 s, including the unchanged 2 s
+source; action duration is 44.932 s versus the frozen 45.852 s. This approximately
+2% duration difference is NOT the 25% target, a learned gain, or an unchanged
+reference-seam comparison. The controller remains nonlearning and still waits
+for actual loading/readiness at each transfer.
+
+RH actual release/separation/capture/readiness are 16.848 / 16.868 / 24.620 /
+25.132 s. RF separates at 28.810 s, has both-epoch >5 N support at 33.982 s,
+and completes two seconds native loading/readiness at 35.982 s. LH releases at
+40.002 s, separates at 40.026 s, captures at 46.420 s and is ready at 46.932 s.
+Result SHA256 is `d9390d1e5ec2f79302c702ebc4a7a8d43558e03fe6d51b35eaf5abfdd46d91be`.
+This is not yet 1 ms qualification, changed-profile success or blind evaluation.
+
+Subsequent data collection records explicit compiled-case world parameters and
+a direct applied-hand load-valid interval count from actual fatigue snapshots.
+The latter is deliberately distinct from the live FOOT-query bucket, which
+cannot certify an unqueried hand measurement. Source applied-foot query gaps
+remain visible; no query coverage is invented. The first whole-route receipt is
+preserved as qualified native evidence, not retroactively backfilled into the
+stricter new learning-input schema.
+
+The fixed-world factory is now connected before source admission for declared
+training profiles/worlds only. Moving-limb world targets blend toward the
+actual fixed case target; nominal-world offsets are zero. Held-out dispatch is
+still disabled pending frozen candidate selection. The future learning decoder
+was preregistered at +/-0.15 rad after offline measured successful route effects
+reached -0.126497 / +0.102150 rad relative to guide plus profile offset. These
+are command effects, not fabricated historical offset requests. Native motor
+rate, acceleration, ROM and torque bounds remain authoritative. The offline BC
+driver validates causal receipts before admission; no actor/optimizer has run yet.

@@ -8,6 +8,10 @@ The [whole-route follow-up](docs/verification/macro2-followup-v1.md) is now
 separately approved at `75eda8e`. Its new account preserves protected evaluation
 capacity; native/controller outcomes will be recorded there. The closed-cycle
 results below remain historical and are not reset by this approval.
+The follow-up now has one qualified BASE 2 ms no-reset four-transfer motor-owner
+run (89.202 mm actual pelvis rise). It is a nonlearning hybrid, not yet a
+changed-profile/1 ms qualification or a learned-policy improvement. Its new
+case/learning paths remain conditional on recorded qualification gates.
 
 **The active-runtime cycle is closed at 12/12 native starts; Macro 2 is incomplete.**
 This isolated branch preserves the frozen `b20be17` four-transfer reference-

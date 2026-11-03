@@ -327,6 +327,32 @@ class QualityMeterTests(unittest.TestCase):
         self.assertEqual(metrics["native_warning_count"]["max_abs"], 0.)
         json.dumps(result, allow_nan=False)
 
+    def test_applied_hand_load_evidence_does_not_invent_foot_contact_queries(self):
+        with self.meter.observe("source"):
+            self.interval()
+        source = self.meter.summary()["source"]
+        self.assertEqual(source["counts"]["applied_hand_load_checked_intervals"], 1)
+        self.assertEqual(source["contacts"]["applied"]["sampled_intervals"], 0)
+        states = {l: replace(s, load=1000.) for l, s in self.base.manager.states.items()}
+        with patch.object(self.base.manager, "fatigue_snapshot", return_value=states):
+            with self.meter.observe("actions"):
+                self.interval()
+        self.assertEqual(self.meter.summary()["actions"]["counts"].get("applied_hand_load_checked_intervals", 0), 0)
+
+    def test_filtered_native_jerk_keeps_source_to_action_history(self):
+        self.base.velocity[[6, 8]] = [1., -2.]
+        with self.meter.observe("source"):
+            self.interval()
+        with self.meter.observe("actions"):
+            self.interval()
+        alpha = -np.expm1(-.5 / .05)
+        first = alpha * np.array([2., -4.])
+        second = first * (1. - alpha)
+        result = self.meter.summary()
+        np.testing.assert_allclose(result["source"]["metrics"]["filtered_jerk_rad_s3"]["sum"], first / .5)
+        np.testing.assert_allclose(result["actions"]["metrics"]["filtered_jerk_rad_s3"]["sum"], (second - first) / .5)
+        self.assertEqual(result["actions"]["metrics"]["filtered_jerk_rad_s3"]["samples"], 1)
+
     def test_requested_clipping_and_native_at_limit_are_distinct(self):
         self.base.desired, self.base.applied = [11., -20.], [2., -20.]
         with self.meter.observe():

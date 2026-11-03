@@ -281,6 +281,16 @@ class CommandGuide:
                 b, _ = minimum_jerk(time - load_start, .2)
                 normal = canonical_geometry(env.scene.region(env.goal[1])).foot_surface_frame.normal
                 goal_position -= .0004 * b * np.asarray(normal)
+            if not peel:
+                target_name = ("site_" if limb.is_hand else "site_step_") + env.goal[1]
+                world_shift = candidate.site(target_name).xpos - self.base_data.site(target_name).xpos
+                if np.any(world_shift):
+                    begin = self.releases[self._index] if limb.is_hand else next(
+                        e["time_s"] for e in self.events[self._index] if e.get("phase") == "LIFT")
+                    end = self.captures[self._index] if limb.is_hand else next(
+                        e["time_s"] for e in self.events[self._index] if e.get("phase") == "LOAD")
+                    blend, _ = minimum_jerk(time - begin, max(end - begin, .02))
+                    goal_position += blend * world_shift
             if limb.is_hand and not peel:
                 capture = self.captures[self._index]
                 if capture is not None:

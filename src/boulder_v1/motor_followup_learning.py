@@ -15,7 +15,9 @@ Future runner contract:
   Pin this entire config in the supervisor request. No validation/test fitting.
 * whole_route_gate is {directory, files, physical_traincase}, an independently
   checked successful nonlearning route, not a boolean assertion. Its request must
-  pin world_config as well as the actual profile. That gate has NOT yet passed.
+  pin world_config and direct applied-hand-load coverage as well as the actual
+  profile. The first qualified BASE route predates these fields and is NOT an
+  admissible training gate/dataset; require fresh, unmodified receipts.
 * train_bc(job, budget) additionally requires explicit updates and seed. It never
   starts an environment, queries a teacher, or adds synthetic/noisy examples.
 * create_policy(job, budget, normalizer, action_abi) is the scratch initializer.
@@ -55,7 +57,7 @@ REQUIRED_FILES = frozenset(("request.json", "result.json", "supervisor.json",
 REQUEST_FIELDS = ("id", "kind", "config", "quota", "runtime_cap_s", "fingerprint", "sources", "producer_git",
                   "output", "authorization_sha256", "boot_id", "pool", "envs", "cpus", "artifact_cap_bytes",
                   "file_limit_bytes", "worker_file_limit", "proposal_sha256")
-DECODER = dict(kind="guide_anchor_plus_actual_profile_offset", offset_rad=.05,
+DECODER = dict(version="motor_followup_offset_v2", kind="guide_anchor_plus_actual_profile_offset", offset_rad=.15,
                actor_size=25, native_action_size=26, probability="Gaussian_latent_tanh_before_decoder",
                policy_period_s=.02, reference_rate_rad_s=.5, reference_acceleration_rad_s2=2.,
                projection="rate_request_then_owner_motor_knot", grip="deterministic_guide_not_learned")
@@ -174,9 +176,9 @@ def offset_labels(issued_hinges, guide_anchor, profile_offset, elapsed_s):
         ((issued_hinges, "issued hinges"), (guide_anchor, "guide anchor"), (profile_offset, "profile offset")))
     labels = (issued - anchor - offset) / DECODER["offset_rad"]
     mask = full_window_mask(elapsed_s)
-    if np.any(np.abs(labels[mask]) > 1. + 1e-6):
-        raise ValueError("Full-window observed effects exceed the declared offset decoder")
-    labels[mask] = np.clip(labels[mask], -1., 1.)
+    if np.any(np.abs(labels[mask]) > 1.):
+        maximum = float(np.abs(issued[mask] - anchor[mask] - offset[mask]).max())
+        raise ValueError(f"Full-window observed effects exceed decoder: {maximum!r} rad > {DECODER['offset_rad']!r} rad")
     if not np.isfinite(labels).all() or np.any(np.abs(labels) > np.finfo(np.float32).max):
         raise ValueError("Nonfinite/unrepresentable effect labels")
     return labels.astype(np.float32), mask
@@ -418,6 +420,8 @@ def _episode(directory, files, case, *, teacher=True):
                 or q.get("counts", {}).get("observed_unavailable_intervals") != 0
                 or not math.isclose(m["end_time_s"] - m["start_time_s"], n * dt, rel_tol=0., abs_tol=1e-9)):
             raise ValueError("Incomplete native/fatigue/clock coverage")
+        if _integer(q.get("counts", {}).get("applied_hand_load_checked_intervals"), "direct applied hand load count") != n:
+            raise ValueError(phase + ": incomplete direct applied hand load coverage")
         for field, cap in dict(unavailable_intervals=0, clock_errors=0, warning_count_max=0,
                 external_force_max_abs=0, root_actuation_max_abs=0, motor_violation_max_Nm=1e-8,
                 rom_violation_max_rad=1e-8, root_linear_speed_max_m_s=.1,
@@ -427,9 +431,16 @@ def _episode(directory, files, case, *, teacher=True):
                 raise ValueError("Invalid actual native metric: " + field)
         for epoch in ("applied", "endpoint"):
             contacts = q.get("contacts", {}).get(epoch, {})
-            if contacts.get("sampled_intervals") != n or any(contacts.get(k + "_fraction") != 1. for k in
-                    ("required_stance_valid", "feet_measurement_valid", "attached_hands_valid")):
-                raise ValueError("Missing actual applied/endpoint contact coverage")
+            sampled = _integer(contacts.get("sampled_intervals"), "actual foot query coverage")
+            if sampled > n or (epoch == "endpoint" or phase == "actions") and sampled != n:
+                raise ValueError("Missing actual applied/endpoint foot coverage")
+            for key in ("required_stance_valid", "feet_measurement_valid"):
+                if contacts.get(key + "_fraction") != (1. if sampled else None):
+                    raise ValueError("Invalid measured foot coverage/fraction")
+            # Applied hand loads are checked directly above, not inferred from
+            # the live FOOT-query bucket (whose hand fraction may be null).
+            if epoch == "endpoint" and contacts.get("attached_hands_valid_fraction") != 1.:
+                raise ValueError("Missing actual endpoint attached hand coverage")
         for field in ("hinge_velocity_rad_s", "fd_acceleration_rad_s2", "applied_torque_Nm",
                       "applied_native_qacc_rad_s2", "work_absolute_J", "work_positive_J", "work_negative_J",
                       "requested_torque_Nm", "commanded_torque_Nm", "command_limits_Nm", "requested_clipped",
@@ -548,7 +559,8 @@ def load_dataset(config):
 def _approved_job(job, budget):
     """Fail before Torch/model construction. This is not a substitute for dispatch."""
     if (job.get("proposal_sha256") != PROPOSAL_SHA256 or job.get("pool") != "training"
-            or job.get("kind") not in ("bc", "ppo") or getattr(budget, "job", None) != job
+            or job.get("kind") != "training" or job.get("config", {}).get("algorithm") not in ("bc", "ppo")
+            or getattr(budget, "job", None) != job
             or not callable(getattr(budget, "charge", None))):
         raise ValueError("Require an approved follow-up training job and its WorkerBudget")
     supervisor = budget.supervisor
@@ -569,7 +581,7 @@ def _approved_job(job, budget):
     if not isinstance(gate, dict) or not {"directory", "files", "physical_traincase"} <= set(gate):
         raise ValueError("Missing pinned whole-route qualification evidence")
     _episode(gate["directory"], gate["files"], gate["physical_traincase"], teacher=False)
-    if job["kind"] == "ppo":
+    if job["config"]["algorithm"] == "ppo":
         cases = job["config"]["collection_cases"]
         if not isinstance(cases, list) or not cases:
             raise ValueError("Require explicit PPO collection physical traincases")
@@ -638,9 +650,58 @@ def _policy_type():
 def create_policy(job, budget, normalizer, action_abi):
     _approved_job(job, budget)
     import torch
-    torch.set_num_threads(1)
+    from scripts.followup_budget import configure_torch
+    configure_torch(torch)
     torch.manual_seed(job["config"]["seed"])
     return _policy_type()(normalizer, action_abi).cpu()
+
+
+class CPUAdam:
+    """Fresh CPU Adam moments only; no torch.optim/Dynamo, files, or resume state.
+
+    This lazy real-Torch path is intentionally untested until a budgeted job.
+    The caller must charge immediately before step(), including failed attempts.
+    """
+    def __init__(self, parameters, lr=3e-4):
+        import torch
+        parameters = list(parameters)
+        self.groups = parameters if parameters and isinstance(parameters[0], dict) else [dict(params=parameters, lr=lr)]
+        self.state = {}
+        for group in self.groups:
+            group["params"] = list(group["params"])
+            group.setdefault("lr", lr)
+            if not math.isfinite(group["lr"]) or group["lr"] <= 0:
+                raise ValueError("Require positive Adam learning rate")
+            for p in group["params"]:
+                if p.device.type != "cpu" or p.dtype != torch.float32 or not torch.isfinite(p).all():
+                    raise ValueError("Adam requires finite float32 CPU parameters")
+
+    def zero_grad(self, set_to_none=True):
+        if set_to_none is not True:
+            raise ValueError("Use explicit set_to_none gradients")
+        for group in self.groups:
+            for p in group["params"]:
+                p.grad = None
+
+    def step(self):
+        import torch
+        with torch.no_grad():
+            for group in self.groups:
+                for p in group["params"]:
+                    grad = p.grad
+                    if grad is None:
+                        continue
+                    if grad.device.type != "cpu" or grad.is_sparse or not torch.isfinite(grad).all():
+                        raise ValueError("Adam requires finite dense CPU gradients")
+                    if p not in self.state:
+                        self.state[p] = [torch.zeros_like(p), torch.zeros_like(p), 0]
+                    mean, variance, step = self.state[p]
+                    step += 1
+                    self.state[p][2] = step
+                    mean.mul_(.9).add_(grad, alpha=.1)
+                    variance.mul_(.999).addcmul_(grad, grad, value=.001)
+                    denominator = variance.sqrt().div_(math.sqrt(1. - .999 ** step)).add_(1e-8)
+                    p.addcdiv_(mean, denominator, value=-group["lr"] / (1. - .9 ** step))
 
 
 def _step(torch, policy, optimizer, loss, budget, clip):
@@ -696,7 +757,7 @@ def load(path, expected_sha):
 def train_bc(job, budget):
     """Future offline CPU job only. No native success is inferred from imitation."""
     config = job["config"]
-    if job.get("kind") != "bc":
+    if job.get("kind") != "training" or config.get("algorithm") != "bc":
         raise ValueError("BC requires a BC reservation")
     updates = _integer(config["updates"], "BC updates", 1)
     if any(config.get(k, 0) != 0 for k in ("reference_augmentation", "noise_augmentation", "model_queries")):
@@ -716,7 +777,7 @@ def train_bc(job, budget):
     fit_labels = np.where(data["imitation"][:, None], data["labels"], 0.)
     x, labels, target = (torch.tensor(v, dtype=torch.float32, device="cpu") for v in (data["x"], fit_labels, returns))
     mask = torch.tensor(data["imitation"], dtype=torch.float32, device="cpu")
-    optimizer = torch.optim.Adam(policy.parameters(), lr=3e-4)
+    optimizer = CPUAdam(policy.parameters(), lr=3e-4)
     rng, history = np.random.default_rng(config["seed"]), []
     with torch.no_grad():
         initial = float((((policy.distribution(x).mean.tanh() - labels) ** 2).mean(-1) * mask).sum() / mask.sum())
@@ -747,7 +808,7 @@ def train_bc(job, budget):
         if not torch.equal(prediction, restored.distribution(x).mean.tanh()) or not torch.equal(value, restored.value(x)):
             raise ValueError("Checkpoint output roundtrip failed")
     return dict(complete=True, training=True, physical_success=False, phys_success=False, native_qualified=False,
-        kind="BC", optimizer_updates=budget.actual["optimizer_updates"] - before, native_steps=0,
+        kind="training", algorithm="bc", optimizer_updates=budget.actual["optimizer_updates"] - before, native_steps=0,
         checkpoint=str(path), policy_sha256=digest, metadata=metadata,
         imitation_diagnostics=dict(initial_mse=initial, final_mse=final, full_windows=int(mask.sum()), history=history),
         scope="Training-only imitation/value diagnostics, not native whole-route policy qualification")
@@ -756,7 +817,7 @@ def train_bc(job, budget):
 class PPOContinuation:
     """Future CPU learner. record/flush never step/reset an environment."""
     def __init__(self, policy, job, budget):
-        if job.get("kind") != "ppo":
+        if job.get("kind") != "training" or job.get("config", {}).get("algorithm") != "ppo":
             raise ValueError("PPO requires a PPO reservation")
         _approved_job(job, budget)
         import torch
@@ -764,7 +825,7 @@ class PPOContinuation:
             raise ValueError("CPU learner only")
         self.policy, self.budget, self.buffer, self.history = policy, budget, [], []
         self.collection_cases = json.loads(json.dumps(job["config"]["collection_cases"], allow_nan=False))
-        self.optimizer = torch.optim.Adam([
+        self.optimizer = CPUAdam([
             dict(params=list(policy.actor.parameters()) + [policy.log_std], lr=2e-6),
             dict(params=policy.critic.parameters(), lr=1e-4)])
         self.episode, self.last_next, self.last_time, self.closed, self.aborted = None, None, None, False, False

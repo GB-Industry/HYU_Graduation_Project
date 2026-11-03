@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU-only follow-up dispatcher. No learning, checkpoints, world variants or retries."""
+"""CPU-only follow-up native dispatcher. Training worlds only; no actors or retries."""
 import argparse
 from dataclasses import asdict, fields, replace
 import hashlib
@@ -67,8 +67,8 @@ def parser():
     result.add_argument("--pool", choices=("diagnostic", "training", "evaluation"), default="diagnostic")
     result.add_argument("--dt", type=float, choices=(.001, .002), default=.002)
     result.add_argument("--mode", choices=("hold", "first_foot", "route"))
-    result.add_argument("--world", choices=("train_nominal",), default="train_nominal",
-                        help="Only the unchanged nominal world is implemented; no held-out claim")
+    result.add_argument("--world", choices=("train_nominal", "train_bias", "train_lower"), default="train_nominal",
+                        help="Training worlds only; held-out dispatch requires frozen candidate selection")
     result.add_argument("--profile", default="train_baseline")
     result.add_argument("--guide", type=Path)
     result.add_argument("--tempo", type=float, default=1.)
@@ -86,8 +86,10 @@ def configuration(args, protocol):
         raise ValueError("Only check/baseline/native/teacher dispatch is implemented")
     if args.pool == "training":
         raise ValueError("Training pool is unavailable until the native collection interface is implemented")
-    if args.world != "train_nominal":
-        raise ValueError("World variation is not implemented")
+    if args.world not in ("train_nominal", "train_bias", "train_lower"):
+        raise ValueError("Only declared training worlds are enabled before frozen evaluation")
+    if args.profile.startswith(("test_", "validation_")):
+        raise ValueError("Held-out profiles require a frozen evaluation protocol")
     mode = args.mode or ("route" if args.kind == "baseline" else "hold")
     horizon = 60. if mode == "route" else 16.
     if type(args.decisions) is not int or not 1 <= args.decisions <= round(horizon * 50) + 4:
@@ -111,11 +113,13 @@ def configuration(args, protocol):
         raise ValueError("Guides apply only to native/teacher first_foot or route probes")
     if args.kind == "teacher" and args.guide is None:
         raise ValueError("Teacher collection requires a pinned guide")
-    if args.kind == "baseline" and (mode != "route" or args.profile != "train_baseline" or scales or args.seed != 101):
+    if args.kind == "baseline" and (mode != "route" or args.profile != "train_baseline" or scales or args.seed != 101
+            or args.world != "train_nominal"):
         raise ValueError("Frozen baseline is physically unchanged BASE nominal route only (deterministic seed 101)")
     if args.kind == "check" and args.profile_cpu:
         raise ValueError("CPU profiling is for actual reproduction/probes, not nonphysical checks")
     return dict(pool=args.pool, dt=args.dt, mode=mode, world=args.world, profile=args.profile,
+        world_config=protocol["worlds_fixed_independently_of_profile"][args.world],
         profile_scales=scales, episode_s=horizon, decisions=args.decisions, seed=args.seed,
         tempo=float(args.tempo), support_feedback=args.support_feedback,
         cartesian_feedback=args.cartesian_feedback, landing_load=args.landing_load,
@@ -339,6 +343,8 @@ def probe(job, budget):
     import numpy as np
     from unittest.mock import patch
     from boulder_v1.motor_env import MotorEnv
+    from boulder_v1 import motor_env as owner_module
+    from boulder_v1.motor_cases import case_fixture
     from boulder_v1.motor_skill import MotorSkillSpec
     from boulder_v1.motor_teacher import CommandGuide
     from boulder_v1.schema import ClimberProfile
@@ -355,10 +361,15 @@ def probe(job, budget):
             cartesian_feedback=config["cartesian_feedback"], landing_load=config["landing_load"],
             event_guidance=config["event_guidance"])
         guide.source_clearance = config["source_clearance"]
-    env = MotorEnv(budget=budget, profile=profile, spec=MotorSkillSpec(
-        timestep_s=config["dt"], episode_s=config["episode_s"]), mode=config["mode"],
-        record_intervals=False, interrupt_on_move=config["mode"] == "route",
-        feedforward_provider=None if guide is None else guide.feedforward)
+    # The fixed case world is compiled before source admission, never relocated
+    # to the current profile. Existing frozen fixture/controller code is untouched.
+    with patch.object(owner_module, "make_natural_fixture", side_effect=lambda *args, **kwargs:
+            case_fixture(config["profile"], config["world"], config["dt"])):
+        env = MotorEnv(budget=budget, profile=profile, spec=MotorSkillSpec(
+            timestep_s=config["dt"], episode_s=config["episode_s"]), mode=config["mode"],
+            record_intervals=False, interrupt_on_move=config["mode"] == "route",
+            feedforward_provider=None if guide is None else guide.feedforward)
+    profile = env.profile
 
     recorder, audit, meter = SparseRecorder(env), _AuditSession(env), QualityMeter(env)
     rows, transitions = [], []
@@ -429,7 +440,7 @@ def probe(job, budget):
         native_steps=audit._native_steps, fatigue_updates=audit._updates, recorder_steps=recorder.step_calls,
         physical_metrics=recorder.physical_summary(), quality=meter.summary(), decisions=rows,
         events=getattr(env, "events", []), causal_transition_count=len(transitions), profile=asdict(profile),
-        guide_scope=None if guide is None else guide.scope, native_state_adoption=False, training=False,
+         guide_scope=None if guide is None else guide.scope, native_state_adoption=False, training=False,
         guide_context_scope="Nominal guide anchor and physical profile offset, not Cartesian/seam-corrected issued requests; issued_q_ref/issued_qd_ref are actual owner fields",
         scope="Nonlearning all-25-hinge motor owner; HOLD/first_foot are not route success"))
     problems = physical_problems(result, config)
@@ -533,8 +544,8 @@ def worker(request):
             if problems:
                 result.update(complete=False, hold_success=False, foot_success=False, climb_success=False)
         verify_inputs(job)
-        result.update(sources_unchanged=True, producer_git=job["producer_git"], world="train_nominal",
-            world_variation_implemented=False, heldout_claim=False, training=False)
+        result.update(sources_unchanged=True, producer_git=job["producer_git"], world=job["config"]["world"],
+            world_variation_implemented=job["config"]["world"] != "train_nominal", heldout_claim=False, training=False)
         json.dumps(result, allow_nan=False)  # Serialization failures must precede counter sealing/final receipts.
     except BaseException as exc:
         failure = dict(complete=False, physical_success=False, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
