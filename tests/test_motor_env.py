@@ -678,6 +678,7 @@ class MotorEnvTests(unittest.TestCase):
         self.admit_stub_source(env)
         guide = CommandGuide.__new__(CommandGuide)
         guide.event_guidance = False
+        guide.refine_hand = False
         guide.base_model = env.model
         guide.base_data = mujoco.MjData(env.model)
         guide.landing_load = False
@@ -933,5 +934,28 @@ class MotorEnvTests(unittest.TestCase):
             and any(part in name for part in ("shoulder", "elbow", "wrist"))]
         expected = np.clip(8. * (target - np.asarray(env.q_ref)[env._qi]), -1., 1.)
         np.testing.assert_allclose(action[indices], expected[indices], rtol=0., atol=2e-8)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
+        self.assertEqual((env.q_ref, env.qd_ref), history)
+
+    def test_hand_refinement_uses_bounded_accepted_history_without_adopting_a_pose(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index = 1
+        env._released = env._separated = True
+        guide = self.guide(event_guidance=False)
+        guide.refine_hand = True
+        guide.base_model, guide.base_data = env.model, mujoco.MjData(env.model)
+        guide.full_pose = np.tile(np.asarray(env.q_ref), (len(guide.times), 1))
+        guide.source_clearance = 0.
+        guide.time(env)
+        target = np.asarray(env.q_ref)[env._qi].copy()
+        accepted = np.asarray(env.q_ref).copy()
+        accepted[int(env.model.joint("right_shoulder_pitch").qposadr[0])] += .15
+        env.q_ref = tuple(accepted)
+        state, history = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref)
+        corrected = guide.correct_world_targets(env, target, 4.)
+        arm = [i for i, name in enumerate(env._names) if name.startswith("right_")
+            and any(part in name for part in ("shoulder", "elbow", "wrist"))]
+        self.assertLessEqual(np.max(np.abs(corrected[arm] - accepted[env._qi][arm])), .1 + 1e-12)
         self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
         self.assertEqual((env.q_ref, env.qd_ref), history)

@@ -252,3 +252,53 @@ updates; without optimizer state or final receipts they are not exact training
 restart/qualification checkpoints. These additions do not backfill either lost
 attempt. Partial-recording and dispatcher/owner/case/learning checks pass 176
 guarded nonphysical tests. The budget suites separately pass 90 lightweight tests.
+
+## Reconciled Continuation
+
+Committed fix `7a0065a` explicitly reconciles the two accounting-lock attempts
+through append-only receipt `803d4dee2c5f4f008a17a74027959a0f`; the exclusive
+JSON copy is `reconciliation-803d4dee2c5f4f008a17a74027959a0f.json` in the
+same account, SHA256
+`c36222eb76be7d6aaf7c9537f2c1f81063dedf2d95e9eeff26d5ee0d61d32829`.
+All original supervisor bytes and ALL count/runtime/CPU/artifact/attempt totals
+remain unchanged. Original PID/start identities and token processes are proved
+dead; the companion link is explicitly bounded cohort inference, not a claim
+to have directly observed the signal sender. Only the accounting-availability
+halt is cleared; neither actual resource caps nor old accounts are reset.
+
+The first resumed job runs alone: BC `2a974b798ed3424785e1866eb0cd4ef4` completes
+12,000 ACTUAL optimizer calls in 84.602 s, with finite-gradient/weights checks
+and exact checkpoint output roundtrip. Full-window imitation MSE decreases from
+0.0218038 to 0.00000911524 on this single BASE route; that is fitting, not native
+policy success or capability adaptation. The 12,000 unknown upper charges from
+the interrupted run remain ADDITIONAL, never relabeled as confirmed calls.
+Checkpoint SHA256 is
+`5549f7dde17b9fd4dc77f3b3cc4eb328c3bca99cde15de1ebd5624fe76c9d102`.
+
+Then BASE teacher `9925b57bfd634279979a92bdafcd7af5` succeeds at 1 ms:
+46,955 matching native/fatigue intervals, four actual ready transfers, measured
+89.199520 mm pelvis rise and empty physical problems. It charges 1,185.735 s.
+Thus the new nonlearning whole route is now qualified for BASE at BOTH clocks,
+not only the frozen controller. Its provisional partial stream is retained
+alongside the complete normal recording; it is never substituted for success
+evidence. Changed-morphology whole-route success remains unresolved.
+
+Frozen learned-policy validation now has a separate driver and atomic reserved-
+start subcaps (12 validation / 30 held-out / six known), within the existing
+protected 48. The initial driver only exposes validation on training-bank cases;
+it refuses partial/failed checkpoints, never deserializes actors in the launcher,
+and uses no teacher Cartesian correction for learned action selection. Shared
+native-pose support feedback and deterministic grip events remain nonlearning.
+No frozen policy has yet passed native validation at this source freeze.
+
+The next morphology candidate optionally takes the hand's single bounded
+Jacobian step from ACCEPTED reference history, rather than restarting from the
+nominal guide pose each decision. This allows iterative local error reduction
+across real control decisions instead of a repeated nonlinear residual near the
+1 mm capture gate. It neither adopts scratch/native poses nor relaxes capture,
+ROM, actuator or motion bounds. Default BASE behavior is unchanged until that
+option is explicitly selected and physically qualified.
+
+The frozen-evaluation/refinement source freeze passes 203 guarded nonphysical
+checks. Stage-cap admission also passes separate lightweight atomic-reservation
+tests. Those checks do not execute actors or qualify the optional hand revision.

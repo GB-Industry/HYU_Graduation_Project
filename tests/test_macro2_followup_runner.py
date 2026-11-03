@@ -142,6 +142,13 @@ class FollowupRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.config("--kind", "baseline", "--world", "train_bias")
 
+    def test_hand_refinement_is_an_explicit_teacher_option(self):
+        with self.assertRaises(ValueError):
+            self.config("--kind", "teacher", "--mode", "route", "--guide", "unused", "--refine-hand")
+        config = self.config("--kind", "teacher", "--mode", "route", "--guide", "unused",
+            "--refine-hand", "--cartesian-feedback")
+        self.assertTrue(config["refine_hand"])
+
     def test_resource_quotas_include_source_and_separate_tags_from_pools(self):
         for dt in (.001, .002):
             for mode, horizon in (("hold", 16), ("first_foot", 16), ("route", 60)):

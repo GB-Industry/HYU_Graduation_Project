@@ -40,9 +40,12 @@ def rate_request(position, velocity, target, *, dt, steps):
 
 class CommandGuide:
     def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False,
-                 cartesian_feedback=False, expected_bundle=None, landing_load=False, event_guidance=False):
+                 cartesian_feedback=False, expected_bundle=None, landing_load=False, event_guidance=False,
+                 refine_hand=False):
         if type(event_guidance) is not bool:
             raise TypeError("event_guidance must be boolean")
+        if type(refine_hand) is not bool:
+            raise TypeError("refine_hand must be boolean")
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
@@ -76,6 +79,7 @@ class CommandGuide:
         self.cartesian_feedback = cartesian_feedback
         self.landing_load = landing_load
         self.event_guidance = event_guidance
+        self.refine_hand = refine_hand
         self.source_clearance = 0.
         self._touch_start, self._touch_index = None, None
         if cartesian_feedback:
@@ -96,6 +100,8 @@ class CommandGuide:
         if cartesian_feedback:
             self.scope += "; detached-hand reference clearance 15mm near source, fading over 40..80mm tangential distance"
         self.scope += "; free-hand reference servo 4/s with unchanged native rate/acceleration bounds"
+        if refine_hand:
+            self.scope += "; one hand Jacobian step from accepted moving reference, not restarted nominal pose"
         self._index, self._start = None, None
         self._source_offset = None
         self._owner = self._source_reference = None
@@ -249,7 +255,6 @@ class CommandGuide:
             q = int(model.joint(name).qposadr[0])
             candidate.qpos[q] = env.data.qpos[q]
         candidate.eq_active[:] = False
-        mujoco.mj_forward(model, candidate)
         tasks = [env.goal[0]]
         joint_ids = []
         errors, jacobians = [], []
@@ -259,6 +264,10 @@ class CommandGuide:
                 else ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"))
             joint_ids.extend(model.joint(side + "_" + suffix).id for suffix in suffixes)
         vi, qi = model.jnt_dofadr[joint_ids], model.jnt_qposadr[joint_ids]
+        refining = self.refine_hand and env.goal[0].is_hand
+        if refining:
+            candidate.qpos[qi] = np.asarray(env.q_ref)[qi]
+        mujoco.mj_forward(model, candidate)
         for limb in tasks:
             name = limb.value.lower()
             site = candidate.site(name + "_site")
@@ -320,7 +329,10 @@ class CommandGuide:
         corrected = target.copy()
         motor_indices = {int(q): i for i, q in enumerate(env._qi)}
         for q, change in zip(qi, delta):
-            corrected[motor_indices[int(q)]] += change
+            if refining:
+                corrected[motor_indices[int(q)]] = candidate.qpos[q] + change
+            else:
+                corrected[motor_indices[int(q)]] += change
         return corrected
 
     def feedforward(self, env, endpoint):

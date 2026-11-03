@@ -35,6 +35,7 @@ AUTH_ID = "macro2-whole-route-followup-v1"
 STARTING_COMMIT = "75eda8ec9701b92a092544b6c97085121d07ecdc"
 COUNTERS, FINAL = base.COUNTERS, base.FINAL
 POOLS = {"diagnostic": 32, "training": 80, "evaluation": 48}
+EVALUATION_STAGES = {"validation": 12, "heldout": 30, "known": 6}
 MAXIMA = dict(jobs=128, training_jobs=12, native_episode_starts=160,
     policy_decisions=300000, native_intervals=3000000, optimizer_updates=100000,
     aggregate_runtime_s=86400, aggregate_cpu_s=172800, artifact_bytes=10 * 1024**3,
@@ -347,6 +348,16 @@ class Supervisor(base.Supervisor):
             active = [j for j in jobs if j["state"] not in FINAL]
             if status["halt_reason"] or any(j["state"] == "uncertain" for j in jobs):
                 raise RuntimeError("Account halted or uncertain exposure unreconciled")
+            if pool == "evaluation" and not self.rules.get("unit_test_only"):
+                stage = config.get("evaluation_stage")
+                if not isinstance(stage, str) or stage not in EVALUATION_STAGES:
+                    raise ValueError("Real evaluation pool requires explicit validation/heldout/known evaluation_stage")
+                evaluation = [j for j in jobs if j["pool"] == "evaluation"]
+                if any(j["config"].get("evaluation_stage") not in EVALUATION_STAGES for j in evaluation):
+                    raise RuntimeError("Historical evaluation stage missing/invalid; no silent reassignment")
+                spent = sum(j["quota"]["episodes"] for j in evaluation if j["config"]["evaluation_stage"] == stage)
+                if spent + quota["episodes"] > EVALUATION_STAGES[stage]:
+                    raise RuntimeError("Evaluation stage native-start limit: " + stage)
             if len(active) >= self.rules["max_workers"]:
                 raise RuntimeError("Worker reservation limit")
             if sum(j["envs"] for j in active) + envs > self.rules["max_envs"]:

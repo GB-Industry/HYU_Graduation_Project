@@ -1,7 +1,8 @@
 """Preparatory whole-route BC/PPO API; importing this module never imports Torch.
 
 No learning or qualification is performed by import or by the pure helpers.
-The real actor/optimizer paths are UNTESTED until an approved, budgeted job.
+Real actor/optimizer checks belong to approved, supervised jobs; importing this
+module or passing its pure tests is not numerical or physical qualification.
 
 Future runner contract:
 * Install worker limits/guards first. Use the new supervised training pool, with

@@ -75,7 +75,7 @@ def parser():
     result.add_argument("--decisions", type=int, default=100,
                         help="1..horizon*50+4; HOLD/LF horizon 16 s, route 60 s")
     result.add_argument("--seed", type=int, default=101)
-    for flag in ("support-feedback", "cartesian-feedback", "landing-load", "event-guidance", "profile-cpu"):
+    for flag in ("support-feedback", "cartesian-feedback", "landing-load", "event-guidance", "profile-cpu", "refine-hand"):
         result.add_argument("--" + flag, action="store_true")
     result.add_argument("--source-clearance", type=float, default=0.)
     return result
@@ -104,11 +104,13 @@ def configuration(args, protocol):
         raise ValueError("Seed must be an integer within 0..2**32-1")
     scales = profile_scales(args.profile, protocol)
     guided = (args.support_feedback or args.cartesian_feedback or args.landing_load
-              or args.event_guidance or args.source_clearance or args.tempo != 1.)
+              or args.event_guidance or args.source_clearance or args.tempo != 1. or args.refine_hand)
     if guided and args.guide is None:
         raise ValueError("Guide options require --guide")
     if args.source_clearance and not args.cartesian_feedback or args.landing_load and not args.cartesian_feedback:
         raise ValueError("Landing load/source clearance require --cartesian-feedback")
+    if args.refine_hand and not args.cartesian_feedback:
+        raise ValueError("Hand refinement requires --cartesian-feedback")
     if args.guide is not None and (mode == "hold" or args.kind not in ("native", "teacher")):
         raise ValueError("Guides apply only to native/teacher first_foot or route probes")
     if args.kind == "teacher" and args.guide is None:
@@ -124,7 +126,7 @@ def configuration(args, protocol):
         tempo=float(args.tempo), support_feedback=args.support_feedback,
         cartesian_feedback=args.cartesian_feedback, landing_load=args.landing_load,
         source_clearance=float(args.source_clearance), event_guidance=args.event_guidance,
-        profile_cpu=args.profile_cpu, heldout_claim=False)
+        profile_cpu=args.profile_cpu, refine_hand=args.refine_hand, heldout_claim=False)
 
 
 def resources(kind, config):
@@ -395,7 +397,7 @@ def probe(job, budget):
         guide = CommandGuide(config["guide"], expected_sha256=config["guide_sha256"],
             expected_bundle=config["guide_files"], tempo=config["tempo"], support_feedback=config["support_feedback"],
             cartesian_feedback=config["cartesian_feedback"], landing_load=config["landing_load"],
-            event_guidance=config["event_guidance"])
+            event_guidance=config["event_guidance"], refine_hand=config.get("refine_hand", False))
         guide.source_clearance = config["source_clearance"]
     # The fixed case world is compiled before source admission, never relocated
     # to the current profile. Existing frozen fixture/controller code is untouched.

@@ -723,6 +723,72 @@ class FollowupBudgetTests(unittest.TestCase):
         self.assertEqual(status["pool_native_starts"]["diagnostic"], 1)
         self.assertEqual(status["evaluation_protected_remainder"], account.ESCROW)
 
+    def test_real_evaluation_requires_explicit_stage_without_reassigning_history(self):
+        self.real_fixture()
+        for stage in (None, "", "training", "validation_selection", True, []):
+            with self.subTest(stage=stage), self.assertRaisesRegex(ValueError, "evaluation_stage"):
+                self.supervisor.reserve("evaluation", {"evaluation_stage": stage}, quota(episodes=1),
+                    5, pool="evaluation", envs=1, frozen_sources={})
+        self.assertEqual(self.supervisor.status()["attempts"], 0)
+        # A diagnostic tag is NOT an independent evaluation stage or allocation.
+        job = self.reserve(quota(episodes=1, evaluation=1), kind="native")
+        self.supervisor.cancel(job["id"])
+        with self.supervisor.db() as db:
+            live = self.supervisor._jobs(db)[0]
+            live["pool"] = "evaluation"
+            self.supervisor._put(db, live)
+        before = self.raw_account()
+        with self.assertRaisesRegex(RuntimeError, "no silent reassignment"):
+            self.supervisor.reserve("evaluation", {"evaluation_stage": "validation"}, quota(episodes=1),
+                5, pool="evaluation", envs=1, frozen_sources={})
+        self.assertEqual(before, self.raw_account())
+
+    def test_evaluation_stage_caps_count_reserved_not_actual_and_never_refund(self):
+        self.real_fixture()
+        self.assertEqual(account.EVALUATION_STAGES, dict(validation=12, heldout=30, known=6))
+        for stage, cap in account.EVALUATION_STAGES.items():
+            job = self.supervisor.reserve("evaluation", {"evaluation_stage": stage}, quota(episodes=cap),
+                5, pool="evaluation", envs=1, frozen_sources={})
+            self.supervisor.cancel(job["id"])
+            self.assertEqual(self.supervisor.get(job["id"])["charged_counts"]["episodes"], cap)
+            before = self.raw_account()
+            with self.assertRaisesRegex(RuntimeError, "stage native-start limit: " + stage):
+                self.supervisor.reserve("evaluation", {"evaluation_stage": stage, "another": True}, quota(episodes=1),
+                    5, pool="evaluation", envs=1, frozen_sources={})
+            self.assertEqual(before, self.raw_account())
+        self.assertEqual(self.supervisor.status()["pool_native_starts"]["evaluation"], 48)
+        self.assertEqual(account.ESCROW, dict(episodes=48, native_intervals=1600000, runtime_s=39600))
+
+    def test_evaluation_stage_last_slot_is_atomic_across_writers(self):
+        self.real_fixture()
+        job = self.supervisor.reserve("evaluation", {"evaluation_stage": "validation", "case": 0}, quota(episodes=11),
+            5, pool="evaluation", envs=1, frozen_sources={})
+        self.supervisor.cancel(job["id"])
+        def reserve(case):
+            try:
+                return self.supervisor.reserve("evaluation", {"evaluation_stage": "validation", "case": case},
+                    quota(episodes=1), 5, pool="evaluation", envs=1, frozen_sources={})
+            except RuntimeError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(reserve, (1, 2)))
+        self.assertEqual(sum(isinstance(row, dict) for row in outcomes), 1)
+        self.assertEqual(sum("stage native-start limit" in row for row in outcomes if isinstance(row, str)), 1)
+        self.assertEqual(self.supervisor.status()["pool_native_starts"]["evaluation"], 12)
+
+    def test_unknown_evaluation_exposure_retains_full_stage_charge(self):
+        self.real_fixture()
+        job = self.supervisor.reserve("evaluation", {"evaluation_stage": "validation"},
+            quota(episodes=12, native_intervals=1000, evaluation=12), 8,
+            pool="evaluation", envs=1, frozen_sources={})
+        final = self.lock_failure(job=job)
+        self.assertEqual(final["charged_counts"], job["quota"])
+        self.reconcile([final])
+        with self.assertRaisesRegex(RuntimeError, "stage native-start limit"):
+            self.supervisor.reserve("evaluation", {"evaluation_stage": "validation", "case": 2}, quota(episodes=1),
+                5, pool="evaluation", envs=1, frozen_sources={})
+        self.assertEqual(self.supervisor.status()["pool_native_starts"]["evaluation"], 12)
+
     def test_evaluation_closed_actual_plus_open_reservations_not_original_quota(self):
         job = self.reserve(quota(episodes=2, native_intervals=1000), pool="evaluation", cap=20)
         pending = self.supervisor.status()["evaluation_protected_remainder"]
