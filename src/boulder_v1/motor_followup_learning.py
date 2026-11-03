@@ -38,6 +38,10 @@ The integrating runner must match checkpoint action_abi to its compiled model,
 pin request world_config to the actually constructed world, and preserve the
 supervisor/source receipts. Never treat this module as a dispatcher/authority.
 Training receipts are imitation diagnostics, NOT native policy qualification.
+V3 delegates source/preparation to the shared nominal guide. Actual separation
+authority gates all 25 offsets; previous_action is retained as provenance but
+excluded from learned features. BC fits full-authority/full-window effects only;
+all real returns remain value targets. V2 evidence needs its archived source.
 """
 from dataclasses import dataclass
 import hashlib
@@ -58,10 +62,45 @@ REQUIRED_FILES = frozenset(("request.json", "result.json", "supervisor.json",
 REQUEST_FIELDS = ("id", "kind", "config", "quota", "runtime_cap_s", "fingerprint", "sources", "producer_git",
                   "output", "authorization_sha256", "boot_id", "pool", "envs", "cpus", "artifact_cap_bytes",
                   "file_limit_bytes", "worker_file_limit", "proposal_sha256")
-DECODER = dict(version="motor_followup_offset_v2", kind="guide_anchor_plus_actual_profile_offset", offset_rad=.15,
+DECODER = dict(version="motor_followup_offset_v3", kind="guide_anchor_plus_actual_profile_offset", offset_rad=.15,
                actor_size=25, native_action_size=26, probability="Gaussian_latent_tanh_before_decoder",
                policy_period_s=.02, reference_rate_rad_s=.5, reference_acceleration_rad_s2=2.,
+               phase_authority=dict(goal="argmax_onehot_goal_limb", source_contact_column=0, separated_column=3,
+                   timer_column=0, zero_until_s=.1, full_at_s=.3, ramp="C2_quintic", hinges="all25_same_scalar"),
+               feature_mask=dict(excluded=["previous_action"], reason="held_rate_effect_equivalence"),
+               imitation="full_window_and_authority_one_only; source_prep_not_learned",
                projection="rate_request_then_owner_motor_knot", grip="deterministic_guide_not_learned")
+LOGP_REPLAY_TOLERANCE = .002  # Float32 reduction of 25 small-sigma request terms.
+
+
+def phase_authority(obs):
+    """Actual designated-limb separation, never a guide clock or LF-only mask."""
+    goal = _real(obs["goal_limb"], (4,), "goal limb")
+    state = _real(obs["contact_state"], (4, 4), "actual contact state")
+    timers = _real(obs["contact_timers"], (4, 2), "actual contact timers")
+    valid = _real(obs["measurement_valid"], (4,), "measurement availability")
+    if (not np.isin(goal, (0., 1.)).all() or goal.sum() != 1.
+            or not np.isin(state, (0., 1.)).all() or np.any(timers < 0.)
+            or not np.isin(valid, (0., 1.)).all()):
+        raise ValueError("Invalid actual goal/contact/timer flags")
+    limb = int(goal.argmax())
+    if valid[limb] != 1.:
+        raise ValueError("Designated contact measurement unavailable")
+    if state[limb, 0] == 1. or state[limb, 3] != 1.:
+        return 0.
+    if timers[limb, 0] <= .1 + 1e-7:
+        return 0.  # Preserve the native-clock endpoint after float32 observation rounding.
+    s = float(np.clip((timers[limb, 0] - .1) / .2, 0., 1.))
+    if timers[limb, 0] >= .3 - 1e-7:
+        return 1.
+    return s ** 3 * (10. - 15. * s + 6. * s * s)
+
+
+def feature_mask():
+    """Request-history equivalence must not create a learned physical dependency."""
+    values = {k: np.ones(s) for k, s in OBSERVATION_SHAPES.items()}
+    values["previous_action"][...] = 0.
+    return flatten(values)
 
 
 def _real(value, shape, name):
@@ -138,7 +177,8 @@ class Normalizer:
             value.flags.writeable = False
             object.__setattr__(self, key, value)
         if (np.any(self.scale <= 0) or np.any(self.units <= 0)
-                or not np.isin(self.feature_mask, (0., 1.)).all()):
+                or not np.isin(self.feature_mask, (0., 1.)).all()
+                or np.any(self.feature_mask[feature_mask() == 0.] != 0.)):
             raise ValueError("Invalid frozen normalization")
 
     @classmethod
@@ -149,7 +189,7 @@ class Normalizer:
             raise ValueError("Require training-only observation rows")
         x = _real(x, (len(x), len(units)), "training observations") / units
         spread = x.std(0)
-        return cls(x.mean(0), np.maximum(spread, .05), units, (spread >= 1e-6).astype(float))
+        return cls(x.mean(0), np.maximum(spread, .05), units, (spread >= 1e-6) * feature_mask())
 
     def transform(self, x):
         x = np.asarray(x)
@@ -170,13 +210,18 @@ def full_window_mask(elapsed_s, period_s=.02):
     return elapsed >= period_s - 1e-12
 
 
-def offset_labels(issued_hinges, guide_anchor, profile_offset, elapsed_s):
+def offset_labels(issued_hinges, guide_anchor, profile_offset, elapsed_s, *, authorities=None):
     """Actual next-issued effects, NOT historical actor requests. Keep partial returns."""
     n = len(elapsed_s)
     issued, anchor, offset = (_real(v, (n, 25), k) for v, k in
         ((issued_hinges, "issued hinges"), (guide_anchor, "guide anchor"), (profile_offset, "profile offset")))
     labels = (issued - anchor - offset) / DECODER["offset_rad"]
     mask = full_window_mask(elapsed_s)
+    if authorities is not None:
+        authority = _real(authorities, (n,), "actual phase authorities")
+        if np.any((authority < 0.) | (authority > 1.)):
+            raise ValueError("Phase authority outside [0, 1]")
+        mask &= authority == 1.  # Never divide by a tiny ramp or fit source prep.
     if np.any(np.abs(labels[mask]) > 1.):
         maximum = float(np.abs(issued[mask] - anchor[mask] - offset[mask]).max())
         raise ValueError(f"Full-window observed effects exceed decoder: {maximum!r} rad > {DECODER['offset_rad']!r} rad")
@@ -277,7 +322,7 @@ def decode_request(obs, request, guide_anchor, profile_offset, *, grip_request, 
     if np.any(np.abs(request) > 1.) or type(grip_request) not in (int, float) or grip_request not in (-1., 0., 1.):
         raise ValueError("Invalid actor request or deterministic grip")
     target = (_real(guide_anchor, (25,), "guide anchor") + _real(profile_offset, (25,), "profile offset")
-              + DECODER["offset_rad"] * request)
+              + DECODER["offset_rad"] * phase_authority(obs) * request)
     action = rate_request(obs["reference_position"], obs["reference_velocity"], target, dt=dt, steps=steps)
     action[-1] = grip_request
     return action.astype(np.float32)
@@ -531,9 +576,10 @@ def _episode(directory, files, case, *, teacher=True):
                        ("guide_time_s", "guide_anchor", "profile_offset"))):
             raise ValueError("Causal row is not an actual measured teacher command")
     x = np.stack([flatten({k: arrays["obs__" + k][i] for k in KEYS}) for i in range(n)])
-    labels, imitation = (offset_labels(arrays["issued_q_ref"][:, qi], arrays["guide_anchor"], arrays["profile_offset"], arrays["elapsed_s"])
+    authority = np.array([phase_authority({k: arrays["obs__" + k][i] for k in KEYS}) for i in range(n)])
+    labels, imitation = (offset_labels(arrays["issued_q_ref"][:, qi], arrays["guide_anchor"], arrays["profile_offset"], arrays["elapsed_s"], authorities=authority)
                          if teacher else (None, None))
-    return dict(x=x, labels=labels, imitation=imitation, arrays=arrays, action_abi=abi,
+    return dict(x=x, labels=labels, imitation=imitation, authority=authority, arrays=arrays, action_abi=abi,
                 provenance=dict(directory=str(directory), files=files, physical_traincase=case, producer_git=request["producer_git"]))
 
 
@@ -548,12 +594,12 @@ def load_dataset(config):
     abi = episodes[0]["action_abi"]
     if any(e["action_abi"] != abi for e in episodes):
         raise ValueError("Episode action ABIs differ")
-    result = {k: np.concatenate([e[k] for e in episodes]) for k in ("x", "labels", "imitation")}
+    result = {k: np.concatenate([e[k] for e in episodes]) for k in ("x", "labels", "imitation", "authority")}
     result["arrays"] = {k: np.concatenate([e["arrays"][k] for e in episodes]) for k in episodes[0]["arrays"]}
     result.update(episode_ids=np.concatenate([np.full(len(e["x"]), i, dtype=np.int64) for i, e in enumerate(episodes)]),
                   provenance=[e["provenance"] for e in episodes], action_abi=abi)
     if not result["imitation"].any():
-        raise ValueError("No full command windows for imitation")
+        raise ValueError("No full-window/full-authority rows for imitation")
     return result
 
 
@@ -617,8 +663,10 @@ def _policy_type():
             self.actor = nn.Sequential(nn.Linear(width, 64, device="cpu"), nn.Tanh(), nn.Linear(64, 64, device="cpu"),
                                        nn.Tanh(), nn.Linear(64, 25, device="cpu"))
             self.critic = nn.Sequential(nn.Linear(width, 64, device="cpu"), nn.Tanh(), nn.Linear(64, 64, device="cpu"),
-                                        nn.Tanh(), nn.Linear(64, 1, device="cpu"))
-            self.log_std = nn.Parameter(torch.full((25,), math.log(.1), device="cpu"))
+                                         nn.Tanh(), nn.Linear(64, 1, device="cpu"))
+            nn.init.zeros_(self.actor[-1].weight)
+            nn.init.zeros_(self.actor[-1].bias)
+            self.log_std = nn.Parameter(torch.full((25,), math.log(.01), device="cpu"))
 
         def features(self, x):
             if x.device.type != "cpu" or not torch.isfinite(x).all():
@@ -784,10 +832,11 @@ def train_bc(job, budget):
         initial = float((((policy.distribution(x).mean.tanh() - labels) ** 2).mean(-1) * mask).sum() / mask.sum())
     for update in range(updates):
         idx = torch.tensor(rng.choice(len(x), size=min(128, len(x)), replace=False), device="cpu")
-        error = (policy.distribution(x[idx]).mean.tanh() - labels[idx]).square().mean(-1)
-        actor_loss = (error * mask[idx]).sum() / mask[idx].sum().clamp(min=1.)
         value_loss = (policy.value(x[idx]) - target[idx]).square().mean()
-        _step(torch, policy, optimizer, actor_loss + .1 * value_loss, budget, 1.)
+        active = idx[mask[idx].bool()]
+        actor_loss = None if not len(active) else (policy.distribution(x[active]).mean.tanh() - labels[active]).square().mean()
+        loss = .1 * value_loss if actor_loss is None else actor_loss + .1 * value_loss
+        _step(torch, policy, optimizer, loss, budget, 1.)
         if (update + 1) % 1000 == 0 and update + 1 < updates:
             save(Path(job["output"]) / f"partial-policy-{update + 1:05d}.pt", policy,
                 dict(seed=config["seed"], training="causal_route_BC_partial", complete=False,
@@ -796,7 +845,7 @@ def train_bc(job, budget):
                     producer_git=job["producer_git"], proposal_sha256=PROPOSAL_SHA256,
                     scope="Provisional weights for failure analysis only; not a completed training receipt or qualified policy"))
         if update % 100 == 0 or update + 1 == updates:
-            history.append(dict(update=update + 1, imitation_mse=float(actor_loss.detach()), value_mse=float(value_loss.detach())))
+            history.append(dict(update=update + 1, imitation_mse=None if actor_loss is None else float(actor_loss.detach()), value_mse=float(value_loss.detach())))
     with torch.no_grad():
         prediction, value = policy.distribution(x).mean.tanh(), policy.value(x)
         if not torch.isfinite(prediction).all() or not torch.isfinite(value).all():
@@ -806,7 +855,10 @@ def train_bc(job, budget):
         producer_git=job["producer_git"], sources=job["sources"], whole_route_gate=config["whole_route_gate"],
         split_manifest=config["split_manifest"],
         dataset=data["provenance"], optimizer_updates=budget.actual["optimizer_updates"] - before,
-        partial_windows_excluded_from_imitation=int((~data["imitation"]).sum()),
+        partial_windows_excluded_from_imitation=int((~full_window_mask(arrays["elapsed_s"])).sum()),
+        source_or_ramp_rows_excluded_from_imitation=int((data["authority"] < 1.).sum()),
+        full_authority_imitation_rows=int(data["imitation"].sum()), source_prep_learning_claim=False,
+        excluded_features=["previous_action"],
         partial_windows_retained_for_returns=True, physical_generalization_verified=False,
         supervision="actual next-issued hinge effects minus guide anchor AND actual profile source offset")
     path = Path(job["output"]) / "policy.pt"
@@ -818,8 +870,63 @@ def train_bc(job, budget):
     return dict(complete=True, training=True, physical_success=False, phys_success=False, native_qualified=False,
         kind="training", algorithm="bc", optimizer_updates=budget.actual["optimizer_updates"] - before, native_steps=0,
         checkpoint=str(path), policy_sha256=digest, metadata=metadata,
-        imitation_diagnostics=dict(initial_mse=initial, final_mse=final, full_windows=int(mask.sum()), history=history),
+        imitation_diagnostics=dict(initial_mse=initial, final_mse=final,
+            full_windows=int(full_window_mask(arrays["elapsed_s"]).sum()), imitation_rows=int(mask.sum()),
+            ignored_source_or_ramp_rows=int((data["authority"] < 1.).sum()), history=history),
         scope="Training-only imitation/value diagnostics, not native whole-route policy qualification")
+
+
+def transition_reward_scope(reward, elapsed_s, terminated, truncated, info):
+    """Validate a returned native reward without inventing unavailable costs."""
+    full_window_mask([elapsed_s])
+    terminal = bool(_flags([terminated], 1, "terminated")[0])
+    truncation = bool(_flags([truncated], 1, "truncated")[0])
+    reward = float(_real(reward, (), "returned reward"))
+    if (terminal and truncation or info.get("operational_abort") or info.get("resource_abort")
+            or any(info.get(k) is not True for k in ("observation_valid", "fatigue_accounting_valid"))
+            or info.get("elapsed_s") != elapsed_s or info.get("bootstrap") is not (not terminal)
+            or info.get("physical_failure") is True and (not terminal or info.get("physical_success") is not False)
+            or info.get("physical_success") is True and (not terminal or info.get("physical_failure") is not False)
+            or terminal and not (info.get("physical_success") is True or info.get("physical_failure") is True)):
+        raise ValueError("Unmeasured/aborted or malformed native transition")
+    measured = info.get("reward_measurement_valid") is True and info.get("cost_measurement_valid") is True
+    terms = info.get("reward_terms")
+    if measured:
+        if (not isinstance(terms, dict) or not terms or any(not isinstance(k, str) for k in terms)
+                or not math.isclose(float(_real(list(terms.values()), (len(terms),), "reward terms").sum()), reward,
+                                    rel_tol=0., abs_tol=1e-9)):
+            raise ValueError("Malformed measured native reward/terms")
+        return dict(reward_scope="returned measured native reward", outcome_only=False,
+                    reward_measurement_valid=True, cost_measurement_valid=True)
+    if (not terminal or truncation or info.get("physical_failure") is not True
+            or info.get("physical_success") is not False or info.get("reward_measurement_valid") is not False
+            or info.get("cost_measurement_valid") is not False or reward != -5.
+            or not isinstance(terms, dict) or set(terms) != {"outcome"}
+            or type(terms["outcome"]) not in (int, float) or terms["outcome"] != -5.):
+        raise ValueError("Unavailable continuous costs require a verified native terminal outcome-only payoff")
+    return dict(reward_scope="returned native physical terminal payoff only; unmeasured costs not zero/measured",
+                outcome_only=True, reward_measurement_valid=False, cost_measurement_valid=False)
+
+
+def active_advantages(advantages, active):
+    advantages = _real(advantages, (len(advantages),), "advantages")
+    active = _flags(active, len(advantages), "actor active")
+    result = np.zeros(len(advantages))
+    if active.any():
+        selected = advantages[active]
+        result[active] = (selected - selected.mean()) / max(selected.std(), 1e-6)
+    return result
+
+
+def active_kl(log_ratio, active):
+    log_ratio = _real(log_ratio, (len(log_ratio),), "log ratios")
+    active = _flags(active, len(log_ratio), "actor active")
+    if not active.any():
+        return 0.
+    result = float((np.expm1(log_ratio[active]) - log_ratio[active]).mean())
+    if not math.isfinite(result):
+        raise ValueError("Nonfinite active request KL")
+    return result
 
 
 class PPOContinuation:
@@ -832,9 +939,10 @@ class PPOContinuation:
         if any(p.device.type != "cpu" for p in policy.parameters()):
             raise ValueError("CPU learner only")
         self.policy, self.budget, self.buffer, self.history = policy, budget, [], []
+        self.optimizer_calls_completed = 0
         self.collection_cases = json.loads(json.dumps(job["config"]["collection_cases"], allow_nan=False))
         self.optimizer = CPUAdam([
-            dict(params=list(policy.actor.parameters()) + [policy.log_std], lr=2e-6),
+            dict(params=list(policy.actor.parameters()) + [policy.log_std], lr=1e-5),
             dict(params=policy.critic.parameters(), lr=1e-4)])
         self.episode, self.last_next, self.last_time, self.closed, self.aborted = None, None, None, False, False
 
@@ -858,10 +966,10 @@ class PPOContinuation:
                or not np.all(np.asarray(o["measurement_valid"]) == 1.) for o in (obs, next_obs)):
             raise ValueError("PPO observation does not match its actual physical profile")
         scalars = _real([old_logp, value, reward, preaction_time_s], (4,), "measured transition")
-        if (terminal and truncation or preaction_time_s < 0
-                or any(info.get(k) is not True for k in ("observation_valid", "reward_measurement_valid", "fatigue_accounting_valid"))
-                or info.get("operational_abort") or info.get("resource_abort") or info.get("elapsed_s") != elapsed_s):
-            raise ValueError("Unmeasured/aborted transition cannot enter PPO")
+        scope = transition_reward_scope(reward, elapsed_s, terminal, truncation, info)
+        if preaction_time_s < 0:
+            raise ValueError("Invalid actual preaction time")
+        authority = phase_authority(obs)
         if self.episode is not None:
             if episode_id == self.episode:
                 if (self.closed or physical_traincase != self.physical_traincase or not np.array_equal(x, self.last_next)
@@ -871,7 +979,8 @@ class PPOContinuation:
                 raise ValueError("Reset without actual terminal/truncation")
         self.buffer.append(dict(x=x, latent=latent, logp=float(scalars[0]), value=float(scalars[1]),
             reward=float(scalars[2]), elapsed=elapsed_s, terminated=terminal, truncated=truncation,
-            next_x=following, episode=episode_id))
+            next_x=following, episode=episode_id, authority=authority, actor_active=authority > 0.,
+            measured_costs=info.get("measured_costs"), **scope))
         self.episode, self.last_next, self.last_time, self.closed = episode_id, following, preaction_time_s + elapsed_s, terminal or truncation
         self.physical_traincase = physical_traincase
 
@@ -897,23 +1006,36 @@ class PPOContinuation:
             replay = float((self.policy.log_prob(x, z) - old).abs().max())
             value_replay = float((self.policy.value(x) - values).abs().max())
             next_values = self.policy.value(next_x).numpy()
-        if not math.isfinite(replay) or replay > 2e-4 or not math.isfinite(value_replay) or value_replay > 2e-4:
+        if not math.isfinite(replay) or replay > LOGP_REPLAY_TOLERANCE or not math.isfinite(value_replay) or value_replay > 2e-4:
             raise ValueError("On-policy pre-decoder logp/value replay mismatch")
         adv, returns = duration_gae([r["reward"] for r in b], values.numpy(), next_values,
             [r["elapsed"] for r in b], [r["terminated"] for r in b], [r["truncated"] for r in b], [r["episode"] for r in b])
-        normalized = torch.tensor((adv - adv.mean()) / max(adv.std(), 1e-6), dtype=torch.float32, device="cpu")
+        active = torch.tensor([r["actor_active"] for r in b], dtype=torch.bool, device="cpu")
+        actor_parameters = list(self.policy.actor.parameters()) + [self.policy.log_std]
+        frozen_actor = None if active.any() else [p.detach().clone() for p in actor_parameters]
+        normalized = torch.tensor(active_advantages(adv, active.numpy()), dtype=torch.float32, device="cpu")
         target = torch.tensor(returns, dtype=torch.float32, device="cpu")
         updates, max_kl = 0, 0.
         for _ in range(2):
             for idx in torch.randperm(len(x), device="cpu").split(64):
-                ratio = (self.policy.log_prob(x[idx], z[idx]) - old[idx]).exp()
-                actor = -torch.minimum(ratio * normalized[idx], ratio.clamp(.9, 1.1) * normalized[idx]).mean()
                 critic = (self.policy.value(x[idx]) - target[idx]).square().mean()
-                _step(torch, self.policy, self.optimizer, actor + .5 * critic, self.budget, .5)
+                actor_idx = idx[active[idx]]
+                loss = .5 * critic
+                if len(actor_idx):
+                    ratio = (self.policy.log_prob(x[actor_idx], z[actor_idx]) - old[actor_idx]).exp()
+                    actor = -torch.minimum(ratio * normalized[actor_idx], ratio.clamp(.9, 1.1) * normalized[actor_idx]).mean()
+                    loss = loss + actor
+                # With no active rows there is no actor graph, not even a zero
+                # actor loss: CPUAdam must skip its old moments via grad=None.
+                _step(torch, self.policy, self.optimizer, loss, self.budget, .5)
                 updates += 1
+                self.optimizer_calls_completed += 1
                 with torch.no_grad():
-                    log_ratio = self.policy.log_prob(x, z) - old
-                    kl = float((log_ratio.exp() - 1. - log_ratio).mean())
+                    if active.any():
+                        log_ratio = self.policy.log_prob(x[active], z[active]) - old[active]
+                        kl = active_kl(log_ratio.numpy(), np.ones(int(active.sum()), dtype=bool))
+                    else:
+                        kl = 0.
                 if not math.isfinite(kl):
                     raise ValueError("Nonfinite PPO KL")
                 max_kl = max(max_kl, kl)
@@ -921,7 +1043,11 @@ class PPOContinuation:
                     break
             if max_kl > .02:
                 break
+        if frozen_actor is not None and any(not torch.equal(p.detach(), prior) for p, prior in zip(actor_parameters, frozen_actor)):
+            raise ValueError("Inactive-only PPO buffer changed actor parameters")
         result = dict(transitions=len(b), optimizer_updates=updates, old_logp_replay_max_error=replay,
+                       logp_replay_tolerance=LOGP_REPLAY_TOLERANCE, actor_active_rows=int(active.sum()),
+                       outcome_only_rows=sum(r["outcome_only"] for r in b),
                       maximum_sampled_kl=max_kl, nonterminal_boundary=not self.closed, training=True,
                       physical_success=False, native_qualified=False)
         self.history.append(result)

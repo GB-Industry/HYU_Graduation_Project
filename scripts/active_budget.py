@@ -271,6 +271,10 @@ class Supervisor:
         return [sys.executable, "-B", str(Path(__file__).resolve()), "--watch", identity,
             "--directory", str(self.directory), "--authorization", str(self.authorization)]
 
+    def receipt_files(self, directory):
+        return {name: sha(directory / name) for name in ("result.json", "failure.json", "policy.pt")
+            if (directory / name).exists()}
+
     def execute(self, job, command):
         import psutil
         identity, directory = job["id"], Path(job["output"])
@@ -328,11 +332,16 @@ class Supervisor:
             record = self.get(identity)
             reason = record.get("watchdog_stop") or error
             code = None if worker is None else worker.returncode
-            files = {name: sha(directory / name) for name in ("result.json", "failure.json", "policy.pt") if (directory / name).exists()}
+            try:
+                files = self.receipt_files(directory)
+                sealing_failed = False
+            except Exception as exc:
+                files, sealing_failed = {}, True
+                reason = reason or f"Artifact sealing unavailable; fail closed: {type(exc).__name__}: {exc}"
             result = self.close(identity, "succeeded" if code == 0 and not reason else "failed", verified_end=clean,
                 details=dict(returncode=code, reason=reason, peak_total_rss_bytes=record.get("peak_total_rss_bytes", 0),
                     peak_device_vram_bytes=record.get("peak_device_vram_bytes", 0),
-                    hard_limit=record.get("hard_limit", False), files=files))
+                    hard_limit=bool(record.get("hard_limit", False) or sealing_failed), files=files))
             write(directory / "supervisor.json", result)
         return result
 

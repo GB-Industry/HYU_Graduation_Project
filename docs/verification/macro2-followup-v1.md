@@ -302,3 +302,50 @@ option is explicitly selected and physically qualified.
 The frozen-evaluation/refinement source freeze passes 203 guarded nonphysical
 checks. Stage-cap admission also passes separate lightweight atomic-reservation
 tests. Those checks do not execute actors or qualify the optional hand revision.
+
+## Validation And V3 Amendment
+
+Frozen v2 BC validation `e11547d9f22f4eb1a314a95a1f0be1e6` is a real native
+negative at 4.432 s: LF endpoint foot/friction/slip, before the nominal 5.574 s
+separation. It uses 2,216 exact native/fatigue intervals and 50.428 s, consuming
+the FIRST protected validation slot. Imitation fit and numerical checkpoint
+roundtrip do not qualify the learned policy.
+
+Known +5% candidate `2f1acf7a0fe348f1ac2073cfb072ce40` with hand refinement
+does solve RH capture: actual capture 25.276 s / readiness 25.784 s. RF separates
+at 29.558 s but hits the TARGET'S SIDE at 30.056 s, with inadmissible horizontal
+normal, 53.680 N endpoint force and 0.2423 m/s tangential speed. All 15,028 native/
+fatigue intervals match; 394.942 s remain spent. This is a negative whole route,
+not a successful morphology demonstration. Offline BASE-guide FK at the mapped
+29.446 s asks for foot-site approximately (0.131, -0.237, 0.318) m; the actual
+contact is near (0.188, -0.392, 0.292) m. A later-foot accepted-reference/4-s^-1
+tracking revision is therefore opt-in for requalification, not a side-contact
+guard waiver or an assertion of global physical infeasibility.
+
+`configs/macro2_followup_learning_protocol_v3.json` preregisters the learning
+amendment BEFORE v3 fitting/collection. One actual goal/contact-timer C2 scalar
+activates ALL 25 motor offsets between 0.1 and 0.3 s after measured separation;
+source/preparation, grip and support priors are explicitly nonlearning. This
+is not the old six-LF-motor mask. Previous REQUEST features are excluded because
+distinct held requests can have identical issued effects; raw requests stay in
+the evidence, and actual reference history/physical observations remain visible.
+BC actor fitting uses only full-window/full-authority real rows; critic returns
+retain every actual duration and episode boundary.
+
+The new changing-policy PPO pilot supports scratch ZERO residual or matched v3
+BC initialization over the same hybrid prior. Inactive source rows are critic-
+only, including Adam-momentum invariance; active rows govern actor advantage/KL.
+The owner's proven returned -5 physical-terminal payoff is usable separately
+from unavailable continuous costs, never pretending those costs were measured
+as zero. Operational/resource aborts stop the batch without fabricated terminals
+or autoreset. Default four scheduled BASE/nominal/2 ms episodes are explicitly
+charged, and final weights need separate frozen validation. V2 negative results
+are historical comparators, not causal PPO comparisons after this amendment.
+
+The collector's replay/summary/numerical-history sidecars are now sealed in the
+parent's completed artifact hash manifest. V2's receipt default stays unchanged.
+If artifact sealing itself fails, process cleanup/account closeout still occur
+and fail closed; invalid files cannot leave an apparently running orphan job.
+The combined guarded selection passes 246 nonphysical checks; budget suites
+pass 95 lightweight checks. V3 actor/collector numerical and native behavior
+remain unqualified until actually dispatched.

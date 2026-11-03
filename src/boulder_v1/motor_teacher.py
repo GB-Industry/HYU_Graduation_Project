@@ -41,11 +41,15 @@ def rate_request(position, velocity, target, *, dt, steps):
 class CommandGuide:
     def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False,
                  cartesian_feedback=False, expected_bundle=None, landing_load=False, event_guidance=False,
-                 refine_hand=False):
+                 refine_hand=False, refine_tail=False):
         if type(event_guidance) is not bool:
             raise TypeError("event_guidance must be boolean")
         if type(refine_hand) is not bool:
             raise TypeError("refine_hand must be boolean")
+        if type(refine_tail) is not bool:
+            raise TypeError("refine_tail must be boolean")
+        if refine_tail and not cartesian_feedback:
+            raise ValueError("Tail refinement requires cartesian_feedback")
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
@@ -80,6 +84,7 @@ class CommandGuide:
         self.landing_load = landing_load
         self.event_guidance = event_guidance
         self.refine_hand = refine_hand
+        self.refine_tail = refine_tail
         self.source_clearance = 0.
         self._touch_start, self._touch_index = None, None
         if cartesian_feedback:
@@ -102,6 +107,9 @@ class CommandGuide:
         self.scope += "; free-hand reference servo 4/s with unchanged native rate/acceleration bounds"
         if refine_hand:
             self.scope += "; one hand Jacobian step from accepted moving reference, not restarted nominal pose"
+        if refine_tail:
+            self.scope += ("; unqualified later separated-foot refinement: one Jacobian step from accepted moving-leg reference,"
+                " 4/s moving-leg servo; unchanged native bounds, loading/acquisition/readiness and cached world path")
         self._index, self._start = None, None
         self._source_offset = None
         self._owner = self._source_reference = None
@@ -198,10 +206,12 @@ class CommandGuide:
             target = self.correct_world_targets(env, target, time)
         action = rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], target,
             dt=env.spec.timestep_s, steps=env.spec.frame_skip)
-        if env.goal is not None and env.goal[0].is_hand and env._released and not env._acquired:
+        if env.goal is not None and (env.goal[0].is_hand and env._released and not env._acquired
+                or self.refine_tail and env.goal[0].is_foot and env._move_index > 0 and env._separated):
             side = "left_" if env.goal[0].value.startswith("LEFT") else "right_"
+            parts = ("shoulder", "elbow", "wrist") if env.goal[0].is_hand else ("hip", "knee", "ankle")
             indices = [i for i, name in enumerate(env._names) if name.startswith(side)
-                and any(part in name for part in ("shoulder", "elbow", "wrist"))]
+                and any(part in name for part in parts)]
             # Endpoint fitting drives tiny Cartesian corrections at full rate,
             # then cannot brake the accepted history before overshooting.
             error = target[indices] - np.asarray(env.q_ref)[env._qi][indices]
@@ -264,7 +274,8 @@ class CommandGuide:
                 else ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"))
             joint_ids.extend(model.joint(side + "_" + suffix).id for suffix in suffixes)
         vi, qi = model.jnt_dofadr[joint_ids], model.jnt_qposadr[joint_ids]
-        refining = self.refine_hand and env.goal[0].is_hand
+        refining = (self.refine_hand and env.goal[0].is_hand
+            or self.refine_tail and env.goal[0].is_foot and env._move_index > 0 and env._separated)
         if refining:
             candidate.qpos[qi] = np.asarray(env.q_ref)[qi]
         mujoco.mj_forward(model, candidate)

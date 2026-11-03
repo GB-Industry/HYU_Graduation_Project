@@ -127,11 +127,12 @@ def verify_bindings(config):
         raise ValueError("Pinned gate bytes/traincase changed")
 
 
-def preflight(config):
+def preflight(config, *, check_resources=True):
     """Read-only schema/causality/decoder checks; no admission or model creation."""
     import numpy as np
     from boulder_v1 import motor_followup_learning as learning
-    resources(config)
+    if check_resources:
+        resources(config)
     if config.get("protocol_sha256") != PROTOCOL_SHA256 or config["split_manifest"] != split_manifest():
         raise ValueError("Physical split manifest differs from the unchanged protocol")
     if config.get("decoder") != learning.DECODER:
@@ -146,8 +147,11 @@ def preflight(config):
     arrays, mask = data["arrays"], data["imitation"]
     effects = (arrays["issued_q_ref"][:, data["action_abi"]["qpos_indices"]]
                - arrays["guide_anchor"] - arrays["profile_offset"])
-    return dict(episodes=len(data["provenance"]), transitions=len(mask), full_windows=int(mask.sum()),
-        partial_windows=int((~mask).sum()), max_abs_effect_rad=float(np.abs(effects[mask]).max()),
+    full = learning.full_window_mask(arrays["elapsed_s"])
+    return dict(episodes=len(data["provenance"]), transitions=len(mask), full_windows=int(full.sum()),
+        partial_windows=int((~full).sum()), imitation_rows=int(mask.sum()),
+        ignored_source_or_ramp_rows=int((data["authority"] < 1.).sum()), source_prep_learning_claim=False,
+        max_abs_effect_rad=float(np.abs(effects[mask]).max()),
         max_abs_label=float(np.abs(effects[mask] / learning.DECODER["offset_rad"]).max()),
         physical_policy_qualification=False)
 
@@ -162,6 +166,15 @@ def manifest_sha(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def dataset_inputs(dataset, gate):
+    manifest = split_manifest()
+    episodes = [binding(p, manifest) for p in dataset]
+    return dict(split_manifest=manifest, dataset=[e["directory"] for e in episodes],
+        dataset_files={e["directory"]: e["files"] for e in episodes},
+        physical_traincases={e["directory"]: e["physical_traincase"] for e in episodes},
+        whole_route_gate=binding(gate, manifest))
+
+
 def configuration(args):
     from boulder_v1.motor_followup_learning import DECODER
     config = dict(algorithm="bc", pool="training", updates=args.updates, seed=args.seed,
@@ -169,12 +182,7 @@ def configuration(args):
     resources(config)
     if not args.dataset or args.gate is None:
         raise ValueError("BC requires --dataset, --gate, --updates and --seed")
-    config["split_manifest"] = split_manifest()
-    episodes = [binding(p, config["split_manifest"]) for p in args.dataset]
-    config.update(dataset=[e["directory"] for e in episodes],
-        dataset_files={e["directory"]: e["files"] for e in episodes},
-        physical_traincases={e["directory"]: e["physical_traincase"] for e in episodes},
-        whole_route_gate=binding(args.gate, config["split_manifest"]))
+    config.update(dataset_inputs(args.dataset, args.gate))
     config["preflight"] = preflight(config)
     config["input_manifest_sha256"] = manifest_sha(input_manifest(config))
     return config

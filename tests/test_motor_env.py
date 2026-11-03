@@ -679,6 +679,7 @@ class MotorEnvTests(unittest.TestCase):
         guide = CommandGuide.__new__(CommandGuide)
         guide.event_guidance = False
         guide.refine_hand = False
+        guide.refine_tail = False
         guide.base_model = env.model
         guide.base_data = mujoco.MjData(env.model)
         guide.landing_load = False
@@ -725,7 +726,7 @@ class MotorEnvTests(unittest.TestCase):
         self.assertFalse(env._acquired)
         self.assertIsNone(env._support_times[Limb.LEFT_FOOT])
 
-    def guide(self, *, event_guidance=True):
+    def guide(self, *, event_guidance=True, cartesian_feedback=False, refine_hand=False, refine_tail=False):
         """Construct through the real API using only in-memory synthetic priors."""
         from boulder_v1.motor_teacher import CommandGuide
         times = np.arange(17, dtype=float)
@@ -736,12 +737,18 @@ class MotorEnvTests(unittest.TestCase):
             capture_time_s=4. * i + 2. if limb.is_hand else None,
             events=[dict(phase="LOAD", time_s=4. * i + 2.)]) for i, (limb, _) in enumerate(ROUTE)]
         content = b"synthetic guide bytes, not a native recording"
-        with patch("boulder_v1.motor_teacher.Path.open", return_value=io.BytesIO(content)), \
+        digest = hashlib.sha256(content).hexdigest()
+        with patch("boulder_v1.motor_teacher.Path.open", side_effect=lambda *a, **kw: io.BytesIO(content)), \
                 patch("boulder_v1.motor_teacher.Path.read_text", return_value=json.dumps(dict(physical_success=True, moves=moves))), \
+                patch.object(mujoco.MjModel, "from_xml_path", return_value=self.bundle[0]), \
                 patch("boulder_v1.motor_teacher.np.load") as arrays:
-            arrays.return_value.__enter__.return_value = dict(time_s=times, target_position=positions,
-                feedforward_Nm=np.broadcast_to(times[:, None], positions.shape) * .1)
-            return CommandGuide("synthetic", expected_sha256=hashlib.sha256(content).hexdigest(), event_guidance=event_guidance)
+            arrays.return_value.__enter__.side_effect = [dict(time_s=times, target_position=positions,
+                feedforward_Nm=np.broadcast_to(times[:, None], positions.shape) * .1),
+                dict(time_s=times, reference=np.tile(self.bundle[4], (len(times), 1)))]
+            return CommandGuide("synthetic", expected_sha256=digest, event_guidance=event_guidance,
+                cartesian_feedback=cartesian_feedback, refine_hand=refine_hand, refine_tail=refine_tail,
+                expected_bundle={name: digest for name in ("dense_command_guide.npz", "legacy_command_guide.npz",
+                    "model.xml", "result.json")} if cartesian_feedback else None)
 
     def test_event_guidance_is_explicit_boolean_and_default_schedule_is_unchanged(self):
         from boulder_v1.motor_teacher import CommandGuide
@@ -959,3 +966,155 @@ class MotorEnvTests(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(corrected[arm] - accepted[env._qi][arm])), .1 + 1e-12)
         self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
         self.assertEqual((env.q_ref, env.qd_ref), history)
+
+    def test_tail_refinement_is_boolean_opt_in_and_requires_cartesian_feedback(self):
+        import inspect
+        from boulder_v1.motor_teacher import CommandGuide
+        for option in ("refine_hand", "refine_tail"):
+            self.assertIs(inspect.signature(CommandGuide).parameters[option].default, False)
+            with patch("boulder_v1.motor_teacher.Path.open") as opened:
+                for value in (0, 1, None, "true", np.bool_(True)):
+                    with self.subTest(option=option, value=value), self.assertRaisesRegex(TypeError, option):
+                        CommandGuide("never opened", expected_sha256="", **{option: value})
+                opened.assert_not_called()
+        with patch("boulder_v1.motor_teacher.Path.open") as opened:
+            with self.assertRaisesRegex(ValueError, "requires cartesian_feedback"):
+                CommandGuide("never opened", expected_sha256="", refine_tail=True)
+            opened.assert_not_called()
+        self.assertFalse(self.guide().refine_tail)
+        guide = self.guide(cartesian_feedback=True, refine_tail=True)
+        self.assertTrue(guide.refine_tail)
+        self.assertFalse(guide.refine_hand)
+        self.assertIn("unqualified later separated-foot refinement", guide.scope)
+        self.assertIn("unchanged native bounds, loading/acquisition/readiness and cached world path", guide.scope)
+
+    def test_later_foot_refines_once_from_accepted_leg_at_current_root_without_state_adoption(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index, env._separated = 2, True  # Synthetic phase, NOT separation evidence.
+        guide = self.guide(event_guidance=False, cartesian_feedback=True, refine_tail=True)
+        guide.time(env)
+        target = np.asarray(env.q_ref)[env._qi].copy()
+        accepted = np.asarray(env.q_ref).copy()
+        accepted[int(env.model.joint("right_hip_pitch").qposadr[0])] += .30
+        env.q_ref = tuple(accepted)
+        # Deliberately different current root/waist, never a native trajectory or restart.
+        env.data.qpos[:3] += (.005, -.006, .02)
+        angle = np.deg2rad(3.) / 2.
+        env.data.qpos[3:7] = (np.cos(angle), np.sin(angle), 0., 0.)
+        env.data.qpos[int(env.model.joint("waist_pitch").qposadr[0])] += .02
+        state, history, source = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref), env.reference
+        model_state = env._model_bytes()
+        poses = guide.full_pose.copy()
+        with patch.object(mujoco, "mj_forward", wraps=mujoco.mj_forward) as forward, \
+                patch.object(mujoco, "mj_jacSite", wraps=mujoco.mj_jacSite) as jacobian, \
+                patch("boulder_v1.motor_teacher.np.linalg.solve", wraps=np.linalg.solve) as solve:
+            corrected = guide.correct_world_targets(env, target, 8.)
+        self.assertEqual(forward.call_count, 2)  # One desired FK and one candidate FK, no iteration.
+        jacobian.assert_called_once()
+        solve.assert_called_once()
+        candidate = jacobian.call_args.args[1]
+        leg = [i for i, name in enumerate(env._names) if name.startswith("right_")
+            and any(part in name for part in ("hip", "knee", "ankle"))]
+        self.assertEqual(len(leg), 6)
+        np.testing.assert_array_equal(candidate.qpos[env._qi[leg]], accepted[env._qi[leg]])
+        np.testing.assert_array_equal(candidate.qpos[:7], env.data.qpos[:7])
+        for name in ("waist_yaw", "waist_pitch", "waist_roll"):
+            q = int(env.model.joint(name).qposadr[0])
+            self.assertEqual(candidate.qpos[q], env.data.qpos[q])
+        self.assertLessEqual(np.max(np.abs(corrected[leg] - accepted[env._qi[leg]])), .1 + 1e-12)
+        self.assertGreater(np.max(np.abs(corrected[leg] - target[leg])), .1)
+        unchanged = [i for i in range(25) if i not in leg]
+        np.testing.assert_array_equal(corrected[unchanged], target[unchanged])
+        before = np.linalg.norm(candidate.site("right_foot_site").xpos - guide.base_data.site("right_foot_site").xpos)
+        candidate.qpos[env._qi] = corrected
+        mujoco.mj_kinematics(env.model, candidate)
+        self.assertLess(np.linalg.norm(candidate.site("right_foot_site").xpos - guide.base_data.site("right_foot_site").xpos), before)
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
+        self.assertEqual(env._model_bytes(), model_state)
+        self.assertEqual((env.q_ref, env.qd_ref), history)
+        self.assertIs(env.reference, source)
+        np.testing.assert_array_equal(source.qpos, self.bundle[4])
+        np.testing.assert_array_equal(guide.full_pose, poses)
+        np.testing.assert_array_equal(target, np.asarray(source.qpos)[env._qi])
+
+    def test_tail_servo_only_requests_moving_leg_rates_through_loading_without_contact_credit(self):
+        from boulder_v1.motor_teacher import rate_request
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        env._move_index, env._separated = 2, True  # Synthetic free foot; no physics.
+        guide = self.guide(event_guidance=False, cartesian_feedback=True, refine_tail=True)
+        guide.time(env)
+        # Build a nonzero accepted rate history using only the pure reference adapter.
+        for _ in range(40):
+            knot = motor_knot(env.model, env.q_ref, env.qd_ref, np.full(26, .4), dt=.002)
+            env.q_ref, env.qd_ref = knot.q_ref, knot.qd_ref
+        target = np.asarray(env.q_ref)[env._qi].copy() + .02
+        corrected = guide.correct_world_targets(env, target, 8.)
+        leg = [i for i, name in enumerate(env._names) if name.startswith("right_")
+            and any(part in name for part in ("hip", "knee", "ankle"))]
+        unchanged = [i for i in range(25) if i not in leg]
+        endpoint_fit = rate_request(np.asarray(env.q_ref)[env._qi], np.asarray(env.qd_ref)[env._vi], target,
+            dt=.002, steps=env.spec.frame_skip).astype(np.float32)
+        expected = np.clip(8. * (corrected[leg] - np.asarray(env.q_ref)[env._qi[leg]]), -1., 1.).astype(np.float32)
+        state, history = _integration_state(env.model, env.data).tobytes(), (env.q_ref, env.qd_ref)
+        contacts, source = env.contact_intent, env.reference
+        readiness, fatigue = env._tracker.evidence, env.manager._fatigue_step_count
+        with patch.object(guide, "_target", return_value=(target, 8.)), \
+                patch.object(env.manager, "attach") as attach, patch.object(env.manager, "detach") as detach:
+            for acquired in (False, True):
+                env._acquired = acquired  # Synthetic loading state, never certified by the guide.
+                env._support_times[Limb.RIGHT_FOOT] = 1. if acquired else None
+                support = dict(env._support_times)
+                action = guide.action(env)
+                np.testing.assert_array_equal(action[leg], expected)
+                np.testing.assert_array_equal(action[unchanged], endpoint_fit[unchanged])
+                self.assertGreater(np.max(np.abs(action[leg] - endpoint_fit[leg])), .01)
+                self.assertEqual(action[-1], 0.)
+                self.assertEqual(env._acquired, acquired)
+                self.assertEqual(env._support_times, support)
+                self.assertEqual(env._separation_times, dict.fromkeys(Limb))
+                self.assertEqual(env.events, [])
+                for dt in (.001, .002):
+                    # Isolated reference-only model; never change the live model's clock.
+                    model = mujoco.MjModel.from_xml_string(env.fixture_inputs["mjcf_xml"])
+                    model.opt.timestep = dt
+                    q, v = history
+                    for _ in range(round(env.spec.policy_period_s / dt)):
+                        knot = motor_knot(model, q, v, action, dt=dt)
+                        rates = np.asarray(knot.qd_ref)[env._vi]
+                        self.assertLessEqual(np.max(np.abs(rates)), .5 + 1e-10)
+                        self.assertLessEqual(np.max(np.abs(rates - np.asarray(v)[env._vi])), 2. * dt + 1e-10)
+                        ranges = model.jnt_range[env._joints]
+                        self.assertTrue(np.all(np.asarray(knot.q_ref)[env._qi] >= ranges[:, 0] - 1e-10))
+                        self.assertTrue(np.all(np.asarray(knot.q_ref)[env._qi] <= ranges[:, 1] + 1e-10))
+                        np.testing.assert_array_equal(np.asarray(knot.q_ref)[:7], np.asarray(q)[:7])
+                        q, v = knot.q_ref, knot.qd_ref
+            attach.assert_not_called()
+            detach.assert_not_called()
+        self.assertEqual(_integration_state(env.model, env.data).tobytes(), state)
+        self.assertEqual((env.q_ref, env.qd_ref), history)
+        self.assertEqual(env.contact_intent, contacts)
+        self.assertIs(env.reference, source)
+        self.assertEqual(env.manager._fatigue_step_count, fatigue)
+        self.assertIs(env._tracker.evidence, readiness)
+
+    def test_tail_opt_in_leaves_hold_first_foot_hands_and_unseparated_stance_identical(self):
+        env = self.env(FakeBudget(installed=True), mode="route")
+        self.admit_stub_source(env)
+        target = np.asarray(env.q_ref)[env._qi].copy() + .02
+        for mode, index, separated in (("hold", 0, True), ("first_foot", 0, True), ("route", 0, True),
+                ("route", 2, False), ("route", 1, False), ("route", 1, True), ("route", 3, True)):
+            for refine_hand in (False, True):
+                with self.subTest(mode=mode, index=index, separated=separated, refine_hand=refine_hand):
+                    env.mode, env._move_index, env._separated = mode, index, separated
+                    env._released = True
+                    base = self.guide(event_guidance=False, cartesian_feedback=True, refine_hand=refine_hand)
+                    tail = self.guide(event_guidance=False, cartesian_feedback=True, refine_hand=refine_hand, refine_tail=True)
+                    time = base.time(env)
+                    tail.time(env)
+                    np.testing.assert_array_equal(tail.correct_world_targets(env, target, time),
+                        base.correct_world_targets(env, target, time))
+                    with patch.object(base, "_target", return_value=(target, time)), \
+                            patch.object(tail, "_target", return_value=(target, time)):
+                        np.testing.assert_array_equal(tail.action(env), base.action(env))

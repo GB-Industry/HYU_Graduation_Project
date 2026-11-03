@@ -691,6 +691,15 @@ class Supervisor(base.Supervisor):
         return [sys.executable, "-B", str(Path(__file__).resolve()), "--watch", identity,
             "--directory", str(self.directory), "--authorization", str(self.authorization)]
 
+    def receipt_files(self, directory):
+        files = {}
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError("Cannot seal non-flat or aliased worker artifacts")
+            if path.name != "supervisor.json":
+                files[path.name] = base.sha(path)
+        return files
+
     def execute(self, job, command):
         import psutil
         live = self.get(job["id"])

@@ -59,7 +59,7 @@ class EvaluationDriverTests(unittest.TestCase):
         job.update(id=directory.name, output=str(directory), kind="training", pool="training", config=config,
             quota=quota, runtime_cap_s=cap, envs=envs, producer_git="b" * 40, sources={"producer.py": "c" * 64},
             authorization_sha256=driver.account.base.sha(driver.account.AUTH), proposal_sha256=driver.account.PROPOSAL_SHA256)
-        normalizer = fixtures.learning.Normalizer.fit(np.stack([fixtures.learning.flatten(self.fixture.obs())] * 2))
+        normalizer = fixtures.learning.Normalizer.fit(fixtures.learning.load_dataset(config)["x"])
         metadata = dict(training="causal_route_BC", physical_generalization_verified=False,
             optimizer_updates=3, seed=101, producer_git=job["producer_git"], sources=job["sources"],
             proposal_sha256=driver.account.PROPOSAL_SHA256, decoder=fixtures.learning.DECODER.copy(),
@@ -67,7 +67,11 @@ class EvaluationDriverTests(unittest.TestCase):
             dataset=[dict(directory=entry[0], files=entry[1], physical_traincase=entry[2], producer_git="b" * 40)],
             action_abi=dict(joint_names=["synthetic_joint_" + str(i) for i in range(25)], qpos_indices=list(range(7, 32)),
                 qvel_indices=list(range(6, 31)), actor_size=25, native_size=26), normalization=normalizer.metadata(),
-            observation_abi={k: list(s) for k, s in fixtures.learning.OBSERVATION_SHAPES.items()})
+            observation_abi={k: list(s) for k, s in fixtures.learning.OBSERVATION_SHAPES.items()},
+            source_prep_learning_claim=False, excluded_features=["previous_action"], partial_windows_retained_for_returns=True,
+            full_authority_imitation_rows=config["preflight"]["imitation_rows"],
+            source_or_ramp_rows_excluded_from_imitation=config["preflight"]["ignored_source_or_ramp_rows"],
+            partial_windows_excluded_from_imitation=config["preflight"]["partial_windows"])
         result = dict(complete=True, training=True, sources_unchanged=True, native_qualified=False, physical_success=False,
             phys_success=False, native_steps=0, kind="training", algorithm="bc", producer_git=job["producer_git"],
             checkpoint=str(directory / "policy.pt"), policy_sha256="e" * 64, optimizer_updates=3,
@@ -90,6 +94,105 @@ class EvaluationDriverTests(unittest.TestCase):
 
     def config(self, path=None, *flags):
         return driver.configuration(driver.parser().parse_args(["--policy", str(path or self.policy()), *flags]))
+
+    def ppo_policy(self, *, initial_policy=None, success=False, inactive=False, alter=None, alter_config=None,
+                   alter_history=None, alter_receipt=None, updates=2):
+        """Invent sealed v3 PPO evidence in scratch; NEVER a real policy/native receipt."""
+        from scripts import collect_macro2_followup as collector
+        bc = self.policy()
+        base_job = json.loads((bc.parent / "request.json").read_text())
+        source = base_job["config"]
+        config = collector.configuration(SimpleNamespace(dataset=[Path(p) for p in source["dataset"]],
+            gate=Path(source["whole_route_gate"]["directory"]), seed=101, episodes=2, runtime_cap_s=7200,
+            initial_policy=initial_policy))
+        if alter_config:
+            alter_config(config)
+        config["input_manifest_sha256"] = driver.training.manifest_sha(driver.training.input_manifest(config))
+        self.fixture.serial += 1
+        directory = self.fixture.root / ("ppo-training-" + str(self.fixture.serial))
+        directory.mkdir()
+        quota, cap, envs = collector.resources(config)
+        job = dict(base_job, id=directory.name, output=str(directory), config=config, quota=quota, runtime_cap_s=cap, envs=envs)
+        saved_bc = json.loads((bc.parent / "result.json").read_text())["metadata"]
+        abi = saved_bc["action_abi"]
+        summaries, histories = [], []
+        for i, case in enumerate(config["collection_cases"]):
+            obs = self.fixture.obs()
+            if inactive:
+                obs["contact_state"][:] = 0.
+                obs["contact_timers"][:] = 0.
+            context = dict(guide_anchor=np.zeros(25), profile_offset=np.zeros(25), grip_request=0., guide_time_s=2.02)
+            action = fixtures.learning.decode_request(obs, np.zeros(25), **{k: v for k, v in context.items()
+                if k != "guide_time_s"}, dt=.002, steps=10)
+            after = {k: v.copy() for k, v in obs.items()}
+            after["previous_action"] = action.copy()
+            issued = np.r_[np.zeros(3), 1., np.zeros(3), after["reference_position"]]
+            info = dict(requested_action=action.tolist(), issued_q_ref=issued.tolist(), issued_qd_ref=[0.] * 31,
+                elapsed_s=.02, observation_valid=True, fatigue_accounting_valid=True, bootstrap=False,
+                physical_failure=not success, physical_success=success, climb_success=success,
+                reward_measurement_valid=success, cost_measurement_valid=success,
+                reward_terms={"outcome": 5. if success else -5.}, measured_costs={}, error=None)
+            row = dict(before=obs, after=after, action=action, request=np.zeros(25), latent=np.zeros(25),
+                old_logp=.7, old_value=.1, reward=5. if success else -5., elapsed_s=.02, terminated=True,
+                truncated=False, preaction_time_s=2., move_id=0, next_move_id=4 if success else 0,
+                authority=fixtures.learning.phase_authority(obs), retained=True, info=info, context=context)
+            row.update(fixtures.learning.transition_reward_scope(row["reward"], .02, True, False, info))
+            replay = directory / f"episode-{i:03d}-replay.npz"
+            collector.save_replay(replay, [row], episode=i, physical_traincase=case)
+            _, summary = runner_fixtures.FollowupRunnerTests().evidence("route")
+            summary.pop("physical_success")
+            summary["physical_metrics"]["model"].update(joint_names=abi["joint_names"], qpos_indices=abi["qpos_indices"])
+            summary["quality"]["actuator_joints"] = abi["joint_names"]
+            summary.update(episode=i, physical_traincase=case, training=True, native_qualified=False,
+                source_admitted=True, source_prep_learning_claim=False, native_outcome_success=success,
+                transitions=1, retained_transitions=1, outcome_only_transitions=int(not success), final_info=info,
+                replay_sha256=driver.account.base.sha(replay),
+                actual_resources=dict.fromkeys(driver.account.COUNTERS, 0) | dict(
+                    episodes=1, native_intervals=20, policy_decisions=1, optimizer_updates=updates))
+            summaries.append(summary)
+            histories.append(dict(transitions=1, optimizer_updates=updates, old_logp_replay_max_error=.0001,
+                logp_replay_tolerance=fixtures.learning.LOGP_REPLAY_TOLERANCE, actor_active_rows=int(not inactive),
+                outcome_only_rows=int(not success), maximum_sampled_kl=.03, nonterminal_boundary=False,
+                training=True, physical_success=False, native_qualified=False))
+        actual = {k: sum(s["actual_resources"][k] for s in summaries) for k in driver.account.COUNTERS}
+        outcomes = [dict(episode=s["episode"], native_outcome_success=s["native_outcome_success"]) for s in summaries]
+        metadata = dict(training="PPO_pilot_not_independent_qualification", seed=101,
+            producer_git=job["producer_git"], sources=job["sources"], proposal_sha256=driver.account.PROPOSAL_SHA256,
+            input_manifest_sha256=config["input_manifest_sha256"], initial_policy_proof=config["initial_policy_proof"],
+            optimizer_updates=actual["optimizer_updates"], collection_cases=config["collection_cases"],
+            physical_generalization_verified=False, native_qualified=False, source_prep_learning_claim=False,
+            training_episode_outcomes=outcomes, action_abi=abi, normalization=saved_bc["normalization"],
+            decoder=deepcopy(fixtures.learning.DECODER), observation_abi=saved_bc["observation_abi"])
+        result = dict(complete=True, training=True, kind="training", algorithm="ppo", sources_unchanged=True,
+            physical_success=False, phys_success=False, native_qualified=False, native_steps=actual["native_intervals"],
+            optimizer_updates=actual["optimizer_updates"], optimizer_calls_completed=actual["optimizer_updates"],
+            actual_resources=actual.copy(),
+            scheduled_episodes=2, actual_episode_starts=2, unstarted_reserved_starts=0, episodes=summaries,
+            training_episode_successes=sum(s["native_outcome_success"] for s in summaries),
+            checkpoint=str(directory / "policy.pt"), policy_sha256="e" * 64, metadata=metadata,
+            checkpoint_output_change_rms=.001, producer_git=job["producer_git"], input_manifest_sha256=config["input_manifest_sha256"])
+        history = dict(training=True, native_qualified=False, operational_abort=False, scheduled_episodes=2,
+            written_episode_summaries=2, completed_episodes=2, unstarted_scheduled_episodes=0, actual_resources=actual.copy(),
+            optimizer_calls_completed=actual["optimizer_updates"], history=histories)
+        if alter:
+            alter(result)
+        if alter_history:
+            alter_history(history)
+        payloads = [("request.json", job), ("source_snapshot.json", driver.training.snapshot(job)),
+            ("input_manifest.json", driver.training.input_manifest(config)), ("result.json", result), ("numerical_history.json", history)]
+        payloads += [(f"episode-{i:03d}-summary.json", summary) for i, summary in enumerate(summaries)]
+        for name, value in payloads:
+            driver.account.base.write(directory / name, value)
+        (directory / "policy.pt").write_bytes(b"NONPHYSICAL PPO placeholder; no actor weights")
+        names = [*driver.POLICY_FILES[:1], *[name for name, _ in payloads],
+                 *[f"episode-{i:03d}-replay.npz" for i in range(2)]]
+        receipt = dict(job, state="succeeded", actual_complete=True, actual=actual.copy(), charged_counts=actual.copy(),
+            details=dict(returncode=0, hard_limit=False, reason=None,
+                files={name: driver.account.base.sha(directory / name) for name in names}))
+        if alter_receipt:
+            alter_receipt(receipt)
+        driver.account.base.write(directory / "supervisor.json", receipt)
+        return directory / "policy.pt"
 
     def job(self, config=None):
         config = config or self.config()
@@ -124,6 +227,159 @@ class EvaluationDriverTests(unittest.TestCase):
         self.assertFalse(proof["training_native_qualified"])
         self.assertEqual(proof["guide_binding"], self.guide)
         self.assertNotIn("torch", sys.modules)
+
+    def test_ppo_final_scratch_and_bc_initialization_bind_actual_not_reserved_updates(self):
+        initial = self.policy()
+        for source in (None, initial):
+            with self.subTest(source=source):
+                path = self.ppo_policy(initial_policy=source, updates=1)
+                proof = driver.policy_binding(path)
+                self.assertEqual(proof["algorithm"], "ppo")
+                self.assertEqual(proof["policy_source"], "scratch" if source is None else "initial_bc")
+                self.assertEqual(proof["training_resources"]["quota"]["optimizer_updates"], 400)
+                self.assertEqual(proof["training_resources"]["actual"]["optimizer_updates"], 2)
+                self.assertEqual(proof["training_resources"]["actual"]["native_intervals"], 40)
+                self.assertEqual(proof["training_resources"]["envs"], 1)
+                self.assertEqual(proof["training_resources"]["runtime_cap_s"], 7200)
+                self.assertIn("numerical_history.json", proof["training_files"])
+                self.assertIn("episode-001-replay.npz", proof["training_files"])
+                self.assertFalse(proof["training_native_qualified"])
+                if source is not None:
+                    self.assertEqual(proof["initial_policy_proof"]["algorithm"], "bc")
+        self.assertNotIn("torch", sys.modules)
+
+    def test_ppo_successes_and_inactive_physical_failures_do_not_qualify_checkpoint(self):
+        for success, inactive in ((True, False), (False, True)):
+            with self.subTest(success=success, inactive=inactive):
+                proof = driver.policy_binding(self.ppo_policy(success=success, inactive=inactive))
+                self.assertEqual([o["native_outcome_success"] for o in proof["training_episode_outcomes"]], [success] * 2)
+                self.assertFalse(proof["training_native_qualified"])
+                self.assertEqual(proof["training_resources"]["actual"]["episodes"], 2)
+
+    def test_old_v2_checkpoint_versions_are_explicitly_rejected_not_relabelled(self):
+        for path in (self.policy(alter_request=lambda j: j["config"]["decoder"].update(version="motor_followup_offset_v2")),
+                     self.ppo_policy(alter_config=lambda c: c["decoder"].update(version="motor_followup_offset_v2"))):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "archived v2 is not v3"):
+                driver.policy_binding(path)
+        for path in (self.policy(alter=lambda r: r["metadata"]["decoder"].update(version="motor_followup_offset_v2")),
+                     self.ppo_policy(alter=lambda r: r["metadata"]["decoder"].update(version="motor_followup_offset_v2"))):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "v3 decoder"):
+                driver.policy_binding(path)
+
+    def test_ppo_rejects_failed_partial_unsealed_counter_only_or_wrong_checkpoint(self):
+        for change in (dict(complete=False), dict(algorithm="bc"), dict(native_qualified=True),
+                dict(optimizer_calls_completed=1), dict(optimizer_updates=1), dict(actual_episode_starts=1),
+                dict(unstarted_reserved_starts=1), dict(episodes=[]), dict(checkpoint="/foreign/policy.pt")):
+            path = self.ppo_policy(alter=lambda r, c=change: r.update(c))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                driver.policy_binding(path)
+        for alter in (lambda r: r.update(state="failed"), lambda r: r.update(actual_complete=False),
+                lambda r: r["details"]["files"].update(**{"policy.pt": "0" * 64}),
+                lambda r: r["charged_counts"].update(optimizer_updates=400),
+                lambda r: r["actual"].update(optimizer_updates=True)):
+            path = self.ppo_policy(alter_receipt=alter)
+            with self.subTest(alter=alter), self.assertRaises(ValueError):
+                driver.policy_binding(path)
+        path = self.ppo_policy(updates=0)
+        with self.assertRaisesRegex(ValueError, "completion mismatch"):
+            driver.policy_binding(path)
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            driver.policy_binding(path.with_name("partial-policy-001.pt"))
+        with patch.object(Path, "resolve", return_value=path.with_name("alias")), self.assertRaises(ValueError):
+            driver.policy_binding(path)
+
+    def test_ppo_requires_exact_collector_config_cases_guide_and_training_normalizer(self):
+        for alter in (lambda c: c["collection_cases"][0].update(seed=303),
+                      lambda c: c.update(heldout_claim=True),
+                      lambda c: c.update(guide_sha256="0" * 64)):
+            path = self.ppo_policy(alter_config=alter)
+            with self.subTest(alter=alter), self.assertRaisesRegex(ValueError, "collector protocol"):
+                driver.policy_binding(path)
+        for alter in (lambda r: r["metadata"]["normalization"]["mean"].__setitem__(0, 1.),
+                      lambda r: r["metadata"]["action_abi"]["joint_names"].reverse(),
+                      lambda r: r["metadata"].update(collection_cases=[]),
+                      lambda r: r["metadata"].update(source_prep_learning_claim=True),
+                      lambda r: r["metadata"].update(initial_policy_proof={"policy": "/foreign/policy.pt"})):
+            path = self.ppo_policy(alter=alter)
+            with self.subTest(alter=alter), self.assertRaises(ValueError):
+                driver.policy_binding(path)
+        path = self.ppo_policy()
+        with self.assertRaisesRegex(ValueError, "expected training algorithm"):
+            driver.policy_binding(path, expected_algorithm="bc")
+
+    def test_ppo_numerical_and_episode_histories_are_mandatory_bound_and_finite(self):
+        alterations = (
+            lambda h: h.update(operational_abort=True), lambda h: h.update(history=[]),
+            lambda h: h.update(optimizer_calls_completed=1),
+            lambda h: h["history"][0].update(optimizer_updates=1),
+            lambda h: h["history"][0].update(old_logp_replay_max_error=.1),
+            lambda h: h["history"][0].update(maximum_sampled_kl=float("nan")),
+            lambda h: h["history"][0].update(actor_active_rows=3),
+        )
+        # A nonfinite receipt cannot be produced by the exclusive JSON writer.
+        for alter in alterations[:-2] + alterations[-1:]:
+            path = self.ppo_policy(alter_history=alter)
+            with self.subTest(alter=alter), self.assertRaises(ValueError):
+                driver.policy_binding(path)
+        with self.assertRaises(ValueError):
+            self.ppo_policy(alter_history=alterations[-2])
+        for name in ("numerical_history.json", "episode-001-summary.json", "episode-000-replay.npz"):
+            path = self.ppo_policy()
+            (path.parent / name).unlink()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "complete numerical/episode/replay"):
+                driver.policy_binding(path)
+        path = self.ppo_policy(alter_receipt=lambda r: r["details"]["files"].update(**{"episode-000-replay.npz": "0" * 64}))
+        with self.assertRaisesRegex(ValueError, "supervisor receipt"):
+            driver.policy_binding(path)
+
+    def test_ppo_outcome_counts_summary_abi_and_case_mismatches_rejected(self):
+        for alter in (lambda r: r["metadata"]["training_episode_outcomes"][0].update(native_outcome_success=True),
+                      lambda r: r.update(training_episode_successes=2),
+                      lambda r: r["episodes"][0].update(retained_transitions=0),
+                      lambda r: r["episodes"][0].update(operational_abort=True),
+                      lambda r: r["episodes"][0]["physical_metrics"]["model"].update(root_actuator_count=1),
+                      lambda r: r["episodes"][0]["actual_resources"].update(native_intervals=19)):
+            path = self.ppo_policy(alter=alter)
+            with self.subTest(alter=alter), self.assertRaises(ValueError):
+                driver.policy_binding(path)
+
+    def test_ppo_configuration_stays_training_bank_validation_only(self):
+        path = self.ppo_policy()
+        config = self.config(path, "--dt", ".001", "--seed", "202")
+        self.assertEqual(config["policy_algorithm"], "ppo")
+        self.assertEqual(config["policy_source"], "scratch")
+        self.assertEqual(config["evaluation_stage"], "validation")
+        self.assertFalse(config["sample"])
+        self.assertFalse(config["heldout_claim"])
+        self.assertEqual(driver.resources(config)[0]["native_intervals"], 62000)
+        job = self.job(config)
+        with patch.object(driver.account.base, "sources", return_value=job["sources"]), \
+                patch.object(driver, "git_sources", side_effect=AssertionError("worker child forbidden")):
+            driver.verify_inputs(job, archived_git=False)
+
+    def test_ppo_replay_bytes_and_v3_request_evidence_rechecked_not_just_counters(self):
+        for field, replacement in (("format_version", np.asarray("motor_followup_ppo_replay_v2")),
+                ("authority", np.zeros(1)), ("latent", np.full((1, 25), float("nan"))),
+                ("retained", np.zeros(1, dtype=bool)), ("returned__requested_action", np.ones((1, 26)))):
+            path = self.ppo_policy()
+            replay = path.parent / "episode-000-replay.npz"
+            with np.load(replay, allow_pickle=False) as saved:
+                arrays = {k: saved[k] for k in saved.files}
+            arrays[field] = replacement
+            with replay.open("wb") as stream:
+                np.savez_compressed(stream, **arrays)
+            summary_path, result_path, receipt_path = [path.parent / n for n in
+                ("episode-000-summary.json", "result.json", "supervisor.json")]
+            summary, result, receipt = [json.loads(p.read_text()) for p in (summary_path, result_path, receipt_path)]
+            summary["replay_sha256"] = driver.account.base.sha(replay)
+            result["episodes"][0] = summary
+            summary_path.write_text(json.dumps(summary))
+            result_path.write_text(json.dumps(result))
+            for artifact in (replay, summary_path, result_path):
+                receipt["details"]["files"][artifact.name] = driver.account.base.sha(artifact)
+            receipt_path.write_text(json.dumps(receipt))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                driver.policy_binding(path)
 
     def test_partial_missing_foreign_or_symlink_policy_is_rejected(self):
         path = self.policy()
@@ -305,8 +561,32 @@ class EvaluationDriverTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shape"):
             driver.learned_action(policy, guide, env)
 
-    def mock_worker(self, *, change=None, error=None, negative=False, drift=False, finish_error=False):
-        job = self.job()
+    def test_action_adapter_leaves_v3_authority_and_previous_action_to_learning_module(self):
+        obs = self.fixture.obs()
+        obs["contact_state"][:] = 0.
+        obs["previous_action"][:] = np.linspace(-.5, .5, 26)
+        previous = obs["previous_action"].copy()
+        env = SimpleNamespace(_names=["j" + str(i) for i in range(25)], _qi=np.arange(7, 32), _vi=np.arange(6, 31),
+            reference=SimpleNamespace(qpos=np.zeros(32)), spec=SimpleNamespace(timestep_s=.002, frame_skip=10, policy_period_s=.02),
+            _last_observation=obs, goal=None)
+        guide = SimpleNamespace(_source_offset=None, positions=np.zeros((2, 25)), time=lambda *a: 2., sample=lambda *a: np.zeros(25))
+        abi = dict(joint_names=env._names, qpos_indices=env._qi.tolist(), qvel_indices=env._vi.tolist(), actor_size=25, native_size=26)
+        policy = SimpleNamespace(action_abi=abi, request=Mock(return_value=(np.full(25, .01), None, None, None)))
+        source_action = driver.learned_action(policy, guide, env)
+        expected_source = fixtures.learning.decode_request(obs, np.full(25, -.01), np.zeros(25), np.zeros(25),
+            grip_request=0., dt=.002, steps=10)
+        np.testing.assert_array_equal(source_action, expected_source)
+        obs["contact_state"][:, 3] = 1.
+        obs["contact_timers"][:, 0] = .4
+        free_action = driver.learned_action(policy, guide, env)
+        self.assertTrue(np.all(free_action[:25] > source_action[:25]))
+        self.assertEqual(free_action[-1], 0.)
+        self.assertEqual(guide.scope, driver.MODEL_SCOPE)
+        np.testing.assert_array_equal(obs["previous_action"], previous)
+        policy.request.assert_called_with(obs, sample=False)
+
+    def mock_worker(self, *, config=None, change=None, error=None, negative=False, drift=False, finish_error=False):
+        job = self.job(config)
         job.update(change or {})
         (Path(job["output"]) / "request.json").write_text(json.dumps(job))
         events, receipts = [], []
@@ -366,6 +646,15 @@ class EvaluationDriverTests(unittest.TestCase):
             self.assertFalse(result[field])
         self.assertTrue(result["problems"])
         self.assertEqual(result["actual_resources"]["episodes"], 1)
+        self.assertEqual(events[-2:], ["finish", "receipt"])
+
+    def test_ppo_training_success_never_overrides_negative_frozen_evaluation(self):
+        config = self.config(self.ppo_policy(success=True))
+        code, events, receipts = self.mock_worker(config=config, negative=True)
+        self.assertEqual(code, 1)
+        self.assertFalse(receipts[0][1]["native_qualified"])
+        self.assertFalse(receipts[0][1]["physical_success"])
+        self.assertFalse(receipts[0][1]["heldout_claim"])
         self.assertEqual(events[-2:], ["finish", "receipt"])
 
     def test_worker_handled_failure_drift_or_sealing_failure_never_success(self):
@@ -463,6 +752,34 @@ class EvaluationDriverTests(unittest.TestCase):
         self.assertEqual(result["policy_sha256"], proof["policy_sha256"])
         self.assertFalse(result["training_native_qualified"])
         self.assertFalse(result["physical_success"])
+        self.assertNotIn("torch", sys.modules)
+
+    def test_ppo_frozen_probe_labels_keep_training_outcomes_separate_and_metadata_unchanged(self):
+        job = self.job(self.config(self.ppo_policy(success=True)))
+        proof = job["config"]["policy_proof"]
+        metadata = json.loads((Path(proof["policy"]).parent / "result.json").read_text())["metadata"]
+        unchanged = deepcopy(metadata)
+        budget = object.__new__(driver.account.WorkerBudget)
+        budget.job, budget._finished = job, False
+        budget.supervisor = Mock(rules={})
+        budget.supervisor.get.return_value = dict(job, state="running", actual_complete=False, worker_budget_claimed=True)
+        policy = Mock(action_abi=proof["action_abi"])
+        with patch.object(driver.account, "_WORKER_LIMITS", (job["id"], None, [0])), \
+                patch.object(driver, "verify_inputs"), patch.dict(sys.modules, {"torch": SimpleNamespace()}), \
+                patch.object(driver.account, "configure_torch"), patch.object(fixtures.learning, "load", return_value=(policy, metadata)), \
+                patch.object(driver.native, "probe", return_value=dict(complete=False, physical_success=False)):
+            result = driver.evaluate_probe(job, budget)
+        self.assertEqual(result["policy_algorithm"], "ppo")
+        self.assertEqual(result["policy_source"], "scratch")
+        self.assertTrue(all(o["native_outcome_success"] for o in result["training_episode_outcomes"]))
+        self.assertFalse(result["training_native_qualified"])
+        self.assertFalse(result["physical_success"])
+        self.assertFalse(result["sample"])
+        self.assertFalse(result["source_prep_learning_claim"])
+        self.assertEqual(result["request_decoder"]["version"], "motor_followup_offset_v3")
+        self.assertEqual(result["model_scope"], driver.MODEL_SCOPE)
+        self.assertEqual(metadata, unchanged)
+        policy.requires_grad_.assert_called_once_with(False)
         self.assertNotIn("torch", sys.modules)
 
     def test_readonly_status_never_binds_reserves_or_executes(self):

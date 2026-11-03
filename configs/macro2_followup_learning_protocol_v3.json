@@ -1,0 +1,56 @@
+{
+  "protocol_id": "macro2-whole-route-contact-residual-v3",
+  "status": "preregistered_amendment_before_v3_training",
+  "authority": "configs/macro2_followup_authorization_v1.json",
+  "proposal_sha256": "0ea10120b76175b76b2dbb757a0b403f7efc21eb88e0ed9df82b756d50b736af",
+  "resource_changes": false,
+  "evidence": {
+    "qualified_teacher_2ms": "1956778df2aa47d1aebde24d32e75263",
+    "qualified_teacher_1ms": "9925b57bfd634279979a92bdafcd7af5",
+    "bc_v2_checkpoint_sha256": "5549f7dde17b9fd4dc77f3b3cc4eb328c3bca99cde15de1ebd5624fe76c9d102",
+    "bc_v2_negative_validation": "e11547d9f22f4eb1a314a95a1f0be1e6",
+    "failure": "LF native foot/friction/slip at 4.432 s before expected source separation; no learned whole-route qualification"
+  },
+  "decoder": {
+    "version": "motor_followup_offset_v3",
+    "actor_dimensions": 25,
+    "offset_rad": 0.15,
+    "authority": "One C2 scalar for ALL 25 hinges, zero through 0.1 s after actual designated-limb separation and full at 0.3 s; goal-indexed, not LF-only",
+    "source_prep_learned": false,
+    "grip_learned": false,
+    "teacher_jacobian_in_learned_action_selection": false,
+    "native_state_adoption": false,
+    "physical_constraints_relaxed": false
+  },
+  "representation": {
+    "exclude_previous_request_features": true,
+    "reason": "Held-rate action equivalence can change requested actions without changing issued motor references; retain raw requests for provenance",
+    "retain_reference_position_and_velocity": true,
+    "retain_actual_physical_observations_and_compiled_limits": true,
+    "normalization": "Training-only statistics; physically constant channels masked; no seed/frame/timestep holdout claims"
+  },
+  "supervision": {
+    "actor_fit": "Actual full-window teacher effects minus guide anchor AND actual profile offset, only at full authority; reject incompatible effects, never clip labels into a claim of execution",
+    "critic_fit": "All actual episode returns, including source/ramp/partial windows, with duration-aware discount and no cross-episode GAE",
+    "capability_claim": "Requires actual multi-profile native data and frozen evaluations; two clocks on BASE alone are not capability generalization"
+  },
+  "ppo": {
+    "initializations": ["zero residual actor with shared hybrid prior", "matched v3 BC checkpoint"],
+    "latent_std_initial": 0.01,
+    "actor_learning_rate": 0.00001,
+    "request_log_probability_replay_tolerance": 0.002,
+    "kl_stop": 0.02,
+    "inactive_source_rows": "Critic only; no actor graph or Adam-momentum movement; active rows only for actor advantage normalization and KL",
+    "physical_terminal_payoff": "Permit the owner's actual returned -5 outcome-only terminal when physical failure/elapsed/observation/fatigue are verified; unavailable continuous costs remain unavailable, not measured as zero",
+    "operational_abort": "No fabricated terminal or autoreset; stop batch and discard unsealed buffer",
+    "pilot": "BASE nominal 2 ms, default four explicitly scheduled episodes, maximum six; all starts, intervals and updates charged to the approved training pool",
+    "scope": "Changing-policy training return and episode outcomes never qualify the final frozen checkpoint"
+  },
+  "comparison": {
+    "matched_bc_and_bc_ppo": true,
+    "scratch_scope": "Residual actor from scratch over the SAME nonlearning source/guide/support/grip prior, not unassisted locomotion from scratch",
+    "old_v2_scope": "Historical negative baseline, not a causal PPO comparator after representation/authority/data changes",
+    "selection": "Validation only before frozen held-out/known banks; preserve failed seeds and incomplete coverage",
+    "evaluation_starts": {"validation": 12, "heldout": 30, "known": 6}
+  }
+}

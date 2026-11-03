@@ -77,6 +77,8 @@ class FollowupRunnerTests(unittest.TestCase):
         self.assertEqual((config["pool"], config["profile"], config["world"], config["seed"]),
             ("diagnostic", "train_baseline", "train_nominal", 101))
         self.assertFalse(config["heldout_claim"])
+        self.assertFalse(config["refine_hand"])
+        self.assertFalse(config["refine_tail"])
         self.assertEqual(self.config("--kind", "native", "--dt", ".001", "--seed", "303")["seed"], 303)
         self.assertEqual(self.config("--kind", "baseline")["mode"], "route")
 
@@ -148,6 +150,20 @@ class FollowupRunnerTests(unittest.TestCase):
         config = self.config("--kind", "teacher", "--mode", "route", "--guide", "unused",
             "--refine-hand", "--cartesian-feedback")
         self.assertTrue(config["refine_hand"])
+
+    def test_tail_refinement_requires_pinned_guide_and_cartesian_feedback_independently_of_hand(self):
+        for arguments in (("--refine-tail",), ("--refine-tail", "--cartesian-feedback"),
+                ("--guide", "unused", "--refine-tail")):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                self.config("--kind", "native", "--mode", "route", *arguments)
+        for kind in ("native", "teacher"):
+            config = self.config("--kind", kind, "--mode", "route", "--guide", "unused",
+                "--refine-tail", "--cartesian-feedback")
+            self.assertIs(config["refine_tail"], True)
+            self.assertIs(config["refine_hand"], False)
+            self.assertIs(json.loads(json.dumps(config))["refine_tail"], True)
+            base = self.config("--kind", kind, "--mode", "route", "--guide", "unused", "--cartesian-feedback")
+            self.assertEqual(config, base | {"refine_tail": True})
 
     def test_resource_quotas_include_source_and_separate_tags_from_pools(self):
         for dt in (.001, .002):
@@ -292,12 +308,15 @@ class FollowupRunnerTests(unittest.TestCase):
                 patch.object(runner, "verify_inputs", side_effect=lambda job: events.append("verify")), \
                 patch.object(runner.account.base, "write", side_effect=lambda *args: events.append("snapshot")) as write, \
                 redirect_stdout(io.StringIO()):
-            code = runner.main(["--kind", "native", "--mode", "route", "--pool", "evaluation", "--guide", str(runner.OLD_GUIDE)])
+            code = runner.main(["--kind", "native", "--mode", "route", "--pool", "evaluation", "--guide", str(runner.OLD_GUIDE),
+                "--cartesian-feedback", "--refine-hand", "--refine-tail"])
         self.assertEqual(code, 0)
         self.assertEqual(events, ["snapshot", "verify", "mock-launch"])
         self.assertEqual(supervisor.reserve.call_args.kwargs,
             dict(pool="evaluation", envs=1, frozen_sources=sources, producer="commit"))
         self.assertEqual(supervisor.reserve.call_args.args[2]["evaluation"], 1)
+        self.assertIs(supervisor.reserve.call_args.args[1]["refine_tail"], True)
+        self.assertIs(supervisor.reserve.call_args.args[1]["refine_hand"], True)
         self.assertEqual(write.call_args.args[1], dict(producer_git="commit", sources=sources, guide_files=runner.OLD_GUIDE_HASHES))
         self.assertEqual(supervisor.execute.call_args.args[1][0], str(runner.RUNTIME))
 
@@ -321,7 +340,8 @@ class FollowupRunnerTests(unittest.TestCase):
         from scripts import evaluation_support, functional_climbing_support, ppo_pilot_support
         from scripts import validate_climbing_skills
         config = self.config("--kind", "teacher", "--mode", "route", "--guide", "unused",
-            "--profile", "known_longer_regression", "--event-guidance", "--seed", "303", "--decisions", "2")
+            "--profile", "known_longer_regression", "--event-guidance", "--seed", "303", "--decisions", "2",
+            "--cartesian-feedback", "--refine-hand", "--refine-tail")
         config.update(guide="unused", guide_files={}, guide_sha256="digest")
         budget = SimpleNamespace(actual=dict.fromkeys(runner.account.COUNTERS, 0))
 
@@ -402,6 +422,8 @@ class FollowupRunnerTests(unittest.TestCase):
         self.assertFalse(constructor.call_args.kwargs["record_intervals"])
         self.assertAlmostEqual(constructor.call_args.kwargs["profile"].thigh_length, .42 * 1.05)
         self.assertTrue(guide_constructor.call_args.kwargs["event_guidance"])
+        self.assertIs(guide_constructor.call_args.kwargs["refine_hand"], True)
+        self.assertIs(guide_constructor.call_args.kwargs["refine_tail"], True)
         self.assertEqual([index for index, metadata in recorder.boundaries], [0, 1, 2])
         arrays = save.call_args.kwargs
         self.assertEqual(arrays["obs__joint_position"].shape, (2, 25))

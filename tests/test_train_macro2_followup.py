@@ -96,9 +96,27 @@ class TrainingDriverTests(unittest.TestCase):
         self.assertEqual(config["preflight"]["episodes"], 2)
         self.assertEqual(config["preflight"]["transitions"], 8)
         self.assertEqual(config["preflight"]["partial_windows"], 4)
+        self.assertEqual(config["preflight"]["imitation_rows"], 4)
+        self.assertEqual(config["preflight"]["ignored_source_or_ramp_rows"], 0)
+        self.assertFalse(config["preflight"]["source_prep_learning_claim"])
         self.assertAlmostEqual(config["preflight"]["max_abs_effect_rad"], .12)
         self.assertEqual(config["input_manifest_sha256"], driver.manifest_sha(driver.input_manifest(config)))
         self.assertNotIn("torch", sys.modules)
+
+    def test_source_effect_outlier_is_ignored_not_clipped_or_deleted_from_returns(self):
+        def source(q, result, arrays):
+            arrays["obs__contact_state"][0, 0] = [1., 0., 1., 0.]
+            arrays["obs__contact_timers"][0, 0] = [0., 0.]
+            arrays["guide_anchor"][0] = arrays["issued_q_ref"][0, 7:] - arrays["profile_offset"][0] - .5
+            result["decisions"][0]["guide_context"]["guide_anchor"] = arrays["guide_anchor"][0].tolist()
+        entry = self.episode(alter=source)
+        config = self.config(entries=[entry])
+        self.assertEqual(config["preflight"]["ignored_source_or_ramp_rows"], 1)
+        self.assertEqual(config["preflight"]["imitation_rows"], 1)
+        self.assertAlmostEqual(config["preflight"]["max_abs_effect_rad"], .12)
+        data = fixtures.learning.load_dataset(config)
+        self.assertEqual(len(data["arrays"]["rewards"]), 4)
+        self.assertTrue((data["labels"][0] > 1.).all())
 
     def test_native_gate_is_qualification_not_teacher_fitting_data(self):
         def native(q, r, a):

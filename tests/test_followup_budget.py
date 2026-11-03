@@ -65,6 +65,16 @@ class FollowupBudgetTests(unittest.TestCase):
     def run_sleep(self, job, seconds=.2):
         return self.supervisor.execute(job, [sys.executable, "-B", "-c", f"import time;time.sleep({seconds})"])
 
+    def test_followup_receipt_hashes_replay_sidecars_without_changing_old_default(self):
+        directory = self.root / "artifacts"
+        directory.mkdir()
+        for name in ("result.json", "policy.pt", "episode-000-summary.json", "episode-000-replay.npz", "numerical_history.json"):
+            (directory / name).write_bytes(b"synthetic artifact, not native/training evidence")
+        files = self.supervisor.receipt_files(directory)
+        self.assertEqual(set(files), {p.name for p in directory.iterdir()})
+        self.assertTrue(all(files[p.name] == old.sha(p) for p in directory.iterdir()))
+        self.assertEqual(set(old.Supervisor.receipt_files(self.supervisor, directory)), {"result.json", "policy.pt"})
+
     def worker_code(self, job, body):
         return ("import json;from pathlib import Path;from scripts.followup_budget import Supervisor,WorkerBudget;"
             f"s=Supervisor({str(self.directory)!r},{str(self.auth)!r});"

@@ -25,8 +25,9 @@ RUNTIME = training.RUNTIME
 GUIDE_KEYS = ("guide", "guide_files", "guide_sha256", "guide_producer_git")
 POLICY_FILES = ("policy.pt", "request.json", "supervisor.json", "result.json",
                 "source_snapshot.json", "input_manifest.json")
-MODEL_SCOPE = ("Frozen CPU 64x64 BC mean policy: learned offsets for all 25 motor hinges; "
-    "shared nonlearning guide clock, deterministic hand events and actual-native-pose support feedforward; "
+MODEL_SCOPE = ("Frozen CPU 64x64 BC/PPO mean policy with v3 decoder: actual designated-limb separation gates "
+    "all 25 free-phase motor offsets through the C2 0.1..0.3 s authority ramp; "
+    "source preparation, guide clock, actual-native-pose support feedforward and grip events remain nonlearning; "
     "no Cartesian/seam target correction, root action, state adoption or training. "
     "Validation attempt only, not heldout generalization or frozen family selection")
 
@@ -53,7 +54,7 @@ def archived_sources(producer, sources):
         raise ValueError("Producer/source inventory differs from archived Git")
 
 
-def policy_binding(path, *, archived_git=True):
+def policy_binding(path, *, archived_git=True, expected_algorithm=None):
     """Read only final training JSON and hashes, never Torch checkpoint metadata."""
     from boulder_v1 import motor_followup_learning as learning
     path = Path(path).absolute()
@@ -67,7 +68,16 @@ def policy_binding(path, *, archived_git=True):
         ("request.json", "supervisor.json", "result.json", "source_snapshot.json", "input_manifest.json")]
     account.WorkerBudget.verify_request(job, receipt)
     config, details = job["config"], receipt.get("details", {})
-    quota, cap, envs = training.resources(config)
+    algorithm = config.get("algorithm")
+    if algorithm not in ("bc", "ppo") or expected_algorithm not in (None, algorithm):
+        raise ValueError("Require a final BC/PPO checkpoint of the expected training algorithm")
+    if config.get("decoder") != learning.DECODER:
+        raise ValueError("Checkpoint decoder/source version incompatible with current v3; archived v2 is not v3")
+    if algorithm == "ppo":
+        from scripts import collect_macro2_followup as collector
+        quota, cap, envs = collector.resources(config)
+    else:
+        quota, cap, envs = training.resources(config)
     if (job.get("id") != directory.name or job.get("output") != str(directory)
             or job.get("kind") != "training" or job.get("pool") != "training"
             or job.get("quota") != quota or job.get("runtime_cap_s") != cap or job.get("envs") != envs
@@ -87,42 +97,44 @@ def policy_binding(path, *, archived_git=True):
         archived_sources(job.get("producer_git"), job.get("sources"))
     for counts in (result.get("actual_resources"), receipt.get("actual"), receipt.get("charged_counts")):
         account.valid_counts(counts, quota)
+    actual = result["actual_resources"]
     if (any(result.get(k) is not True for k in ("complete", "training", "sources_unchanged"))
             or any(result.get(k) is not False for k in ("native_qualified", "physical_success", "phys_success"))
-            or result.get("native_steps") != 0 or result.get("error") or result.get("problems")
-            or result.get("kind") != "training" or result.get("algorithm") != "bc"
+            or result.get("error") or result.get("problems")
+            or result.get("kind") != "training" or result.get("algorithm") != algorithm
             or result.get("producer_git") != job["producer_git"] or result.get("checkpoint") != str(path)
             or result.get("policy_sha256") != files["policy.pt"]
-            or type(result.get("optimizer_updates")) is not int or result["optimizer_updates"] != config["updates"]
-            or result.get("actual_resources") != quota or receipt.get("actual") != quota
-            or receipt.get("charged_counts") != quota):
-        raise ValueError("Incomplete/failed training or optimizer/checkpoint mismatch; BC is not native qualification")
+            or type(result.get("optimizer_updates")) is not int or result["optimizer_updates"] != actual["optimizer_updates"]
+            or actual != receipt["actual"] or actual != receipt["charged_counts"]
+            or result.get("native_steps") != actual["native_intervals"]):
+        raise ValueError("Incomplete/failed training or optimizer/checkpoint mismatch; training is not native qualification")
+    if algorithm == "bc" and (actual != quota or result.get("native_steps") != 0):
+        raise ValueError("BC requires all requested offline updates and zero native work")
     metadata = result["metadata"]
-    if (metadata.get("training") != "causal_route_BC" or metadata.get("complete", True) is not True
+    if (metadata.get("training") != ("causal_route_BC" if algorithm == "bc" else "PPO_pilot_not_independent_qualification")
+            or metadata.get("complete", True) is not True
             or metadata.get("native_qualified", False) is not False
             or metadata.get("physical_generalization_verified") is not False
-            or type(metadata.get("optimizer_updates")) is not int or metadata["optimizer_updates"] != config["updates"]
+            or type(metadata.get("optimizer_updates")) is not int or metadata["optimizer_updates"] != actual["optimizer_updates"]
             or metadata.get("seed") != config["seed"]
             or metadata.get("producer_git") != job["producer_git"] or metadata.get("sources") != job["sources"]
             or metadata.get("proposal_sha256") != account.PROPOSAL_SHA256
             or metadata.get("decoder") != learning.DECODER or config.get("decoder") != learning.DECODER
             or config.get("protocol_sha256") != training.PROTOCOL_SHA256
-            or config.get("split_manifest") != training.split_manifest()
-            or metadata.get("split_manifest") != config.get("split_manifest")
-            or metadata.get("whole_route_gate") != config.get("whole_route_gate")):
-        raise ValueError("Final BC metadata differs from its training request")
+            or config.get("split_manifest") != training.split_manifest()):
+        raise ValueError("Final training metadata differs from its request/current v3 decoder")
     learning._action_abi(metadata["action_abi"])
     learning.Normalizer(**metadata["normalization"])
     if metadata.get("observation_abi") != {k: list(s) for k, s in learning.OBSERVATION_SHAPES.items()}:
         raise ValueError("Policy observation ABI mismatch")
     expected = [dict(directory=p, files=config["dataset_files"][p],
                      physical_traincase=config["physical_traincases"][p]) for p in config["dataset"]]
-    dataset = metadata.get("dataset", [])
+    dataset = metadata.get("dataset", []) if algorithm == "bc" else expected
     if len(dataset) != len(expected) or not expected:
         raise ValueError("Checkpoint dataset manifest mismatch")
     guide, shared = None, None
-    for entry, actual in zip(expected + [config["whole_route_gate"]], dataset + [config["whole_route_gate"]]):
-        if any(actual.get(k) != v for k, v in entry.items()):
+    for entry, provenance in zip(expected + [config["whole_route_gate"]], dataset + [config["whole_route_gate"]]):
+        if any(provenance.get(k) != v for k, v in entry.items()):
             raise ValueError("Checkpoint dataset/gate manifest mismatch")
         source = Path(entry["directory"])
         if source != source.resolve() or source.parent != account.RUNS:
@@ -137,7 +149,7 @@ def policy_binding(path, *, archived_git=True):
         if (request.get("authorization_sha256") != job["authorization_sha256"]
                 or request.get("proposal_sha256") != account.PROPOSAL_SHA256
                 or request.get("pool") not in ("training", "diagnostic")
-                or actual.get("producer_git", request.get("producer_git")) != request.get("producer_git")):
+                or provenance.get("producer_git", request.get("producer_git")) != request.get("producer_git")):
             raise ValueError("Training dataset/gate authority/producer mismatch")
         pinned = {k: request["config"][k] for k in GUIDE_KEYS}
         # Keep support loading/clock behavior, but NEVER the teacher's Cartesian action selection.
@@ -148,11 +160,167 @@ def policy_binding(path, *, archived_git=True):
     if (shared["support_feedback"] is not True or shared["event_guidance"] is not False
             or guide != native.guide_binding(guide["guide"])):
         raise ValueError("Unsupported/changed training guide provenance")
+    preflight = training.preflight(config, check_resources=False)
+    data = learning.load_dataset(config)
+    if (config.get("preflight") != preflight or metadata["action_abi"] != data["action_abi"]
+            or metadata["normalization"] != learning.Normalizer.fit(data["x"]).metadata()):
+        raise ValueError("Checkpoint ABI/frozen teacher-only normalization/preflight mismatch")
+    initial, outcomes = None, []
+    if algorithm == "bc":
+        if (metadata.get("split_manifest") != config["split_manifest"]
+                or metadata.get("whole_route_gate") != config["whole_route_gate"]
+                or metadata.get("source_prep_learning_claim") is not False
+                or metadata.get("excluded_features") != ["previous_action"]
+                or metadata.get("full_authority_imitation_rows") != preflight["imitation_rows"]
+                or metadata.get("source_or_ramp_rows_excluded_from_imitation") != preflight["ignored_source_or_ramp_rows"]
+                or metadata.get("partial_windows_excluded_from_imitation") != preflight["partial_windows"]
+                or metadata.get("partial_windows_retained_for_returns") is not True):
+            raise ValueError("BC full-authority/full-window supervision metadata mismatch")
+    else:
+        initial = config["initial_policy_proof"]
+        if initial is not None and policy_binding(initial["policy"], archived_git=archived_git, expected_algorithm="bc") != initial:
+            raise ValueError("PPO initial BC checkpoint proof changed")
+        expected_config = collector.configuration(argparse.Namespace(dataset=[Path(p) for p in config["dataset"]],
+            gate=Path(config["whole_route_gate"]["directory"]), seed=config["seed"], episodes=config["episodes"],
+            runtime_cap_s=config["runtime_cap_s"], initial_policy=None if initial is None else Path(initial["policy"])),
+            archived_git=archived_git)
+        if config != expected_config:
+            raise ValueError("PPO request differs from exact collector protocol/resource configuration")
+        files.update(ppo_evidence(directory, config, result, receipt, metadata, actual))
+        outcomes = metadata["training_episode_outcomes"]
     return dict(policy=str(path), policy_sha256=files["policy.pt"], training_job=job["id"],
         policy_producer_git=job["producer_git"], training_files=files,
         metadata_sha256=training.manifest_sha(metadata), action_abi=metadata["action_abi"],
         decoder=metadata["decoder"], guide_binding=guide, shared_guide=shared,
-        training_native_qualified=False)
+        algorithm=algorithm, policy_source="teacher_bc" if algorithm == "bc" else "scratch" if initial is None else "initial_bc",
+        initial_policy_proof=initial, training_episode_outcomes=outcomes,
+        training_resources=dict(quota=quota, actual=actual, runtime_cap_s=cap, envs=envs), training_native_qualified=False)
+
+
+def ppo_evidence(directory, config, result, receipt, metadata, actual):
+    """Pure sealed training-history validation, never frozen-policy qualification."""
+    import numpy as np
+    from boulder_v1 import motor_followup_learning as learning
+    episodes, cases = result.get("episodes"), config["collection_cases"]
+    n = config["episodes"]
+    if (not isinstance(episodes, list) or len(episodes) != n or len(cases) != n
+            or actual["episodes"] != n or actual["teacher"] or actual["evaluation"]
+            or not actual["native_intervals"] or not actual["policy_decisions"] or not actual["optimizer_updates"]
+            or result.get("scheduled_episodes") != n or result.get("actual_episode_starts") != n
+            or result.get("unstarted_reserved_starts") != 0
+            or type(result.get("optimizer_calls_completed")) is not int
+            or result["optimizer_calls_completed"] != actual["optimizer_updates"]
+            or metadata.get("input_manifest_sha256") != config["input_manifest_sha256"]
+            or metadata.get("initial_policy_proof") != config["initial_policy_proof"]
+            or metadata.get("collection_cases") != cases or metadata.get("source_prep_learning_claim") is not False
+            or metadata.get("native_qualified") is not False
+            or not native.finite(result.get("checkpoint_output_change_rms")) or result["checkpoint_output_change_rms"] < 0):
+        raise ValueError("PPO final metadata/episode/actual optimizer completion mismatch")
+    learning.validate_fit_cases(cases, config["split_manifest"])
+    names = ["numerical_history.json"] + [name for i in range(n) for name in
+        (f"episode-{i:03d}-summary.json", f"episode-{i:03d}-replay.npz")]
+    files = {}
+    for name in names:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("PPO requires canonical complete numerical/episode/replay evidence")
+        digest = account.base.sha(path)
+        if receipt["details"].get("files", {}).get(name) != digest:
+            raise ValueError("PPO history/replay file not bound to final supervisor receipt")
+        files[name] = digest
+    history = json.loads((directory / "numerical_history.json").read_text())
+    if (history.get("training") is not True or history.get("native_qualified") is not False
+            or history.get("operational_abort") is not False or history.get("scheduled_episodes") != n
+            or history.get("written_episode_summaries") != n or history.get("completed_episodes") != n
+            or history.get("unstarted_scheduled_episodes") != 0 or history.get("actual_resources") != actual
+            or history.get("optimizer_calls_completed") != actual["optimizer_updates"]
+            or not isinstance(history.get("history"), list) or not history["history"]):
+        raise ValueError("PPO numerical history is incomplete/aborted or differs from sealed counters")
+    total_updates, total_rows, outcome_rows = 0, 0, 0
+    for row in history["history"]:
+        rows = learning._integer(row.get("transitions"), "PPO history rows", 1)
+        total_rows += rows
+        total_updates += learning._integer(row.get("optimizer_updates"), "PPO history optimizer calls", 1)
+        outcome_rows += learning._integer(row.get("outcome_only_rows"), "PPO outcome rows")
+        active = learning._integer(row.get("actor_active_rows"), "PPO active rows")
+        if (active > rows or row["outcome_only_rows"] > rows or row.get("training") is not True
+                or row.get("physical_success") is not False or row.get("native_qualified") is not False
+                or type(row.get("nonterminal_boundary")) is not bool
+                or row.get("logp_replay_tolerance") != learning.LOGP_REPLAY_TOLERANCE
+                or not native.finite(row.get("old_logp_replay_max_error"))
+                or not 0 <= row["old_logp_replay_max_error"] <= learning.LOGP_REPLAY_TOLERANCE
+                or not native.finite(row.get("maximum_sampled_kl")) or row["maximum_sampled_kl"] < 0):
+            raise ValueError("PPO numerical/replay diagnostics unavailable or invalid")
+    totals = dict.fromkeys(account.COUNTERS, 0)
+    outcomes = []
+    retained, payoff_only = 0, 0
+    for i, (summary, case) in enumerate(zip(episodes, cases)):
+        saved = json.loads((directory / f"episode-{i:03d}-summary.json").read_text())
+        counts = summary.get("actual_resources")
+        account.valid_counts(counts, actual)
+        if (summary != saved or summary.get("episode") != i or summary.get("physical_traincase") != case
+                or any(summary.get(k) is not True for k in ("complete", "training", "source_admitted"))
+                or summary.get("native_qualified") is not False or summary.get("source_prep_learning_claim") is not False
+                or summary.get("operational_abort") or summary.get("error")
+                or type(summary.get("native_outcome_success")) is not bool or counts["episodes"] != 1
+                or counts["teacher"] or counts["evaluation"] or not counts["native_intervals"] or not counts["policy_decisions"]
+                or any(summary.get(k) != counts["native_intervals"] for k in ("native_steps", "fatigue_updates", "recorder_steps"))
+                or summary.get("transitions") != counts["policy_decisions"]
+                or summary.get("retained_transitions") != summary["transitions"]
+                or summary.get("replay_sha256") != files[f"episode-{i:03d}-replay.npz"]):
+            raise ValueError("PPO episode summary/outcome/counters/replay mismatch")
+        model = summary.get("physical_metrics", {}).get("model", {})
+        abi = metadata["action_abi"]
+        if (model.get("joint_names") != abi["joint_names"] or model.get("qpos_indices") != abi["qpos_indices"]
+                or model.get("root_actuator_count") != 0 or model.get("timestep_s") != config["dt"]
+                or summary.get("quality", {}).get("actuator_joints") != abi["joint_names"]):
+            raise ValueError("PPO actual compiled motor ABI differs from checkpoint")
+        with np.load(directory / f"episode-{i:03d}-replay.npz", allow_pickle=False) as archive:
+            replay = {key: archive[key] for key in archive.files}
+            m = counts["policy_decisions"]
+            if (str(replay["format_version"]) != "motor_followup_ppo_replay_v3"
+                    or not np.array_equal(replay["episode_id"], np.full(m, i))
+                    or json.loads(str(replay["physical_traincase__json"])) != case
+                    or not learning._flags(replay["retained"], m, "PPO retained rows").all()):
+                raise ValueError("PPO replay version/case/episode/retention mismatch")
+            elapsed = learning._real(replay["elapsed_s"], (m,), "PPO actual durations")
+            learning.full_window_mask(elapsed)
+            times = learning._real(replay["preaction_time_s"], (m,), "PPO actual clocks")
+            terminal = learning._flags(replay["terminated"], m, "PPO physical terminals")
+            truncated = learning._flags(replay["truncated"], m, "PPO truncations")
+            if (not terminal[-1] or terminal[:-1].any() or truncated.any() or np.any(times < 0)
+                    or not np.allclose(times[1:], times[:-1] + elapsed[:-1], rtol=0., atol=1e-9)
+                    or not np.allclose(elapsed / config["dt"], np.rint(elapsed / config["dt"]), rtol=0., atol=1e-8)):
+                raise ValueError("PPO replay actual terminal/native clock continuity invalid")
+            for prefix in ("obs__", "next__"):
+                for key, shape in learning.OBSERVATION_SHAPES.items():
+                    learning._real(replay[prefix + key], (m, *shape), "PPO observation " + key)
+            requests = learning._real(replay["request"], (m, 25), "PPO bounded requests")
+            actions = learning._real(replay["action"], (m, 26), "PPO native actions")
+            latent = learning._real(replay["latent"], (m, 25), "PPO latents")
+            issued = learning._real(replay["returned__issued_q_ref"], (m, 32), "PPO issued position")
+            issued_rate = learning._real(replay["returned__issued_qd_ref"], (m, 31), "PPO issued velocity")
+            for key in ("old_logp", "old_value", "reward", "authority"):
+                learning._real(replay[key], (m,), "PPO " + key)
+            authorities = np.asarray([learning.phase_authority({k: replay["obs__" + k][j] for k in learning.KEYS}) for j in range(m)])
+            if (np.any(np.abs(requests) > 1.) or np.any(np.abs(actions) > 1.)
+                    or not np.allclose(np.tanh(latent), requests, rtol=0., atol=2e-7)
+                    or not np.allclose(replay["authority"], authorities, rtol=0., atol=1e-12)
+                    or not np.array_equal(learning._flags(replay["actor_active"], m, "PPO actor activity"), authorities > 0.)
+                    or not np.array_equal(replay["returned__requested_action"], actions)
+                    or not np.allclose(replay["next__reference_position"], issued[:, abi["qpos_indices"]], rtol=0., atol=2e-7)
+                    or not np.allclose(replay["next__reference_velocity"], issued_rate[:, abi["qvel_indices"]], rtol=0., atol=2e-7)):
+                raise ValueError("PPO replay request/authority/action provenance mismatch")
+        for key in totals:
+            totals[key] += counts[key]
+        retained += summary["retained_transitions"]
+        payoff_only += learning._integer(summary.get("outcome_only_transitions"), "PPO payoff-only transitions")
+        outcomes.append(dict(episode=i, native_outcome_success=summary["native_outcome_success"]))
+    if (totals != actual or total_updates != actual["optimizer_updates"] or total_rows != retained
+            or outcome_rows != payoff_only or metadata.get("training_episode_outcomes") != outcomes
+            or result.get("training_episode_successes") != sum(row["native_outcome_success"] for row in outcomes)):
+        raise ValueError("PPO training histories/outcomes do not sum to sealed actual counts")
+    return files
 
 
 def resources(config):
@@ -191,7 +359,8 @@ def configuration(args, *, archived_git=True):
         decisions=3004, dt=args.dt, seed=args.seed, profile=args.profile, world=args.world,
         profile_scales=native.profile_scales(args.profile, protocol), world_config=case["world_physical"],
         sample=False, heldout_claim=False, frozen_family_selection=False, cartesian_feedback=False,
-        source_clearance=0., profile_cpu=False, policy_proof=proof, **proof["guide_binding"], **proof["shared_guide"])
+        source_clearance=0., profile_cpu=False, policy_algorithm=proof["algorithm"], policy_source=proof["policy_source"],
+        policy_proof=proof, **proof["guide_binding"], **proof["shared_guide"])
     resources(config)
     config["input_manifest_sha256"] = training.manifest_sha(training.input_manifest(config))
     return config
@@ -273,6 +442,9 @@ def evaluate_probe(job, budget):
         policy_sha256=proof["policy_sha256"], policy=proof["policy"], policy_producer_git=proof["policy_producer_git"],
         training_job=proof["training_job"], training_files=proof["training_files"],
         request_decoder=proof["decoder"], policy_metadata_sha256=proof["metadata_sha256"],
+        policy_algorithm=proof["algorithm"], policy_source=proof["policy_source"],
+        initial_policy_proof=proof["initial_policy_proof"], training_resources=proof["training_resources"],
+        training_episode_outcomes=proof["training_episode_outcomes"], source_prep_learning_claim=False,
         training_native_qualified=False, sample=False, training=False, native_state_adoption=False)
     return result
 

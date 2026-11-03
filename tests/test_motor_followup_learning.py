@@ -43,12 +43,21 @@ class FollowupLearningTests(unittest.TestCase):
         values["goal_limb"][i % 4] = 1.
         values["phase"][0] = 1.
         values["measurement_valid"][:] = 1.
+        values["contact_state"][:, 3] = 1.
+        values["contact_timers"][:, 0] = .4
         values["target_rotation"][:] = np.eye(3)
         values["contact_frames_relative"][:, 3:] = np.eye(3).ravel()
         profile = profile or ClimberProfile("train_base")
         values["capabilities"][:] = [getattr(profile, k) for k in CAPABILITY_FIELDS]
         values["reference_position"][:] = i * .0001
         return values
+
+    def test_authority_native_endpoints_survive_float32_observation_rounding(self):
+        obs = self.obs(2)
+        obs["contact_timers"][2, 0] = np.float32(.1)
+        self.assertEqual(learning.phase_authority(obs), 0.)
+        obs["contact_timers"][2, 0] = np.float32(.3)
+        self.assertEqual(learning.phase_authority(obs), 1.)
 
     def fixture(self, *, name="train_baseline", scales=None, seed=101, world_name="train_nominal", friction=.9, alter=None):
         """Fabricate a provenance-consistent tiny route; no native/model operations."""
@@ -355,7 +364,7 @@ class FollowupLearningTests(unittest.TestCase):
             learning.load_dataset(self.config([entry]))
 
     def test_versioned_decoder_covers_measured_success_bound_without_clipping(self):
-        self.assertEqual(learning.DECODER["version"], "motor_followup_offset_v2")
+        self.assertEqual(learning.DECODER["version"], "motor_followup_offset_v3")
         self.assertEqual(learning.DECODER["offset_rad"], .15)
         effects = np.full((1, 25), -.12649716074826234)
         labels, mask = learning.offset_labels(effects, np.zeros_like(effects), np.zeros_like(effects), [.02])
@@ -452,7 +461,98 @@ class FollowupLearningTests(unittest.TestCase):
             physical_traincase=collector.collection_cases[0],
             info=dict(observation_valid=True, reward_measurement_valid=True, fatigue_accounting_valid=True, elapsed_s=.004))
         arguments.update(kwargs)
+        if "info" not in kwargs:
+            arguments["info"].update(cost_measurement_valid=True, reward_terms={"time": arguments["reward"]},
+                bootstrap=not arguments["terminated"], physical_failure=False, physical_success=bool(arguments["terminated"]))
         collector.record(**arguments)
+
+    def test_authority_is_actual_designated_limb_C2_and_all_joint_scalar(self):
+        for limb in range(4):
+            obs = self.obs(limb)
+            for duration, expected in ((0., 0.), (.1, 0.), (.2, .5), (.3, 1.), (1., 1.)):
+                obs["contact_timers"][limb, 0] = duration
+                self.assertAlmostEqual(learning.phase_authority(obs), expected, places=6)
+            obs["contact_state"][limb, 0] = 1.
+            self.assertEqual(learning.phase_authority(obs), 0.)
+            obs["contact_state"][limb, 0] = 0.
+            obs["contact_state"][limb, 3] = 0.
+            self.assertEqual(learning.phase_authority(obs), 0.)
+        obs = self.obs()
+        obs["contact_state"][:, 3] = 0.
+        a = learning.decode_request(obs, np.ones(25), np.zeros(25), np.zeros(25), grip_request=0., dt=.002, steps=10)
+        b = learning.decode_request(obs, -np.ones(25), np.zeros(25), np.zeros(25), grip_request=0., dt=.002, steps=10)
+        np.testing.assert_array_equal(a, b)
+        obs["goal_limb"][:] = 0.
+        with self.assertRaises(ValueError):
+            learning.phase_authority(obs)
+
+    def test_previous_action_features_excluded_not_accepted_references_or_capacity(self):
+        x = np.stack([learning.flatten(self.obs(i)) for i in range(4)])
+        start = sum(np.prod(OBSERVATION_SHAPES[k]) for k in learning.KEYS[:learning.KEYS.index("previous_action")])
+        x[:, int(start):int(start) + 26] = np.arange(4)[:, None]
+        x[:, :25] += np.arange(4)[:, None]
+        normalizer = learning.Normalizer.fit(x)
+        self.assertFalse(normalizer.feature_mask[int(start):int(start) + 26].any())
+        self.assertTrue(normalizer.feature_mask[:25].all())
+        changed = x.copy()
+        changed[:, int(start):int(start) + 26] = 999.
+        np.testing.assert_array_equal(normalizer.transform(x), normalizer.transform(changed))
+
+    def test_bc_mask_excludes_partial_source_and_ramp_without_dividing_effect(self):
+        effects = np.full((4, 25), .12)
+        effects[:2] = 10.  # Incompatible effects remain ignored evidence, not clipped labels.
+        labels, mask = learning.offset_labels(effects, np.zeros_like(effects), np.zeros_like(effects),
+            [.02, .02, .02, .002], authorities=[0., .001, 1., 1.])
+        np.testing.assert_array_equal(mask, [False, False, True, False])
+        np.testing.assert_allclose(labels, effects / .15, atol=3e-6)
+
+    def test_active_kl_and_advantages_ignore_source_rows(self):
+        np.testing.assert_array_equal(learning.active_advantages([999., 1., 3.], [False, True, True]), [0., -1., 1.])
+        self.assertEqual(learning.active_kl([999.], [False]), 0.)
+        expected = np.expm1(.1) - .1
+        self.assertAlmostEqual(learning.active_kl([999., .1], [False, True]), expected)
+        self.assertEqual(learning.LOGP_REPLAY_TOLERANCE, .002)
+
+    def test_lazy_inactive_actor_graph_and_zero_initialization_contract(self):
+        # Static contracts only. Real autograd/Adam invariance is checked inside
+        # future flush(), not exercised or claimed by these guarded tests.
+        import ast
+        tree = ast.parse(Path(learning.__file__).read_text())
+        policy = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_policy_type")
+        source = ast.unparse(policy)
+        self.assertIn("nn.init.zeros_(self.actor[-1].weight)", source)
+        self.assertIn("nn.init.zeros_(self.actor[-1].bias)", source)
+        self.assertIn("math.log(0.01)", source)
+        ppo = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PPOContinuation")
+        flush = next(n for n in ppo.body if isinstance(n, ast.FunctionDef) and n.name == "flush")
+        guarded = next(n for n in ast.walk(flush) if isinstance(n, ast.If) and ast.unparse(n.test) == "len(actor_idx)")
+        self.assertIn("self.policy.log_prob", ast.unparse(guarded))
+        self.assertIn("frozen_actor", ast.unparse(flush))
+        adam = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CPUAdam")
+        self.assertIn("if grad is None:", ast.unparse(adam))
+        self.assertIn("p.grad = None", ast.unparse(adam))
+
+    def test_terminal_outcome_only_is_returned_payoff_not_measured_zero_cost(self):
+        collector = self.collector()
+        info = dict(observation_valid=True, fatigue_accounting_valid=True, elapsed_s=.004, bootstrap=False,
+            physical_failure=True, physical_success=False, reward_measurement_valid=False,
+            cost_measurement_valid=False, reward_terms={"outcome": -5.}, measured_costs={"work_absolute_J": .17})
+        self.record(collector, terminated=True, reward=-5., info=info)
+        row = collector.buffer[-1]
+        self.assertTrue(row["outcome_only"])
+        self.assertFalse(row["cost_measurement_valid"])
+        self.assertEqual(row["measured_costs"], info["measured_costs"])
+        self.assertIn("unmeasured costs not zero/measured", row["reward_scope"])
+        for change in (dict(physical_failure=False), dict(physical_success=True), dict(bootstrap=True),
+                       dict(observation_valid=False), dict(fatigue_accounting_valid=False), dict(resource_abort=True),
+                       dict(operational_abort=True), dict(cost_measurement_valid=True), dict(reward_terms={"outcome": -4.}),
+                       dict(reward_terms={"outcome": -5., "work": 0.})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                learning.transition_reward_scope(-5., .004, True, False, dict(info, **change))
+        for reward, elapsed, terminal, truncation in ((-4., .004, True, False), (-5., 0., True, False),
+                                                     (-5., .004, False, False), (-5., .004, False, True)):
+            with self.assertRaises(ValueError):
+                learning.transition_reward_scope(reward, elapsed, terminal, truncation, info)
 
     def test_collection_preserves_nonterminal_tail_and_refuses_abort_as_terminal(self):
         collector = self.collector()
