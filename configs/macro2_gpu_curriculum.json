@@ -1,0 +1,54 @@
+{
+  "schema": "boulder_gpu_curriculum_v1",
+  "status": "proposal_only_not_a_compute_grant",
+  "backend": "mjx-warp",
+  "collision_mode": "analytic_box",
+  "profile": "baseline",
+  "action_contract": "26 normalized actions: 25 joint reference rates and one grip command; no scripted attachments",
+  "modes": ["scratch", "bc_initialized", "residual"],
+  "learner": {
+    "hidden_sizes": [128, 128],
+    "activation": "tanh",
+    "initial_std": 0.05,
+    "learning_rate": 0.00001,
+    "max_grad_norm": 0.5,
+    "max_kl": 0.02,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "discount_dt": 0.02,
+    "residual_scale": 0.1
+  },
+  "local_smoke": {"updates": 1, "horizon": 8, "epochs": 1, "minibatches": 1},
+  "stages": [
+    {"id": "stance", "task": "stance", "purpose": "Maintain the freshly admitted stance with actual torque/contact dynamics"},
+    {"id": "transfer", "task": "transfer", "purpose": "Learn explicit release, reach and physically admitted reacquisition"},
+    {"id": "route", "task": "route", "purpose": "Compose transfers toward route progress without scripted attachment changes"}
+  ],
+  "promotion": {
+    "automatic": false,
+    "requires": ["held-out physical success evidence", "failure and saturation reports", "matched baseline comparison", "separate native qualification before native claims"],
+    "reward_alone_is_success": false
+  },
+  "demonstrations": {
+    "optional": true,
+    "manifest_schema": "boulder_gpu_demonstrations_v1",
+    "requires": ["accepted validated-control exporter", "data and validation-report hashes", "matching model and action/observation ABI", "disjoint episode-level train/validation split", "separate collection costs"],
+    "bare_recorded_trajectory_npz_accepted": false
+  },
+  "dispatch": {
+    "local": "Only an externally supervised gpu_budget train_smoke worker may invoke smoke_update",
+    "external_training": "train_gpu_climbing.py executes scratch PPO only with a new explicit trusted-local user-approved grant binding GPU, account, source/requirements hashes, runtime, financial ceilings and full job config",
+    "approval": "approval.by=user and approval.approved=true are trusted operator evidence, not cryptographic verification; no grant is supplied or implied here",
+    "resume": "Same immutable grant and persistent account ledger; automatically resume only the latest sealed checkpoint, never reset or roll back budget exposure",
+    "bc_residual_cli": "Library-only until a grant-bound validated demonstration/baseline adapter is supplied; no silent scratch fallback",
+    "provider_billing": "Owned job shutdown does not stop cloud rental or storage billing; operator/provider teardown and billing enforcement remain external",
+    "paid_compute_authorized": false,
+    "automatic_dispatch": false
+  },
+  "checkpoint": {
+    "format": "exclusive state.npz plus atomic manifest.json commit marker; no pickle",
+    "saves": ["parameters", "Adam state", "RNG", "normalization", "optimizer attempt/accept/reject counters", "rollout and simulation counters", "profile and ABI contracts", "curriculum and supplied external cost totals"],
+    "dynamics_state_saved": false,
+    "resume": "Fresh separately admitted episode resets, not bit-exact dynamics/rollout resumption"
+  }
+}

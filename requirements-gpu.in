@@ -1,0 +1,8 @@
+# Isolated Python 3.12 / NVIDIA CUDA 12 runtime. Never sync into the Stage6 venv.
+mujoco==3.14.0
+mujoco-mjx[warp]==3.14.0
+mujoco-warp==3.14.0
+jax[cuda12]==0.8.2
+optax==0.2.8
+numpy==2.5.3
+psutil==7.2.2

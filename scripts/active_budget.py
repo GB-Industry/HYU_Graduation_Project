@@ -300,6 +300,10 @@ class Supervisor:
             guard_env.pop("MACRO2_ACTIVE_JOB_TOKEN", None)
             guardian = subprocess.Popen(self.watcher_command(identity), env=guard_env,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            with self.db() as db:
+                current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
+                current.update(watchdog_pid=guardian.pid, watchdog_start=process_start(guardian.pid))
+                self._put(db, current)
             while worker.poll() is None:
                 if guardian.poll() is not None:
                     error = "Watchdog exited before worker"

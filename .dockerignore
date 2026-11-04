@@ -1,0 +1,16 @@
+# Whitelist the reproducible training context. Never send history, recordings,
+# checkpoints, environments, credentials, or unrelated workspace files.
+**
+!src/
+!src/**
+!scripts/
+!scripts/**
+!configs/
+!configs/**
+!requirements-gpu.in
+!requirements-gpu.lock
+!deploy/
+!deploy/gpu/
+!deploy/gpu/Dockerfile
+**/__pycache__/
+**/*.pyc

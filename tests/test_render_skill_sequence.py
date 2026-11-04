@@ -394,6 +394,79 @@ class RenderSkillSequenceTests(unittest.TestCase):
                 self.assertLessEqual(box[3], 720)
                 bottom = box[3]
 
+    def shared_camera(self):
+        _, framing = render._camera(mujoco, self.model, self.arrays, 1280, 720)
+        return {key: value for key, value in framing.items()
+                if key not in ("fixed_over_entire_recording", "saved_poses_swept")}
+
+    def test_shared_camera_preserves_union_values_inputs_and_literal_stream_without_gl(self):
+        camera = self.shared_camera()
+        lo = np.asarray(camera["minimum_world_m"]) - .2
+        hi = np.asarray(camera["maximum_world_m"]) + .3
+        camera.update(minimum_world_m=lo.tolist(), maximum_world_m=hi.tolist(),
+                      lookat_world_m=((lo + hi) / 2.).tolist(),
+                      distance_m=float(np.linalg.norm((hi - lo) / 2.) * 1.12 / math.sin(math.radians(22.5))))
+        before = copy.deepcopy(camera)
+        inputs = {path.name: path.read_bytes() for path in self.input.iterdir()}
+        with mock.patch.object(mujoco, "Renderer", side_effect=AssertionError("No GL")), \
+                mock.patch.object(iio, "get_writer", side_effect=AssertionError("No encoder")):
+            report = render.render_sequence(self.input, self.output, check=True, scene_only=True,
+                                            shared_camera=camera)
+            self.assertEqual(inputs, {path.name: path.read_bytes() for path in self.input.iterdir()})
+            self.arrays["qpos"][:, 0] += .01
+            self.save()
+            inputs = {path.name: path.read_bytes() for path in self.input.iterdir()}
+            second = render.render_sequence(self.input, self.output, check=True, scene_only=True,
+                                             shared_camera=camera)
+        for key, value in camera.items():
+            self.assertEqual(report["camera"][key], value)
+            self.assertEqual(second["camera"][key], value)
+        self.assertTrue(report["shared_camera"])
+        self.assertNotEqual(report["recording_pose_bounds"], second["recording_pose_bounds"])
+        self.assertEqual(report["native_sample_indices"], [0, 1, 3, 5])
+        self.assertTrue(report["frame_cursor_fidelity_checked"])
+        self.assertEqual(report["physics_steps_executed"], 0)
+        self.assertEqual(camera, before)
+        self.assertFalse(self.output.parent.exists())
+        self.assertEqual(inputs, {path.name: path.read_bytes() for path in self.input.iterdir()})
+
+    def test_invalid_shared_camera_fails_without_gl_or_output(self):
+        good = self.shared_camera()
+        changes = [[], {}, good | {"extra": 1}, good | {"distance_m": float("nan")},
+                   good | {"distance_m": True}, good | {"distance_m": .001},
+                   good | {"distance_m": "10"}, good | {"lookat_world_m": [0., 0.]},
+                   good | {"lookat_world_m": [0., 0., 0.]}, good | {"minimum_world_m": [0., 0., 0.]},
+                   good | {"maximum_world_m": good["minimum_world_m"]},
+                   good | {"framing_margin_factor": .9}, good | {"elevation_deg": 91.},
+                   good | {"azimuth_deg": 0.}]
+        with mock.patch.object(mujoco, "Renderer", side_effect=AssertionError("No GL")):
+            for camera in changes:
+                with self.subTest(camera=camera), self.assertRaisesRegex(ValueError, "shared_camera"):
+                    render.render_sequence(self.input, self.output, scene_only=True, shared_camera=camera)
+        self.assertFalse(self.output.parent.exists())
+
+    def test_shared_camera_mocked_export_uses_exact_camera_and_endpoints(self):
+        camera = self.shared_camera()
+        renderer = mock.Mock()
+        renderer.render.return_value = np.full((720, 1280, 3), 71, dtype=np.uint8)
+        writer = mock.MagicMock()
+        writer.__enter__.return_value = writer
+        with mock.patch.object(mujoco, "Renderer", return_value=renderer), \
+                mock.patch.object(iio, "get_writer", return_value=writer), \
+                mock.patch.object(render.subprocess, "run", return_value=SimpleNamespace(stdout=" V....D libx264 H.264\n")), \
+                mock.patch.object(render, "_video_timing", return_value={"verified": True}), \
+                mock.patch.object(render, "_copy_state", wraps=render._copy_state) as copy_state:
+            report = render.render_sequence(self.input, self.output, scene_only=True, shared_camera=camera)
+        actual = renderer.update_scene.call_args.kwargs["camera"]
+        np.testing.assert_array_equal(actual.lookat, camera["lookat_world_m"])
+        self.assertEqual(actual.distance, camera["distance_m"])
+        self.assertEqual(actual.azimuth, camera["azimuth_deg"])
+        self.assertEqual(actual.elevation, camera["elevation_deg"])
+        self.assertEqual([call.args[-1] for call in copy_state.call_args_list[-6:]], [0, 1, 3, 5, 0, 6])
+        self.assertTrue(report["shared_camera"])
+        self.assertEqual(json.loads(self.output.with_suffix(".json").read_text()), report)
+        renderer.close.assert_called_once()
+
     def stream(self, **changes):
         return {"codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280, "height": 720,
                 "avg_frame_rate": "30/1", "r_frame_rate": "30/1", "nb_read_frames": "4",

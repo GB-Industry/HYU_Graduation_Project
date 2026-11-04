@@ -255,7 +255,7 @@ def _video_timing(path, fps, frame_count, native_duration, width, height):
 
 
 def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check=False,
-                    scene_only=False, view="rear"):
+                    scene_only=False, view="rear", shared_camera=None):
     """Check the complete display stream without GL, or export one MP4 and endpoints."""
     import mujoco
 
@@ -287,6 +287,37 @@ def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check
     scene_width = width if scene_only else width * 3 // 4
     camera, framing = _camera(mujoco, model, arrays, scene_width, height)
     camera.azimuth = framing["azimuth_deg"] = azimuths[view]
+    recording_bounds = None
+    if shared_camera is not None:
+        vectors = ("minimum_world_m", "maximum_world_m", "lookat_world_m")
+        scalars = ("distance_m", "azimuth_deg", "elevation_deg", "framing_margin_factor")
+        if not isinstance(shared_camera, dict) or set(shared_camera) != set((*vectors, *scalars)):
+            raise ValueError("Invalid shared_camera schema")
+        for key in (*vectors, *scalars):
+            value = shared_camera[key]
+            values = value if key in vectors else [value]
+            if (not isinstance(values, (list, tuple)) or (key in vectors and len(values) != 3)
+                    or any(type(v) not in (float, int) or not math.isfinite(v) for v in values)):
+                raise ValueError("shared_camera values must be finite numeric vectors/scalars")
+        lo, hi, lookat = (np.asarray(shared_camera[key]) for key in vectors)
+        distance, azimuth, elevation, margin = (shared_camera[key] for key in scalars)
+        half_fov = math.radians(float(model.vis.global_.fovy) / 2.)
+        limiting_fov = min(half_fov, math.atan(math.tan(half_fov) * scene_width / height))
+        radius = float(np.linalg.norm((hi - lo) / 2.))
+        if (np.any(lo >= hi) or not np.allclose(lookat, (lo + hi) / 2., rtol=0., atol=1e-10)
+                or np.any(lo > np.asarray(framing["minimum_world_m"]) + 1e-10)
+                or np.any(hi < np.asarray(framing["maximum_world_m"]) - 1e-10)):
+            raise ValueError("shared_camera bounds must cover every saved pose and use their union center")
+        if (azimuth != azimuths[view] or not -90. <= elevation <= 90. or margin < 1.
+                or distance <= 0. or not 0. < limiting_fov < math.pi / 2.
+                or distance + 1e-10 < radius * margin / math.sin(limiting_fov)
+                or distance - radius <= model.vis.map.znear * model.stat.extent):
+            raise ValueError("shared_camera view/frustum does not frame the complete union bounds")
+        recording_bounds = {key: framing[key] for key in vectors[:2]}
+        camera.lookat[:] = lookat
+        camera.distance, camera.azimuth, camera.elevation = distance, azimuth, elevation
+        framing.update({key: shared_camera[key].copy() if isinstance(shared_camera[key], list)
+                        else shared_camera[key] for key in (*vectors, *scalars)})
     display = mujoco.MjData(model)
     duration = float(arrays["time_s"][-1] - arrays["time_s"][0])
     report = {"format_version": FORMAT, "input_identity": identity, "record_metadata": metadata,
@@ -302,6 +333,8 @@ def render_sequence(input_dir, output, *, width=1280, height=720, fps=30., check
               "terminal_sample_in_video": int(indices[-1]) == len(arrays["time_s"]) - 1,
               "endpoint_note": "Exact endpoints are separate PNGs; video ticks never substitute a future state.",
               "planned_duration_s": len(indices) / fps, "video_alignment": None, "artifacts": {}}
+    if shared_camera is not None:
+        report.update(shared_camera=True, recording_pose_bounds=recording_bounds)
     if scene_only or view != "rear":
         report.update(scene_only=scene_only, view=view, hidden_geoms=hidden_geoms,
                       wall_visibility_reason=(

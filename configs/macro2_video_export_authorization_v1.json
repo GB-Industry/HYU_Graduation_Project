@@ -1,0 +1,73 @@
+{
+  "authorization_id": "macro2-video-export-v1",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "runs": "outputs/macro2-video-export-v1",
+  "starting_commit": "9a3acae3cbb5b8833cbbd3b311262739fdaf6cad",
+  "approval": {
+    "option": "3",
+    "response": "3 matched comparison videos",
+    "evidence": "User explicitly approved an independent export-only account in the current request; not a reopening of any previous authorization. Main renders only after review."
+  },
+  "export_only": true,
+  "native_authorized": false,
+  "training_authorized": false,
+  "actor_authorized": false,
+  "gpu_physics_authorized": false,
+  "cost_usd": 0,
+  "jobs": 3,
+  "videos": 3,
+  "retries": 0,
+  "aggregate_runtime_s": 600,
+  "per_job_runtime_s": 240,
+  "default_runtime_s": 180,
+  "max_workers": 1,
+  "max_encoder_children": 1,
+  "aggregate_cpu_tree_rss_bytes": 2147483648,
+  "gpu_vram_bytes": 5368709120,
+  "gpu_capacity_reserve_bytes": 1073741824,
+  "counters": {
+    "episodes": 0, "evaluation": 0, "teacher": 0,
+    "policy_decisions": 0, "native_intervals": 0, "optimizer_updates": 0
+  },
+  "display": {"width": 1280, "height": 720, "fps": 30, "scene_only": true, "view": "rear"},
+  "input_hash_scope": "Current byte hashes rechecked against closeout audit and source receipts. Early receipts sealed selected files only; these are not retroactive historical seals.",
+  "cases": {
+    "frozen_base": {
+      "id": "4fc9918adf2542ebb42668fceb9ae6a6",
+      "duration_s": 47.852,
+      "hashes": {
+        "model.xml": "5f41a34db2ae0deba80b1e55dfc06a9dd6204f7844f8e72d0c0fa31a6f3e992c",
+        "trajectory.npz": "db5ecbef19b129aa706d3b84e381a5f83144dc01f7de40fdfedaf69a61f26bdf",
+        "record.json": "89fb46d9724c5136c6e243531c28064812d6f415988ca8379a6aebb5d7690082",
+        "result.json": "30c5af9688a1a9552765afd1f9f0f619c26ad8924193f043143dc559827327a1",
+        "request.json": "f2c83302edb6f157d073b1fc2a97459fbf52678b9a7741ba00c2c73cecc4c2eb",
+        "supervisor.json": "dd10d13ff7ba4248fbb6c31fc145ab5534fdb6a7ab301f9464737f23253dfde4"
+      }
+    },
+    "motor_base": {
+      "id": "1956778df2aa47d1aebde24d32e75263",
+      "duration_s": 46.932,
+      "hashes": {
+        "model.xml": "5f41a34db2ae0deba80b1e55dfc06a9dd6204f7844f8e72d0c0fa31a6f3e992c",
+        "trajectory.npz": "0d30ac26a70e4fd0bc463ca8b5601b5c37020fca920f43048ee32b86e0a38048",
+        "record.json": "8874cd14dfdd2c00e98291052043daabaccbebc6a9563c8ac0a72775fd1635b8",
+        "result.json": "871ee525407a8b5b303286682e3765cc6f5df8eccce4938e9a6b878ad7a2a313",
+        "request.json": "4a69b17a00ec5b7d04ea48734d9cdffdc547d526f1e563c23317a86f35316983",
+        "supervisor.json": "2998f48fe42ad70b0125735d38b65c541c0b1a173911f9cc1c424f3c5ebd9c30"
+      }
+    },
+    "longer_5pct": {
+      "id": "286c7c6989634a148c3fdb01bfe4313c",
+      "duration_s": 49.070,
+      "hashes": {
+        "model.xml": "39e54f21734d3fe68cc715e0d0b379be939670f83ccbe6f97bf84ed42b21f0ce",
+        "trajectory.npz": "dae7c9dc8e8b754ed98435b0a56dfeb18c0ff7cc1298a3aa1744605769fac3d7",
+        "record.json": "c8895e26d097a58ea141b42644439d4a9c1a4b5f4438cbdba5b144fd36fcea06",
+        "result.json": "a8235f71ca2ec8a059c04c94f5ddfa7ebf0c3ba938364e774cdbd526c63941ca",
+        "request.json": "97b394908bb2ca405d3c34f177870aca1a5526f2e4c89265ec603cc4605d38aa",
+        "supervisor.json": "2cf151ff41e4d7aaf0b019d6a7915a5e6c1679b6237aa044d2b061b306a829c8"
+      }
+    }
+  },
+  "contract": "Display saved literal states only. Shared union pose-sweep camera, no forward/integration, actor, inference, training, paid compute or fourth montage. Each case consumes one attempt even if cancelled or failed. Cumulative reservations <=600s and verified process-start through cleanup <=600s; unknown exposure charges full cap and blocks dispatch. Old hard halt, authorizations and charged ledgers remain unchanged. Trusted-local runner, not a hostile-code sandbox."
+}

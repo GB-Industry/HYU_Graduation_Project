@@ -1,0 +1,39 @@
+{
+  "authorization_id": "macro2-gpu-v1",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "runs": "outputs/macro2-gpu-v1",
+  "approval": {
+    "evidence": "User explicitly approved a new independent local GPU smoke budget: 45 minutes aggregate active process-start through cleanup, at most 5 GiB total-device VRAM with at least 1 GiB free, at most 4 GiB aggregate process-tree RSS, and at most two application processes including serial compiler helpers. This does not reopen any prior account."
+  },
+  "gpu_physics_authorized": true,
+  "train_smoke_authorized": true,
+  "cloud_authorized": false,
+  "substantial_rl_authorized": false,
+  "cost_usd": 0,
+  "aggregate_runtime_s": 2700,
+  "per_job_runtime_s": 600,
+  "cleanup_reserve_s": 5,
+  "max_workers": 1,
+  "max_application_processes": 2,
+  "aggregate_cpu_tree_rss_bytes": 4294967296,
+  "gpu_vram_bytes": 5368709120,
+  "gpu_capacity_reserve_bytes": 1073741824,
+  "max_nworld": 1024,
+  "max_steps": 256,
+  "max_updates": 2,
+  "max_horizon": 32,
+  "max_native_parity_intervals": 2000,
+  "old_account_sha256": {
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2/ledger.sqlite3": "02c71cc85527c9546e970766501928642c0ec66ae0552790acf6136b6654828c",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-active-v2/ledger.sqlite3": "c2f62cf282c527b220223ccc1069d6b0ab257c9ba72c580181f41d7a389f8bd3",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-followup-v1/ledger.sqlite3": "5797551717191edd976d9181ade31761b75e2b823cc391bf132ed65caed79bdd",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-video-export-v1/ledger.sqlite3": "6d4b774bfc3427649f4766a73b050080d327e3cd0cc44577600b21aa85d9c179",
+    "/home/yuchan/Desktop/project/boulder_prototype-functional-climbing/outputs/macro1-autonomous-local-v1/ledger.json": "7d71762f7a521e4b002c8b38fd20c3ce452f1e7a2cecc0b29ff17ba90f621185",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_authorization.json": "4425296bbe6d2794e7f7b42899364e861070914b0b9ec6b1ff0774579d6bb683",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_resume_authorization_v2.json": "d0c7aae3e99fe95be5a716112cd1fec5d5948e426f326faf39cef18aa5022c90",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_followup_authorization_v1.json": "8358cfc565f3fbd934e4715bdfd942e71cc5d3eeaaaa4c1a1f1c96ced1ab2c63",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_video_export_authorization_v1.json": "73cb2005cc348a637fd20a24b9ec4758cc308ccc8fec606c7af40f0b4b9cacfb",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_cycle_stop.json": "f9ed01451188c3027bbc83880c68b70aa7d75cbf6627ce49b2d97f7909d9667f"
+  },
+  "contract": "Independent trusted-local smoke supervisor, not a hostile-code sandbox. One application worker and at most one serial CUDA compiler descendant. Token-free watchdog and nvidia-smi are not application workers but their RSS is included. Device-wide VRAM includes unrelated applications. Each reservation binds current source bytes; edits between completed experiments are allowed. Persist cumulative verified start-to-cleanup time, excluding idle time; unknown exposure charges at least its full cap and blocks all subsequent jobs. Any hard-limit or unavailable monitor halts this account. Preserve all prior hard halts and account bytes read-only. CPU parity is limited to 2000 native intervals in its worker; train_smoke is at most two updates. No paid/cloud compute or substantial RL."
+}

@@ -4,6 +4,28 @@
 
 ## Macro 2 Status
 
+### GPU Infrastructure Update
+
+The separately authorized GPU infrastructure work now has a device-resident
+MJX-Warp climbing environment, JAX/Optax PPO, explicit High-Level contact/skill
+contracts, hash-locked deployment and grant-gated training/checkpoint tooling.
+Full-loop tests reached 1024 environments on the local GTX 1660. This is not a
+qualified learned climb, large-scale training result, or completed Macro 2.
+
+**The new local GPU account is also HALTED:** a final worker completed but its
+watchdog reported an unexpected helper-process count. No halt was cleared or
+refunded and no subsequent GPU dispatch ran. See the
+[implementation, measured results and remaining gates](docs/verification/macro2-gpu-v1.md),
+[deployment guide](deploy/gpu/README.md), and
+[single consolidated resource proposal](docs/superpowers/plans/2026-11-04-macro2-gpu-training-resource-proposal.md).
+Paid/cloud execution remains unauthorized. Native CPU MuJoCo remains the oracle.
+
+The independent earlier export-only grant produced three
+[matched literal-state videos](outputs/macro2-video-export-v1/closeout.md).
+Neither this export nor the GPU authorization reopened the stopped accounts below.
+
+### Preserved Native Follow-Up
+
 **The approved follow-up is HALTED at the application-worker/descendant ceiling;
 Macro 2 is incomplete.** No owned worker remains live. Unused time or slots do
 not authorize more native work, training or rendering after this stop. The
@@ -31,7 +53,7 @@ runtime, and 60,824 optimizer charges. Only 48,024 updates are sealed confirmed
 actuals (48,000 BC + 24 PPO); 12,800 remain conservative upper charges. Both
 unsealed jobs and the worker-cap halt remain intact. No paid compute, GPU physics,
 learner GPU or follow-up video export occurred. Saved full-climb trajectories
-and source identities remain available; new exports were not run after the stop.
+and source identities remain available; no exports ran under that stopped account.
 
 ## Earlier Cycle
 
