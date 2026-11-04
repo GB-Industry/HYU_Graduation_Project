@@ -416,7 +416,8 @@ class ExportStaticTests(unittest.TestCase):
             from pathlib import Path
             from unittest.mock import patch
             from scripts import export_macro2_videos as e
-            provenance = e.source_identity()
+            provenance = dict(head=e.HEAD, source_state='synthetic_nonphysical_plan_fixture',
+                git_status_porcelain='not inspected by this synthetic fixture', sources=e.base.sources())
             e.RUNS = Path(os.environ['EXPORT_TEST_TMPDIR'])
             state = e.export_guards(output=e.RUNS)
             import mujoco
