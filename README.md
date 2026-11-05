@@ -4,7 +4,22 @@
 
 ## Macro 2 Status
 
-### Foot Realism Gate
+### Sustained Local Learning
+
+The separate [local contact and PPO campaign](docs/verification/macro2-local-learning-v3.md)
+ran 20,971,520 sustained RL transitions and 100 separate BC updates within
+4 h 33 m 58.82 s of the new six-hour grant. Sampled peaks were 1.387 GiB total
+device VRAM and 3.168 GiB process-tree RSS, with no new resource hard stop.
+The account is closed; old halts and the Macro 1 baseline remain unchanged.
+
+Clearance-only liftoff prefixes also pass under a nonlearning controller, so their
+learned success is not a placement or naturalness claim. Localized hover, full
+transfer/loading and frozen morphology adaptation remain unqualified. The new
+500-feature actor ABI, physical contact diagnostics and learning curves are
+documented with the negative controls. High-Level RL remains first-class but gated
+on actual grounded Low-Level skill qualification.
+
+### Earlier Foot Realism Gate
 
 The focused [foot-contact and leg-support audit](docs/verification/macro2-foot-contact-realism.md)
 classifies edging as **B: partially representable, not robustly supported**.
@@ -12,8 +27,9 @@ Whole-leg yaw exists and the BASE endpoint carries 90.65% BW vertically through
 the feet, but saved motion stays within about +/-2.5 degrees shoe yaw and does
 not establish deliberate inside/outside edging or lower arm strain. Evaluation
 features and bounded CPU diagnostics were added without changing contact physics,
-controllers or rewards. Sustained PPO and the six-hour campaign remain gated;
-neither the foot audit nor its proposed structure reopens a closed GPU account.
+controllers or rewards in that earlier audit. Its gate did not itself authorize
+training; the later campaign used a separate explicit grant and did not reopen any
+closed GPU account or establish robust edging.
 
 ### GPU Infrastructure Update
 

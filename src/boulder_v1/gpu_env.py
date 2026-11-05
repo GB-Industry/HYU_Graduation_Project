@@ -1,4 +1,4 @@
-"""Device-resident MJX-Warp climbing, ABI boulder_gpu_motor_v2.
+"""Device-resident MJX-Warp climbing, ABI boulder_gpu_motor_v3.
 
 No host contact queries, inverse kinematics, reference planner, per-world Python
 step, or force injection in the hot path. Native MuJoCo remains the oracle.
@@ -19,8 +19,9 @@ from boulder_v1.schema import Affordance, Limb
 from boulder_v1.runtime import IMPEDANCE_GAINS
 from boulder_v1.static_state import initialize_static_reference
 from boulder_v1.static_control import assess_static_startup
+from boulder_v1.foot_realism import shoe_plane_clearance
 
-ABI = "boulder_gpu_motor_v2"
+ABI = "boulder_gpu_motor_v3"
 ROM_EPS = 2e-6  # Float32 quantization allowance, not native qualification.
 FORCE_EPS = 1e-4
 
@@ -68,6 +69,8 @@ class Measurements(NamedTuple):
     bad_contact: jax.Array
     overflow: jax.Array
     foot_utilization: jax.Array
+    foot_patch: jax.Array  # Sole-local force centroid, toe/heel/medial/lateral fractions, availability.
+    external_world: jax.Array  # Signed foot/hand forces ON actor, including hand collision/equality.
 
 
 def motor_reference(reference, rate, action, ranges, dt):
@@ -134,14 +137,22 @@ class GpuClimbingEnv:
     dt = .002
 
     def __init__(self, nworld=16, profile="baseline", task="stance", backend="mjx-warp", decimation=10,
-                 collision_mode="analytic_box",graph_mode="warp"):
-        if backend != "mjx-warp" or not 1 <= nworld <= 4096 or task not in ("stance", "transfer", "route", "command"):
+                 collision_mode="analytic_box",graph_mode="warp",warm_start=False,progress_reward=False,support_bank=False,lift_clearance=.002,lift_target_tolerance=0.):
+        if backend != "mjx-warp" or not 1 <= nworld <= 4096 or task not in ("stance", "liftoff", "transfer", "route", "command"):
             raise ValueError("Require MJX-Warp, a bounded batch, and a known task")
         if type(decimation) is not int or not 1 <= decimation <= 10:
             raise ValueError("decimation must be 1..10 native intervals")
+        if (any(type(v) is not bool for v in (warm_start,progress_reward,support_bank))
+                or lift_clearance not in (.002,.02) or lift_target_tolerance not in (0.,.01)
+                or support_bank and task not in ("liftoff","transfer")):
+            raise ValueError("Unknown explicit source/controller/qualification curriculum")
         if jax.default_backend() != "gpu":
             raise RuntimeError("GPU required; no silent CPU fallback")
         self.nworld, self.task, self.decimation = nworld, task, decimation
+        self.progress_reward=progress_reward
+        self.lift_clearance=lift_clearance
+        self.lift_target_tolerance=lift_target_tolerance
+        self.warm_seed=None
         self.decision_dt = self.dt*decimation
         self.native, admitted, scene, physical, self.identity = climbing_model(profile)
         self.scene=scene
@@ -179,6 +190,7 @@ class GpuClimbingEnv:
         self.dof_ancestors=jp.asarray(ancestors)
         self.sizes, self.geom_types = jp.asarray(m.geom_size), jp.asarray(m.geom_type)
         root_body=int(m.jnt_bodyid[0])
+        self.root_body=root_body
         self.visible_actor=jp.asarray((m.body_rootid[m.geom_bodyid]==root_body)&(m.geom_rgba[:,3]>0))
         self.source_holds = jp.asarray([self.holds.index(scene.start_configuration[l]) for l in self.limbs])
         self.target_holds = jp.asarray([self.holds.index(h) for h in
@@ -190,6 +202,7 @@ class GpuClimbingEnv:
         self.quality = jp.asarray([r.grip_quality for r in scene.contact_regions])
         self.hold_friction=jp.asarray([r.friction for r in scene.contact_regions])
         self.foot_normals = jp.asarray([canonical_geometry(r).foot_surface_frame.normal for r in scene.contact_regions])
+        self.foot_surface_positions=jp.asarray([canonical_geometry(r).foot_surface_frame.position for r in scene.contact_regions])
         equalities = np.full((2, len(self.holds)), -1, np.int32)
         for hand, limb in enumerate(self.limbs[:2]):
             for h, region in enumerate(scene.contact_regions):
@@ -203,6 +216,7 @@ class GpuClimbingEnv:
             raise ValueError("Motor ABI ordering changed")
         self.ranges = jp.asarray(m.jnt_range[joints], jp.float32)
         self.gear = jp.asarray(np.abs(m.actuator_gear[:, 0]), jp.float32)
+        self.upper_mask=jp.asarray([any(s in m.joint(int(j)).name for s in ("shoulder","elbow","wrist")) for j in joints])
         gains = [IMPEDANCE_GAINS[m.joint(int(j)).name.split("_")[0]] if
             m.joint(int(j)).name.startswith("waist") else IMPEDANCE_GAINS[
                 m.joint(int(j)).name.split("_")[1]] for j in joints]
@@ -216,6 +230,18 @@ class GpuClimbingEnv:
         names=[m.joint(int(j)).name for j in joints]
         self.preload=jp.asarray([startup["feedforward_Nm"][name] for name in names],jp.float32)
         self.stance_feedforward=jp.asarray([startup["allocation"]["torques_Nm"][name] for name in names],jp.float32)
+        self.unload_banks=None
+        bank_plans={}
+        if support_bank:
+            from boulder_v1.motion_support import estimate_support_torques
+            banks=[np.asarray(self.stance_feedforward).copy() for _ in range(4)]
+            for index,limb in enumerate(self.limbs[2:],2):
+                contacts={l:h for l,h in scene.start_configuration.items() if l!=limb}
+                plan=estimate_support_torques(m,scene,physical,admitted.qpos.copy(),contacts,
+                    allocation_mode="constrained",motor_reserve_fraction=.1)
+                banks[index]=np.array([plan["torques_Nm"][name] for name in names])
+                bank_plans[limb.value]={k:plan[k] for k in ("forces_world_N","root_balance_residual","scope")}
+            self.unload_banks=jp.asarray(np.stack(banks),jp.float32)
         self.identity["source_preload_forward_solves"]=startup["native_forward_solves"]
         self.identity["source_preload_scope"]="One offline native instantaneous solve per model; no integration or settled-state adoption"
         single = mjx.make_data(gpu_model, impl="warp", naconmax=128*nworld, njmax=512)
@@ -229,7 +255,7 @@ class GpuClimbingEnv:
         self.reset = jax.jit(self._reset)
         self.step = jax.jit(self._step)
         self.reset_done = jax.jit(self._reset_done)
-        self.observation_size = 260+len(self.profile)+24*len(self.holds)
+        self.observation_size = 295+len(self.profile)+24*len(self.holds)
         h=len(self.holds); offset=0; self.observation_layout={}
         for name,size in (("qpos",32),("qvel",31),("reference",25),("rate",25),("previous_action",26),
                 ("target_delta",12),("assigned",4*h),("goals",4*h),("moving",4),("phase",6),
@@ -237,7 +263,8 @@ class GpuClimbingEnv:
                 ("separated",4),("support_time",4),("readiness",1),("age",1),("profile",len(self.profile)),
                 ("torque",25),("ranges",50),("forbidden",4*h),("contact_presence",4*h),("release_time",2),
                 ("admitted",1),("skill_complete",1),("friction_utilization",2*h),("hold_friction",h),
-                ("hold_quality",h),("hand_active",2),("hand_rows",2)):
+                ("hold_quality",h),("hand_active",2),("hand_rows",2),("shoe_toe_and_sole_axes",12),
+                ("sole_contact_patch",16),("COM_relative_to_shoes",6),("upper_squared_normalized_torque",1)):
             self.observation_layout[name]=[offset,offset+size]; offset+=size
         if offset!=self.observation_size: raise ValueError("Observation layout mismatch")
         self.contracts = dict(abi=ABI, model_xml_sha256=self.identity["model_xml_sha256"], profile=profile,
@@ -252,7 +279,27 @@ class GpuClimbingEnv:
             capture_facing="Native_compatibility_minus_siteZ_against_minus_outward_v2",
             loading_clock="separation_gated_first_endpoint_zero_elapsed_v1",
             observation_layout=self.observation_layout,
+            contact_style="actual_sole_local_force_centroid_and_overlapping_region_fractions_v1_not_anatomical_certification",
+            effort_reward="negative_dt_times_0.03_upper_plus_0.01_all_squared_capacity_normalized_motor_torque_v1",
             foot_clearance="conservative 15-axis SAT plus both-epoch contact absence")
+        self.contracts["progress_reward"]=progress_reward
+        self.contracts["liftoff_qualification"]=dict(clearance_m=lift_clearance,sustained_s=.2,
+            whole_shoe_vertical_clearance_required=lift_clearance>=.02,target_position_tolerance_m=lift_target_tolerance)
+        if support_bank:
+            self.contracts.update(controller="bounded impedance plus once-per-model Native-authored constrained three-contact MOTOR torque banks; unchanged real contact owner",
+                support_bank_plans=bank_plans,unload_blend_s=2.,support_bank_scope="Source-posture bank, not per-state adaptive Native teacher; no root/contact force injection")
+        if warm_start:
+            # One actual device-integrated source preparation per model. Episode
+            # resets reuse this physically reached seed, never a projected pose.
+            initial=self._reset()._replace(goals=jp.broadcast_to(self.source_holds,(nworld,4)),moving=jp.full(nworld,-1,jp.int32))
+            def warm(s):
+                return jax.lax.scan(lambda s,_:(self._native(s,jp.zeros((nworld,26))),None),s,None,length=1010)[0]
+            seed=jax.jit(warm)(initial);jax.block_until_ready(seed)
+            if bool(jp.any((seed.done&~seed.success)|~seed.admitted|(seed.ready_ticks<250)|seed.operational_abort)):
+                raise ValueError("Integrated GPU source warmup did not reach admission")
+            self.warm_seed=seed
+            self.contracts.update(source="actual_1010_interval_GPU_zero_reference_rate_preparation_then_seed_resets",
+                GPU_source_preparation_intervals=nworld*1010)
 
     def _point_velocity(self, d, body, point, world):
         # mj_step leaves preintegration geometry/CDOF with endpoint qvel. Native
@@ -275,6 +322,7 @@ class GpuClimbingEnv:
         normal_force = jp.where(p.contact__dim == 1, pyramid[:,0], jp.sum(pyramid, axis=1))
         tangents = jp.stack((p.contact__friction[:,0]*(pyramid[:,0]-pyramid[:,1]),
             p.contact__friction[:,1]*(pyramid[:,2]-pyramid[:,3])),axis=1)
+        tangents=jp.where((p.contact__dim==1)[:,None],0.,tangents)
         tangential_force = jp.where(p.contact__dim == 1, 0., jp.linalg.norm(tangents, axis=1))
         match = (geom[:,0,None] == self.effector_geoms) | (geom[:,1,None] == self.effector_geoms)
         other = jp.where(geom[:,0,None] == self.effector_geoms, geom[:,1,None], geom[:,0,None])
@@ -312,6 +360,17 @@ class GpuClimbingEnv:
         bad |= jp.any(foot_contacts & ~admissible & (normal_force>FORCE_EPS)[:,None,None],axis=(1,2))
         bad |= valid & jp.any(match[:,2:] & ~jp.isfinite(slip),axis=1)
         bad_world = jp.zeros(n,jp.int32).at[world].max(bad.astype(jp.int32)) > 0
+        # A box corner is not itself an edging label. Preserve force-weighted
+        # regions and availability, without rewarding any requested shoe angle.
+        rotation=d.geom_xmat[world[:,None],self.effector_geoms[None,2:]]
+        local=jp.einsum("cfji,cfj->cfi",rotation,points-d.geom_xpos[world[:,None],self.effector_geoms[None,2:]])
+        local=local/self.sizes[self.effector_geoms[None,2:]]
+        weight=jp.where(jp.any(foot_contacts&admissible,axis=-1)&(local[...,2]<=-.8),normal_force[:,None],0.)
+        medial=local[...,0]*jp.asarray([1.,-1.])
+        bands=jp.stack((local[...,1]>=.6,local[...,1]<=-.6,medial>=.6,medial<=-.6),axis=-1)
+        summed=jp.zeros((n,2,7)).at[world].add(weight[...,None]*jp.concatenate((local,bands.astype(jp.float32)),axis=-1))
+        load=jp.zeros((n,2)).at[world].add(weight)
+        patch=jp.concatenate((summed/jp.maximum(load[...,None],1e-12),(load>0.)[...,None]),axis=-1)
         rows = jp.arange(p.efc__force.shape[1])[None,:] < p.nefc[:,None]
         equality = rows & (p.efc__type == 0)
         eqid = jp.clip(p.efc__id,0,self.native.neq-1)
@@ -322,8 +381,16 @@ class GpuClimbingEnv:
         hand_active = jp.sum(d.eq_active[:,:,None] & (self.eq_hands[:,None] == jp.arange(2)),axis=1)
         hand_hold = jp.max(jp.where(d.eq_active[:,:,None] & (self.eq_hands[:,None] == jp.arange(2)),
             self.eq_holds[None,:,None],-1),axis=1)
+        wrench=normal_force[:,None]*p.contact__frame[:,0,:]+tangents[:,0,None]*p.contact__frame[:,1,:]+tangents[:,1,None]*p.contact__frame[:,2,:]
+        external=self.body_roots[self.body_ids[geom[:,0]]]!=self.body_roots[self.body_ids[geom[:,1]]]
+        sign=jp.where(geom[:,1,None]==self.effector_geoms,1.,-1.)
+        vectors=jp.where((match&valid[:,None]&external[:,None])[...,None],sign[...,None]*wrench[:,None,:],0.)
+        world_force=jp.zeros((n,4,3)).at[world].add(vectors)
+        axes=jax.nn.one_hot(jp.maximum(jp.cumsum(equality,axis=1)-1,0)%3,3)
+        hand_vectors=jp.einsum("nrh,nra,nr->nha",hand_mask.astype(jp.float32),axes,p.efc__force)
+        world_force=world_force.at[:,:2].add(hand_vectors)
         overflow = jp.broadcast_to(jp.any(p.overflow != 0), (n,))
-        return Measurements(forces,speeds,contacts,loads,hand_rows,hand_hold,hand_active,bad_world,overflow,utilization)
+        return Measurements(forces,speeds,contacts,loads,hand_rows,hand_hold,hand_active,bad_world,overflow,utilization,patch,world_force)
 
     def _gap(self,d,holds):
         a, b = self.effector_geoms[None,:], self.hold_geoms[holds]
@@ -337,6 +404,7 @@ class GpuClimbingEnv:
     def _observe(self,s,endpoint,measurement):
         n = self.nworld
         targets = endpoint.site_xpos[jp.arange(n)[:,None],self.hold_sites[jp.arange(4),s.goals]]
+        if self.task=="liftoff":targets=targets.at[:,2,2].add(.02)
         positions = endpoint.site_xpos[:,self.effectors]
         phase = jp.where(~s.admitted,0,jp.where(s.moving < 0,5,jp.where(
             s.separated[jp.arange(n),jp.clip(s.moving,0,3)],3,1)))
@@ -354,14 +422,17 @@ class GpuClimbingEnv:
             s.admitted[:,None].astype(jp.float32),s.skill_complete[:,None].astype(jp.float32),
             measurement.foot_utilization.reshape(n,-1),jp.broadcast_to(self.hold_friction,(n,len(self.holds))),
             jp.broadcast_to(self.quality,(n,len(self.holds))),measurement.hand_active.astype(jp.float32),
-            measurement.hand_rows.astype(jp.float32)/3.)
+            measurement.hand_rows.astype(jp.float32)/3.,
+            endpoint.geom_xmat[:,self.effector_geoms[2:],:,1:].reshape(n,12),measurement.foot_patch.reshape(n,16),
+            (endpoint.subtree_com[:,self.root_body,None,:]-endpoint.geom_xpos[:,self.effector_geoms[2:]]).reshape(n,6),
+            jp.sum(jp.square(endpoint.qfrc_actuator[:,6:]/self.gear)*self.upper_mask,axis=-1,keepdims=True))
         return s._replace(obs=jp.concatenate(values,axis=1))
 
     def _empty(self):
         n=self.nworld
         z=jp.zeros(n); zi=jp.zeros(n,jp.int32); zb=jp.zeros(n,bool)
         assigned=jp.broadcast_to(self.source_holds,(n,4))
-        goals=assigned if self.task in ("stance","command") else assigned.at[:,2].set(self.target_holds[2])
+        goals=assigned if self.task in ("stance","command","liftoff") else assigned.at[:,2].set(self.target_holds[2])
         return State(self.initial_data,jp.zeros((n,self.observation_size)),z,zb,zb,zi,z,self._initial_reference,
             jp.zeros((n,25)),jp.ones((n,2)),assigned,assigned,goals,
             jp.full(n,-1 if self.task in ("stance","command") else 2,jp.int32),jp.zeros((n,4),bool),
@@ -370,6 +441,10 @@ class GpuClimbingEnv:
 
     def _reset(self):
         s=self._empty()
+        if self.warm_seed is not None:
+            seed=self.warm_seed
+            s=s._replace(data=seed.data,reference=seed.reference,rate=seed.rate,stamina=seed.stamina,
+                ticks=seed.ticks,ready_ticks=seed.ready_ticks,ready_previous=seed.ready_previous,admitted=seed.admitted)
         endpoint=self.forward(s.data)
         return self._observe(s,endpoint,self.measure(endpoint,s.assigned,s.goals,s.moving))
 
@@ -429,12 +504,18 @@ class GpuClimbingEnv:
         eq=s.data.eq_active
         admitted=s.admitted|((s.ticks>=1000)&(s.ready_ticks>=250))
         enabled=admitted&(s.moving>=0)
+        if self.unload_banks is not None:
+            unload=jp.clip((s.ticks*self.dt-2.02)/2.,0.,1.)
+            unload=unload*unload*(3.-2.*unload)*enabled*(s.moving>=2)
+            ff=feedforward+unload[:,None]*(self.unload_banks[jp.clip(s.moving,0,3)]-self.stance_feedforward)
+            control=jp.clip((self.kp*(ref-s.data.qpos[:,7:])+self.kd*(rate-s.data.qvel[:,6:])+ff)/self.gear,-1.,1.)
         releasing=enabled&(s.moving<2)&(action[:,25]<-.5)
         eq=eq & ~(releasing[:,None] & (self.eq_hands[None,:] == s.moving[:,None]))
         candidate_eq=self.eq_lookup[jp.clip(s.moving,0,1),s.goals[world,jp.clip(s.moving,0,3)]]
         target_site=self.hold_sites[jp.arange(4),s.goals]
         source_site=pre.site_xpos[:,self.effectors]
         target_pos=pre.site_xpos[world[:,None],target_site]
+        if self.task=="liftoff":target_pos=target_pos.at[:,2,2].add(.02)
         site_vel=self._point_velocity(pre,jp.broadcast_to(self.effector_bodies,(n,4)),source_site,world[:,None])
         gap=self._gap(pre,s.goals)
         orientation=capture_facing(pre.site_xmat[:,self.effectors],pre.site_xmat[world[:,None],target_site])
@@ -494,6 +575,17 @@ class GpuClimbingEnv:
         stance_success=(s.moving<0)&(ticks>=1000)&(ready_ticks>=250)
         rise=endpoint.qpos[:,2]-self._initial_q[2]
         success=(stance_success & (self.task == "stance")) | (complete & (self.task == "transfer"))
+        if self.task=="liftoff":
+            clear=sep[:,2]&(source_counts[:,2]==0)&(source_gap[:,2]>self.lift_clearance)
+            if self.lift_clearance>=.02:
+                normal=self.foot_normals[s.source[:,2]];gid=self.effector_geoms[2]
+                clearance=shoe_plane_clearance(endpoint.geom_xpos[:,gid],endpoint.geom_xmat[:,gid],self.sizes[gid],
+                    self.foot_surface_positions[s.source[:,2]],normal,xp=jp)
+                clear &= clearance>=self.lift_clearance
+            if self.lift_target_tolerance:
+                clear &= jp.linalg.norm(endpoint.site_xpos[:,self.effectors[2]]-target_pos[:,2],axis=-1)<=self.lift_target_tolerance
+            support_ticks=support_ticks.at[:,2].set(support_clock(s.support_ticks[:,2],clear,jp.ones(n,bool)))
+            success |= (support_ticks[:,2]>=101)&feet_stance[:,1]&jp.all(hands_valid,axis=1)&admitted
         success |= complete & (s.move==3) & (rise>=.08) & (self.task == "route")
         success |= (self.task == "command") & jp.all(assigned==self.target_holds,axis=1)&(rise>=.08)&(ready_ticks>=250)
         all_gaps=jax.vmap(lambda h:self._gap(endpoint,jp.full((n,4),h)),out_axes=2)(jp.arange(len(self.holds)))
@@ -540,14 +632,20 @@ class GpuClimbingEnv:
         prior_distance=jp.linalg.norm(pre.site_xpos[:,self.effectors]-
             pre.site_xpos[world[:,None],self.hold_sites[limbs,s.goals]],axis=-1).mean(axis=1)
         reward=.25*(prior_distance-.999**(self.dt/.02)*target_distance)-.05*self.dt-.001*work
+        if self.progress_reward and self.task!="stance":
+            target=jp.linalg.norm(endpoint.site_xpos[world,self.effectors[moving]]-target_pos[world,moving],axis=-1)
+            prior=jp.linalg.norm(source_site[world,moving]-target_pos[world,moving],axis=-1)
+            reward=5.*(prior-.999**(self.dt/.02)*target)-.05*self.dt-.001*work
         reward -= .001*jp.sum(jp.square(filtered),axis=1)*self.dt
+        utilization_squared=jp.square(data.qfrc_actuator[:,6:]/self.gear)
+        reward -= self.dt*(.03*jp.sum(utilization_squared*self.upper_mask,axis=1)+.01*jp.sum(utilization_squared,axis=1))
         reward -= jp.sum(jp.square(1.-stamina),axis=1)*self.dt
         reward += 5.*success-5.*(failure>0)+.1*complete
         reward += .25*jp.sum(sep&~s.separated,axis=1)
         reward += .5*jp.sum(acquired&(assigned[:,2:]!=s.assigned[:,2:]),axis=1)
         reward += .25*jp.sum((end.hand_active>0)&((pre_m.hand_active==0)|(
             pre_m.hand_hold!=end.hand_hold)),axis=1)
-        reward += .1*self.dt*ready
+        reward += .1*self.dt*ready*(not self.progress_reward or self.task=="stance")
         reward -= .005*jp.sum(jp.square(action-s.previous_action),axis=1)
         operational=end.overflow|applied.overflow
         failure=jp.where(operational,0,failure)

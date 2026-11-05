@@ -158,6 +158,8 @@ class Supervisor(base.Supervisor):
                 raise RuntimeError("One application worker/reservation maximum")
             if runtime_cap_s > status["remaining_unreserved_runtime_s"]:
                 raise RuntimeError("Aggregate active-runtime budget exhausted")
+            if status["episode_slots_spent"]+quota["episodes"] > self.rules.get("native_episode_starts", math.inf):
+                raise RuntimeError("Native episode slots exhausted")
             self.verify_old_accounts()
             identity = uuid.uuid4().hex
             job = dict(id=identity, state="reserved", kind="check" if self.rules.get("unit_test_only") else "gpu",
@@ -418,6 +420,8 @@ class Supervisor(base.Supervisor):
                 return
             reason, rss, used, total, free = None, 0, 0, 0, 0
             try:
+                if self.status()["halt_reason"]:
+                    raise RuntimeError("Account halted; stop live execution")
                 if job["boot_id"] != base.boot() or not base.alive(job["owner_pid"], job["owner_start"]):
                     raise RuntimeError("Supervisor died; fail closed")
                 if base.clock() - job["started_clock"] >= job["runtime_cap_s"] - CLEANUP_S:
@@ -452,6 +456,8 @@ class Supervisor(base.Supervisor):
 def prove_worker(job, supervisor):
     budget = base.WorkerBudget(job, supervisor)
     live = supervisor.get(job["id"])
+    if supervisor.status()["halt_reason"]:
+        raise RuntimeError("Account halted before backend imports")
     if (not base.alive(live.get("watchdog_pid", -1), live.get("watchdog_start", -1))
             or not live.get("watchdog_ready") or not live.get("gpu_rss_verified") or live.get("watchdog_stop")
             or base.clock() - live.get("watch_verified_clock", -math.inf) > 3.

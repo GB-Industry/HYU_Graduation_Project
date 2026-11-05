@@ -150,6 +150,25 @@ class GPUBudgetTests(unittest.TestCase):
     def reserve(self, cap=8, **config):
         return self.supervisor.reserve(CONFIG | config, cap)
 
+    def test_reserved_worker_cannot_launch_after_persistent_halt(self):
+        previous=self.reserve()
+        self.supervisor.close(previous["id"],"failed",verified_end=True)
+        job=self.reserve()
+        self.supervisor.record_resource_failure(previous["id"],MemoryError("synthetic late notification"))
+        with self.assertRaisesRegex(RuntimeError,"halted"):
+            self.execute(job,"raise AssertionError('must never launch')")
+        self.assertEqual(self.supervisor.get(job["id"])["state"],"reserved")
+        self.assertFalse((Path(job["output"])/"worker.log").exists())
+        self.supervisor.cancel(job["id"])
+
+    def test_optional_shared_native_start_cap_never_refunds(self):
+        self.supervisor.rules["native_episode_starts"]=8
+        with patch.object(self.supervisor,"quota",return_value=gpu.ZERO|dict(episodes=1)):
+            for _ in range(8):self.supervisor.cancel(self.reserve()["id"])
+            with self.assertRaisesRegex(RuntimeError,"episode slots"):
+                self.reserve()
+        self.assertEqual(self.supervisor.status()["episode_slots_spent"],8)
+
     def set_job(self, job, **values):
         with self.supervisor.db() as db:
             self.supervisor._put(db, job | values)

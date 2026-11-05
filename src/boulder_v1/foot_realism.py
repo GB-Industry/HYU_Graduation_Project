@@ -59,6 +59,14 @@ def normalized_effort(torque,limits,*,xp=np):
     return xp.sum(xp.square(xp.asarray(torque)/xp.maximum(xp.asarray(limits),1e-12)),axis=-1)
 
 
+def shoe_plane_clearance(center,rotation,half_size,surface_point,normal,*,xp=np):
+    """Whole rigid-box clearance to a unit-normal support plane, not hold SAT gap."""
+    n=xp.asarray(normal);r=xp.asarray(rotation)
+    distance=xp.sum((xp.asarray(center)-xp.asarray(surface_point))*n,axis=-1)
+    radius=xp.sum(xp.abs(xp.einsum("...i,...ij->...j",n,r))*xp.asarray(half_size),axis=-1)
+    return distance-radius
+
+
 def foot_only_support_margin(points,projection):
     """Horizontal contact-hull distance. Hands/moments make this noncertifying."""
     points=sorted(set(map(tuple,np.asarray(points)[:,:2])))

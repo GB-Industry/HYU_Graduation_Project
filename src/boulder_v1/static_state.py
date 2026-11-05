@@ -139,7 +139,7 @@ def _foot_residual(model, data, limb, region, geometry):
     if geometry.shape == "box":
         # Clip the actual sole quadrilateral to the actual support face. The site
         # need not coincide with its center, and the whole shoe need not fit.
-        polygon = list(local[:, :2])
+        polygon = list(local)
         for axis, bound in enumerate(geometry.size[:2]):
             for sign in (-1, 1):
                 clipped = []
@@ -153,20 +153,28 @@ def _foot_residual(model, data, limb, region, geometry):
                 polygon = clipped
         overlap_area = abs(sum(float(polygon[i - 1][0] * p[1] - polygon[i - 1][1] * p[0])
                                 for i, p in enumerate(polygon))) / 2
-        support_point = np.array(face.position) + frame[:, :2] @ np.mean(polygon, axis=0) if polygon else np.array(face.position)
-        inside = all(abs(site_local[i]) <= geometry.size[i] + TOUCH_TOLERANCE for i in (0, 1))
+        # Legacy allocation reference only, not a measured COP or loaded edge
+        # point. Actual Native forces still own startup and support admission.
+        support_point = np.array(face.position) + frame[:, :2] @ np.mean(polygon, axis=0)[:2] if polygon else np.array(face.position)
+        # The forefoot reference site is not a physical support point. Partial
+        # sole overlap and tilted edge contact are governed by actual geometry.
+        inside = True
         overlap = overlap_area > 1e-12
+        # Overhanging corners may be below the infinite face plane without
+        # penetrating the finite hold. Test height only over actual overlap.
+        sole_height = min((float(p[2]) for p in polygon), default=float("inf"))
     else:
         # A sphere has a selected tangent point, not a rectangular support face.
         point = rotation.T @ (np.array(face.position) - sole_center)
         inside = overlap = bool(np.all(np.abs(point[:2]) <= size[:2] + TOUCH_TOLERANCE))
         support_point = np.array(face.position)
+        sole_height = float(np.min(local[:, 2]))
     residual = float(site_local[2] - FOOT_SITE_OFFSET)
     if (not np.isfinite([distance, alignment, residual, *site_local, *local.ravel()]).all()
             or alignment < MIN_NORMAL_ALIGNMENT or not inside or not overlap
             or not -.001 < distance <= TOUCH_TOLERANCE
-            or not -.001 < float(np.min(local[:, 2])) <= TOUCH_TOLERANCE
-            or abs(residual) > .001):
+            or not -.001 < sole_height <= TOUCH_TOLERANCE
+            or geometry.shape != "box" and abs(residual) > .001):
         raise InitialContactError(f"{limb.value}: sole is not touching the intended canonical support face with real overlap")
     return StaticResidual(limb, region.id, distance, residual, alignment,
                           tuple(float(v) for v in site_local[:2]), overlap_area, adjacency,

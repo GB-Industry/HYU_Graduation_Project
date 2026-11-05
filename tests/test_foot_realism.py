@@ -1,7 +1,7 @@
 """Synthetic geometry/accounting checks, not dynamic biomechanics evidence."""
 import unittest
 import numpy as np
-from boulder_v1.foot_realism import shoe_orientation,contact_style,signed_load_sharing,normalized_effort,foot_only_support_margin
+from boulder_v1.foot_realism import shoe_orientation,contact_style,signed_load_sharing,normalized_effort,foot_only_support_margin,shoe_plane_clearance
 
 
 class FootRealismTests(unittest.TestCase):
@@ -54,6 +54,17 @@ class FootRealismTests(unittest.TestCase):
         self.assertAlmostEqual(foot_only_support_margin(square,[0,.8,2]),.2)
         self.assertAlmostEqual(foot_only_support_margin(square,[0,1.2,2]),-.2)
         self.assertIsNone(foot_only_support_margin(np.empty((0,3)),[0,0,0]))
+
+    def test_finite_hold_horizontal_escape_is_not_vertical_liftoff(self):
+        height=shoe_plane_clearance([1.,0.,.019],np.eye(3),[.04,.095,.018],[0,0,0],[0,0,1])
+        self.assertAlmostEqual(height,.001)
+        self.assertLess(height,.02)
+
+    def test_whole_shoe_clearance_accounts_for_tilt_not_yaw(self):
+        yaw=np.array([[0.,-1,0],[1.,0,0],[0,0,1.]])
+        tilt=np.array([[0.,0,1.],[0,1.,0],[-1.,0,0]])
+        self.assertAlmostEqual(shoe_plane_clearance([0,0,.038],yaw,[.04,.095,.018],[0,0,0],[0,0,1]),.02)
+        self.assertAlmostEqual(shoe_plane_clearance([0,0,.038],tilt,[.04,.095,.018],[0,0,0],[0,0,1]),-.002)
 
 
 if __name__=="__main__":unittest.main()

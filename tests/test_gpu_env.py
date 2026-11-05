@@ -96,6 +96,7 @@ class GpuMechanicTests(unittest.TestCase):
         e.effector_bodies=jp.arange(4); e.body_ids=jp.array([0,1,2,3,4,5]); e.body_roots=jp.zeros(6,jp.int32)
         e.native=SimpleNamespace(neq=4); e.eq_hands=jp.array([0,0,1,1]); e.eq_holds=jp.array([0,1,0,1])
         e.dof_ancestors=jp.zeros((6,1)).at[2,0].set(1.)
+        e.sizes=jp.ones((6,3))
         e.foot_normals=jp.asarray([[0.,0.,1.],[0.,0.,1.]])
         e.affordances=jp.array([[False,False],[False,False],[True,True],[True,True]])
         force=jp.tile(jp.asarray([3.,4.,0.,0.,0.,12.,3.,3.,3.,3.,3.,3.,3.,3.]),(2,1))
@@ -109,7 +110,7 @@ class GpuMechanicTests(unittest.TestCase):
         d=SimpleNamespace(_impl=p,eq_active=jp.tile(jp.array([True,False,True,False]),(2,1)),
             cvel=jp.zeros((2,6,6)),subtree_com=jp.zeros((2,6,3)),qvel=jp.zeros((2,1)),
             cdof=jp.tile(jp.array([[[0.,0.,0.,1.,0.,0.]]]),(2,1,1)),
-            geom_xmat=jp.tile(jp.eye(3),(2,6,1,1)))
+            geom_xmat=jp.tile(jp.eye(3),(2,6,1,1)),geom_xpos=jp.zeros((2,6,3)))
         assigned=jp.tile(jp.array([0,1,0,1]),(2,1))
         return e,d,assigned
 
@@ -120,6 +121,22 @@ class GpuMechanicTests(unittest.TestCase):
         np.testing.assert_allclose(result.foot_force,[[[12.,0.],[0.,12.]]]*2)
         self.assertFalse(np.any(result.bad_contact))
         self.assertFalse(np.any(result.overflow))
+
+    def test_contact_patch_uses_actual_local_force_points_and_anatomical_side(self):
+        e,d,a=self.contact_fixture()
+        d.geom_xpos=d.geom_xpos.at[:,2:,2].set(1.)
+        d._impl.contact__pos=d._impl.contact__pos.at[:,0].set(jp.array([1.,-1.,1.,-1.]))
+        result=jax.jit(lambda:e.measure(d,a,a,jp.full(2,-1)))()
+        np.testing.assert_allclose(result.foot_patch[:,:,5],1.)  # medial fraction, both feet
+        np.testing.assert_allclose(result.foot_patch[:,:,6],0.)
+        np.testing.assert_allclose(result.foot_patch[:,:,7],1.)
+        np.testing.assert_allclose(result.foot_patch[:,:,2],-1.)
+
+    def test_signed_world_vectors_keep_equality_components_and_contact_direction(self):
+        e,d,a=self.contact_fixture();e.body_roots=jp.array([1,1,1,1,0,0])
+        result=e.measure(d,a,a,jp.full(2,-1))
+        np.testing.assert_allclose(result.external_world[:,:2],[[[3.,4.,0.],[0.,0.,12.]]]*2)
+        np.testing.assert_allclose(result.external_world[:,2:,2],12.)
 
     def test_applied_contact_velocity_uses_endpoint_qvel_not_stale_cvel(self):
         e,d,a=self.contact_fixture(); d.qvel=d.qvel.at[1,0].set(.02)

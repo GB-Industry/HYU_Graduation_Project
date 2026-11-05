@@ -280,6 +280,8 @@ class Supervisor:
         identity, directory = job["id"], Path(job["output"])
         with self.db() as db:
             current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
+            if db.execute("SELECT value FROM metadata WHERE key='halt'").fetchone():
+                raise RuntimeError("Account halted; reserved jobs cannot launch")
             if current["state"] != "reserved":
                 raise RuntimeError("Job cannot be launched twice")
             current.update(state="launching", owner_pid=os.getpid(), owner_start=process_start(os.getpid()),
@@ -430,6 +432,8 @@ class WorkerBudget:
         deadline = time.monotonic() + 10.
         while True:
             live = supervisor.get(job["id"])
+            if supervisor.status()["halt_reason"]:
+                raise RuntimeError("Account halted before worker proof")
             if live["state"] == "running" and live.get("watchdog_ready"):
                 break
             if time.monotonic() > deadline:
