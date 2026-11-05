@@ -1,0 +1,29 @@
+{
+  "schema": "boulder_foot_realism_gate_v1",
+  "classification": "B",
+  "status": "partially_representable_not_robustly_qualified",
+  "sustained_RL_gate_passed": false,
+  "authorization": false,
+  "preserved_local_campaign_structure": {
+    "maximum_hours": 6,
+    "structure_only_not_a_resource_grant": true,
+    "hours": {"memory_contact_and_reset_smoke": 0.5, "stance_and_load_sharing": 1, "foot_placement_variation": 1.5, "transfer_and_loading": 2, "frozen_evaluation_and_closeout": 1}
+  },
+  "required_before_start": [
+    "Resolve and independently GPU-revalidate the preserved allocator OOM under new explicit authority, not an old ledger",
+    "Validate sustained inside/outside sole-edge postures and matched leg/hand effort rather than yaw alone",
+    "Use versioned contact-style and signed load/effort evaluation channels",
+    "Retain real friction, unilateral feet, no foot attachments, ROM and original motor/grip limits"
+  ],
+  "evaluation": {
+    "contact_style": ["shoe yaw about support normal", "sole tilt", "sole-local contact positions", "force-weighted local centroid", "toe/medial/lateral load fractions", "availability flags"],
+    "weight_support": ["world vertical foot force", "world signed hand equality and collision force", "bodyweight", "COM acceleration", "force and moment balance"],
+    "posture_effort": ["upper joint torque and normalized squared torque integral", "positive/negative motor work", "elbow flexion", "hip/pelvis and COM relative to foot contacts", "foot-only hull margin with hand-stabilization caveat", "slip and sustained readiness"],
+    "force_epochs_separate": true,
+    "unconditional_foot_share_bonus_allowed": false,
+    "unconditional_straight_arm_or_edge_style_bonus_allowed": false,
+    "features_are_not_anatomical_or_metabolic_certification": true
+  },
+  "implemented_upgrade": "Evaluation-only NumPy/JAX-compatible contact style, signed force sharing and static-effort proxies; Native and GPU physics/controllers/rewards unchanged",
+  "remaining_scope": "Yawed rigid-sole use is partially representable. Specialized rand, toe articulation/deformation and general sidewall support are not supplied or claimed."
+}

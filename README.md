@@ -4,6 +4,17 @@
 
 ## Macro 2 Status
 
+### Foot Realism Gate
+
+The focused [foot-contact and leg-support audit](docs/verification/macro2-foot-contact-realism.md)
+classifies edging as **B: partially representable, not robustly supported**.
+Whole-leg yaw exists and the BASE endpoint carries 90.65% BW vertically through
+the feet, but saved motion stays within about +/-2.5 degrees shoe yaw and does
+not establish deliberate inside/outside edging or lower arm strain. Evaluation
+features and bounded CPU diagnostics were added without changing contact physics,
+controllers or rewards. Sustained PPO and the six-hour campaign remain gated;
+neither the foot audit nor its proposed structure reopens a closed GPU account.
+
 ### GPU Infrastructure Update
 
 The follow-on [GPU RL validation assessment](docs/verification/macro2-gpu-validation-v2.md)
