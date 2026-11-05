@@ -179,7 +179,8 @@ def parity(config,budget):
     import jax.numpy as jp
     import mujoco
     import numpy as np
-    from boulder_v1.gpu_env import GpuClimbingEnv,stamina_step
+    from boulder_v1.gpu_env import GpuClimbingEnv,stamina_step,capture_facing
+    from boulder_v1.contact import orientation_compatibility
     from boulder_v1.support import FootSupportSensor
     env=GpuClimbingEnv(1,config["profile"],collision_mode=config["collision"])
     model=env.native
@@ -220,12 +221,12 @@ def parity(config,budget):
         sites=d.site_xpos[:,env.effectors]
         targets=d.site_xpos[jp.arange(1)[:,None],env.hold_sites[jp.arange(4),desired]]
         vel=env._point_velocity(d,jp.broadcast_to(env.effector_bodies,(1,4)),sites,jp.arange(1)[:,None])
-        normals=-d.site_xmat[:,env.effectors][...,:,2]
-        outward=d.site_xmat[jp.arange(1)[:,None],env.hold_sites[jp.arange(4),desired],:,2]
+        orientation=capture_facing(d.site_xmat[:,env.effectors],
+            d.site_xmat[jp.arange(1)[:,None],env.hold_sites[jp.arange(4),desired]])
         candidate=env.forward(d.replace(eq_active=env.initial_data.eq_active))
         cm=measure(candidate)
         gate=(jp.linalg.norm(sites-targets,axis=-1)<=.001)&(jp.linalg.norm(vel,axis=-1)<=.05)
-        gate &= (jp.sum(normals*outward,axis=-1)>=np.cos(np.pi/6))&(gap>-.001)&(gap<=.001)
+        gate &= (orientation>=np.cos(np.pi/6))&(gap>-.001)&(gap<=.001)
         gate=gate[:,:2]&(cm.hand_rows==3)&(cm.hand_load<=env.grip_capacity*stamina)
         return gate,gap
     compiled_capture=jax.jit(device_gate)
@@ -245,7 +246,7 @@ def parity(config,budget):
             outward=endpoint.site_xmat[target].reshape(3,3)[:,2]
             native_gaps.append(distance)
             native_gates.append(np.linalg.norm(endpoint.site_xpos[sid]-endpoint.site_xpos[target])<=.001
-                and np.linalg.norm(jac@endpoint.qvel)<=.05 and normal@outward>=np.cos(np.pi/6)
+                and np.linalg.norm(jac@endpoint.qvel)<=.05 and orientation_compatibility(normal,outward)>=np.cos(np.pi/6)
                 and -.001<distance<=.001 and candidate_load[hand]<=env.grip_capacity*stamina_cpu[0,hand])
         gates,gaps=compiled_capture(device,stamina)
         return np.asarray(native_gates),np.asarray(gates)[0],np.asarray(native_gaps),np.asarray(gaps)[0,:2]
@@ -340,18 +341,18 @@ def parity(config,budget):
         limitation="Short matched-control source release/recapture-gate diagnostic; no transfer/route qualification")
 
 
-def worker(request):
+def worker(request,supervisor=None):
     from scripts import gpu_budget as gate
-    supervisor = gate.Supervisor()
+    supervisor = gate.Supervisor() if supervisor is None else supervisor
     request = Path(request).absolute()
     job = json.loads(request.read_text())
-    if request != gate.RUNS / job["id"] / "request.json":
+    if request != supervisor.directory / job["id"] / "request.json":
         raise ValueError("Noncanonical GPU request")
     budget = gate.prove_worker(job, supervisor)
     output = request.parent
     os.environ.update(MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl", XLA_PYTHON_CLIENT_PREALLOCATE="false",
         XLA_PYTHON_CLIENT_MEM_FRACTION="0.30", JAX_PLATFORMS="cuda", PYTHONDONTWRITEBYTECODE="1",
-        WARP_CACHE_PATH=str(gate.RUNS / "cache"), JAX_COMPILATION_CACHE_DIR=str(gate.RUNS / "jax-cache"))
+        WARP_CACHE_PATH=str(supervisor.directory / "cache"), JAX_COMPILATION_CACHE_DIR=str(supervisor.directory / "jax-cache"))
     os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
     try:
         import mujoco

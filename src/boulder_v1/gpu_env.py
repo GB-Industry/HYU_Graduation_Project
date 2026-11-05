@@ -1,4 +1,4 @@
-"""Device-resident MJX-Warp climbing, ABI boulder_gpu_motor_v1.
+"""Device-resident MJX-Warp climbing, ABI boulder_gpu_motor_v2.
 
 No host contact queries, inverse kinematics, reference planner, per-world Python
 step, or force injection in the hot path. Native MuJoCo remains the oracle.
@@ -20,7 +20,7 @@ from boulder_v1.runtime import IMPEDANCE_GAINS
 from boulder_v1.static_state import initialize_static_reference
 from boulder_v1.static_control import assess_static_startup
 
-ABI = "boulder_gpu_motor_v1"
+ABI = "boulder_gpu_motor_v2"
 ROM_EPS = 2e-6  # Float32 quantization allowance, not native qualification.
 FORCE_EPS = 1e-4
 
@@ -94,6 +94,18 @@ def support_clock(previous, supporting, separated):
     return jp.where(supporting & separated,previous+1,0)
 
 
+def release_invalid_grips(eq_active,eq_hands,invalid_hands):
+    """Break sampled invalid point grips, including on a terminal interval."""
+    return eq_active & ~invalid_hands[:,eq_hands]
+
+
+def capture_facing(site_rotation,target_rotation):
+    """Native compatibility(-site Z, outward) compares against -outward."""
+    a,b=site_rotation[..., :,2],target_rotation[..., :,2]
+    cosine=jp.sum(a*b,axis=-1)/jp.maximum(jp.linalg.norm(a,axis=-1)*jp.linalg.norm(b,axis=-1),1e-12)
+    return jp.clip(cosine,0.,1.)
+
+
 def sphere_box_gap(center, rotation, size, sphere_center, radius):
     local = jp.einsum("...ji,...j->...i", rotation, sphere_center-center)
     q = jp.abs(local)-size
@@ -122,7 +134,7 @@ class GpuClimbingEnv:
     dt = .002
 
     def __init__(self, nworld=16, profile="baseline", task="stance", backend="mjx-warp", decimation=10,
-                 collision_mode="analytic_box"):
+                 collision_mode="analytic_box",graph_mode="warp"):
         if backend != "mjx-warp" or not 1 <= nworld <= 4096 or task not in ("stance", "transfer", "route", "command"):
             raise ValueError("Require MJX-Warp, a bounded batch, and a known task")
         if type(decimation) is not int or not 1 <= decimation <= 10:
@@ -144,7 +156,10 @@ class GpuClimbingEnv:
         gpu_model=mujoco.MjModel.from_xml_string(self.identity["xml"])
         if collision_mode=="tight_ccd": gpu_model.opt.ccd_tolerance=1e-8
         if collision_mode=="analytic_box": gpu_model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD)
-        self.model = mjx.put_model(gpu_model, impl="warp")
+        if graph_mode not in ("warp","staged"): raise ValueError("Unknown graph capture mode")
+        from mujoco.mjx.warp.types import GraphMode
+        self.model = mjx.put_model(gpu_model, impl="warp",graph_mode=(
+            GraphMode.WARP_STAGED if graph_mode=="staged" else GraphMode.WARP))
         self.identity["gpu_option_overrides"]=dict(collision_mode=collision_mode,
             ccd_tolerance=float(gpu_model.opt.ccd_tolerance),disableflags=int(gpu_model.opt.disableflags),
             native_ccd_tolerance=float(m.opt.ccd_tolerance),native_disableflags=int(m.opt.disableflags))
@@ -215,6 +230,16 @@ class GpuClimbingEnv:
         self.step = jax.jit(self._step)
         self.reset_done = jax.jit(self._reset_done)
         self.observation_size = 260+len(self.profile)+24*len(self.holds)
+        h=len(self.holds); offset=0; self.observation_layout={}
+        for name,size in (("qpos",32),("qvel",31),("reference",25),("rate",25),("previous_action",26),
+                ("target_delta",12),("assigned",4*h),("goals",4*h),("moving",4),("phase",6),
+                ("stamina",2),("hand_load",2),("capacity",2),("foot_force",2*h),("foot_slip",2*h),
+                ("separated",4),("support_time",4),("readiness",1),("age",1),("profile",len(self.profile)),
+                ("torque",25),("ranges",50),("forbidden",4*h),("contact_presence",4*h),("release_time",2),
+                ("admitted",1),("skill_complete",1),("friction_utilization",2*h),("hold_friction",h),
+                ("hold_quality",h),("hand_active",2),("hand_rows",2)):
+            self.observation_layout[name]=[offset,offset+size]; offset+=size
+        if offset!=self.observation_size: raise ValueError("Observation layout mismatch")
         self.contracts = dict(abi=ABI, model_xml_sha256=self.identity["model_xml_sha256"], profile=profile,
             hold_ids=list(self.holds), limb_order=[l.value for l in self.limbs], action_size=26,
             native_dt=self.dt, decimation=decimation, native_qualified=False,
@@ -222,6 +247,11 @@ class GpuClimbingEnv:
             source="fresh native-capture-admitted seed, not settled or sparse checkpoint",
             rom_quantization_tolerance_rad=ROM_EPS, force_quantization_tolerance_N=FORCE_EPS,
             gpu_option_overrides=self.identity["gpu_option_overrides"],
+            graph_mode=graph_mode,
+            grip_lifecycle="sampled_invalid_grips_release_even_on_terminal_intervals_v2",
+            capture_facing="Native_compatibility_minus_siteZ_against_minus_outward_v2",
+            loading_clock="separation_gated_first_endpoint_zero_elapsed_v1",
+            observation_layout=self.observation_layout,
             foot_clearance="conservative 15-axis SAT plus both-epoch contact absence")
 
     def _point_velocity(self, d, body, point, world):
@@ -407,10 +437,9 @@ class GpuClimbingEnv:
         target_pos=pre.site_xpos[world[:,None],target_site]
         site_vel=self._point_velocity(pre,jp.broadcast_to(self.effector_bodies,(n,4)),source_site,world[:,None])
         gap=self._gap(pre,s.goals)
-        normals=-pre.site_xmat[:,self.effectors][...,:,2]
-        outward=pre.site_xmat[world[:,None],target_site,:,2]
+        orientation=capture_facing(pre.site_xmat[:,self.effectors],pre.site_xmat[world[:,None],target_site])
         capture_gate=(jp.linalg.norm(source_site-target_pos,axis=-1)<=.001)&(
-            jp.linalg.norm(site_vel,axis=-1)<=.05)&(jp.sum(normals*outward,axis=-1)>=np.cos(np.pi/6))
+            jp.linalg.norm(site_vel,axis=-1)<=.05)&(orientation>=np.cos(np.pi/6))
         capture_gate &= (gap<=.001)&(gap>-.001)&s.separated
         moving=jp.clip(s.moving,0,3)
         capturing=enabled&(s.moving<2)&(action[:,25]>.5)&capture_gate[world,moving]&(candidate_eq>=0)
@@ -533,6 +562,14 @@ class GpuClimbingEnv:
         elif self.task == "command":
             moving_next=jp.where(complete,-1,s.moving)
             move=s.move+complete.astype(jp.int32)
+        invalid_held=(end.hand_active>0)&~hands_valid
+        data=data.replace(eq_active=release_invalid_grips(data.eq_active,self.eq_hands,invalid_held))
+        # Keep applied force/fatigue evidence above. A terminal observation sees
+        # the actual released lifecycle, as Native GraspManager does after a break.
+        def released_observation(d):
+            fresh=self.forward(d)
+            return fresh,self.measure(fresh,assigned,goals,moving_next)
+        endpoint,end=jax.lax.cond(jp.any(invalid_held),released_observation,lambda d:(endpoint,end),data)
         next_state=s._replace(data=data,reward=reward,done=(failure>0)|success|operational,success=success,failure=failure,
             elapsed=jp.full(n,self.dt),reference=ref,rate=rate,stamina=stamina,assigned=assigned,goals=goals,
             moving=moving_next,separated=sep,support_ticks=support_ticks,ready_ticks=ready_ticks,

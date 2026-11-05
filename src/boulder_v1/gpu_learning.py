@@ -182,6 +182,21 @@ def infer(learner, observations, *, config, baseline=None, key=None):
         residual_scale=config.residual_scale)[0]
 
 
+def evaluate(env,state,learner,steps,*,config=PPOConfig(),baseline=None):
+    """Deterministic device evaluation; completed episodes never resurrect/reset."""
+    if type(steps) is not int or steps<1: raise ValueError("Positive evaluation steps required")
+    def interval(current,_):
+        active=~current.done
+        action=infer(learner,current.obs,config=config,baseline=baseline)
+        after=env.step(current,action)
+        return after,(jp.where(active,after.reward,0.),after.elapsed,active,
+            after.operational_abort if hasattr(after,"operational_abort") else jp.zeros_like(after.done))
+    final,(reward,duration,active,aborts)=jax.lax.scan(interval,state,None,length=steps)
+    return final,dict(return_sum=jp.sum(reward,axis=0),simulated_seconds=jp.sum(duration,axis=0),
+        active_decisions=jp.sum(active,axis=0),success=final.success,failure=final.failure,
+        operational_abort=jp.any(aborts,axis=0),finite=jp.all(jp.isfinite(final.obs)))
+
+
 def gae(reward, value, next_value, duration, terminated, reset_mask, *,
         gamma=.99, gae_lambda=.95, discount_dt=.02):
     """Bootstrap pre-reset observations; stop recurrence at every episode reset.
@@ -272,8 +287,14 @@ def ppo_minibatch(learner, minibatch, full_batch, config):
     return learner, metrics | proposal | dict(loss=loss)
 
 
+def training_kernels(env,horizon,config=PPOConfig(),baseline=None):
+    """Keep compiled kernels across logging/checkpoint segments and resume cycles."""
+    return (jax.jit(lambda current,policy:collect_rollout(env,current,policy,horizon,config,baseline)),
+        jax.jit(lambda policy,mini,full:ppo_minibatch(policy,mini,full,config)))
+
+
 def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfig(),
-        baseline=None, demonstrations=None, bc_updates=0):
+        baseline=None, demonstrations=None, bc_updates=0,kernels=None):
     """Executable library pipeline; caller must supply an independently granted budget.
 
     updates counts rollout/update cycles, NOT Adam calls. Adam attempts are
@@ -306,8 +327,7 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
             raise ValueError("No BC proposal was accepted; never silently fall back to scratch")
     elif demonstrations is not None or bc_updates:
         raise ValueError("BC data/updates require explicit bc_initialized mode")
-    collect = jax.jit(lambda current, policy: collect_rollout(env, current, policy, horizon, config, baseline))
-    update = jax.jit(lambda policy, mini, full: ppo_minibatch(policy, mini, full, config))
+    collect,update=training_kernels(env,horizon,config,baseline) if kernels is None else kernels
     reward_sum, kl_max = jp.asarray(0.), jp.asarray(0.)
     success_count, failure_count = jp.asarray(0, jp.int32), jp.asarray(0, jp.int32)
     proposals_finite = jp.asarray(True)

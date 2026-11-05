@@ -12,6 +12,8 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+from tests.test_active_budget import assert_cancel_launch_ordering
+from tests.test_gpu_budget import assert_owned_query_exit
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMON = """
@@ -454,6 +456,11 @@ class DispatchGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot change"):
             self.cli.TrainingSupervisor(self.auth).status()
 
+    def test_cancel_and_launch_are_atomic_without_refunding_started_optimizer_quota(self):
+        assert_cancel_launch_ordering(self, self.supervisor, self.supervisor.reserve)
+        with self.assertRaisesRegex(RuntimeError, "no sealed checkpoint"):
+            self.supervisor.reserve()
+
     def test_missing_ledger_cannot_reset_nonempty_account_or_adopt_old_artifacts(self):
         self.supervisor.directory.mkdir()
         sentinel = self.supervisor.directory / "ledger.json"
@@ -550,6 +557,8 @@ class DispatchGateTests(unittest.TestCase):
         query.__enter__.return_value = query
         query.poll.return_value = 0
         with patch.object(self.cli.gpu.Supervisor, "graphics", return_value=(1024**3, 6*1024**3, 5*1024**3, 100)), \
+                patch.object(self.cli.gpu.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                patch.object(self.cli.gpu.base, "process_start", return_value=123.), \
                 patch.object(self.supervisor, "usage", return_value=123), \
                 patch.object(self.cli.subprocess, "Popen", return_value=query) as popen, \
                 patch.dict(os.environ, {"MACRO2_ACTIVE_JOB_TOKEN": "application-token"}):
@@ -563,6 +572,34 @@ class DispatchGateTests(unittest.TestCase):
             self.supervisor.rules["gpu_vram_bytes"] = 6*1024**3
             with self.assertRaisesRegex(RuntimeError, "actual device capacity"):
                 self.supervisor.graphics({})
+
+    def test_identity_query_binds_real_owned_process_and_resolves_empty_exit(self):
+        with patch.object(self.cli.gpu.Supervisor, "graphics", return_value=(0, 6*1024**3, 6*1024**3, 0)):
+            result = assert_owned_query_exit(self, self.supervisor, "synthetic GPU")
+        self.assertGreater(result[-1], 0)
+        self.assertTrue(self.supervisor.gpu_identity_verified)
+
+    def test_identity_query_timeout_or_failure_never_verifies_and_cleans_query(self):
+        query = MagicMock(returncode=1)
+        query.__enter__.return_value = query
+        query.poll.return_value = 1
+        query.communicate.return_value = ("synthetic GPU\n", "synthetic failure")
+        with patch.object(self.cli.gpu.Supervisor, "graphics", return_value=(0, 6*1024**3, 6*1024**3, 0)), \
+                patch.object(self.cli.gpu.shutil, "which", return_value="/tmp/opencode/nvidia-smi"), \
+                patch.object(self.cli.gpu.base, "process_start", return_value=123.), \
+                patch.object(self.cli.subprocess, "Popen", return_value=query), \
+                patch.object(self.supervisor, "usage", return_value=123):
+            with self.assertRaisesRegex(RuntimeError, "exact user-approved"):
+                self.supervisor.graphics({})
+            query.returncode, query.poll.return_value = None, None
+            query.communicate.side_effect = subprocess.TimeoutExpired("CPU mock query", 2)
+            with patch.object(self.cli.time, "monotonic", side_effect=[0., 3.]), \
+                    self.assertRaisesRegex(RuntimeError, "identity query timeout"):
+                self.supervisor.graphics({})
+        self.assertFalse(getattr(self.supervisor, "gpu_identity_verified", False))
+        self.assertIsNone(self.supervisor._monitor_query)
+        query.kill.assert_called_once()
+        query.wait.assert_called_once_with(timeout=1.)
 
     def test_synthetic_process_runtime_proof_and_native_guard_not_installed(self):
         job = self.supervisor.reserve()

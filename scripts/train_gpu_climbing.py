@@ -211,11 +211,15 @@ class TrainingSupervisor(gpu.Supervisor):
         if self.rules["gpu_vram_bytes"] + self.rules["gpu_capacity_reserve_bytes"] > total:
             raise RuntimeError("Granted VRAM cap/reserve exceeds actual device capacity")
         if not getattr(self, "gpu_identity_verified", False):
+            executable = gpu.shutil.which("nvidia-smi")
+            if executable is None:
+                raise RuntimeError("GPU identity monitor unavailable")
             env = dict(os.environ); env.pop("MACRO2_ACTIVE_JOB_TOKEN", None)
-            with subprocess.Popen(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            with subprocess.Popen([executable, "--query-gpu=name", "--format=csv,noheader"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as query:
                 try:
                     deadline = time.monotonic() + 2.
+                    self._monitor_query = (query, gpu.base.process_start(query.pid), deadline, Path(executable).resolve())
                     while True:
                         peak = max(peak, self.usage(job))
                         try:
@@ -228,6 +232,7 @@ class TrainingSupervisor(gpu.Supervisor):
                         raise RuntimeError("Require exactly one GPU with the exact user-approved model name")
                     self.gpu_identity_verified = True
                 finally:
+                    self._monitor_query = None
                     if query.poll() is None:
                         query.kill(); query.wait(timeout=1.)
         return used, total, free, peak
@@ -260,11 +265,12 @@ def run_training(supervisor, job, budget):
         if restored_config != config:
             raise ValueError("Resumed learner settings differ from grant")
     state = env.reset()  # A newly admitted episode, never a claimed dynamics restart.
+    kernels=learning.training_kernels(env,c["horizon"],config)
     end = min(c["updates"], int(learner.rollouts) + c["updates_per_job"])
     with (output / "metrics.jsonl").open("x", encoding="ascii") as log:
         while int(learner.rollouts) < end:
             state, learner, metrics = learning.train(env, state, learner=learner, config=config, budget=budget,
-                updates=min(c["checkpoint_every"], end - int(learner.rollouts)), horizon=c["horizon"])
+                updates=min(c["checkpoint_every"], end - int(learner.rollouts)), horizon=c["horizon"],kernels=kernels)
             metrics = jax.tree.map(lambda x: x.tolist() if hasattr(x, "tolist") else x, jax.device_get(metrics))
             log.write(json.dumps(metrics | dict(completed_rollouts=int(learner.rollouts)), allow_nan=False) + "\n")
             log.flush(); os.fsync(log.fileno())
@@ -291,6 +297,7 @@ def worker(request, authorization):
         gpu.base.write(Path(job["output"]) / "result.json", result | dict(actual_resources=budget.actual))
         return 0
     except BaseException as exc:
+        if gpu.resource_failure(exc): supervisor.record_resource_failure(job["id"],exc)
         gpu.base.write(Path(job["output"]) / "failure.json", dict(error=f"{type(exc).__name__}: {exc}"))
         return 1
     finally:

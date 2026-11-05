@@ -35,19 +35,45 @@ PROFILES = ("baseline", "longer", "shorter")
 ZERO = dict.fromkeys(base.COUNTERS, 0)
 
 
+def resource_failure(error):
+    """Wrapped CUDA FFI allocation errors do not retain an OOM exception type."""
+    pending=[error]; seen=set()
+    while pending:
+        value=pending.pop()
+        if id(value) in seen: continue
+        seen.add(id(value))
+        if isinstance(value,MemoryError): return True
+        text=str(value).lower()
+        if any(marker in text for marker in ("out of memory","out_of_memory","resource_exhausted",
+                "failed to allocate","cannot allocate memory","operational buffer overflow","operational simulation overflow")):
+            return True
+        if isinstance(value,BaseException):
+            pending.extend(x for x in (value.__cause__,value.__context__) if x is not None)
+    return False
+
+
 class Supervisor(base.Supervisor):
+    authorization_id=AUTH_ID
+    canonical_directory=RUNS
+    canonical_authorization=AUTH
+    worker_script=ROOT/"scripts/gpu_experiments.py"
+    maximum_runtime_s=2700
+    maximum_native_intervals=2000
+    maximum_updates=2
+    maximum_horizon=32
+
     def __init__(self, directory=RUNS, authorization=AUTH):
         self.directory, self.authorization = Path(directory).absolute(), Path(authorization).absolute()
         self.rules = r = json.loads(self.authorization.read_text())
-        if (r.get("authorization_id") != AUTH_ID or r.get("gpu_physics_authorized") is not True
+        if (r.get("authorization_id") != self.authorization_id or r.get("gpu_physics_authorized") is not True
                 or r.get("train_smoke_authorized") is not True or r.get("cost_usd") != 0
                 or r.get("cloud_authorized") is not False or r.get("substantial_rl_authorized") is not False
                 or type(r.get("cleanup_reserve_s")) is not int or r["cleanup_reserve_s"] != CLEANUP_S):
             raise ValueError("Wrong independent local GPU smoke authorization")
-        for key, maximum in dict(aggregate_runtime_s=2700, per_job_runtime_s=600, max_workers=1,
+        for key, maximum in dict(aggregate_runtime_s=self.maximum_runtime_s, per_job_runtime_s=600, max_workers=1,
                 max_application_processes=2, aggregate_cpu_tree_rss_bytes=4 * 1024**3,
-                gpu_vram_bytes=5 * 1024**3, max_nworld=1024, max_steps=256, max_updates=2,
-                max_horizon=32, max_native_parity_intervals=2000).items():
+                gpu_vram_bytes=5 * 1024**3, max_nworld=1024, max_steps=256, max_updates=self.maximum_updates,
+                max_horizon=self.maximum_horizon, max_native_parity_intervals=self.maximum_native_intervals).items():
             if type(r.get(key)) is not int or not 0 < r[key] <= maximum:
                 raise ValueError("Authorization exceeds hard limit: " + key)
         if type(r.get("gpu_capacity_reserve_bytes")) is not int or r["gpu_capacity_reserve_bytes"] < 1024**3:
@@ -60,8 +86,8 @@ class Supervisor(base.Supervisor):
         if r.get("unit_test_only"):
             if not all(p.is_relative_to("/tmp/opencode") for p in (self.directory, self.authorization)):
                 raise ValueError("Synthetic accounts must stay in /tmp/opencode")
-        elif (ROOT != WORKTREE or self.directory != RUNS or self.authorization != AUTH
-                or r.get("worktree") != str(WORKTREE) or r.get("runs") != "outputs/macro2-gpu-v1"):
+        elif (ROOT != WORKTREE or self.directory != self.canonical_directory or self.authorization != self.canonical_authorization
+                or r.get("worktree") != str(WORKTREE) or r.get("runs") != str(self.canonical_directory.relative_to(ROOT))):
             raise ValueError("Real grant has one canonical worktree/account")
         inventory = r.get("old_account_sha256")
         if not isinstance(inventory, dict) or not inventory:
@@ -101,16 +127,29 @@ class Supervisor(base.Supervisor):
             if path.suffix == ".sqlite3" and any(Path(name + suffix).exists() for suffix in ("-wal", "-journal")):
                 raise RuntimeError("Old account has unsealed SQLite sidecar: " + name)
 
+    def record_resource_failure(self,identity,error):
+        if not resource_failure(error): raise ValueError("Not a recognized resource failure")
+        reason="Resource failure; stop dispatch: "+str(error)
+        with self.db() as db:
+            job=json.loads(db.execute("SELECT payload FROM jobs WHERE id=?",(identity,)).fetchone()[0])
+            db.execute("INSERT OR IGNORE INTO metadata VALUES('halt',?)",(reason,))
+            if job["state"] not in base.FINAL:
+                job.update(hard_limit=True,watchdog_stop=reason); self._put(db,job)
+        return reason
+
+    def quota(self,config):
+        return ZERO | {"native_intervals": self.rules["max_native_parity_intervals"] if config["mode"] == "parity" else 0,
+            "optimizer_updates": config["updates"],"policy_decisions":config["nworld"]*(
+                2*config["steps"]+2+config["updates"]*config["horizon"])
+                if config["mode"] in ("benchmark","train_smoke") else 0}
+
     def reserve(self, config, runtime_cap_s=600):
         config = self.validate_config(config)
         if (type(runtime_cap_s) not in (int, float) or not math.isfinite(runtime_cap_s)
                 or not CLEANUP_S + 1 <= runtime_cap_s <= self.rules["per_job_runtime_s"]):
             raise ValueError("Invalid runtime cap including cleanup reserve")
         snapshot = base.sources()
-        quota = ZERO | {"native_intervals": self.rules["max_native_parity_intervals"] if config["mode"] == "parity" else 0,
-            "optimizer_updates": config["updates"],"policy_decisions":config["nworld"]*(
-                2*config["steps"]+2+config["updates"]*config["horizon"])
-                if config["mode"] in ("benchmark","train_smoke") else 0}
+        quota = self.quota(config)
         with self.db() as db:
             status = self._status(db)
             if status["halt_reason"] or any(j["state"] == "uncertain" for j in status["jobs"]):
@@ -144,7 +183,7 @@ class Supervisor(base.Supervisor):
         base.WorkerBudget.verify_request(job, live)
         if not self.rules.get("unit_test_only"):
             if (Path(sys.executable).absolute() != RUNTIME or command != [str(RUNTIME), "-B",
-                    str(ROOT / "scripts/gpu_experiments.py"), "--worker", str(Path(live["output"]) / "request.json")]):
+                    str(self.worker_script), "--worker", str(Path(live["output"]) / "request.json")]):
                 raise ValueError("Use canonical worktree Python and GPU worker command")
             if any(name.split(".")[0] in ("mujoco", "jax", "warp", "torch") for name in sys.modules):
                 raise RuntimeError("GPU launcher must be a fresh backend-free process")
@@ -173,8 +212,10 @@ class Supervisor(base.Supervisor):
         return files
 
     def close(self, identity, state, *, verified_end=False, details=None):
+        # Integrity/sealing failures may change the final state, not this precondition.
+        reserved_only = state == "cancelled"
         job = self.get(identity)
-        if job["state"] in base.FINAL:
+        if job["state"] in base.FINAL and not reserved_only:
             return job
         details = dict(details or {})
         try:
@@ -196,7 +237,7 @@ class Supervisor(base.Supervisor):
         if (not verified_end or state == "uncertain" or job["boot_id"] != base.boot()
                 or job["state"] != "reserved" and job.get("started_clock") is None):
             details.update(hard_limit=True, reason=details.get("reason") or "Unknown start/cleanup exposure")
-        return super().close(identity, state, verified_end=verified_end, details=details)
+        return super().close(identity, state, verified_end=verified_end, details=details, reserved_only=reserved_only)
 
     def members(self, job, *, exhaustive=False):
         import psutil
@@ -230,7 +271,7 @@ class Supervisor(base.Supervisor):
         # The guardian/query are token-free. Verify and stop their whole group,
         # including a helper left after its leader exits; zombies are not live.
         guardian = job.get("watchdog_pid")
-        if guardian and guardian != os.getpid():
+        if guardian:
             try:
                 try:
                     if abs(base.process_start(guardian) - job["watchdog_start"]) >= .00001:
@@ -241,17 +282,25 @@ class Supervisor(base.Supervisor):
                     found = []
                     for process in psutil.process_iter():
                         try:
-                            if os.getpgid(process.pid) == guardian and process.status() != psutil.STATUS_ZOMBIE:
+                            if (process.pid != os.getpid() and os.getpgid(process.pid) == guardian
+                                    and process.status() != psutil.STATUS_ZOMBIE):
                                 found.append(process)
                         except (ProcessLookupError, psutil.NoSuchProcess):
                             pass
                     return found
                 for sig, timeout in ((signal.SIGTERM, .4), (signal.SIGKILL, 1.)):
                     processes = group_members()
-                    try:
-                        os.killpg(guardian, sig)
-                    except ProcessLookupError:
-                        pass
+                    if guardian == os.getpid():
+                        for process in processes:
+                            try:
+                                process.send_signal(sig)
+                            except psutil.NoSuchProcess:
+                                pass
+                    else:
+                        try:
+                            os.killpg(guardian, sig)
+                        except ProcessLookupError:
+                            pass
                     psutil.wait_procs(processes, timeout=timeout)
                 clean = clean and not group_members()
             except (OSError, psutil.Error):
@@ -284,23 +333,22 @@ class Supervisor(base.Supervisor):
             raise RuntimeError("Launcher helper process cap")
         helpers = []
         helper_details=[]
-        for process in children(psutil.Process(), recursive=True):
+        watchdog_children = children(psutil.Process(), recursive=True)
+        for process in watchdog_children:
             try:
                 executable=process.exe()
                 parent=process.ppid(); command=process.cmdline()
                 helper_details.append(dict(pid=process.pid,exe=executable,
                     ppid=parent if type(parent) is int else None,
                     cmdline=command if isinstance(command,list) else None))
-                helpers.append(Path(executable).name)
+                helpers.append((process, executable, command))
             except psutil.NoSuchProcess:
                 pass
         self.monitor_context=dict(watchdog_pid=os.getpid(),owner_pid=job.get("owner_pid"),
             worker_pid=job.get("pid"),application_pids=[p.pid for p in application],
             watchdog_helpers=helper_details)
-        if len(helpers) > 1 or any(name != "nvidia-smi" for name in helpers):
-            raise RuntimeError("Watchdog helper process cap: "+json.dumps(self.monitor_context,sort_keys=True))
         candidates = [owner, *children(owner, recursive=True), *application, psutil.Process(),
-            *children(psutil.Process(), recursive=True)]
+            *watchdog_children]
         seen, rss = set(), 0
         for process in candidates:
             try:
@@ -311,6 +359,20 @@ class Supervisor(base.Supervisor):
                 pass
         if rss > self.rules["aggregate_cpu_tree_rss_bytes"]:
             raise RuntimeError("Aggregate process-tree RSS hard limit")
+        owned = getattr(self, "_monitor_query", None)
+        for process, executable, command in helpers:
+            if (len(helpers) != 1 or owned is None or process.pid != owned[0].pid
+                    or abs(base.process_start(process.pid) - owned[1]) >= .00001
+                    or executable and (Path(executable) != owned[3] or Path(executable).name != "nvidia-smi"
+                        or command != owned[0].args)):
+                raise RuntimeError("Watchdog helper process cap: "+json.dumps(self.monitor_context,sort_keys=True))
+            if not executable:
+                # Linux can clear exe/cmdline before marking an exiting query Z.
+                # Only this exact owned query may resolve that race by completing.
+                try:
+                    owned[0].wait(timeout=max(0., owned[2] - time.monotonic()))
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("GPU monitor timeout during query exit") from exc
         return rss
 
     def graphics(self, job):
@@ -324,6 +386,7 @@ class Supervisor(base.Supervisor):
                 "--format=csv,noheader,nounits"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as query:
             try:
                 deadline = time.monotonic() + 2.
+                self._monitor_query = (query, base.process_start(query.pid), deadline, Path(executable).resolve())
                 while True:
                     peak = max(peak, self.usage(job))
                     try:
@@ -343,6 +406,7 @@ class Supervisor(base.Supervisor):
                     raise RuntimeError("Total-device GPU VRAM/free-capacity hard limit")
                 return used, total, free, peak
             finally:
+                self._monitor_query = None
                 if query.poll() is None:
                     query.kill()
                     query.wait(timeout=1.)

@@ -1,10 +1,13 @@
 """Lightweight accounting tests. Child probes sleep/fork only; no physics or RL."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import signal
 import sys
 import subprocess
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -12,9 +15,77 @@ from unittest.mock import patch
 from scripts import active_budget as account
 
 
+def assert_cancel_launch_ordering(case, supervisor, reserve):
+    """Exercise both transaction orders with a real sleeping worker, never physics."""
+    job = reserve()
+    entered, release = Event(), Event()
+    put = supervisor._put
+    def paused_put(db, current):
+        if current["id"] == job["id"] and current["state"] == "cancelled":
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Cancellation transaction barrier timed out")
+        return put(db, current)
+    command = [sys.executable, "-B", "-c", "import time; time.sleep(20)"]
+    with ThreadPoolExecutor(max_workers=2) as pool, patch.object(supervisor, "_put", side_effect=paused_put), \
+            patch.object(account.subprocess, "Popen") as launch:
+        cancellation = pool.submit(supervisor.cancel, job["id"])
+        try:
+            case.assertTrue(entered.wait(5))
+            execution = pool.submit(supervisor.execute, job, command)
+        finally:
+            release.set()
+        final = cancellation.result(timeout=5)
+        with case.assertRaisesRegex(RuntimeError, "launched twice"):
+            execution.result(timeout=5)
+        launch.assert_not_called()
+    case.assertEqual(final["state"], "cancelled")
+    case.assertEqual(final["quota"], job["quota"])
+    case.assertEqual(final["charged_runtime_s"], 0)
+    with case.assertRaisesRegex(RuntimeError, "unstarted reservation"):
+        supervisor.cancel(job["id"])
+
+    job = reserve()
+    entered, release = Event(), Event()
+    close = supervisor.close
+    def paused_close(identity, state, **kwargs):
+        if state == "cancelled":
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Cancellation pre-transaction barrier timed out")
+        return close(identity, state, **kwargs)
+    with ThreadPoolExecutor(max_workers=2) as pool, patch.object(supervisor, "close", side_effect=paused_close):
+        cancellation = pool.submit(supervisor.cancel, job["id"])
+        try:
+            case.assertTrue(entered.wait(5))
+            execution = pool.submit(supervisor.execute, job, command)
+            deadline = time.monotonic() + 5
+            while not supervisor.get(job["id"]).get("watchdog_ready"):
+                case.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            release.set()
+            with case.assertRaisesRegex(RuntimeError, "unstarted reservation"):
+                cancellation.result(timeout=5)
+            live = supervisor.get(job["id"])
+            case.assertEqual(live["state"], "running")
+            case.assertTrue(account.alive(live["pid"], live["process_start"]))
+            case.assertEqual(live["quota"], job["quota"])
+            with case.assertRaises(RuntimeError):
+                reserve()
+        finally:
+            release.set()
+            live = supervisor.get(job["id"])
+            if live.get("pid") and account.alive(live["pid"], live["process_start"]):
+                os.kill(live["pid"], signal.SIGTERM)
+        final = execution.result(timeout=5)
+    case.assertEqual(final["state"], "failed", final)
+    case.assertGreater(final["charged_runtime_s"], 0)
+    case.assertEqual(final["quota"], job["quota"])
+
+
 class ActiveBudgetTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.auth = self.root / "authorization.json"
@@ -79,10 +150,36 @@ class ActiveBudgetTests(unittest.TestCase):
     def test_episode_slots_are_not_refunded_after_cancel_or_failure(self):
         for index in range(12):
             job = self.reserve(episodes=1)
-            self.supervisor.cancel(job["id"])
+            if index == 0:
+                self.set_job(job, state="running", started_clock=account.clock())
+                self.supervisor.close(job["id"], "failed", verified_end=True)
+            else:
+                self.supervisor.cancel(job["id"])
         self.assertEqual(self.supervisor.status()["episode_slots_spent"], 12)
         with self.assertRaisesRegex(RuntimeError, "episode slots"):
             self.reserve(episodes=1)
+
+    def test_cancel_and_launch_are_atomic_in_both_orders_without_quota_refund(self):
+        self.supervisor.rules["max_workers"] = 1
+        assert_cancel_launch_ordering(self, self.supervisor, lambda: self.reserve(episodes=1, cap=8))
+        self.assertEqual(self.supervisor.status()["episode_slots_spent"], 2)
+
+    def test_cancel_keeps_existing_close_override_contract(self):
+        calls = []
+        class ExistingSupervisor(account.Supervisor):
+            def close(self, identity, state, *, verified_end=False, details=None):
+                calls.append(state)
+                return super().close(identity, state, verified_end=verified_end, details=details)
+        self.supervisor = ExistingSupervisor(self.supervisor.directory, self.auth)
+        job = self.reserve(episodes=1)
+        self.assertEqual(self.supervisor.cancel(job["id"])["state"], "cancelled")
+        self.assertEqual(calls, ["cancelled"])
+        job = self.reserve(episodes=1)
+        self.set_job(job, state="launching", launch_intent_clock=account.clock())
+        with self.assertRaisesRegex(RuntimeError, "unstarted reservation"):
+            self.supervisor.cancel(job["id"])
+        self.assertEqual(self.supervisor.get(job["id"])["state"], "launching")
+        self.assertEqual(self.supervisor.status()["episode_slots_spent"], 2)
 
     def test_duplicate_identity_does_not_leave_an_orphan_directory(self):
         job = self.reserve()

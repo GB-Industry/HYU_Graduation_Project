@@ -190,13 +190,13 @@ class Supervisor:
         return job
 
     def cancel(self, identity):
-        if self.get(identity)["state"] != "reserved":
-            raise RuntimeError("Only a verified unstarted reservation can cancel")
         return self.close(identity, "cancelled", verified_end=True)
 
-    def close(self, identity, state, *, verified_end=False, details=None):
+    def close(self, identity, state, *, verified_end=False, details=None, reserved_only=False):
         with self.db() as db:
             job = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
+            if (reserved_only or state == "cancelled") and job["state"] != "reserved":
+                raise RuntimeError("Only a verified unstarted reservation can cancel")
             if job["state"] in FINAL:
                 return job
             if state not in FINAL:

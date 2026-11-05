@@ -6,6 +6,20 @@
 
 ### GPU Infrastructure Update
 
+The follow-on [GPU RL validation assessment](docs/verification/macro2-gpu-validation-v2.md)
+independently verified and corrected the supervisor races, exercised current
+analytic-collision PPO through 256 worlds, and fixed capture-facing and terminal
+grip-release mismatches. The separate 30-minute account is now **HALTED after a
+confirmed CUDA allocator OOM at 512 worlds**; no GPU dispatch followed it. A
+resource stop was appended without rewriting the failed job or old accounts.
+Offline memory mitigations are not GPU-validated. No paid execution is authorized.
+The [integrated Low-Level/High-Level plan](docs/superpowers/plans/2026-11-05-macro2-hierarchical-training-campaign.md)
+and [Vast lifecycle tooling](deploy/gpu/README.md) distinguish verified public
+prices, unknown billable charges, implemented code and unverified remote behavior.
+
+The following describes the earlier infrastructure cycle, not permission to
+resume either halted GPU account:
+
 The separately authorized GPU infrastructure work now has a device-resident
 MJX-Warp climbing environment, JAX/Optax PPO, explicit High-Level contact/skill
 contracts, hash-locked deployment and grant-gated training/checkpoint tooling.

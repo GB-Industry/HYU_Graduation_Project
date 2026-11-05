@@ -8,7 +8,7 @@ import jax.numpy as jp
 import numpy as np
 import mujoco
 
-from boulder_v1.gpu_env import GpuClimbingEnv, motor_reference, stamina_step, sphere_box_gap, box_gap, support_clock
+from boulder_v1.gpu_env import GpuClimbingEnv, motor_reference, stamina_step, sphere_box_gap, box_gap, support_clock, release_invalid_grips, capture_facing
 
 
 class GpuMechanicTests(unittest.TestCase):
@@ -63,6 +63,20 @@ class GpuMechanicTests(unittest.TestCase):
         for _ in range(50): ticks=support_clock(ticks,supported,~not_separated)
         np.testing.assert_array_equal(ticks,51)  # 0.1 seconds of valid history.
         np.testing.assert_array_equal(support_clock(ticks,~supported,~not_separated),0)
+
+    def test_terminal_grip_failure_releases_only_the_invalid_hands(self):
+        active=jp.array([[True,False,False,True],[True,False,False,True]])
+        hands=jp.array([0,0,1,1]); invalid=jp.array([[True,False],[False,True]])
+        released=release_invalid_grips(active,hands,invalid)
+        np.testing.assert_array_equal(released,[[False,False,False,True],[True,False,False,False]])
+        np.testing.assert_array_equal(release_invalid_grips(active,hands,jp.zeros((2,2),bool)),active)
+
+    def test_capture_facing_matches_native_double_normal_convention(self):
+        from boulder_v1.contact import orientation_compatibility
+        for angle in (0.,20.,30.,40.,180.):
+            a=np.radians(angle); rot=np.array([[1,0,0],[0,np.cos(a),-np.sin(a)],[0,np.sin(a),np.cos(a)]])
+            native=orientation_compatibility(-rot[:,2],np.array([0.,0.,1.]))
+            self.assertAlmostEqual(float(capture_facing(jp.asarray(rot),jp.eye(3))),native,places=6)
 
     def test_sphere_box_signed_gap_inside_face_and_corner(self):
         centers=jp.zeros((3,3)); rotations=jp.broadcast_to(jp.eye(3),(3,3,3))

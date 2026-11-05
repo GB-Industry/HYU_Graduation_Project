@@ -1,0 +1,38 @@
+{
+  "schema": "boulder_hierarchical_campaign_plan_v2",
+  "status": "proposal_only",
+  "approved": false,
+  "low_level_abi": "boulder_gpu_motor_v2",
+  "high_level_abi": "boulder_gpu_contact_skill_v2",
+  "physics": {"backend": "mjx-warp", "collision_mode": "analytic_box", "graph_mode": "warp", "native_dt_s": 0.002, "decision_dt_s": 0.02, "oracle": "Native CPU MuJoCo"},
+  "initial_training": {"nworld": 256, "horizon": 128, "epochs": 4, "minibatches": 4, "learning_rate": 0.00001, "initial_std": 0.05, "max_mean_kl": 0.02},
+  "pilot": {"max_active_gpu_hours": 2, "target_RL_decisions": 1000000, "maximum_RL_decisions": 2000000, "purpose": "Validate memory/capture stability, task learning signal, checkpoint/resume and physical outcomes, not assert convergence"},
+  "low_level": {
+    "reserved_campaign_hours": 12,
+    "methods": ["scratch", "bc_initialized", "residual"],
+    "seeds": [101, 202, 303],
+    "target_RL_decisions_per_method_seed": 2000000,
+    "maximum_RL_decisions_all_methods": 18000000,
+    "curriculum": ["stance", "weight_shift_and_unload", "liftoff", "target_transfer", "touchdown_and_loading", "continuous_route"],
+    "dedicated_subskill_tasks": "Currently transfer subphases; separate pretraining tasks require implementation/validation before use",
+    "reward": ["real target progress", "actual separation/acquisition/completion events", "readiness", "time", "absolute motor work", "filtered acceleration", "slip", "fatigue", "physical failure"],
+    "morphology": {"initial_bank": ["baseline", "shorter", "longer"], "implementation": "Separately compiled model buckets with one conditioned policy and on-policy combined batches", "larger_randomization": "Admit and validate new fixed-world morphology/capability buckets before training; do not mutate unverified model fields"},
+    "BC": {"optional": true, "target_validated_demonstration_transitions": 50000, "maximum_fitting_updates": 20000, "exporter_ready": false, "collection_and_fit_costs_separate": true, "teacher": "Use a newly validated current-ABI policy or independently replay-validated teacher bridge; historical sparse traces are not automatically demonstrations"},
+    "residual": {"baseline_required": true, "residual_scale": 0.1, "baseline": "Frozen qualified current-ABI policy or validated hybrid bridge", "zero_baseline": "May be reported only as a restricted-action ablation, not as the successful historical hybrid"}
+  },
+  "high_level": {
+    "reserved_campaign_hours": 6,
+    "requires": "Freeze and independently Native-qualify usable Low-Level skills first",
+    "algorithm": "Masked categorical PPO with duration-aware SMDP returns and transactional finite/KL admission",
+    "graph_node": "Actual contact configuration plus physical/capability/fatigue/readiness state",
+    "graph_edge": "One admissible limb/hold skill request; a structural mask is not physical reachability proof",
+    "seeds": [101, 202, 303],
+    "target_option_decisions_per_seed": 10000,
+    "maximum_additional_LL_decisions": 6000000,
+    "comparators": ["rule_based_contact_sequence", "profile_conditioned_masked_PPO", "no_explicit_profile_masked_PPO"],
+    "ablation_note": "Zero the explicit 13-feature profile channel only; actual ROM/torque/capacity safety information remains available",
+    "full_hierarchy_trained": false
+  },
+  "evaluation": {"checkpoint_every_RL_decisions": 100000, "deterministic_GPU_evaluation_every_RL_decisions": 250000, "selection": "Validation bank only, freeze before held-out tests", "metrics": ["real transfer and route success", "guard failure categories", "separation and load durations", "fatigue", "work", "torque saturation", "raw and filtered motion quality", "sample and compute costs"], "authoritative_baselines": ["frozen Native Macro 1", "recorded configuration-specific Native hybrid successes"], "Native_policy_adapter_ready": false},
+  "caps_and_gates": {"experience_targets_subordinate_to_time_money_and_safety": true, "no_silent_missing_method_substitution": true, "no_heldout_tuning": true, "abort_on_resource_or_monitor_failure": true, "no_HL_training_before_LL_validation": true, "no_paid_execution_authorized": true}
+}

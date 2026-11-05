@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -13,8 +14,124 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from scripts import gpu_budget as gpu
+from tests.test_active_budget import assert_cancel_launch_ordering
 
 CONFIG = dict(mode="compat", backend="mjx-warp")
+
+
+def assert_owned_query_exit(case, supervisor, row):
+    """Substitute a real CPU mmap/exit helper, not a device query, at a launch site."""
+    import psutil
+    popen = subprocess.Popen
+    original_usage = supervisor.usage
+    children, status, exe, memory_info = (psutil.Process.children, psutil.Process.status,
+        psutil.Process.exe, psutil.Process.memory_info)
+    launched = []
+    expected_exe = supervisor.directory.parent / "nvidia-smi"
+    code = ("import mmap,os,sys; maps=[mmap.mmap(-1,4096) for _ in range(12000)]; "
+        "print('ready',flush=True); os.read(0,1); "
+        f"os.write(1,{(row + chr(10)).encode()!r}); os._exit(0)")
+    def launch(args, **kwargs):
+        case.assertEqual(args[0], str(expected_exe))
+        case.assertNotIn("MACRO2_ACTIVE_JOB_TOKEN", kwargs["env"])
+        query = popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE, **kwargs)
+        query.args = args
+        launched.append(query)
+        return query
+    # The runner stands in for the guardian, not its unrelated tool-launcher parent.
+    owner = os.getppid()
+    def descendants(process, recursive=False):
+        return [] if process.pid == owner else children(process, recursive=recursive)
+    def fixture_memory(process):
+        return MagicMock(rss=0) if process.pid == owner else memory_info(process)
+    def usage(job):
+        query, start, deadline, executable = supervisor._monitor_query
+        case.assertIs(query, launched[-1])
+        case.assertEqual(start, gpu.base.process_start(query.pid))
+        case.assertEqual(executable, expected_exe)
+        case.assertGreater(deadline, time.monotonic())
+        case.assertTrue(select.select([query.stdout], [], [], 2)[0], "CPU helper startup timed out")
+        case.assertEqual(query.stdout.readline(), "ready\n")
+        # A matching PID/start must not whitelist a live Python exec.
+        with case.assertRaisesRegex(RuntimeError, "helper process cap"):
+            original_usage(job)
+        owned = supervisor._monitor_query
+        with patch.object(psutil.Process, "exe", return_value=""), \
+                patch.object(psutil.Process, "cmdline", return_value=[]):
+            for identity in (None, (MagicMock(pid=query.pid + 1), start, deadline, executable),
+                    (query, start + 1., deadline, executable)):
+                supervisor._monitor_query = identity
+                with case.assertRaisesRegex(RuntimeError, "helper process cap"):
+                    original_usage(job)
+            supervisor._monitor_query = (query, start, time.monotonic() + .03, executable)
+            with case.assertRaisesRegex(RuntimeError, "monitor timeout"):
+                original_usage(job)
+            case.assertIsNone(query.returncode, "An unfinished empty-exe helper must not be accepted")
+        supervisor._monitor_query = owned
+        for executable_value, command in ((str(expected_exe), ["unapproved-exec"]),
+                ("/tmp/nvidia-smi", query.args)):
+            with patch.object(psutil.Process, "exe", return_value=executable_value), \
+                    patch.object(psutil.Process, "cmdline", return_value=command), \
+                    case.assertRaisesRegex(RuntimeError, "helper process cap"):
+                original_usage(job)
+        with patch.object(psutil.Process, "exe", return_value=str(expected_exe)), \
+                patch.object(psutil.Process, "cmdline", return_value=query.args):
+            supervisor._monitor_query = None
+            with case.assertRaisesRegex(RuntimeError, "helper process cap"):
+                original_usage(job)
+            supervisor._monitor_query = owned
+            case.assertGreater(original_usage(job), 0)
+        helper_memory = psutil.Process(query.pid).memory_info()
+        released, sampled = [], []
+        def exiting_status(process):
+            if process.pid == query.pid:
+                if not released:
+                    case.assertNotEqual(status(process), psutil.STATUS_ZOMBIE)
+                    query.stdin.write("x"); query.stdin.flush()
+                    released.append(True)
+                return psutil.STATUS_RUNNING
+            return status(process)
+        def exiting_memory(process):
+            if process.pid == query.pid:
+                sampled.append(True)
+                return helper_memory
+            return fixture_memory(process)
+        def empty_exe(process):
+            return "" if process.pid == query.pid else exe(process)
+        wait = query.wait
+        def bounded_wait(timeout=None):
+            case.assertTrue(sampled, "Exit-phase RSS must be sampled before waiting for completion")
+            case.assertIsNotNone(timeout)
+            case.assertGreaterEqual(timeout, 0)
+            case.assertLessEqual(timeout, deadline - time.monotonic() + .01)
+            return wait(timeout=timeout)
+        with patch.object(psutil.Process, "status", exiting_status), \
+                patch.object(psutil.Process, "exe", empty_exe), \
+                patch.object(psutil.Process, "cmdline", return_value=[]), \
+                patch.object(psutil.Process, "memory_info", exiting_memory), \
+                patch.object(query, "wait", side_effect=bounded_wait):
+            rss = original_usage(job)
+        case.assertGreaterEqual(rss, helper_memory.rss)
+        case.assertEqual(query.returncode, 0)
+        return rss
+    try:
+        with patch.object(gpu.shutil, "which", return_value=str(expected_exe)), \
+                patch.object(subprocess, "Popen", side_effect=launch), \
+                patch.object(psutil.Process, "children", descendants), \
+                patch.object(psutil.Process, "memory_info", fixture_memory), \
+                patch.object(supervisor, "members", return_value=[]), \
+                patch.object(supervisor, "usage", side_effect=usage):
+            result = supervisor.graphics(dict(owner_pid=owner, watchdog_pid=os.getpid()))
+        case.assertIsNone(supervisor._monitor_query)
+        case.assertEqual(len(launched), 1)
+        return result
+    finally:
+        for query in launched:
+            if query.poll() is None:
+                query.kill()
+            query.wait(timeout=2)
+            for stream in (query.stdin, query.stdout, query.stderr):
+                stream.close()
 
 
 class GPUBudgetTests(unittest.TestCase):
@@ -108,6 +225,20 @@ class GPUBudgetTests(unittest.TestCase):
             jobs = list(pool.map(reserve, range(3)))
         self.assertEqual(sum(j is not None for j in jobs), 1)
         self.assertEqual(len(self.supervisor.status()["jobs"]), 1)
+
+    def test_cancel_and_launch_are_atomic_in_both_orders(self):
+        assert_cancel_launch_ordering(self, self.supervisor, self.reserve)
+
+    def test_cancel_integrity_failure_cannot_close_a_launched_reservation(self):
+        job = self.reserve()
+        self.set_job(job, state="launching", launch_intent_clock=gpu.base.clock())
+        with patch.object(self.supervisor, "verify_old_accounts", side_effect=RuntimeError("Synthetic integrity failure")), \
+                self.assertRaisesRegex(RuntimeError, "unstarted reservation"):
+            self.supervisor.cancel(job["id"])
+        self.assertEqual(self.supervisor.get(job["id"])["state"], "launching")
+        self.assertEqual(self.supervisor.status()["open_reserved_runtime_s"], job["runtime_cap_s"])
+        with self.assertRaisesRegex(RuntimeError, "One application"):
+            self.reserve()
 
     def test_authority_bound_in_persistent_ledger(self):
         self.supervisor.cancel(self.reserve()["id"])
@@ -270,6 +401,7 @@ class GPUBudgetTests(unittest.TestCase):
         query.__enter__.return_value = query
         query.poll.return_value = 0
         with patch.object(gpu.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                patch.object(gpu.base, "process_start", return_value=123.), \
                 patch.object(gpu.subprocess, "Popen", return_value=query) as popen, \
                 patch.object(self.supervisor, "usage", return_value=123), \
                 patch.dict(os.environ, {"MACRO2_ACTIVE_JOB_TOKEN": "not-a-query-worker"}):
@@ -286,11 +418,72 @@ class GPUBudgetTests(unittest.TestCase):
                 query.communicate.return_value = (row, "")
                 with self.subTest(row=row), self.assertRaises((RuntimeError, ValueError)):
                     self.supervisor.graphics({})
+            query.returncode = 1
+            query.communicate.return_value = ("0,6144,6144", "synthetic monitor failure")
+            with self.assertRaisesRegex(RuntimeError, "monitor invalid"):
+                self.supervisor.graphics({})
+            query.returncode = 0
             query.communicate.side_effect = subprocess.TimeoutExpired("mock-nvidia-smi", 2)
             query.poll.return_value = None
             with patch.object(gpu.time, "monotonic", side_effect=[0., 3.]), self.assertRaisesRegex(RuntimeError, "timeout"):
                 self.supervisor.graphics({})
             query.kill.assert_called_once()
+            self.assertIsNone(self.supervisor._monitor_query)
+
+    def test_owned_query_real_identity_bounded_empty_exit_and_rss(self):
+        used, total, free, peak = assert_owned_query_exit(self, self.supervisor, "0,6144,6144")
+        self.assertEqual((used, total, free), (0, 6*1024**3, 6*1024**3))
+        self.assertGreater(peak, 0)
+
+    def test_worker_code_zero_does_not_erase_watchdog_stop(self):
+        job = self.reserve()
+        code = ("from scripts import gpu_budget as g; "
+            f"s=g.Supervisor({str(self.supervisor.directory)!r},{str(self.auth)!r}); "
+            f"j=s.get({job['id']!r}); g.prove_worker(j,s)\n"
+            "with s.db() as db:\n"
+            " j=s._jobs(db)[0]; j.update(watchdog_stop='Watchdog helper process cap',hard_limit=True); s._put(db,j)")
+        final = self.execute(job, code)
+        self.assertEqual(final["details"]["returncode"], 0, final)
+        self.assertEqual(final["state"], "failed", final)
+        self.assertIn("helper process cap", final["details"]["reason"])
+        self.assertTrue(self.supervisor.status()["halt_reason"])
+
+    def test_real_mmap_query_exit_samples_without_mocking_helper_status_or_identity(self):
+        import psutil
+        children = psutil.Process.children
+        memory_info = psutil.Process.memory_info
+        owner = os.getppid()
+        def descendants(process, recursive=False):
+            return [] if process.pid == owner else children(process, recursive=recursive)
+        def fixture_memory(process):
+            return MagicMock(rss=0) if process.pid == owner else memory_info(process)
+        code = ("import mmap,os; maps=[mmap.mmap(-1,4096) for _ in range(12000)]; "
+            "print('ready',flush=True); os.read(0,1); os._exit(0)")
+        with patch.object(psutil.Process, "children", descendants), \
+                patch.object(psutil.Process, "memory_info", fixture_memory), \
+                patch.object(self.supervisor, "members", return_value=[]):
+            for _ in range(4):
+                with subprocess.Popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as query:
+                    try:
+                        self.assertTrue(select.select([query.stdout], [], [], 2)[0])
+                        self.assertEqual(query.stdout.readline(), "ready\n")
+                        deadline = time.monotonic() + 2
+                        self.supervisor._monitor_query = (query, gpu.base.process_start(query.pid), deadline,
+                            self.root / "nvidia-smi")
+                        query.stdin.write("x"); query.stdin.flush()
+                        while True:
+                            process = psutil.Process(query.pid)
+                            if process.status() == psutil.STATUS_ZOMBIE or not process.exe():
+                                break
+                            self.assertLess(time.monotonic(), deadline)
+                        self.assertGreater(self.supervisor.usage(dict(owner_pid=owner, watchdog_pid=os.getpid())), 0)
+                        self.assertEqual(query.wait(timeout=2), 0)
+                    finally:
+                        self.supervisor._monitor_query = None
+                        if query.poll() is None:
+                            query.kill()
+                        query.communicate(timeout=2)
 
     def test_gpu_monitor_failure_never_sets_ready_and_halts(self):
         job = self.reserve()
@@ -370,6 +563,73 @@ class GPUBudgetTests(unittest.TestCase):
                 patch.object(psutil, "wait_procs", return_value=([], [])), \
                 patch.object(os, "getpgid", return_value=job["watchdog_pid"]), patch.object(os, "killpg"):
             self.assertFalse(self.supervisor.cleanup(job))
+
+    def test_self_guardian_unverified_group_charges_full_cap_and_halts(self):
+        import psutil
+        job = self.reserve()
+        self.set_job(job, state="running", owner_pid=99999997, owner_start=0.,
+            watchdog_pid=os.getpid(), watchdog_start=gpu.base.process_start(os.getpid()),
+            started_clock=gpu.base.clock())
+        helper = MagicMock(pid=99999998)
+        helper.status.return_value = psutil.STATUS_RUNNING
+        with patch.object(gpu.base.Supervisor, "cleanup", return_value=True), \
+                patch.object(psutil, "process_iter", return_value=[helper]), \
+                patch.object(psutil, "wait_procs", return_value=([], [])), \
+                patch.object(os, "getpgid", return_value=os.getpid()), patch.object(os, "killpg") as kill_group:
+            self.supervisor.watch(job["id"])
+        kill_group.assert_not_called()
+        self.assertEqual(helper.send_signal.call_count, 2)
+        final = self.supervisor.get(job["id"])
+        self.assertEqual(final["state"], "uncertain", final)
+        self.assertGreaterEqual(final["charged_runtime_s"], job["runtime_cap_s"])
+        self.assertTrue(self.supervisor.status()["halt_reason"])
+        with self.assertRaisesRegex(RuntimeError, "halted"):
+            self.reserve()
+
+    def test_dead_owner_self_guardian_kills_and_verifies_token_free_helper_before_sealing(self):
+        self.reserve()
+        self.child("""
+            import os, signal, subprocess, sys, textwrap
+            from scripts import gpu_budget as g
+            guardian = '''
+                import os, signal, subprocess, sys
+                from pathlib import Path
+                from scripts import gpu_budget as g
+                root=Path(os.environ['GPU_TEST_TMPDIR'])
+                s=g.Supervisor(root/'jobs',root/'authorization.json')
+                job=s.status()['jobs'][0]
+                helper=subprocess.Popen([sys.executable,'-B','-c',
+                    'import os,signal,time; assert not os.getenv("MACRO2_ACTIVE_JOB_TOKEN"); '
+                    'signal.signal(signal.SIGTERM,signal.SIG_IGN); print("ready",flush=True); time.sleep(20)'],
+                    stdout=subprocess.PIPE,text=True)
+                helper_start=g.base.process_start(helper.pid)
+                try:
+                    assert helper.stdout.readline().strip()=='ready'
+                    with s.db() as db:
+                        s._put(db,job | dict(state='running',owner_pid=99999999,owner_start=0.,
+                            started_clock=g.base.clock(),watchdog_pid=os.getpid(),
+                            watchdog_start=g.base.process_start(os.getpid())))
+                    s.watch(job['id'])
+                    final=s.get(job['id'])
+                    assert final['state']=='failed',final
+                    assert final['charged_runtime_s']<job['runtime_cap_s'],final
+                    assert not g.base.alive(helper.pid,helper_start)
+                    assert s.status()['halt_reason']
+                    assert os.getpgid(0)==os.getpid(), 'Fixture guardian needs its own group'
+                    helper.wait(timeout=2)
+                finally:
+                    if helper.poll() is None: helper.kill()
+                    helper.wait(timeout=2)
+                    helper.stdout.close()
+            '''
+            process=subprocess.Popen([sys.executable,'-B','-c',textwrap.dedent(guardian)],start_new_session=True)
+            try:
+                assert process.wait(timeout=10)==0
+            finally:
+                try: os.killpg(process.pid,signal.SIGKILL)
+                except ProcessLookupError: pass
+                process.wait(timeout=2)
+            """)
 
     def test_immediate_guardian_identity_preserves_fields_and_cleans_token_free_helper(self):
         self.reserve()

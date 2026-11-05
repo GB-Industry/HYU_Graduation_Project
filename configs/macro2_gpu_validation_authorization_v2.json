@@ -1,0 +1,43 @@
+{
+  "authorization_id": "macro2-gpu-validation-v2",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "runs": "outputs/macro2-gpu-validation-v2",
+  "starting_commit": "8e732337879f3cc10e44d38c0fa9af1ad114b69f",
+  "approval": {
+    "evidence": "Current user prompt explicitly authorizes a separate 30 aggregate minute local GPU validation account after independent lightweight supervisor verification. No paid resources or full-route Native qualification campaign.",
+    "independent_offline_gate": "PASS: reviewer reproduced and reverified cancellation/launch ordering, self-guardian cleanup and real non-zombie empty-executable exit teardown. This does not diagnose or exonerate the old unidentified helper."
+  },
+  "gpu_physics_authorized": true,
+  "train_smoke_authorized": true,
+  "cloud_authorized": false,
+  "substantial_rl_authorized": false,
+  "cost_usd": 0,
+  "aggregate_runtime_s": 1800,
+  "per_job_runtime_s": 600,
+  "cleanup_reserve_s": 5,
+  "max_workers": 1,
+  "max_application_processes": 2,
+  "aggregate_cpu_tree_rss_bytes": 4294967296,
+  "gpu_vram_bytes": 5368709120,
+  "gpu_capacity_reserve_bytes": 1073741824,
+  "max_nworld": 1024,
+  "max_steps": 256,
+  "max_updates": 12,
+  "max_horizon": 128,
+  "max_native_parity_intervals": 3000,
+  "old_account_sha256": {
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2/ledger.sqlite3": "02c71cc85527c9546e970766501928642c0ec66ae0552790acf6136b6654828c",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-active-v2/ledger.sqlite3": "c2f62cf282c527b220223ccc1069d6b0ab257c9ba72c580181f41d7a389f8bd3",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-followup-v1/ledger.sqlite3": "5797551717191edd976d9181ade31761b75e2b823cc391bf132ed65caed79bdd",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-video-export-v1/ledger.sqlite3": "6d4b774bfc3427649f4766a73b050080d327e3cd0cc44577600b21aa85d9c179",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-gpu-v1/ledger.sqlite3": "b7b7f00e00824aadbad22fc7864a69c9b2ebe4a25c1d2fb3d86a3376918ada11",
+    "/home/yuchan/Desktop/project/boulder_prototype-functional-climbing/outputs/macro1-autonomous-local-v1/ledger.json": "7d71762f7a521e4b002c8b38fd20c3ce452f1e7a2cecc0b29ff17ba90f621185",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_authorization.json": "4425296bbe6d2794e7f7b42899364e861070914b0b9ec6b1ff0774579d6bb683",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_resume_authorization_v2.json": "d0c7aae3e99fe95be5a716112cd1fec5d5948e426f326faf39cef18aa5022c90",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_followup_authorization_v1.json": "8358cfc565f3fbd934e4715bdfd942e71cc5d3eeaaaa4c1a1f1c96ced1ab2c63",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_video_export_authorization_v1.json": "73cb2005cc348a637fd20a24b9ec4758cc308ccc8fec606c7af40f0b4b9cacfb",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_gpu_authorization_v1.json": "decd116df32a93134edb9db9366bc845fa3bae3f74ea8288d7fc328148ab0fce",
+    "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/macro2_cycle_stop.json": "f9ed01451188c3027bbc83880c68b70aa7d75cbf6627ce49b2d97f7909d9667f"
+  },
+  "contract": "One canonical new account; no old account reopening, halt clearing or charge refund. Verified process-start through cleanup runtime summed atomically; unknown exposure charges full reservation and blocks admission. One GPU worker, at most one compiler child; owned monitoring query is identity-bound and included in RSS. Stop on any resource/monitor hard failure. Native intervals are bounded matched mechanical diagnostics or explicitly declared cold recorded-state windows, never full-route qualification or sparse-state continuation. At most twelve Adam proposals per job for validation/performance, not substantial learning. Source edits only between finalized jobs. No rental, upload, cloud API mutations or financial approval."
+}
