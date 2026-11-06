@@ -1,0 +1,58 @@
+{
+  "schema": "boulder_native_hybrid_library_v1",
+  "qualification_scope": "Historical Native witnesses, not automatic qualification of current source or new targets",
+  "limbs": ["LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"],
+  "source": ["left_hand", "right_hand", "left_foot", "right_foot"],
+  "route": [[2, "foot_target"], [1, "reach_target"], [3, "right_foot_target"], [0, "left_reach_target"]],
+  "holds": ["left_hand", "right_hand", "left_foot", "right_foot", "foot_target", "reach_target", "right_foot_target", "left_reach_target"],
+  "witnesses": [
+    {
+      "id": "1956778df2aa47d1aebde24d32e75263",
+      "domain": "BASE_2ms",
+      "files": {
+        "result.json": "871ee525407a8b5b303286682e3765cc6f5df8eccce4938e9a6b878ad7a2a313",
+        "request.json": "4a69b17a00ec5b7d04ea48734d9cdffdc547d526f1e563c23317a86f35316983",
+        "causal_transitions.npz": "d1e3184d2321103c2e06de5b7ced7d77ea2beba1831220c992aff6f9f44ec596",
+        "model.xml": "5f41a34db2ae0deba80b1e55dfc06a9dd6204f7844f8e72d0c0fa31a6f3e992c",
+        "source_snapshot.json": "1e805bdedeb83216ad5bc9bf5b404be94aed4fd593051454053322f12bac7d29",
+        "supervisor.json": "2998f48fe42ad70b0125735d38b65c541c0b1a173911f9cc1c424f3c5ebd9c30"
+      }
+    },
+    {
+      "id": "9925b57bfd634279979a92bdafcd7af5",
+      "domain": "BASE_1ms",
+      "files": {
+        "result.json": "a865c458017ca6cd43d867b0a0d91e2eff33c7a9a0d86e9dd87255dbc68a851a",
+        "request.json": "4bed9e7de4b0c27bedeb7e04f4e663d1f73d4037471367452a991a9752cda001",
+        "causal_transitions.npz": "1c09efa80e445fd26c7d413d81b93cdf89630ee105526335d63893579a880f76",
+        "model.xml": "c393ee8e8bf07b7acc8b1a4b564f45834c7ae23151776263d324285ac80d3b91",
+        "source_snapshot.json": "870d7a5a620b515b7f383020eafafb9a101ce7324d0e045823cd6930ff54044a",
+        "supervisor.json": "da0a41d1e99603795ae6570c6b71dd85dc15160db83f23247cda279447a83c5f"
+      }
+    },
+    {
+      "id": "d8e6fc0d5f4f417ba22c8ff0c09d9166",
+      "domain": "strength_0.9_grip_0.85_2ms",
+      "files": {
+        "result.json": "def8f1804d05bb194c91b5aa7ffe30d5661ac883be84cd739f758b3fbfa3af42",
+        "request.json": "f53d8c25ac0f68b907b4b393d12d2e37385a7bce8d42e9a589462eaae7ea097b",
+        "causal_transitions.npz": "754243e8593530eddac922a3027e3c0862f7054474f35292a6583d366306b77f",
+        "model.xml": "ef1ca61b12f30ade952f9a78615490ddced4e6baa8dd6f4a2e77a3ea454168dc",
+        "source_snapshot.json": "44bc03334f013d3ce6791f205e26eeecbc1f88971b617de4be6b3bbf4dad3cc1",
+        "supervisor.json": "bf8cb5d063a9ebac3eb1574a8f9ea52dfb8cb5d20e48507ddc9677a146f1f352"
+      }
+    },
+    {
+      "id": "286c7c6989634a148c3fdb01bfe4313c",
+      "domain": "known_longer_2ms",
+      "files": {
+        "result.json": "a8235f71ca2ec8a059c04c94f5ddfa7ebf0c3ba938364e774cdbd526c63941ca",
+        "request.json": "97b394908bb2ca405d3c34f177870aca1a5526f2e4c89265ec603cc4605d38aa",
+        "causal_transitions.npz": "6aeaeafdac68b7dec405afd49023d1495adcbb6fb42edd9783e5dc55f2b69ffb",
+        "model.xml": "39e54f21734d3fe68cc715e0d0b379be939670f83ccbe6f97bf84ed42b21f0ce",
+        "source_snapshot.json": "67ad600080238018eb6f9756d8c3fb53e3b50503ff1181f9d37a8d38ca625edf",
+        "supervisor.json": "2cf151ff41e4d7aaf0b019d6a7915a5e6c1679b6237aa044d2b061b306a829c8"
+      }
+    }
+  ]
+}

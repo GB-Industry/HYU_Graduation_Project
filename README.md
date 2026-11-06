@@ -4,6 +4,22 @@
 
 ## Macro 2 Status
 
+### Grounded Recovery And Parallel Hierarchy
+
+The [grounded recovery](docs/verification/macro2-grounded-hierarchy-recovery.md)
+anchors the next LL task to an actual Native-loaded target transfer, fixes the
+below-destination transit waypoint and tilted support-reference geometry, and adds
+action-driven support intent rather than timed unloading. Historical causal data
+is exported as explicitly partial joint-head imitation, not RL or new-ABI success.
+
+A versioned Native hybrid option library now connects live, history-preserving
+Contact Graph execution to profile-conditioned Masked PPO, no-explicit-capability
+and rule interfaces. HL development no longer waits for learned LL replacement.
+The existing evidence is a chain, not qualified planning branches; changed
+controllers, meaningful target control and GPU parity still require qualification.
+One consolidated compute proposal is recorded, with **no execution authorization**.
+This recovery turn ran no physics integration, GPU execution or real training.
+
 ### Sustained Local Learning
 
 The separate [local contact and PPO campaign](docs/verification/macro2-local-learning-v3.md)

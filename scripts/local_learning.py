@@ -250,6 +250,7 @@ def train(c,budget,output,supervisor):
         # Normalize only this disposable float32-to-float64 IK authoring copy.
         # No live/device pose, limit, warmup or integration state is projected.
         data.qpos[3:7]/=np.linalg.norm(data.qpos[3:7]);mujoco.mj_forward(env.native,data)
+        authoring_pose=data.qpos.copy()
         position=data.site("left_foot_site").xpos.copy();position[2]+=.05
         rotation=data.geom("left_foot_geom").xmat.reshape(3,3).copy()
         solved=solve_foot_reference(env.native,data.qpos,Limb.LEFT_FOOT,Frame(tuple(position),tuple(map(tuple,rotation))))
@@ -274,7 +275,18 @@ def train(c,budget,output,supervisor):
         if c["support_bank"]:contracts["baseline"].update(id="offline_IK_free_leg_reference_v2",unload_wait_s=2.)
         if c["task"]=="transfer":
             goal=data.site_xpos[int(env.hold_sites[2,int(env.target_holds[2])])].copy();goal[2]-=.0003
-            cross=goal.copy();cross[2]=position[2]
+            from boulder_v1.target_control import foot_waypoints
+            # A source-only lift height can lie BELOW a higher destination.
+            _,cross,_=foot_waypoints(position-np.array([0.,0.,.05]),goal+np.array([0.,0.,.0003]))
+            position[2]=cross[2]
+            result=solve_foot_reference(env.native,authoring_pose,Limb.LEFT_FOOT,
+                Frame(tuple(position),tuple(map(tuple,rotation))))
+            if not result.converged:raise ValueError("Offline high transit waypoint IK failed; not a task infeasibility proof")
+            data.qpos[:]=result.qpos;mujoco.mj_forward(env.native,data)
+            wanted=np.asarray(result.qpos)[7:]+(data.qfrc_bias[6:]-np.asarray(ff))/np.asarray(env.kp)
+            high=np.asarray(initial_ref).copy()
+            high[np.asarray(leg)]=np.clip(wanted,np.asarray(env.ranges)[:,0]+.02,np.asarray(env.ranges)[:,1]-.02)[np.asarray(leg)]
+            target_ref=jp.asarray(high)
             references=[np.asarray(initial_ref),np.asarray(target_ref)]
             for point in (cross,goal):
                 result=solve_foot_reference(env.native,data.qpos,Limb.LEFT_FOOT,Frame(tuple(point),tuple(map(tuple,rotation))))

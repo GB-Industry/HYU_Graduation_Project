@@ -1,7 +1,8 @@
 """Versioned Contact Graph / masked categorical PPO and LL option interface.
 
-No training dispatch or physics starts on import. High-Level training is gated on
-validated frozen Low-Level skills, not on the existence of these primitives.
+No training dispatch or physics starts on import. High-Level development can use
+validated hybrid options independently of learned Low-Level replacement. Actual
+planning claims require qualified branching, not a single fixed-route chain.
 """
 import math
 import jax
@@ -115,3 +116,91 @@ def option_step(env,state,command,low_policy,*,max_low_decisions=300):
     return final,dict(accepted=accepted,reward=reward,duration_s=duration,complete=final.skill_complete,
         failure=final.failure,operational_abort=final.operational_abort,option_timeout=active,
         low_decisions=tick,contract_version=jp.asarray(2,jp.int32))
+
+
+def collect_hybrid_options(library,session,params,key,*,max_options=32,profile_conditioned=True,allow_chain_diagnostic=False):
+    """Host-level option collector; Native integration remains owned/metered.
+
+    No physical execution is authorized by this function. Operational exceptions
+    propagate; partial/time-limited options and revalidation-only owners are not
+    fabricated PPO transitions. Learned LL is not a prerequisite for this path.
+    """
+    if type(max_options) is not int or not 1<=max_options<=1024:raise ValueError("Bound option collection")
+    from .native_skill_evidence import ROUTE
+    planning=library.readiness(domain=session.snapshot().domain)["meaningful_planning_qualified"]
+    if not planning and not allow_chain_diagnostic:raise ValueError("A fixed qualified chain is not a planning-learning experiment")
+    records=[]
+    for _ in range(max_options):
+        before=session.snapshot()
+        if before.terminal:break
+        obs,mask,_=library.observation(before,profile_conditioned=profile_conditioned)
+        if before.busy:raise ValueError("Resume pending owner before requesting a new HL policy decision")
+        key,sample=jax.random.split(key)
+        action,info=act(params,jp.asarray(obs[None,:]),jp.asarray(mask[None,:]),sample)
+        if not bool(info["valid"][0]):raise ValueError("No qualified graph edge; numerical fallback cannot execute")
+        after,outcome=session.execute(int(action[0]))
+        if not outcome["ppo_admissible"]:
+            return records,dict(pending_or_unqualified=True,outcome=outcome,key=key)
+        next_obs,next_mask,_=library.observation(after,profile_conditioned=profile_conditioned)
+        if not after.terminal and not next_mask.any():
+            return records,dict(pending_or_unqualified=True,outcome=outcome,key=key,reason="Nonterminal graph endpoint has no qualified continuation")
+        next_value=0. if after.terminal else float(distribution(params,jp.asarray(next_obs[None,:]),jp.asarray(next_mask[None,:]))[2][0])
+        duration=outcome["duration_s"]
+        if not math.isfinite(duration) or duration<=0:raise ValueError("Actual positive option duration required")
+        goal=tuple(target for _,target in sorted(ROUTE))
+        potential=lambda node:-sum(a!=b for a,b in zip(node,goal))/4.
+        discount=.99**duration
+        reward=discount*potential(after.contacts)-potential(before.contacts)-.005*duration-.001*outcome["work_J"]
+        reward+=-5. if outcome["failure"] else 5. if after.terminal else 0.
+        records.append(dict(obs=obs,mask=mask,actions=int(action[0]),old_log_prob=float(info["log_prob"][0]),
+            old_probabilities=jax.device_get(info["probabilities"][0]),value=float(info["value"][0]),next_value=next_value,
+            reward=reward,duration_s=duration,terminated=after.terminal,receipt=outcome,chain_diagnostic=not planning))
+    return records,dict(pending_or_unqualified=False,key=key)
+
+
+def hybrid_ppo_batch(records,*,gamma_per_second=.99,lambda_per_second=.95,allow_chain_diagnostic=False):
+    """SMDP GAE at physical seconds, not one discount step per long option."""
+    if not records:raise ValueError("No complete physical option transitions")
+    if not allow_chain_diagnostic and any(r.get("chain_diagnostic",False) for r in records):
+        raise ValueError("Do not report a one-action chain diagnostic as planning PPO")
+    if gamma_per_second!=.99:raise ValueError("Collector potential shaping binds gamma_per_second=.99")
+    if not 0<lambda_per_second<=1:raise ValueError("Invalid SMDP trace decay")
+    advantages=[];carry=0.
+    following=None
+    for r in reversed(records):
+        if not r["receipt"]["ppo_admissible"]:raise ValueError("Unqualified option cannot enter PPO")
+        receipt=r["receipt"];duration=float(r["duration_s"])
+        start,end=receipt.get("start_time_s"),receipt.get("end_time_s")
+        if (not math.isfinite(duration) or duration<=0 or not isinstance(receipt.get("owner_token"),str) or not receipt["owner_token"]
+                or type(start) not in (int,float) or type(end) not in (int,float) or not math.isfinite(start) or not math.isfinite(end)
+                or not math.isclose(end-start,duration,abs_tol=1e-8,rel_tol=0)
+                or not all(math.isfinite(float(r[k])) for k in ("reward","value","next_value"))):
+            raise ValueError("Require positive measured duration and a continuous live-owner identity")
+        if any(not isinstance(receipt.get(k),(tuple,list)) or len(receipt[k])!=4
+                or any(not isinstance(h,str) or not h for h in receipt[k]) for k in ("source","destination")):
+            raise ValueError("Missing physical contact nodes at option boundaries")
+        contiguous=(following is not None and following["receipt"]["owner_token"]==receipt["owner_token"]
+            and math.isclose(end,following["receipt"]["start_time_s"],abs_tol=1e-8,rel_tol=0)
+            and tuple(receipt["destination"])==tuple(following["receipt"]["source"]))
+        discount=gamma_per_second**duration
+        delta=r["reward"]+discount*(0. if r["terminated"] else r["next_value"])-r["value"]
+        carry=delta+discount*lambda_per_second**duration*(carry if contiguous and not r["terminated"] else 0.)
+        advantages.append(carry)
+        following=r
+    advantage=jp.asarray(advantages[::-1]);values=jp.asarray([r["value"] for r in records])
+    normalized=(advantage-jp.mean(advantage))/jp.sqrt(jp.var(advantage)+1e-8)
+    return dict(obs=jp.asarray([r["obs"] for r in records]),mask=jp.asarray([r["mask"] for r in records]),
+        actions=jp.asarray([r["actions"] for r in records]),old_log_prob=jp.asarray([r["old_log_prob"] for r in records]),
+        old_probabilities=jp.asarray([r["old_probabilities"] for r in records]),advantage=normalized,returns=advantage+values)
+
+
+def evaluate_hybrid_rule(library,session,*,max_options=32):
+    """Same physical option backend/mask as PPO; no off-policy training labels."""
+    if type(max_options) is not int or not 1<=max_options<=1024:raise ValueError("Bound rule evaluation")
+    receipts=[]
+    for _ in range(max_options):
+        state=session.snapshot()
+        if state.terminal:break
+        _,receipt=session.execute(library.rule_action(state));receipts.append(receipt)
+        if receipt["option_timeout"]:break
+    return receipts

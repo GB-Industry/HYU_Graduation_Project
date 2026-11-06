@@ -1,0 +1,85 @@
+{
+  "schema": "boulder_grounded_hierarchy_compute_proposal_v1",
+  "authorization": false,
+  "dispatch_authorized": false,
+  "base_commit": "cf1fe59880e313226d5cd09875ee050eaea67053",
+  "purpose": "Recover grounded LF target transfer and develop HL independently using Native-qualified hybrid options, not clearance-only skills",
+  "proposed_aggregate_hours": 10,
+  "resources": {
+    "provider": "local_only",
+    "cost_usd": 0,
+    "GPU": "NVIDIA GeForce GTX 1660",
+    "maximum_concurrent_expensive_jobs": 1,
+    "maximum_GPU_jobs": 1,
+    "total_device_VRAM_bytes": 5368709120,
+    "process_tree_RSS_bytes": 4294967296,
+    "minimum_GPU_free_bytes": 1073741824,
+    "GPU_environment_batch": 64,
+    "maximum_Native_episode_starts": 26,
+    "Native_episode_wall_cap_s": 900,
+    "new_account_and_explicit_authorization_required": true,
+    "resource_hard_stop_ends_all_heavy_execution": true,
+    "closed_accounts_never_reused": true
+  },
+  "stages": [
+    {
+      "id": "A_native_positive_negative_and_HL_branch_qualification",
+      "hours": 2,
+      "Native_starts_max": 6,
+      "controls": ["Pinned historical hybrid LF positive and live handoff", "Current-source hybrid requalification", "New action-driven support controller plus teacher", "Zero action under the SAME candidate controller", "Target-conditioned fixed-world perturbation", "Same-source alternative HL target qualification"],
+      "pass": ["Actual distinct target contact, END-site error <=10mm, >5N applied and endpoint, 0.1s acquisition, 2s loading, 0.5s readiness", "No source recontact, physical limit violations, foot attachments or external/root force injection", "Zero action cannot complete that target task", "A recorded model/recipe is not silently promoted to another domain"],
+      "on_failure": "Stop LL training admission; retain diagnostic results. HL can continue independently only if its hybrid and branching gates pass. No unbounded controller/rig redesign."
+    },
+    {
+      "id": "B_shared_controller_backend_conformance",
+      "hours": 1,
+      "Native_starts_max": 2,
+      "software_prerequisite": "Implement and nonphysically test device measured-posture/contact allocation and new support-intent ABI before GPU admission; current source-posture GPU banks are NOT this backend",
+      "checks": ["Fresh-source teacher/zero comparison on Native and MJX-Warp", "Whole-body motion, accepted reference/rate history, support fraction, low-force touchdown and measured load blending", "Source and landing contact phases plus current-model force/effort metrics", "Long enough evaluation to expose body drift; no sparse-state restart"],
+      "on_failure": "No sustained GPU PPO and no claims that action algebra or short contact parity qualifies controller dynamics"
+    },
+    {
+      "id": "C_controlled_LL_GPU_learning",
+      "hours": 3,
+      "requires": ["A positive passes and zero negative holds under identical dynamics", "B passes with stable measured 64-world memory", "Fresh full-action current-ABI demonstration labels; historical foot support labels are unavailable"],
+      "methods": ["scratch PPO", "BC-initialized PPO", "residual PPO over the separately evaluated qualified hybrid prior"],
+      "seeds_per_method": 1,
+      "target_RL_transitions_per_method": 2000000,
+      "maximum_RL_transitions": 6000000,
+      "BC_updates_max": 100,
+      "curriculum": ["Native-witness first-foot task with full body freedom", "Two explicit nearby target geometries, not guide-clock memorization", "Landing/loading and stable continuation", "Frozen profile/world evaluation"],
+      "note": "Controlled pilot, not a final multi-seed algorithm ranking. Report RL, BC, evaluation and teacher collection separately. Never turn clearance into transfer success."
+    },
+    {
+      "id": "D_independent_HL_hybrid_pilot",
+      "hours": 3,
+      "Native_starts_max": 12,
+      "requires": ["Qualified hybrid implementation and consistent live physical source/history", "At least two qualified outgoing target choices in matched source states", "Measured Native throughput supports the bounded pilot"],
+      "does_not_require": "A learned LL replacement",
+      "methods": ["profile-conditioned Masked PPO", "no-explicit-capability Masked PPO", "rule-based comparator on the same masks and option backend"],
+      "training_option_decisions_target": 36,
+      "paired_evaluation_option_decisions_target": 12,
+      "seeds_per_learned_method": 3,
+      "SMDP_discount_reference_s": 1,
+      "measured_cost_basis": "Existing BASE hybrid: about 608s for 4 options plus source, around 24 options/hour. Do not promise thousands of Native options in three hours.",
+      "note": "48 actual options is an integration/learning pilot, underpowered for an efficacy claim. A chain-only diagnostic is NOT planning RL. Common-safe-mask evaluation is needed to isolate explicit capability information; indirect physical cues remain.",
+      "on_missing_branch": "Do not train/report fixed-route planning scores; retain the library and reassign no compute without documenting the missing branch qualification"
+    },
+    {
+      "id": "E_frozen_paired_evaluation_and_closeout",
+      "hours": 1,
+      "Native_starts_max": 6,
+      "checks": ["Teacher/zero/wrong-goal controls", "Heldout target placement and known morphology probes", "Toe/inside/outside matched resting only where mechanically feasible; no yaw or foot-force bonus", "Joint effort, signed support, hip/pelvis alignment, work and jerk for actually completed matched tasks", "Physical option continuation, no-profile limitations and failed results", "Whole-ledger charges, immutable pins and clean local commit"]
+    }
+  ],
+  "current_readiness": {
+    "historical_positive_task": true,
+    "nonphysical_interfaces": true,
+    "new_controller_physically_qualified": false,
+    "GPU_controller_port_ready": false,
+    "Native_hybrid_library_independent_of_learned_LL": true,
+    "meaningful_HL_branching_qualified": false,
+    "sustained_training_dispatch_ready": false
+  },
+  "contract": "This is ONE consolidated proposal, not an execution grant. A prospective supervisor must atomically enforce aggregate and stage runtime, nonrefundable Native starts, source identity, one worker, memory caps and sticky resource stops. A failed gate does not license another blind PPO campaign. No paid resources, push or merge."
+}

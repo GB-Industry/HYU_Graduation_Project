@@ -68,6 +68,7 @@ class SoleAdmissionTests(unittest.TestCase):
         from boulder_v1.schema import Limb
         m,d,r,g=self.fixture(roll=np.radians(5));e=_foot_residual(m,d,Limb.LEFT_FOOT,r,g)
         self.assertGreater(e.site_normal_residual,.001)
+        self.assertGreater(e.support_point_world[0],.03)  # Actual low edge, not projected footprint center.
         m,d,r,g=self.fixture(x=.2)
         with self.assertRaises(ValueError):_foot_residual(m,d,Limb.LEFT_FOOT,r,g)
 

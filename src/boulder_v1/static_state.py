@@ -153,9 +153,6 @@ def _foot_residual(model, data, limb, region, geometry):
                 polygon = clipped
         overlap_area = abs(sum(float(polygon[i - 1][0] * p[1] - polygon[i - 1][1] * p[0])
                                 for i, p in enumerate(polygon))) / 2
-        # Legacy allocation reference only, not a measured COP or loaded edge
-        # point. Actual Native forces still own startup and support admission.
-        support_point = np.array(face.position) + frame[:, :2] @ np.mean(polygon, axis=0)[:2] if polygon else np.array(face.position)
         # The forefoot reference site is not a physical support point. Partial
         # sole overlap and tilted edge contact are governed by actual geometry.
         inside = True
@@ -163,6 +160,11 @@ def _foot_residual(model, data, limb, region, geometry):
         # Overhanging corners may be below the infinite face plane without
         # penetrating the finite hold. Test height only over actual overlap.
         sole_height = min((float(p[2]) for p in polygon), default=float("inf"))
+        # A tilted sole touches at the low edge, not the center of its entire
+        # projected footprint. Flat soles retain the original overlap reference.
+        # This is a geometric candidate, NOT measured COP or support certification.
+        touching=[p for p in polygon if p[2]<=sole_height+TOUCH_TOLERANCE]
+        support_point=np.array(face.position)+frame[:,:2]@np.mean(touching,axis=0)[:2] if touching else np.array(face.position)
     else:
         # A sphere has a selected tangent point, not a rectangular support face.
         point = rotation.T @ (np.array(face.position) - sole_center)
