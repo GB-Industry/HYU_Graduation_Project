@@ -8,11 +8,34 @@ gate at recorded foot LOAD/hand capture, and local released-arm peel feedback.
 Guide time never certifies native loading/readiness; this route candidate is
 unqualified, and the rest of each segment remains a recorded schedule.
 """
+from copy import deepcopy
 import hashlib
 import json
+from numbers import Real
 from pathlib import Path
 
 import numpy as np
+
+
+FOOT_TRANSIT_VERSION = "sole_overflight_v1"
+NOMINAL_MOVES = (("LEFT_FOOT", "foot_target"), ("RIGHT_HAND", "reach_target"),
+                 ("RIGHT_FOOT", "right_foot_target"), ("LEFT_HAND", "left_reach_target"))
+
+
+def _validate_foot_transit(clearance, limit):
+    for name, value in (("foot_transit_lift_limit_m", limit), ("foot_transit_clearance_m", clearance)):
+        if value is None and name == "foot_transit_clearance_m":
+            continue
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise ValueError(name + " must be a finite positive real")
+        try:
+            valid = np.isfinite(float(value)) and 0. < float(value) <= .04
+        except (OverflowError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError(name + " must be in (0, 0.04] metres")
+    if clearance is not None and clearance >= limit:
+        raise ValueError("foot_transit_clearance_m must be below foot_transit_lift_limit_m")
 
 
 def rate_request(position, velocity, target, *, dt, steps):
@@ -39,9 +62,19 @@ def rate_request(position, velocity, target, *, dt, steps):
 
 
 class CommandGuide:
+    """Pinned motor prior with optional Cartesian nominal target IDs in move order.
+
+    ``nominal_target_ids=None`` preserves same-ID world shifts. Explicit IDs name
+    sites in the pinned BASE guide model, not in the selected world's target set.
+    This changes only swing-reference goals; all issued motor/contact limits stay
+    with their existing owners.
+    """
+
     def __init__(self, directory, *, expected_sha256, tempo=1., support_feedback=False,
                  cartesian_feedback=False, expected_bundle=None, landing_load=False, event_guidance=False,
-                 refine_hand=False, refine_tail=False):
+                 refine_hand=False, refine_tail=False, nominal_target_ids=None,
+                 foot_transit_clearance_m=None, foot_transit_lift_limit_m=.04,
+                 nominal_move_indices=None):
         if type(event_guidance) is not bool:
             raise TypeError("event_guidance must be boolean")
         if type(refine_hand) is not bool:
@@ -50,6 +83,26 @@ class CommandGuide:
             raise TypeError("refine_tail must be boolean")
         if refine_tail and not cartesian_feedback:
             raise ValueError("Tail refinement requires cartesian_feedback")
+        if nominal_move_indices is not None:
+            if (not isinstance(nominal_move_indices, (tuple, list)) or len(nominal_move_indices) != 1
+                    or type(nominal_move_indices[0]) is not int or not 0 <= nominal_move_indices[0] < 4):
+                raise ValueError("nominal_move_indices supports exactly one historical index in [0, 3]")
+            nominal_move_indices = tuple(nominal_move_indices)
+        self.nominal_move_indices = nominal_move_indices
+        self._rebased_source = None
+        if nominal_target_ids is not None:
+            if (not cartesian_feedback or not isinstance(nominal_target_ids, (tuple, list))
+                    or len(nominal_target_ids) != 4
+                    or any(not isinstance(t, str) or not t.strip() for t in nominal_target_ids)):
+                raise ValueError("nominal_target_ids requires four Cartesian guide target IDs in move order")
+            nominal_target_ids = tuple(nominal_target_ids)
+        self.nominal_target_ids = nominal_target_ids
+        _validate_foot_transit(foot_transit_clearance_m, foot_transit_lift_limit_m)
+        if foot_transit_clearance_m is not None and not cartesian_feedback:
+            raise ValueError("Foot transit clearance requires Cartesian feedback")
+        self.foot_transit_clearance_m = foot_transit_clearance_m
+        self.foot_transit_lift_limit_m = foot_transit_lift_limit_m
+        self._foot_transit = None
         directory = Path(directory)
         path = directory / "dense_command_guide.npz"
         with path.open("rb") as stream:
@@ -93,6 +146,9 @@ class CommandGuide:
             import mujoco
             self.base_model = mujoco.MjModel.from_xml_path(str(directory / "model.xml"))
             self.base_data = mujoco.MjData(self.base_model)
+            if nominal_target_ids is not None:
+                for prefix, target_id in zip(("site_step_", "site_", "site_step_", "site_"), nominal_target_ids):
+                    self.base_model.site(prefix + target_id)
             with np.load(directory / "legacy_command_guide.npz", allow_pickle=False) as arrays:
                 self.full_pose = arrays["reference"].copy()
                 full_times = arrays["time_s"].copy()
@@ -116,10 +172,67 @@ class CommandGuide:
         self._owner = self._source_reference = None
         if event_guidance:
             self.scope += "; unqualified event-guided route: 0.5..2s quintic motor seam, 2s native contact gate, released-arm peel only"
+        if foot_transit_clearance_m is not None:
+            self.scope += "; unqualified sampled sole overflight, measured full-footprint exit before bounded fade"
+        if nominal_move_indices is not None:
+            # Keep every schedule lookup in LIVE move order, including Cartesian
+            # shifts, release/capture, support blending and optional foot transit.
+            for name in ("windows", "releases", "events", "captures"):
+                values = getattr(self, name)
+                setattr(self, name, [values[i] for i in nominal_move_indices])
+            ids = nominal_target_ids or tuple(target for _, target in NOMINAL_MOVES)
+            self.nominal_target_ids = tuple(ids[i] for i in nominal_move_indices)
+            self.scope += "; unqualified single historical segment, explicit admitted-source motor-delta rebase required"
         for array in (self.times, self.positions, self.ff):
             array.flags.writeable = False
 
+    def rebase_at_admitted_source(self, env):
+        """Anchor segment motor DELTAS to accepted C0, never write native/history.
+
+        Only an untouched admitted single-option source with zero accepted qd_ref
+        is eligible. This cannot reset a moving handoff or borrow its history.
+        """
+        from .static_state import _integration_state
+        mapping = self.nominal_move_indices
+        if (mapping is None or env.mode != "single" or env._task_moves != 1
+                or env.goal[0].value != NOMINAL_MOVES[mapping[0]][0]):
+            raise ValueError("Mapped single option must match the nominal moving limb")
+        if (self._rebased_source is not None or env._done or env.reference is None or env.manager is None
+                or not env.last_initialization or env.last_initialization.get("success") is not True
+                or env._move_index != 0 or env._ticks != 0 or env._decisions != 0
+                or env.phase != "SOURCE" or env._released or env._separated or env._acquired
+                or not np.isfinite(env.q_ref).all() or not np.isfinite(env.qd_ref).all()
+                or np.any(env.qd_ref) or tuple(env.q_ref) != tuple(env.reference.qpos)
+                or env.contact_intent != dict(env.scene.start_configuration)
+                or dict(env.reference.contact_intent) != dict(env.scene.start_configuration)
+                or _integration_state(env.model, env.data).tobytes() != env._boundary):
+            raise ValueError("Rebase requires the untouched admitted C0 with zero reference velocity")
+        begin = self.windows[0][0]
+        self._source_offset = np.asarray(env.q_ref)[env._qi] - self.sample(self.positions, begin)
+        self._owner, self._source_reference = env, env.reference
+        self._index = None if self.event_guidance else 0
+        self._start = float(env.data.time)
+        self._rebased_source = (env, env.model, env.data, env.scene, env.profile, env.manager, env.reference,
+            env.goal, tuple(env.q_ref), tuple(env.qd_ref), env._boundary)
+        return dict(nominal_move_index=self.nominal_move_indices[0], nominal_start_time_s=begin,
+            admitted_time_s=self._start, accepted_q_ref=tuple(env.q_ref), accepted_qd_ref=tuple(env.qd_ref),
+            motor_offset_rad=tuple(float(v) for v in self._source_offset), native_state_adoption=False)
+
+    def _require_rebased_source(self, env):
+        if getattr(self, "nominal_move_indices", None) is None:
+            return
+        from .static_state import _integration_state
+        bound = self._rebased_source
+        if bound is None:
+            raise ValueError("Call rebase_at_admitted_source(env) after reset, before mapped guide use")
+        current = (env, env.model, env.data, env.scene, env.profile, env.manager, env.reference)
+        if (any(a is not b for a, b in zip(current, bound[:7])) or env.goal != bound[7]
+                or (env._ticks == 0 and (tuple(env.q_ref) != bound[8] or tuple(env.qd_ref) != bound[9]
+                    or _integration_state(env.model, env.data).tobytes() != bound[10]))):
+            raise ValueError("Mapped guide owner/source reference history changed")
+
     def time(self, env, future=0.):
+        self._require_rebased_source(env)
         index = min(env._move_index, env._task_moves - 1)
         if self.refine_tail and self._index is not None and index != self._index:
             completed = next((e for e in reversed(env.events) if e.get("event") == "MOVE_READY"
@@ -247,6 +360,182 @@ class CommandGuide:
         rate = (self.sample(self.positions, future) - self.sample(self.positions, now)) / env.spec.policy_period_s
         return np.r_[np.clip(2. * rate, -1., 1.), 0.].astype(np.float32)
 
+    @property
+    def foot_transit_diagnostics(self):
+        plan = getattr(self, "_foot_transit", None)
+        return None if plan is None else deepcopy(plan["diagnostics"])
+
+    def prepare_foot_transit(self, env):
+        """Cache ONE scalar lift, using scratch FK only, never source admission.
+
+        Only world-fixed STEP boxes with horizontal tops are supported. Sampled
+        swept projected boxes are conservative in the hold plane, but are not a
+        continuous rotation/tracking certificate. Guide arrays and the landing
+        endpoint are never modified.
+        """
+        import mujoco
+        from .contact_geometry import canonical_geometry
+        from .foot_realism import shoe_plane_clearance
+        from .schema import Affordance, SourceType
+        from .single_hand import minimum_jerk
+        if self.foot_transit_clearance_m is None or env.goal is None or not env.goal[0].is_foot:
+            return None
+        _validate_foot_transit(self.foot_transit_clearance_m, self.foot_transit_lift_limit_m)
+        moving, target = env.goal
+        source = getattr(env, "_sources", env.scene.start_configuration)[moving]
+        index = min(getattr(env, "_move_index", 0), env._task_moves - 1)
+        phases = {e["phase"]: e["time_s"] for e in self.events[index] if "phase" in e}
+        try:
+            lift, raised, landing, load = (float(phases[p]) for p in ("LIFT", "THREE_POINT", "LANDING", "LOAD"))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("Foot transit requires recorded LIFT/THREE_POINT/LANDING/LOAD phases") from None
+        if not np.isfinite((lift, raised, landing, load)).all() or not lift < raised < landing < load:
+            raise ValueError("Foot transit phase order is unresolved")
+        if load - lift > 40.:
+            raise ValueError("Foot transit corridor exceeds 4096-sample construction bound")
+        count = int(np.ceil((load - lift) / .01)) + 1
+        if not 2 <= count <= 4093:
+            raise ValueError("Foot transit corridor exceeds 4096-sample construction bound")
+        times = np.unique(np.r_[np.linspace(lift, load, count), raised, landing])
+        model, name = env.model, moving.value.lower()
+        world, base = mujoco.MjData(model), mujoco.MjData(self.base_model)
+        mujoco.mj_kinematics(model, world)
+        shoe = model.geom(name + "_geom").id
+        if model.geom_type[shoe] != mujoco.mjtGeom.mjGEOM_BOX:
+            raise ValueError("Foot transit requires a rigid box shoe")
+        size = model.geom_size[shoe].copy()
+        offset = world.geom_xmat[shoe].reshape(3, 3).T @ (world.geom_xpos[shoe] - world.site(name + "_site").xpos)
+        nominal = target if self.nominal_target_ids is None else self.nominal_target_ids[index]
+        mujoco.mj_kinematics(self.base_model, base)
+        shift = world.site("site_step_" + target).xpos - base.site("site_step_" + nominal).xpos
+        source_frame = canonical_geometry(env.scene.region(source))
+        centers, rotations = [], []
+        for t in times:
+            pose = self.sample(self.full_pose, t)
+            norm = np.linalg.norm(pose[3:7])
+            if not np.isfinite(norm) or norm <= 1e-12:
+                raise ValueError("Foot transit guide quaternion is unresolved")
+            pose[3:7] /= norm
+            base.qpos[:] = pose
+            mujoco.mj_kinematics(self.base_model, base)
+            position = base.site(name + "_site").xpos.copy()
+            rotation = base.geom(name + "_geom").xmat.reshape(3, 3).copy()
+            if self.source_clearance > 0.:
+                normal = np.asarray(source_frame.foot_surface_frame.normal)
+                height = float(normal @ (position - source_frame.foot_frame.position))
+                position += max(0., self.source_clearance - height) * normal
+            blend, _ = minimum_jerk(t - lift, load - lift)
+            centers.append(position + blend * shift + rotation @ offset)
+            rotations.append(rotation)
+        centers, rotations = np.asarray(centers), np.asarray(rotations)
+        if not np.isfinite(centers).all() or not np.isfinite(rotations).all():
+            raise ValueError("Foot transit guide geometry is nonfinite")
+        rise = np.array([minimum_jerk(t - lift, raised - lift)[0] for t in times])
+        clearance = float(self.foot_transit_clearance_m)
+        peak, obstacles, rows, constraints = 0., [], [], []
+        for region in env.scene.contact_regions:
+            if region.id in (source, target) or Affordance.STEP not in region.affordances:
+                continue
+            if region.source_type != SourceType.HOLD:
+                raise ValueError("Foot transit supports physical STEP boxes only")
+            geom = model.geom("geom_" + region.id).id
+            rotation = world.geom_xmat[geom].reshape(3, 3)
+            center, half = world.geom_xpos[geom].copy(), model.geom_size[geom].copy()
+            if (model.geom_type[geom] != mujoco.mjtGeom.mjGEOM_BOX
+                    or model.body_weldid[model.geom_bodyid[geom]] != 0
+                    or not np.allclose(rotation[:, 2], (0., 0., 1.), rtol=0., atol=1e-10)):
+                raise ValueError("Foot transit supports fixed STEP boxes with horizontal tops only")
+            local = (centers - center) @ rotation
+            extent = np.abs(np.einsum("ij,njk->nik", rotation.T, rotations)) @ size
+            low, high = local - extent, local + extent
+            crossed = np.all(np.minimum(low[:-1, :2], low[1:, :2]) <= half[:2] + clearance, axis=1) & np.all(
+                np.maximum(high[:-1, :2], high[1:, :2]) >= -half[:2] - clearance, axis=1)
+            mask = np.r_[crossed, False] | np.r_[False, crossed]
+            if not mask.any():
+                continue
+            gap = shoe_plane_clearance(centers, rotations, size, center + half[2] * rotation[:, 2], rotation[:, 2])
+            deficit = np.maximum(0., clearance - gap[mask])
+            if np.any((rise[mask] <= 1e-12) & (deficit > 0.)):
+                raise ValueError("Foot transit needs lift before its recorded lift phase")
+            peak = max(peak, float(np.max(deficit / np.maximum(rise[mask], 1e-12))))
+            displacement = local[-1, :2] - local[0, :2]
+            axes = [a for a in range(2) if abs(displacement[a]) > 1e-9 and
+                np.sign(displacement[a]) * local[-1, a] - extent[-1, a] > half[a] + clearance]
+            if not axes:
+                raise ValueError("Foot transit cannot pass the full shoe beyond an intervening STEP box")
+            axis = max(axes, key=lambda a: abs(displacement[a]))
+            direction = np.sign(displacement[axis]) * rotation[:, axis]
+            obstacles.append(dict(direction=direction, far_edge=float(direction @ center + half[axis])))
+            constraints.append((gap[mask], rise[mask]))
+            rows.append(dict(id=region.id, crossing_start_s=float(times[mask][0]),
+                crossing_end_s=float(times[mask][-1]), minimum_unlifted_clearance_m=float(np.min(gap[mask])),
+                exit_direction_xyz=direction.tolist()))
+        if peak > self.foot_transit_lift_limit_m:
+            raise ValueError("Foot transit required lift exceeds foot_transit_lift_limit_m")
+        for row, (gap, weight) in zip(rows, constraints):
+            row["minimum_planned_clearance_m"] = float(np.min(gap + peak * weight))
+        earliest = max([raised] + [r["crossing_end_s"] + self.tempo * env.spec.policy_period_s for r in rows])
+        latest = landing - max(load - landing, 2. * self.tempo * env.spec.policy_period_s)
+        if peak > 0. and earliest > latest:
+            raise ValueError("Foot transit has no measured-exit fade window before LANDING")
+        diagnostics = dict(source_version=FOOT_TRANSIT_VERSION, limb=moving.value, source_id=source, target_id=target,
+            clearance_m=clearance,
+            lift_limit_m=float(self.foot_transit_lift_limit_m), peak_lift_m=peak, sample_count=len(times),
+            sample_period_max_s=.01, continuous_certified=False, obstacles=rows,
+            phase_times_s=dict(lift=lift, raised=raised, landing=landing, load=load),
+            fade_not_before_s=earliest, latest_fade_start_s=latest,
+            fade_start_s=None, measured_passed=False, last_lift_m=0.)
+        self._foot_transit = dict(owner=env, model=model, scene=env.scene, goal=env.goal, index=index,
+            source=source, reference=env.reference, shoe=shoe, size=size, peak=peak, obstacles=obstacles,
+            lift=lift, raised=raised, landing=landing, earliest=earliest, latest=latest,
+            fade_start=None, last_time=None, diagnostics=diagnostics)
+        return self.foot_transit_diagnostics
+
+    def _foot_transit_lift(self, env, time):
+        import mujoco
+        from .single_hand import minimum_jerk
+        plan = self._foot_transit
+        index = min(getattr(env, "_move_index", 0), env._task_moves - 1)
+        if (plan is None or plan["owner"] is not env or plan["model"] is not env.model
+                or plan["scene"] is not env.scene or plan["goal"] != env.goal or plan["index"] != index):
+            self.prepare_foot_transit(env)
+            plan = self._foot_transit
+        if plan["reference"] is not env.reference:
+            plan.update(reference=env.reference, fade_start=None, last_time=None)
+            plan["diagnostics"].update(fade_start_s=None, measured_passed=False, last_lift_m=0.)
+        if plan["peak"] == 0.:
+            return 0.
+        now = self.time(env)
+        if plan["last_time"] is not None and now < plan["last_time"] - 1e-12:
+            raise ValueError("Foot transit guide clock moved backwards")
+        plan["last_time"] = now
+        # Only actual qpos supplies exit evidence, never the future goal, accepted
+        # reference or scratch candidate used by the Cartesian correction.
+        measured = mujoco.MjData(env.model)
+        measured.qpos[:] = env.data.qpos
+        mujoco.mj_kinematics(env.model, measured)
+        center = measured.geom_xpos[plan["shoe"]]
+        rotation = measured.geom_xmat[plan["shoe"]].reshape(3, 3)
+        passed = all(float(o["direction"] @ center - np.abs(o["direction"] @ rotation) @ plan["size"])
+            > o["far_edge"] + self.foot_transit_clearance_m for o in plan["obstacles"])
+        plan["diagnostics"]["measured_passed"] = passed
+        if plan["fade_start"] is None:
+            if now > plan["latest"] + 1e-12:
+                raise ValueError("Measured full shoe missed the foot transit fade deadline")
+            if passed and now >= plan["earliest"]:
+                plan["fade_start"] = now
+                plan["diagnostics"]["fade_start_s"] = now
+        elif not passed:
+            raise ValueError("Measured shoe reentered a transit obstacle during descent")
+        if plan["fade_start"] is None:
+            weight, _ = minimum_jerk(time - plan["lift"], plan["raised"] - plan["lift"])
+        else:
+            weight, _ = minimum_jerk(time - plan["fade_start"], plan["landing"] - plan["fade_start"])
+            weight = 1. - weight
+        height = plan["peak"] * weight
+        plan["diagnostics"]["last_lift_m"] = height
+        return height
+
     def correct_world_targets(self, env, target, time):
         """One local Jacobian correction, NOT IK admission or root actuation.
 
@@ -254,6 +543,7 @@ class CommandGuide:
         relocate holds or scale world goals. Both FK states are owned scratch.
         The native root, joints, fatigue and accepted reference are untouched.
         """
+        self._require_rebased_source(env)
         import mujoco
         from .contact_ik import _rotation_error
         from .contact_geometry import canonical_geometry
@@ -316,8 +606,11 @@ class CommandGuide:
                 normal = canonical_geometry(env.scene.region(env.goal[1])).foot_surface_frame.normal
                 goal_position -= .0004 * b * np.asarray(normal)
             if not peel:
-                target_name = ("site_" if limb.is_hand else "site_step_") + env.goal[1]
-                world_shift = candidate.site(target_name).xpos - self.base_data.site(target_name).xpos
+                prefix = "site_" if limb.is_hand else "site_step_"
+                nominal_ids = getattr(self, "nominal_target_ids", None)
+                nominal_id = env.goal[1] if nominal_ids is None else nominal_ids[self._index]
+                # The pinned guide model need not contain the newly selected ID.
+                world_shift = candidate.site(prefix + env.goal[1]).xpos - self.base_data.site(prefix + nominal_id).xpos
                 if np.any(world_shift):
                     begin = self.releases[self._index] if limb.is_hand else next(
                         e["time_s"] for e in self.events[self._index] if e.get("phase") == "LIFT")
@@ -325,6 +618,10 @@ class CommandGuide:
                         e["time_s"] for e in self.events[self._index] if e.get("phase") == "LOAD")
                     blend, _ = minimum_jerk(time - begin, max(end - begin, .02))
                     goal_position += blend * world_shift
+            if limb.is_foot and getattr(self, "foot_transit_clearance_m", None) is not None:
+                height = self._foot_transit_lift(env, time)
+                if height > 0.:
+                    goal_position[2] += height
             if limb.is_hand and not peel:
                 capture = self.captures[self._index]
                 if capture is not None:

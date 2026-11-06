@@ -43,7 +43,7 @@ from .motor_skill import (ACTION_SIZE, OBSERVATION_SHAPES, MotorSkillSpec,
 from .motion_support import estimate_support_torques
 from .natural_climbing import make_natural_fixture, visible_wall_clearance
 from .runtime import compute_pose_control
-from .schema import ClimberProfile, Limb
+from .schema import Affordance, ClimberProfile, Limb, SourceType
 from .static_control import StaticStartupSpec, execute_static_hold
 from .static_state import (FEET, HANDS, ReadinessTracker, _finite_state,
                            _integration_state, _unexpected_loaded_contacts,
@@ -83,13 +83,21 @@ class MotorEnv(gym.Env):
     slot is an explicit placeholder in that mode; info['goal'] is None and all
     four source supports remain required. Grip intent is ignored in HOLD and
     during foot skills. It cannot detach a stance hand or create a foot weld.
+
+    ``route=None`` retains the exact legacy ROUTE, including first_foot's other
+    observation goals. An explicit route has four distinct limbs in route mode,
+    or one foot in first_foot mode; unmoved limbs keep their source goals.
+    ``single`` requires one explicit limb/target pair, with the same native
+    transfer contract but no whole-route pelvis-rise criterion.
+    ``fixture_factory`` is construction-only and uses make_natural_fixture's ABI.
+    Neither override admits a source or authorizes integration.
     """
 
     metadata = {"render_modes": []}
 
     def __init__(self, *, budget, profile=None, spec=None, mode="hold",
                   execution_mode="training", record_intervals=False, feedforward_provider=None,
-                  interrupt_on_move=False):
+                  interrupt_on_move=False, route=None, fixture_factory=None,direct_motor_rates=False):
         super().__init__()
         if budget is None or not callable(getattr(budget, "charge", None)):
             raise TypeError("A live budget with charge(counter, amount=1) is required")
@@ -98,22 +106,60 @@ class MotorEnv(gym.Env):
         spec = MotorSkillSpec() if spec is None else spec
         if not isinstance(spec, MotorSkillSpec) or spec.policy_period_s != .02:
             raise ValueError("MotorEnv requires MotorSkillSpec with a 50 Hz policy clock")
-        if mode not in ("hold", "route", "first_foot"):
-            raise ValueError("mode must be hold, route or explicit first_foot skill")
+        if mode not in ("hold", "route", "first_foot", "single"):
+            raise ValueError("mode must be hold, route, first_foot or single")
+        if mode == "single" and route is None:
+            raise ValueError("single requires one explicit limb/target route")
         if feedforward_provider is not None and not callable(feedforward_provider):
             raise ValueError("Motor feedforward provider must be callable")
         if type(record_intervals) is not bool:
             raise TypeError("record_intervals must be boolean")
         if type(interrupt_on_move) is not bool:
             raise TypeError("interrupt_on_move must be boolean")
+        if type(direct_motor_rates) is not bool:raise TypeError("Explicit motor owner version required")
+        self.direct_motor_rates=direct_motor_rates
+        if fixture_factory is not None and not callable(fixture_factory):
+            raise TypeError("fixture_factory must be callable")
+        if route is not None:
+            if (mode == "hold" or not isinstance(route, (tuple, list))
+                    or len(route) != (1 if mode in ("first_foot", "single") else 4)
+                    or any(not isinstance(move, (tuple, list)) or len(move) != 2
+                        or not isinstance(move[0], Limb) or not isinstance(move[1], str)
+                        or not move[1].strip() for move in route)):
+                raise ValueError("Explicit route requires limb/target pairs for the moving task")
+            route = tuple(tuple(move) for move in route)
+            if len({l for l, _ in route}) != len(route) or mode == "first_foot" and not route[0][0].is_foot:
+                raise ValueError("Explicit route requires distinct limbs, or one first_foot limb")
         ExecutionContext(execution_mode)
         self.budget, self.spec, self.mode = budget, spec, mode
         self.execution_mode, self.record_intervals = execution_mode, record_intervals
         self.feedforward_provider = feedforward_provider
         self.interrupt_on_move = interrupt_on_move
-        self._task_moves = 1 if mode == "first_foot" else 4
-        self.model, self.data, self.scene, self.profile, self._seed, self.fixture_inputs = make_natural_fixture(
+        self._task_moves = 1 if mode in ("first_foot", "single") else 4
+        self.route = ROUTE if route is None else route
+        factory = make_natural_fixture if fixture_factory is None else fixture_factory
+        self.model, self.data, self.scene, self.profile, self._seed, self.fixture_inputs = factory(
             profile, spec.timestep_s, fixture="high_reach")
+        if route is not None:
+            contacts = dict(self.scene.start_configuration)
+            if set(contacts) != set(Limb) or len(set(contacts.values())) != 4:
+                raise ValueError("Explicit route requires four distinct physical source contacts")
+            for limb, hold in (*contacts.items(), *route):
+                try:
+                    region = self.scene.region(hold)
+                except KeyError:
+                    raise ValueError("Unknown physical route/source hold: " + hold) from None
+                affordance = Affordance.GRASP if limb.is_hand else Affordance.STEP
+                if region.source_type != SourceType.HOLD or affordance not in region.affordances:
+                    raise ValueError("Physical route/source requires " + affordance.value + ": " + hold)
+                contact_pairs(self.model, {limb: hold})
+                self.model.site(("site_" if limb.is_hand else "site_step_") + hold)
+            for limb, target in route:
+                if target == contacts[limb]:
+                    raise ValueError("Route target must differ from the moving limb's source")
+                if target in contacts.values():
+                    raise ValueError("Route target is occupied by another limb")
+                contacts[limb] = target
         self.limbs = tuple(Limb)
         self._joints = self.model.actuator_trnid[:, 0].copy()
         self._qi = self.model.jnt_qposadr[self._joints].copy()
@@ -145,7 +191,7 @@ class MotorEnv(gym.Env):
 
     @property
     def goal(self):
-        return None if self.mode == "hold" else ROUTE[min(getattr(self, "_move_index", 0), self._task_moves - 1)]
+        return None if self.mode == "hold" else self.route[min(getattr(self, "_move_index", 0), self._task_moves - 1)]
 
     @property
     def contact_intent(self):
@@ -189,7 +235,9 @@ class MotorEnv(gym.Env):
                 self.qd_ref = tuple(np.zeros(self.model.nv))
                 self._contacts = dict(self.reference.contact_intent)
                 self._sources = dict(self.reference.contact_intent)
-                self._targets = dict(self._sources) if self.mode == "hold" else dict(ROUTE)
+                self._targets = dict(self._sources)
+                if self.mode != "hold":
+                    self._targets.update(self.route)
                 self._move_index = self._ticks = self._decisions = 0
                 self._phase_time = float(self.data.time)
                 self.phase = "HOLD" if self.mode == "hold" else "SOURCE"
@@ -414,7 +462,7 @@ class MotorEnv(gym.Env):
             return bool(self._tracker.sample_after_step(before).ready)
         if self._move_index == self._task_moves:
             return bool(self._tracker.sample_after_step(before).ready
-                and (self.mode == "first_foot" or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08))
+                and (self.mode in ("first_foot", "single") or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08))
         moving, target = self.goal
         if not self._separated and self._separation_times[moving] is not None:
             if moving.is_hand and not self._released:
@@ -457,7 +505,7 @@ class MotorEnv(gym.Env):
         self._move_index += 1
         if self._move_index == self._task_moves:
             self._enter("READY")
-            return bool(self.mode == "first_foot" or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08)
+            return bool(self.mode in ("first_foot", "single") or endpoint.body("pelvis").xpos[2] - self._initial_pelvis[2] >= .08)
         self._released = self._separated = self._acquired = False
         self._release_time = None
         self._touchdown_time = None
@@ -469,11 +517,13 @@ class MotorEnv(gym.Env):
         pelvis = endpoint.body("pelvis").xpos
         if self.mode == "hold":
             distance = float(np.linalg.norm(pelvis - self._initial_pelvis))
-        elif self.mode == "first_foot":
-            distance = float(np.linalg.norm(endpoint.site("left_foot_site").xpos - endpoint.site("site_step_foot_target").xpos))
+        elif self.mode in ("first_foot", "single"):
+            limb, target = self.goal
+            distance = float(np.linalg.norm(endpoint.site(limb.value.lower() + "_site").xpos -
+                endpoint.site(("site_" if limb.is_hand else "site_step_") + target).xpos))
         else:
             distance = sum(float(np.linalg.norm(endpoint.site(l.value.lower() + "_site").xpos -
-                endpoint.site(("site_" if l.is_hand else "site_step_") + h).xpos)) for l, h in ROUTE) / 4.
+                endpoint.site(("site_" if l.is_hand else "site_step_") + h).xpos)) for l, h in self.route) / 4.
             distance += max(0., .08 - float(pelvis[2] - self._initial_pelvis[2]))
         if not math.isfinite(distance) or not 0. <= distance <= 2.:
             raise _PhysicalFailure("Measured task distance left the declared 2 m reward envelope")
@@ -535,7 +585,7 @@ class MotorEnv(gym.Env):
                     max(0., self.spec.episode_s - self._ticks * self.spec.timestep_s))))
 
     def _info(self, *, observation_valid, success=False, failure=None):
-        return dict(mode=self.mode, goal=self.goal, phase=self.phase, completed_moves=self._move_index,
+        info = dict(mode=self.mode, goal=self.goal, phase=self.phase, completed_moves=self._move_index,
             physical_success=bool(success), hold_success=bool(success and self.mode == "hold"),
             foot_success=bool(success and self.mode == "first_foot" and self._move_index == 1),
             climb_success=bool(success and self.mode == "route" and self._move_index == 4),
@@ -555,6 +605,9 @@ class MotorEnv(gym.Env):
             native_budget_owner="external_global_mj_step_guard", bootstrap=not (success or failure is not None),
             feedforward_scope=getattr(getattr(self.feedforward_provider, "__self__", None), "scope", "external bounded motor prior")
                 if self.feedforward_provider is not None else "cadenced measured-posture support estimate")
+        if self.mode == "single":
+            info["single_success"] = bool(success and self._move_index == 1)
+        return info
 
     def step(self, action):
         if self._done:
@@ -595,7 +648,10 @@ class MotorEnv(gym.Env):
                     self._native_guard()
                     try:
                         self._guard_physics()
-                        knot = motor_knot(self.model, self.q_ref, self.qd_ref, value, dt=self.spec.timestep_s)
+                        if self.direct_motor_rates:
+                            from .motor_skill import direct_motor_knot
+                            knot=direct_motor_knot(self.model,self.q_ref,self.qd_ref,value,dt=self.spec.timestep_s)
+                        else:knot = motor_knot(self.model, self.q_ref, self.qd_ref, value, dt=self.spec.timestep_s)
                         # A held foot-skill grip bit must not release the NEXT
                         # skill's hand before the policy has observed that goal.
                         if self.goal == decision_goal:

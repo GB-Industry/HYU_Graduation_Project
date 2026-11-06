@@ -4,7 +4,22 @@
 
 ## Macro 2 Status
 
-### Grounded Recovery And Parallel Hierarchy
+### Grounded Campaign V4
+
+The [fresh grounded campaign](docs/verification/macro2-grounded-campaign-v4.md)
+qualified the new action-driven Native teacher against exact-source zero action
+and ported its measured-state support controller to MJX-Warp. Native achieved
+1.261 mm target error; GPU control replay achieved 64/64 complete target transfers
+around 1.25 mm, while zero action did not separate or reach the target.
+
+The campaign completed 1,957,888 PPO interactions but qualified no learned policy
+or new planning branch. A **per-job runtime hard stop** ended further expensive
+execution at 1 h 27 m aggregate; no unused hours were used to bypass it. Failed
+alternatives, rejected BC, checkpoints and missing final evaluation remain explicit.
+The CPU-tested post-stop evaluation fixes were not GPU-revalidated. Both LL and
+HL remain first-class, with the Native hybrid preserved as baseline/fallback.
+
+### Earlier Grounded Recovery
 
 The [grounded recovery](docs/verification/macro2-grounded-hierarchy-recovery.md)
 anchors the next LL task to an actual Native-loaded target transfer, fixes the
@@ -17,8 +32,9 @@ Contact Graph execution to profile-conditioned Masked PPO, no-explicit-capabilit
 and rule interfaces. HL development no longer waits for learned LL replacement.
 The existing evidence is a chain, not qualified planning branches; changed
 controllers, meaningful target control and GPU parity still require qualification.
-One consolidated compute proposal is recorded, with **no execution authorization**.
-This recovery turn ran no physics integration, GPU execution or real training.
+At that stage, one consolidated compute proposal was recorded with **no execution
+authorization**. That earlier recovery turn ran no physics integration, GPU
+execution or real training; V4 above used a later explicit grant.
 
 ### Sustained Local Learning
 
@@ -32,8 +48,9 @@ Clearance-only liftoff prefixes also pass under a nonlearning controller, so the
 learned success is not a placement or naturalness claim. Localized hover, full
 transfer/loading and frozen morphology adaptation remain unqualified. The new
 500-feature actor ABI, physical contact diagnostics and learning curves are
-documented with the negative controls. High-Level RL remains first-class but gated
-on actual grounded Low-Level skill qualification.
+documented with the negative controls. That campaign gated High-Level execution on
+learned Low-Level qualification; the later grounded work above permits independent
+qualified Native hybrid options.
 
 ### Earlier Foot Realism Gate
 

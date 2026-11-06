@@ -115,6 +115,35 @@ def motor_knot(model, q_ref, qd_ref, action, *, dt):
     return MotorKnot(tuple(issued), tuple(rates), grip, float(np.sqrt(np.mean((actual - requested) ** 2))))
 
 
+def direct_motor_knot(model,q_ref,qd_ref,action,*,dt):
+    """Same bounded RATE interval without a rate->stopping-goal->rate round trip.
+
+    This is a separate owner version, not a physical-ROM tolerance or endpoint
+    patch. It matches the device rate representation and preserves root/history.
+    """
+    from .reference_control import _history,_braking_speed
+    from .runtime import validate_reference_pose
+    if model.nu!=25 or isinstance(dt,bool) or dt not in (.001,.002) or not math.isclose(float(model.opt.timestep),dt,rel_tol=0,abs_tol=1e-12):
+        raise ValueError("Require 25 motors on the compiled Native clock")
+    value=_array(action,(ACTION_SIZE,),"action")
+    if np.any(np.abs(value)>1.):raise ValueError("Actions must be bounded")
+    previous,velocity,dt,joints,qi,vi,_=_history(model,q_ref,qd_ref,dt)
+    ranges=model.jnt_range[joints];requested=.5*value[:25]
+    lo=np.maximum(np.maximum(-.5,velocity[vi]-2.*dt),-_braking_speed(np.maximum(0.,previous[qi]-ranges[:,0]),dt))
+    hi=np.minimum(np.minimum(.5,velocity[vi]+2.*dt),_braking_speed(np.maximum(0.,ranges[:,1]-previous[qi]),dt))
+    if np.any(lo>hi+1e-10):raise ValueError("No next bounded motor-rate interval")
+    rate=np.clip(requested,np.minimum(lo,hi),hi);wanted=previous.copy();raw=previous[qi]+dt*rate
+    inward=np.clip(raw,ranges[:,0],ranges[:,1])
+    if np.any(np.abs(raw-inward)>8*np.finfo(float).eps*np.maximum(1.,np.abs(previous[qi]))):
+        raise ValueError("Rate interval escaped compiled ROM beyond representable rounding")
+    wanted[qi]=inward;validate_reference_pose(model,wanted)
+    rates=np.zeros(model.nv);rates[vi]=(wanted[qi]-previous[qi])/dt
+    if np.any(np.abs(rates[vi])>.5+1e-10) or np.any(np.abs(rates[vi]-np.asarray(qd_ref)[vi])>2.*dt+1e-10):
+        raise ValueError("Direct interval violates original rate/acceleration bounds")
+    grip="release" if value[-1]<-.5 else "capture" if value[-1]>.5 else "hold"
+    return MotorKnot(tuple(wanted),tuple(rates),grip,float(np.sqrt(np.mean((rates[vi]-requested)**2))))
+
+
 def capability_vector(profile):
     """Physical inputs only. Reserved power_scale and profile labels are excluded."""
     if not isinstance(profile, ClimberProfile):

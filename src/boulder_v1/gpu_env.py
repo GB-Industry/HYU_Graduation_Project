@@ -56,6 +56,9 @@ class State(NamedTuple):
     forbidden: jax.Array
     skill_complete: jax.Array
     operational_abort: jax.Array
+    support_fraction: jax.Array
+    support_request: jax.Array
+    separation_ticks: jax.Array
 
 
 class Measurements(NamedTuple):
@@ -71,6 +74,8 @@ class Measurements(NamedTuple):
     foot_utilization: jax.Array
     foot_patch: jax.Array  # Sole-local force centroid, toe/heel/medial/lateral fractions, availability.
     external_world: jax.Array  # Signed foot/hand forces ON actor, including hand collision/equality.
+    foot_points: jax.Array  # Unweighted actual admissible contact means per foot/hold, as Native allocator.
+    foot_point_count: jax.Array
 
 
 def motor_reference(reference, rate, action, ranges, dt):
@@ -353,6 +358,10 @@ class GpuClimbingEnv:
         foot_contacts = contact_mask[:,2:,:] & valid[:,None,None]
         forces = jp.zeros((n,2,len(self.holds))).at[world].add(
             jp.where(foot_contacts & admissible,normal_force[:,None,None],0.))
+        point_mask=foot_contacts&admissible
+        point_count=jp.zeros((n,2,len(self.holds))).at[world].add(point_mask.astype(jp.float32))
+        point_sum=jp.zeros((n,2,len(self.holds),3)).at[world].add(jp.where(point_mask[...,None],p.contact__pos[:,None,None,:],0.))
+        point_mean=point_sum/jp.maximum(point_count[...,None],1.)
         speeds = jp.zeros_like(forces).at[world].max(jp.where(
             foot_contacts & (normal_force>FORCE_EPS)[:,None,None],slip[:,:,None],0.))
         utilization=jp.zeros_like(forces).at[world].max(jp.where(foot_contacts &
@@ -390,7 +399,7 @@ class GpuClimbingEnv:
         hand_vectors=jp.einsum("nrh,nra,nr->nha",hand_mask.astype(jp.float32),axes,p.efc__force)
         world_force=world_force.at[:,:2].add(hand_vectors)
         overflow = jp.broadcast_to(jp.any(p.overflow != 0), (n,))
-        return Measurements(forces,speeds,contacts,loads,hand_rows,hand_hold,hand_active,bad_world,overflow,utilization,patch,world_force)
+        return Measurements(forces,speeds,contacts,loads,hand_rows,hand_hold,hand_active,bad_world,overflow,utilization,patch,world_force,point_mean,point_count)
 
     def _gap(self,d,holds):
         a, b = self.effector_geoms[None,:], self.hold_geoms[holds]
@@ -437,7 +446,7 @@ class GpuClimbingEnv:
             jp.zeros((n,25)),jp.ones((n,2)),assigned,assigned,goals,
             jp.full(n,-1 if self.task in ("stance","command") else 2,jp.int32),jp.zeros((n,4),bool),
             jp.zeros((n,4),jp.int32),zi,zb,zi,zi,jp.zeros((n,26)),jp.zeros((n,25)),z,zi,
-            jp.zeros((n,2),jp.int32),zb,jp.zeros((n,4,len(self.holds)),bool),zb,zb)
+            jp.zeros((n,2),jp.int32),zb,jp.zeros((n,4,len(self.holds)),bool),zb,zb,jp.ones(n),z,jp.zeros((n,4),jp.int32))
 
     def _reset(self):
         s=self._empty()
@@ -489,6 +498,16 @@ class GpuClimbingEnv:
             source=jp.where(selected,s.assigned,s.source),separated=s.separated&~selected,
             support_ticks=jp.where(selected,0,s.support_ticks),skill_complete=jp.zeros_like(valid)),valid
 
+    def motor_control(self,s,pre,measurement,ref,rate,action,admitted):
+        blend=jp.clip(s.ticks*self.dt/.2,0.,1.);blend=blend*blend*(3.-2.*blend)
+        feedforward=(1.-blend[:,None])*self.preload+blend[:,None]*self.stance_feedforward
+        if self.unload_banks is not None:
+            unload=jp.clip((s.ticks*self.dt-2.02)/2.,0.,1.)
+            unload=unload*unload*(3.-2.*unload)*admitted*(s.moving>=2)
+            feedforward=feedforward+unload[:,None]*(self.unload_banks[jp.clip(s.moving,0,3)]-self.stance_feedforward)
+        control=jp.clip((self.kp*(ref-s.data.qpos[:,7:])+self.kd*(rate-s.data.qvel[:,6:])+feedforward)/self.gear,-1.,1.)
+        return control,s.support_fraction,jp.ones(self.nworld,bool)
+
     def _native(self,s,action):
         n=self.nworld; world=jp.arange(n); limbs=jp.arange(4)
         finite=jp.all(jp.isfinite(action),axis=1)
@@ -496,19 +515,10 @@ class GpuClimbingEnv:
         pre=self.forward(s.data)
         pre_m=self.measure(pre,s.assigned,s.goals,s.moving)
         ref,rate,infeasible=motor_reference(s.reference,s.rate,action[:,:25],self.ranges,self.dt)
-        blend=jp.clip(s.ticks*self.dt/.2,0.,1.)
-        blend=blend*blend*(3.-2.*blend)
-        feedforward=(1.-blend[:,None])*self.preload+blend[:,None]*self.stance_feedforward
-        control=jp.clip((self.kp*(ref-s.data.qpos[:,7:])+self.kd*(rate-s.data.qvel[:,6:])
-            +feedforward)/self.gear,-1.,1.)
         eq=s.data.eq_active
         admitted=s.admitted|((s.ticks>=1000)&(s.ready_ticks>=250))
         enabled=admitted&(s.moving>=0)
-        if self.unload_banks is not None:
-            unload=jp.clip((s.ticks*self.dt-2.02)/2.,0.,1.)
-            unload=unload*unload*(3.-2.*unload)*enabled*(s.moving>=2)
-            ff=feedforward+unload[:,None]*(self.unload_banks[jp.clip(s.moving,0,3)]-self.stance_feedforward)
-            control=jp.clip((self.kp*(ref-s.data.qpos[:,7:])+self.kd*(rate-s.data.qvel[:,6:])+ff)/self.gear,-1.,1.)
+        control,support_fraction,controller_valid=self.motor_control(s,pre,pre_m,ref,rate,action,admitted)
         releasing=enabled&(s.moving<2)&(action[:,25]<-.5)
         eq=eq & ~(releasing[:,None] & (self.eq_hands[None,:] == s.moving[:,None]))
         candidate_eq=self.eq_lookup[jp.clip(s.moving,0,1),s.goals[world,jp.clip(s.moving,0,3)]]
@@ -546,6 +556,7 @@ class GpuClimbingEnv:
         source_gap=self._gap(endpoint,s.source)
         attached_source=jp.concatenate(((end.hand_active>0)&(end.hand_hold==s.source[:,:2]),jp.zeros((n,2),bool)),axis=1)
         separated_now=(source_counts==0)&(source_gap>.0002)&~attached_source
+        separation_ticks=support_clock(s.separation_ticks,separated_now,jp.ones((n,4),bool))
         sep=s.separated|((limbs[None,:]==s.moving[:,None])&enabled[:,None]&separated_now)
         forbidden=s.forbidden|(sep[:,:,None]&jax.nn.one_hot(s.source,len(self.holds),dtype=bool))
         feet=end.foot_force[world[:,None],jp.arange(2),s.goals[:,2:]]>5.
@@ -618,7 +629,7 @@ class GpuClimbingEnv:
             jp.arange(2)[None,:]+2 != s.moving[:,None]),axis=1)
         # Physical gates do not stop the simulation before force/fatigue accounting.
         failures=(~finite,infeasible|rom,speed,grip_bad,end.bad_contact|applied.bad_contact,
-            slip,recontact,jp.zeros(n,bool),ticks>=30000,wall|lost_foot,actuation_bad)
+            slip,recontact,jp.zeros(n,bool),ticks>=30000,wall|lost_foot,actuation_bad,~controller_valid)
         failure=jp.zeros(n,jp.int32)
         for code,bad in reversed(tuple(enumerate(failures,1))):
             failure=jp.where(bad,code,failure)
@@ -673,7 +684,8 @@ class GpuClimbingEnv:
             moving=moving_next,separated=sep,support_ticks=support_ticks,ready_ticks=ready_ticks,
             ready_previous=ready,ticks=ticks,move=move,previous_action=action,filtered_acceleration=filtered,
             work=s.work+work,fatigue_updates=s.fatigue_updates+1,release_ticks=release_ticks,admitted=admitted,
-            forbidden=forbidden,skill_complete=complete,operational_abort=operational)
+            forbidden=forbidden,skill_complete=complete,operational_abort=operational,support_fraction=support_fraction,
+            support_request=jp.where(s.moving>=2,action[:,-1],0.),separation_ticks=separation_ticks)
         return self._observe(next_state,endpoint,end)
 
     def _select(self,mask,original,replacement):
@@ -693,7 +705,7 @@ class GpuClimbingEnv:
         def interval(carry,_):
             current,total_reward,duration=carry
             frozen=current.done|(current.move!=start_move)
-            candidate=self._native(current,action)
+            candidate=jax.lax.cond(jp.any(~frozen),lambda _:self._native(current,action),lambda _:current,operand=None)
             selected=self._select(frozen,candidate,current)
             return (selected,total_reward+jp.where(frozen,0.,candidate.reward),
                 duration+jp.where(frozen,0.,self.dt)),None

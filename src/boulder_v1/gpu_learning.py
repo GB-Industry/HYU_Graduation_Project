@@ -39,6 +39,7 @@ class PPOConfig:
     residual_scale: float = .1
     epochs: int = 4
     minibatches: int = 4
+    actor_mean_bound: float = 2.  # Zero selects standard unbounded latent mean; tanh still bounds physical actions.
 
     def __post_init__(self):
         if self.mode not in MODES:
@@ -52,7 +53,7 @@ class PPOConfig:
                 or not 0 < self.clip_ratio < 1 or not 0 < self.max_grad_norm or not 0 < self.max_kl
                 or not 0 < self.discount_dt or not 0 < self.residual_scale <= 1
                 or not 0 < self.gamma <= 1 or not 0 <= self.gae_lambda <= 1
-                or self.value_coefficient < 0 or self.entropy_coefficient < 0):
+                or self.value_coefficient < 0 or self.entropy_coefficient < 0 or self.actor_mean_bound<0):
             raise ValueError("Invalid learner settings")
         if any(type(v) is not int or v < 1 for v in (self.epochs, self.minibatches)):
             raise ValueError("Require positive integer epochs/minibatches")
@@ -142,11 +143,12 @@ def normalize(stats, observations):
     return jp.clip((observations - stats.mean) / jp.sqrt(jp.maximum(variance, 1e-4)), -10., 10.)
 
 
-def actor_critic(params, normalized_obs):
+def actor_critic(params, normalized_obs,mean_bound=2.):
     hidden = normalized_obs
     for layer in params["hidden"]:
         hidden = jp.tanh(hidden @ layer["w"] + layer["b"])
-    mean = 2. * jp.tanh((hidden @ params["actor"]["w"] + params["actor"]["b"]) / 2.)
+    mean=hidden@params["actor"]["w"]+params["actor"]["b"]
+    if mean_bound>0:mean=mean_bound*jp.tanh(mean/mean_bound)
     log_std = jp.broadcast_to(jp.clip(params["log_std"], -7., .5), mean.shape)
     value = (hidden @ params["critic"]["w"] + params["critic"]["b"])[..., 0]
     return mean, log_std, value
@@ -164,9 +166,9 @@ def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std):
         + jp.square(old_mean - new_mean) * jp.exp(-2. * new_log_std) - 1.), axis=-1)
 
 
-def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1):
+def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.):
     """Deterministic without key. A residual baseline is an action, not attachments."""
-    mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations))
+    mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations),mean_bound)
     latent = mean if key is None else mean + jp.exp(log_std) * jax.random.normal(key, mean.shape)
     action = jp.tanh(latent)
     if baseline is not None:
@@ -179,7 +181,7 @@ def infer(learner, observations, *, config, baseline=None, key=None):
         raise ValueError("Inference must match the restored residual/baseline contract")
     base_action = baseline(observations) if callable(baseline) else baseline
     return policy_action(learner, observations, key=key, baseline=base_action,
-        residual_scale=config.residual_scale)[0]
+        residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound)[0]
 
 
 def evaluate(env,state,learner,steps,*,config=PPOConfig(),baseline=None):
@@ -221,11 +223,11 @@ def collect_rollout(env, state, learner, horizon, config, baseline=None):
     def transition(carry, _):
         current, key = carry
         key, action_key = jax.random.split(key)
-        base_action = baseline(current.obs) if callable(baseline) else baseline
+        base_action = baseline(current if getattr(baseline,"uses_state",False) else current.obs) if callable(baseline) else baseline
         action, latent, log_prob, value, mean, log_std = policy_action(
-            learner, current.obs, key=action_key, baseline=base_action, residual_scale=config.residual_scale)
+            learner, current.obs, key=action_key, baseline=base_action, residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound)
         after = env.step(current, action)
-        _, _, next_value = actor_critic(learner.params, normalize(learner.stats, after.obs))
+        _, _, next_value = actor_critic(learner.params, normalize(learner.stats, after.obs),config.actor_mean_bound)
         terminated = getattr(after, "terminated", after.done)
         record = Rollout(current.obs, latent, log_prob, mean, log_std, after.reward, value, next_value,
             after.elapsed, terminated, after.done, after.success, after.failure,
@@ -246,7 +248,7 @@ def rollout_batch(rollout, stats, config):
 
 
 def ppo_loss(params, batch, config):
-    mean, log_std, value = actor_critic(params, batch.obs)
+    mean, log_std, value = actor_critic(params, batch.obs,config.actor_mean_bound)
     log_prob = tanh_log_prob(batch.latent, mean, log_std)
     ratio = jp.exp(log_prob - batch.log_prob)
     policy_loss = -jp.mean(jp.minimum(ratio * batch.advantage,
@@ -263,7 +265,7 @@ def transactional_update(learner, gradients, full_batch, config, *, loss_finite=
     """One real Adam proposal. Check all rollout states before committing anything."""
     changes, proposed_opt = optimizer(config).update(gradients, learner.opt_state, learner.params)
     proposed_params = optax.apply_updates(learner.params, changes)
-    mean, log_std, value = actor_critic(proposed_params, full_batch.obs)
+    mean, log_std, value = actor_critic(proposed_params, full_batch.obs,config.actor_mean_bound)
     kl = jp.mean(gaussian_kl(full_batch.mean, full_batch.log_std, mean, log_std))
     leaves = jax.tree.leaves((gradients, proposed_params, proposed_opt))
     gradient_norm = optax.global_norm(gradients)
@@ -558,11 +560,11 @@ def bc_initialize(learner, demonstrations, *, updates, budget, config):
     normalized = normalize(learner.stats, obs)
     latent = jp.arctanh(jp.clip(actions, -1. + 1e-6, 1. - 1e-6))
     def step(current, indices):
-        mean, log_std, value = actor_critic(current.params, normalized)
+        mean, log_std, value = actor_critic(current.params, normalized,config.actor_mean_bound)
         full = Batch(normalized, latent, tanh_log_prob(latent, mean, log_std), mean, log_std,
             value, jp.zeros_like(value), value)
         def loss(params):
-            mu, sigma, _ = actor_critic(params, normalized[indices])
+            mu, sigma, _ = actor_critic(params, normalized[indices],config.actor_mean_bound)
             return -jp.mean(tanh_log_prob(latent[indices], mu, sigma))
         value, gradients = jax.value_and_grad(loss)(current.params)
         current, metrics = transactional_update(current, gradients, full, config, loss_finite=jp.isfinite(value))
@@ -578,7 +580,7 @@ def bc_initialize(learner, demonstrations, *, updates, budget, config):
         budget.charge("optimizer_updates")
         learner, _ = update(learner, indices)
     validation_mean, _, _ = actor_critic(learner.params,
-        normalize(learner.stats, jp.asarray(demonstrations.validation_obs)))
+        normalize(learner.stats, jp.asarray(demonstrations.validation_obs)),config.actor_mean_bound)
     return learner, dict(optimizer_attempted=learner.step - initial.step,
         optimizer_accepted=learner.accepted - initial.accepted, optimizer_rejected=learner.rejected - initial.rejected,
         training_samples=learner.bc_samples - initial.bc_samples,
