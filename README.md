@@ -4,6 +4,21 @@
 
 ## Macro 2 Status
 
+### Stage 1 Stances
+
+The [stance-only curriculum](docs/verification/macro2-stance-stage1.md) completed
+1,048,576 teacher-free PPO transitions from independently admitted postures across
+two fixed contact configurations. Checkpoint 192 sustained all eight physical
+holds and small motor-pulse recovery, but used 2.66-6.22 times zero-action arm
+effort. Lower hand force and higher foot loading did not imply lower arm torque.
+The final checkpoint regressed. **No comfortable-stance win or Step 2 readiness
+is claimed.** Matched videos, curves, failures and independently validated pose
+references are linked in the report; no imitation or transfer training ran.
+
+The separate 90-minute account is voluntarily closed after 40 min 35.59 s,
+with three Native checks, no new resource hard stop and preserved historical
+evidence. No Step 2, cloud execution, push or merge was performed.
+
 ### Grounded Campaign V4
 
 The [fresh grounded campaign](docs/verification/macro2-grounded-campaign-v4.md)

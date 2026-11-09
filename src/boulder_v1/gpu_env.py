@@ -59,6 +59,7 @@ class State(NamedTuple):
     support_fraction: jax.Array
     support_request: jax.Array
     separation_ticks: jax.Array
+    stance: object = None  # Optional task-local, batched pytree; legacy states need no extra data.
 
 
 class Measurements(NamedTuple):
@@ -228,8 +229,7 @@ class GpuClimbingEnv:
         self.kp, self.kd = jp.asarray(gains).T
         self.profile = jp.asarray([v for k,v in physical.to_dict().items() if k not in ("name", "power_scale")])
         self.grip_capacity, self.fatigue, self.recovery = physical.grip_capacity, physical.grip_fatigue_rate, physical.grip_recovery_rate
-        reference,manager=initialize_static_reference(m,admitted,scene,physical,admitted.qpos.copy(),scene.start_configuration)
-        startup=assess_static_startup(m,admitted,scene,physical,reference,manager)
+        startup=self._source_startup(m,admitted,scene,physical)
         if not startup["admissible"]:
             raise ValueError("Offline source preload unresolved: "+startup["reason"])
         names=[m.joint(int(j)).name for j in joints]
@@ -312,6 +312,10 @@ class GpuClimbingEnv:
         # than using the stale preintegration cvel cache.
         spatial=jp.einsum("bd,ndc,nd->nbc",self.dof_ancestors,d.cdof,d.qvel)[world,body]
         return spatial[...,3:]+jp.cross(spatial[...,:3], point-d.subtree_com[world, self.body_roots[body]])
+
+    def _source_startup(self,model,data,scene,physical):
+        reference,manager=initialize_static_reference(model,data,scene,physical,data.qpos.copy(),scene.start_configuration)
+        return assess_static_startup(model,data,scene,physical,reference,manager)
 
     def measure(self, d, assigned, goals, moving):
         """Reduce the shared Warp contact pool once, not once per environment."""
@@ -543,7 +547,9 @@ class GpuClimbingEnv:
                 (measure.hand_rows==3)&(measure.hand_load<=capacity))),axis=1)
             return jp.where((capturing&okay)[:,None],proposal,eq)
         eq=jax.lax.cond(jp.any(capturing),admit,lambda _:eq,operand=None)
-        data=self.physics(s.data.replace(ctrl=control,eq_active=eq))
+        physics_input=jax.vmap(lambda frozen,new,old:new.where(frozen,old))(
+            s.done,s.data.replace(ctrl=control,eq_active=eq),s.data)
+        data=self._masked_physics(physics_input,s.done)
         applied=self.measure(data,s.assigned,s.goals,s.moving)
         capacity=self.grip_capacity*self.quality[jp.maximum(applied.hand_hold,0)]
         stamina=stamina_step(s.stamina,applied.hand_load,capacity,applied.hand_active>0,
@@ -671,14 +677,6 @@ class GpuClimbingEnv:
         elif self.task == "command":
             moving_next=jp.where(complete,-1,s.moving)
             move=s.move+complete.astype(jp.int32)
-        invalid_held=(end.hand_active>0)&~hands_valid
-        data=data.replace(eq_active=release_invalid_grips(data.eq_active,self.eq_hands,invalid_held))
-        # Keep applied force/fatigue evidence above. A terminal observation sees
-        # the actual released lifecycle, as Native GraspManager does after a break.
-        def released_observation(d):
-            fresh=self.forward(d)
-            return fresh,self.measure(fresh,assigned,goals,moving_next)
-        endpoint,end=jax.lax.cond(jp.any(invalid_held),released_observation,lambda d:(endpoint,end),data)
         next_state=s._replace(data=data,reward=reward,done=(failure>0)|success|operational,success=success,failure=failure,
             elapsed=jp.full(n,self.dt),reference=ref,rate=rate,stamina=stamina,assigned=assigned,goals=goals,
             moving=moving_next,separated=sep,support_ticks=support_ticks,ready_ticks=ready_ticks,
@@ -686,14 +684,34 @@ class GpuClimbingEnv:
             work=s.work+work,fatigue_updates=s.fatigue_updates+1,release_ticks=release_ticks,admitted=admitted,
             forbidden=forbidden,skill_complete=complete,operational_abort=operational,support_fraction=support_fraction,
             support_request=jp.where(s.moving>=2,action[:,-1],0.),separation_ticks=separation_ticks)
+        next_state=self._native_transition(s,next_state,pre,applied,endpoint,end)
+        invalid_held=(end.hand_active>0)&~hands_valid
+        data=next_state.data.replace(eq_active=release_invalid_grips(next_state.data.eq_active,self.eq_hands,invalid_held))
+        # Preserve both interval measurements for task hooks before grip release.
+        def released_observation(d):
+            fresh=self.forward(d)
+            return fresh,self.measure(fresh,assigned,goals,moving_next)
+        endpoint,end=jax.lax.cond(jp.any(invalid_held),released_observation,lambda d:(endpoint,end),data)
+        next_state=next_state._replace(data=data)
         return self._observe(next_state,endpoint,end)
+
+    def _native_transition(self,previous,current,pre,applied,endpoint,end):
+        """Task hook before decision-level terminal freezing; default is identity."""
+        return current
+
+    def _masked_physics(self,data,frozen):
+        # Restore per-world integration leaves before any endpoint forward pass.
+        # Shared Warp pools are scratch, not independently selectable worlds.
+        advanced=self.physics(data)
+        return jax.vmap(lambda mask,old,new:new.where(mask,old))(frozen,data,advanced)
 
     def _select(self,mask,original,replacement):
         # Data.where must run inside vmap: Warp contact pools are shared, not
         # ordinary per-world tree leaves. They are rebuilt before the next read.
         data=jax.vmap(lambda done,a,b:a.where(done,b))(mask,original.data,replacement.data)
-        fields={name:jp.where(mask.reshape((self.nworld,)+(1,)*(getattr(original,name).ndim-1)),
-            getattr(replacement,name),getattr(original,name)) for name in State._fields if name!="data"}
+        fields={name:jax.tree.map(lambda a,b:jp.where(
+            mask.reshape((self.nworld,)+(1,)*(a.ndim-1)),b,a),getattr(original,name),getattr(replacement,name))
+            for name in State._fields if name!="data"}
         return original._replace(data=data,**fields)
 
     def _reset_done(self,s):
@@ -705,7 +723,7 @@ class GpuClimbingEnv:
         def interval(carry,_):
             current,total_reward,duration=carry
             frozen=current.done|(current.move!=start_move)
-            candidate=jax.lax.cond(jp.any(~frozen),lambda _:self._native(current,action),lambda _:current,operand=None)
+            candidate=jax.lax.cond(jp.any(~frozen),lambda _:self._native(current._replace(done=frozen),action),lambda _:current,operand=None)
             selected=self._select(frozen,candidate,current)
             return (selected,total_reward+jp.where(frozen,0.,candidate.reward),
                 duration+jp.where(frozen,0.,self.dt)),None
