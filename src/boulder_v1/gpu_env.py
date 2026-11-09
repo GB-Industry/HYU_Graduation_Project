@@ -12,7 +12,7 @@ import mujoco
 from mujoco import mjx
 import numpy as np
 
-from boulder_v1.gpu_model import climbing_model
+from boulder_v1.gpu_model import REST_FIXTURES, climbing_model
 from boulder_v1.contact_geometry import canonical_geometry
 from boulder_v1.mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
 from boulder_v1.schema import Affordance, Limb
@@ -143,7 +143,12 @@ class GpuClimbingEnv:
     dt = .002
 
     def __init__(self, nworld=16, profile="baseline", task="stance", backend="mjx-warp", decimation=10,
-                 collision_mode="analytic_box",graph_mode="warp",warm_start=False,progress_reward=False,support_bank=False,lift_clearance=.002,lift_target_tolerance=0.):
+                 collision_mode="analytic_box",graph_mode="warp",warm_start=False,progress_reward=False,support_bank=False,lift_clearance=.002,lift_target_tolerance=0.,
+                 *, fixture=None, source_qpos=None):
+        if fixture is not None and (type(fixture) is not str or fixture not in ("high_reach", *REST_FIXTURES)):
+            raise ValueError("Unknown climbing fixture")
+        if source_qpos is not None and fixture not in REST_FIXTURES:
+            raise ValueError("Source overrides are resting-only")
         if backend != "mjx-warp" or not 1 <= nworld <= 4096 or task not in ("stance", "liftoff", "transfer", "route", "command"):
             raise ValueError("Require MJX-Warp, a bounded batch, and a known task")
         if type(decimation) is not int or not 1 <= decimation <= 10:
@@ -160,7 +165,11 @@ class GpuClimbingEnv:
         self.lift_target_tolerance=lift_target_tolerance
         self.warm_seed=None
         self.decision_dt = self.dt*decimation
-        self.native, admitted, scene, physical, self.identity = climbing_model(profile)
+        if fixture in REST_FIXTURES:
+            self.native, admitted, scene, physical, self.identity = climbing_model(
+                profile, fixture=fixture, source_qpos=source_qpos)
+        else:
+            self.native, admitted, scene, physical, self.identity = climbing_model(profile)
         self.scene=scene
         m = self.native
         if ((m.nq,m.nv,m.nu)!=(32,31,25) or m.opt.cone!=mujoco.mjtCone.mjCONE_PYRAMIDAL
@@ -199,8 +208,13 @@ class GpuClimbingEnv:
         self.root_body=root_body
         self.visible_actor=jp.asarray((m.body_rootid[m.geom_bodyid]==root_body)&(m.geom_rgba[:,3]>0))
         self.source_holds = jp.asarray([self.holds.index(scene.start_configuration[l]) for l in self.limbs])
-        self.target_holds = jp.asarray([self.holds.index(h) for h in
-            ("left_reach_target", "reach_target", "foot_target", "right_foot_target")])
+        targets = ("left_reach_target", "reach_target", "foot_target", "right_foot_target")
+        if all(h in self.holds for h in targets):
+            self.target_holds = jp.asarray([self.holds.index(h) for h in targets])
+        elif task == "stance":
+            self.target_holds = self.source_holds
+        else:
+            raise ValueError("Moving tasks require all four real transfer targets")
         self.hold_sites = jp.asarray([[m.site(("site_step_" if l.is_foot and Affordance.STEP in r.affordances
             else "site_")+r.id).id for r in scene.contact_regions] for l in self.limbs])
         self.affordances = jp.asarray([[((Affordance.GRASP if l.is_hand else Affordance.STEP) in r.affordances)
@@ -209,6 +223,9 @@ class GpuClimbingEnv:
         self.hold_friction=jp.asarray([r.friction for r in scene.contact_regions])
         self.foot_normals = jp.asarray([canonical_geometry(r).foot_surface_frame.normal for r in scene.contact_regions])
         self.foot_surface_positions=jp.asarray([canonical_geometry(r).foot_surface_frame.position for r in scene.contact_regions])
+        if fixture in REST_FIXTURES:
+            self.foot_surface_rotations = jp.asarray([
+                canonical_geometry(r).foot_surface_frame.rotation for r in scene.contact_regions])
         equalities = np.full((2, len(self.holds)), -1, np.int32)
         for hand, limb in enumerate(self.limbs[:2]):
             for h, region in enumerate(scene.contact_regions):
@@ -512,13 +529,16 @@ class GpuClimbingEnv:
         control=jp.clip((self.kp*(ref-s.data.qpos[:,7:])+self.kd*(rate-s.data.qvel[:,6:])+feedforward)/self.gear,-1.,1.)
         return control,s.support_fraction,jp.ones(self.nworld,bool)
 
+    def _reference_action(self, action):
+        return action
+
     def _native(self,s,action):
         n=self.nworld; world=jp.arange(n); limbs=jp.arange(4)
         finite=jp.all(jp.isfinite(action),axis=1)
         action=jp.clip(jp.nan_to_num(action),-1.,1.)
         pre=self.forward(s.data)
         pre_m=self.measure(pre,s.assigned,s.goals,s.moving)
-        ref,rate,infeasible=motor_reference(s.reference,s.rate,action[:,:25],self.ranges,self.dt)
+        ref,rate,infeasible=motor_reference(s.reference,s.rate,self._reference_action(action[:,:25]),self.ranges,self.dt)
         eq=s.data.eq_active
         admitted=s.admitted|((s.ticks>=1000)&(s.ready_ticks>=250))
         enabled=admitted&(s.moving>=0)

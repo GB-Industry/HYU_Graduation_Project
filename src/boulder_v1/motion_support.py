@@ -15,7 +15,7 @@ from .support_allocation import allocate_support_forces, current_allocation_mode
 
 
 def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_points=None, grip_capacities=None,
-                            allocation_mode=None, motor_reserve_fraction=0.):
+                             allocation_mode=None, motor_reserve_fraction=0., nominal_feet_fraction=.9):
     """Project nominal gravity shares onto six free-root balance rows.
 
     One or two ordinary feet and bounded hands are required. Real sole/face
@@ -25,6 +25,8 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
     Constrained mode bounds feedforward, not future impedance-feedback headroom.
     """
     mode = current_allocation_mode() if allocation_mode is None else allocation_mode
+    if type(nominal_feet_fraction) not in (int,float) or not np.isfinite(nominal_feet_fraction) or not .1<=nominal_feet_fraction<=.95:
+        raise ValueError("Bounded nominal support prior required")
     if not isinstance(mode, str) or mode not in ("legacy", "constrained"):
         raise ValueError("allocation_mode must be 'legacy' or 'constrained'")
     if (type(motor_reserve_fraction) not in (int, float) or not 0 <= motor_reserve_fraction < .5
@@ -66,10 +68,10 @@ def estimate_support_torques(model, scene, profile, qpos, contacts, *, foot_poin
                 evidence = _foot_residual(model, data, limb, region, geometry)
                 point = np.array(evidence.support_point_world)
             body = int(model.geom(f"{limb.value.lower()}_geom").bodyid[0])
-            share = .9 / len(feet)
+            share = nominal_feet_fraction / len(feet)
         else:
             site = data.site(f"{limb.value.lower()}_site")
-            point, body, share = site.xpos.copy(), int(model.site_bodyid[site.id]), .1 / len(hands)
+            point, body, share = site.xpos.copy(), int(model.site_bodyid[site.id]), (.1 if nominal_feet_fraction==.9 else 1.-nominal_feet_fraction) / len(hands)
         jac = np.zeros((3, model.nv))
         mujoco.mj_jac(model, data, jac, None, point, body)
         blocks.append(jac.T)

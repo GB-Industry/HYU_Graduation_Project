@@ -72,7 +72,7 @@ def _static_source_error(model, data):
     return ""
 
 
-def assess_static_startup(model, data, scene, profile, reference, manager, *, spec=StaticStartupSpec()):
+def assess_static_startup(model, data, scene, profile, reference, manager, *, spec=StaticStartupSpec(), nominal_feet_fraction=.9):
     """Value-only INSTANTANEOUS native diagnostics on copies; never step or adopt.
 
     Start with full maintained support feedforward, then bounded deterministic
@@ -130,7 +130,8 @@ def assess_static_startup(model, data, scene, profile, reference, manager, *, sp
         allowed = {frozenset((f"{l.value.lower()}_geom", f"geom_{h}"))
                    for l, h in reference.contact_intent.items()}
         allocation = estimate_static_feedforward(model, scene, profile, reference,
-                                                **manager._capacity_kwargs(reference.contact_intent))
+            **manager._capacity_kwargs(reference.contact_intent),
+            **({} if nominal_feet_fraction == .9 else dict(nominal_feet_fraction=nominal_feet_fraction)))
         result["allocation"] = allocation
         scratch = mujoco.MjData(model)
         mujoco.mj_copyData(scratch, model, data)
@@ -288,10 +289,12 @@ def assess_static_startup(model, data, scene, profile, reference, manager, *, sp
     return result
 
 
-def estimate_static_feedforward(model, scene, profile, reference, *, grip_capacities=None, allocation_mode=None):
+def estimate_static_feedforward(model, scene, profile, reference, *, grip_capacities=None, allocation_mode=None, nominal_feet_fraction=.9):
     """Minimum-change six-root-row balance at real overlap centers, checked not optimized.
 
-    Nominal weight shares are 45% per foot and 5% per hand. An ordinary NumPy
+    Default nominal shares are 45% per foot and 5% per hand. An explicit bounded
+    nominal_feet_fraction changes only the estimated allocation prior, never the
+    physical contact forces or constraints. An ordinary NumPy
     least-squares projection balances root force/moment. Only derived hinge torque
     is commanded. Friction, hand capacity and original motor ceilings must admit
     this candidate; failure means this estimate failed, not physical infeasibility.
@@ -299,6 +302,8 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
     constrained estimates do not certify native or impedance-feedback headroom.
     """
     mode = current_allocation_mode() if allocation_mode is None else allocation_mode
+    if type(nominal_feet_fraction) not in (int, float) or not math.isfinite(nominal_feet_fraction) or not .1 <= nominal_feet_fraction <= .95:
+        raise ValueError("Require an explicit bounded nominal support prior, not applied contact forces")
     if not isinstance(mode, str) or mode not in ("legacy", "constrained"):
         raise ValueError("allocation_mode must be 'legacy' or 'constrained'")
     validate_reference_pose(model, reference.qpos)
@@ -316,10 +321,10 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
                 raise ValueError("Reference requires a measured sole/surface overlap point")
             point = np.array(evidence.support_point_world)
             body = model.geom(f"{limb.value.lower()}_geom").bodyid[0]
-            share = .45
+            share = .45 if nominal_feet_fraction == .9 else nominal_feet_fraction / 2.
         else:
             site = scratch.site(f"{limb.value.lower()}_site")
-            point, body, share = site.xpos.copy(), model.site_bodyid[site.id], .05
+            point, body, share = site.xpos.copy(), model.site_bodyid[site.id], .05 if nominal_feet_fraction == .9 else (1.-nominal_feet_fraction) / 2.
         jp, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
         mujoco.mj_jac(model, scratch, jp, jr, point, int(body))
         blocks.append(jp.T)
@@ -373,7 +378,8 @@ def estimate_static_feedforward(model, scene, profile, reference, *, grip_capaci
 @execution_boundary
 def execute_static_hold(model, data, scene, profile, reference, manager, *, duration=11., settle=1.,
                         score_window=2., disturbance=None, observer=None, keep_samples=True, execution_mode=None,
-                        startup: StaticStartupSpec | None = None, interval_clearance: bool = False):
+                        startup: StaticStartupSpec | None = None, interval_clearance: bool = False, nominal_feet_fraction=.9,
+                        feedforward_provider=None, target_provider=None):
     """Continue one explicit episode: native stepping, bounded grasps, isolated observers.
 
     Default protocol is 1s settling + 10s hold, final 2s scored. Feedforward ramps
@@ -390,6 +396,11 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
     """
     if type(interval_clearance) is not bool:
         raise ValueError("interval_clearance must be boolean")
+    if feedforward_provider is not None and not callable(feedforward_provider):
+        raise ValueError("Motor feedforward provider must be callable")
+    if target_provider is not None and not callable(target_provider):
+        raise ValueError("Motor target provider must be callable")
+    control_target=reference.target_pose
     manager.require_session(model, data, scene)
     if manager.mode != ContactMode.PHYSICAL or manager.profile != profile:
         raise AttachmentStateError("Static physical execution requires its bound physical profile")
@@ -404,6 +415,8 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
     dynamics_last = None
     if dynamics is not None and disturbance is not None:
         raise ValueError("Dynamics control does not yet support declared external-force disturbances")
+    if dynamics is not None and (feedforward_provider is not None or target_provider is not None):
+        raise ValueError("Motor-prior callbacks are not supported by the separate whole-body dynamics owner")
     if dynamics is not None:
         from dataclasses import replace
         startup_dynamics = (replace(dynamics, motor_reserve_fraction=max(dynamics.motor_reserve_fraction,
@@ -430,7 +443,8 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                                "joint_max_rad_s": None, "normalized_speed_peak": None,
                                "scope": "all returned integration endpoints, including rejected intervals; finite sampled extrema, NOT continuous-time bounds"}
     if startup is not None:
-        startup_assessment = assess_static_startup(model, data, scene, profile, reference, manager, spec=startup)
+        startup_assessment = assess_static_startup(model, data, scene, profile, reference, manager, spec=startup,
+            **({} if nominal_feet_fraction == .9 else dict(nominal_feet_fraction=nominal_feet_fraction)))
     initial = get_state_summary(model, data, manager)
     if startup_assessment is not None and (not startup_assessment["admissible"] or startup.mode == "assess"
                                            or startup.motor_reserve_fraction == 0.):
@@ -527,7 +541,8 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
         if interval_clearance:
             assess_source_interval()
         allocation = estimate_static_feedforward(model, scene, profile, reference,
-                                                **manager._capacity_kwargs(reference.contact_intent))
+            **manager._capacity_kwargs(reference.contact_intent),
+            **({} if nominal_feet_fraction == .9 else dict(nominal_feet_fraction=nominal_feet_fraction)))
         if dynamics is None:
             command = compute_pose_control(model, data, reference.target_pose,
                                            feedforward={} if startup_assessment is None else startup_assessment["feedforward_Nm"])
@@ -583,7 +598,7 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                 "command_interval_start_s": before,
                 "root_linear_m_s": linear, "root_angular_rad_s": angular,
                 "joint_max_rad_s": maximum, "joint_rms_rad_s": rms,
-                "joint_error_max_rad": float(np.max(np.abs(np.array(reference.qpos)[qi] - data.qpos[qi]))),
+                "joint_error_max_rad": float(np.max(np.abs(np.array([control_target[name] for name in command.joint_names]) - data.qpos[qi]))),
                 "joint_velocity_rad_s": data.qvel[vi].tolist(), "ctrl": data.ctrl.tolist(), "command": control,
                 "hands": {limb.value: asdict(hand) for limb, hand in hands.items()},
                 "feet": {limb.value: asdict(foot) for limb, foot in feet.items()},
@@ -622,7 +637,11 @@ def execute_static_hold(model, data, scene, profile, reference, manager, *, dura
                 data.xfrc_applied[pulse_body, :3] = force if pulse_active else 0.
             try:
                 if dynamics is None:
-                    command = compute_pose_control(model, data, reference.target_pose, feedforward=feedforward)
+                    if feedforward_provider is not None:
+                        feedforward=feedforward_provider(model,data,manager,elapsed,feedforward)
+                    if target_provider is not None:
+                        control_target=target_provider(model,data,manager,elapsed,control_target)
+                    command = compute_pose_control(model, data, control_target, feedforward=feedforward)
                 else:
                     dynamics_last = solve_whole_body(model, data, manager, dynamics_frames, reference.qpos[:7],
                         reference.qpos, np.zeros(model.nv), supports=reference.contact_intent, allowed_pairs=allowed,

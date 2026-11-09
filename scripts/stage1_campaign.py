@@ -12,6 +12,7 @@ watcher checks authorization metadata, while the launcher independently times ou
 import argparse
 from contextlib import contextmanager
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -146,7 +147,19 @@ def persist_stop(directory, reason, identity=None):
 
 
 class Supervisor(gpu.Supervisor):
-    def __init__(self, directory=RUNS, authorization=AUTH):
+    authorization_id = AUTH_ID
+    canonical_authorization = AUTH
+    canonical_directory = RUNS
+    worker_script = SCRIPT
+    worker_module = "scripts.stage1_worker"
+    limit_ceilings = dict(aggregate_runtime_s=5400, per_job_runtime_s=1800, native_per_job_runtime_s=180,
+        native_episode_starts=3, max_native_intervals=6000, max_workers=1, max_application_processes=2,
+        aggregate_cpu_tree_rss_bytes=4 * 1024**3, gpu_vram_bytes=5 * 1024**3,
+        max_nworld=32, max_updates=256, max_horizon=128, max_decisions=500)
+
+    def __init__(self, directory=None, authorization=None):
+        directory = self.canonical_directory if directory is None else directory
+        authorization = self.canonical_authorization if authorization is None else authorization
         self.directory, self.authorization = Path(directory).absolute(), Path(authorization).absolute()
         self.rules = r = read_json(self.authorization)
         self._authorization_sha256 = base.sha(self.authorization)
@@ -154,16 +167,13 @@ class Supervisor(gpu.Supervisor):
         self._authorization_identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         self._directory_identity = None
         self._known = {}
-        if (r.get("authorization_id") != AUTH_ID or r.get("approval", {}).get("approved") is not True
+        if (r.get("authorization_id") != self.authorization_id or r.get("approval", {}).get("approved") is not True
                 or r["approval"].get("by") != "user" or type(r.get("unit_test_only", False)) is not bool
                 or any(r.get(k) is not True for k in ("native_authorized", "gpu_physics_authorized", "training_authorized"))
                 or any(r.get(k) is not False for k in ("bc_authorized", "cloud_authorized", "push_authorized", "merge_authorized"))
                 or type(r.get("cost_usd")) is not int or r["cost_usd"] != 0):
             raise ValueError("Require reviewed, approved independent Stage1 authorization")
-        for key, ceiling in dict(aggregate_runtime_s=5400, per_job_runtime_s=1800, native_per_job_runtime_s=180,
-                native_episode_starts=3, max_native_intervals=6000, max_workers=1, max_application_processes=2,
-                aggregate_cpu_tree_rss_bytes=4 * 1024**3, gpu_vram_bytes=5 * 1024**3,
-                max_nworld=32, max_updates=256, max_horizon=128, max_decisions=500).items():
+        for key, ceiling in self.limit_ceilings.items():
             if type(r.get(key)) is not int or not 0 < r[key] <= ceiling:
                 raise ValueError("Invalid Stage1 cap: " + key)
         if (type(r.get("cleanup_reserve_s")) is not int or r["cleanup_reserve_s"] != 5
@@ -174,8 +184,8 @@ class Supervisor(gpu.Supervisor):
         if r.get("unit_test_only"):
             if not all(p.is_relative_to("/tmp/opencode") for p in (self.directory, self.authorization)):
                 raise ValueError("Synthetic account must stay under /tmp/opencode")
-        elif (self.directory != RUNS or self.authorization != AUTH or r.get("worktree") != str(ROOT)
-                or r.get("runs") != str(RUNS.relative_to(ROOT))):
+        elif (self.directory != self.canonical_directory or self.authorization != self.canonical_authorization
+                or r.get("worktree") != str(ROOT) or r.get("runs") != str(self.canonical_directory.relative_to(ROOT))):
             raise ValueError("One canonical Stage1 worktree/account")
         inventory = r.get("old_account_sha256")
         if not isinstance(inventory, dict) or not inventory or any(
@@ -224,13 +234,13 @@ class Supervisor(gpu.Supervisor):
                 db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
                 db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 db.execute("INSERT INTO metadata VALUES('authorization_sha256',?)", (self._authorization_sha256,))
-                db.execute("INSERT INTO metadata VALUES('authorization_id',?)", (AUTH_ID,))
+                db.execute("INSERT INTO metadata VALUES('authorization_id',?)", (self.authorization_id,))
                 # Refused first admissions must not roll back the account identity.
                 db.commit()
                 db.execute("BEGIN IMMEDIATE")
             metadata = dict(db.execute("SELECT key,value FROM metadata"))
             if (metadata.get("authorization_sha256") != self._authorization_sha256
-                    or metadata.get("authorization_id") != AUTH_ID):
+                    or metadata.get("authorization_id") != self.authorization_id):
                 raise HardViolation("Existing ledger authority differs; never adopt/reset")
             yield db
             db.commit()
@@ -426,7 +436,7 @@ class Supervisor(gpu.Supervisor):
                 raise RuntimeError("Aggregate Stage1 runtime exhausted")
             quota = self.quota(c)
             if status["episode_slots_spent"] + quota["episodes"] > self.rules["native_episode_starts"]:
-                raise RuntimeError("Three nonrefundable Native slots exhausted")
+                raise RuntimeError(f"{self.rules['native_episode_starts']} nonrefundable Native slots exhausted")
             identity = uuid.uuid4().hex
             job = dict(id=identity, state="reserved", kind="stage1", config=c, quota=quota,
                 runtime_cap_s=float(runtime_cap_s), sources=snapshot, producer_git=None,
@@ -445,13 +455,13 @@ class Supervisor(gpu.Supervisor):
 
     def command(self, job):
         python = NATIVE if job["config"]["mode"] in ("native_qual", "video_export") else RUNTIME
-        return [str(python), "-B", str(SCRIPT), "--worker", str(Path(job["output"]) / "request.json")]
+        return [str(python), "-B", str(self.worker_script), "--worker", str(Path(job["output"]) / "request.json")]
 
     def watcher_command(self, identity):
         job = self._known[identity]
         owned = {k: job[k] for k in ("id", "pid", "process_start", "started_clock", "owner_pid", "owner_start",
             "boot_id", "runtime_cap_s", "output")}
-        return [sys.executable, "-B", str(SCRIPT), "--watch", identity, "--directory", str(self.directory),
+        return [sys.executable, "-B", str(self.worker_script), "--watch", identity, "--directory", str(self.directory),
             "--authorization", str(self.authorization), "--owned", json.dumps(owned)]
 
     def receipt_files(self, directory, *, hashes=True):
@@ -841,7 +851,7 @@ def prove_worker(job, supervisor):
     try:
         backend_free()
         if not supervisor.rules.get("unit_test_only"):
-            expected = NATIVE if job["config"]["mode"] in ("native_qual", "video_export") else RUNTIME
+            expected = Path(supervisor.command(job)[0])
             if Path(sys.executable).absolute() != expected:
                 raise HardViolation("Noncanonical Stage1 worker runtime")
         budget = WorkerBudget(job, supervisor)
@@ -917,7 +927,7 @@ def dispatch(request, supervisor=None):
     try:
         budget = prove_worker(job, supervisor)
         if supervisor.rules.get("unit_test_only"):
-            raise HardViolation("Synthetic accounts cannot dispatch stage1_worker")
+            raise HardViolation("Synthetic accounts cannot dispatch " + supervisor.worker_module)
         c, output = job["config"], request.parent
         os.environ.update(PYTHONDONTWRITEBYTECODE="1", MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl",
             XLA_PYTHON_CLIENT_PREALLOCATE="false", WARP_CACHE_PATH=str(output / "warp-cache"),
@@ -926,10 +936,9 @@ def dispatch(request, supervisor=None):
         os.environ.update(CUDA_VISIBLE_DEVICES="0" if gpu_mode else "", JAX_PLATFORMS="cuda" if gpu_mode else "cpu")
         os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
         with integration_fence(budget):
-            from scripts.stage1_worker import run
-            result = run(c, budget, output, supervisor)
+            result = importlib.import_module(supervisor.worker_module).run(c, budget, output, supervisor)
         if not isinstance(result, dict) or type(result.get("complete")) is not bool:
-            raise HardViolation("stage1_worker must return a boolean complete flag")
+            raise HardViolation(supervisor.worker_module + " must return a boolean complete flag")
         supervisor.live_integrity()
         budget.check()
         try:
@@ -952,7 +961,7 @@ def dispatch(request, supervisor=None):
             supervisor.record_hard_stop(job["id"], "Worker accounting unavailable: " + str(exc))
 
 
-def main(argv=None):
+def main(argv=None, *, supervisor_type=Supervisor):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--run")
@@ -960,25 +969,25 @@ def main(argv=None):
     modes.add_argument("--watch")
     modes.add_argument("--status", action="store_true")
     modes.add_argument("--finish", action="store_true")
-    parser.add_argument("--directory", type=Path, default=RUNS)
-    parser.add_argument("--authorization", type=Path, default=AUTH)
+    parser.add_argument("--directory", type=Path, default=supervisor_type.canonical_directory)
+    parser.add_argument("--authorization", type=Path, default=supervisor_type.canonical_authorization)
     parser.add_argument("--runtime-cap-s", type=float, default=180)
     parser.add_argument("--owned", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     cached = json.loads(args.owned) if args.watch and args.owned else None
     try:
-        supervisor = Supervisor(args.directory, args.authorization)
+        supervisor = supervisor_type(args.directory, args.authorization)
     except BaseException as exc:
         if cached is not None:
             try:
-                Supervisor.cleanup(object.__new__(Supervisor), cached)
+                supervisor_type.cleanup(object.__new__(supervisor_type), cached)
             finally:
                 persist_stop(args.directory, "Guardian startup failure: " + str(exc), args.watch)
         raise
     if args.watch:
         supervisor.watch(args.watch, cached)
         return 0
-    if args.directory != RUNS or args.authorization != AUTH:
+    if args.directory != supervisor_type.canonical_directory or args.authorization != supervisor_type.canonical_authorization:
         parser.error("Alternate accounts are synthetic watcher tests only")
     if args.worker:
         return dispatch(args.worker, supervisor)

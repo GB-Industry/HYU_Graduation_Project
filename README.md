@@ -4,6 +4,23 @@
 
 ## Macro 2 Status
 
+### Natural Rest PPO
+
+The [autonomous resting campaign](docs/verification/macro2-natural-rest-campaign.md)
+qualified a symmetric 15-degree-tread benchmark and trained teacher-free PPO that
+actively acquires supported rest on an untouched higher-pelvis test posture.
+Normalized arm effort falls 37.9% and absolute arm RMS torque 22.1%, with contact
+and stability preserved. Total/leg/waist effort and movement work increase and are
+reported, not hidden. Matched front/side videos and all failed ablations remain.
+The policy learns two posture coordinates with analytic motor coordination, not
+all 25 motors independently. Asymmetric 25 sustains a reference but fails the full
+diverse-start/force-parity gate; loaded edging remains unqualified.
+
+The single six-hour account is closed after 2 h 51 min 36.82 s, with six Native starts,
+no new hard violation, 3,158,016 mixed-period PPO transitions and zero BC. Weight
+Shifting qualification is the recommended next scope, but no next-stage training,
+cloud, push or merge ran. Historical evidence and Macro1 remain preserved.
+
 ### Resting Benchmark Redesign
 
 The [geometry-based resting redesign](docs/verification/macro2-resting-layout-redesign.md)

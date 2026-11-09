@@ -40,10 +40,15 @@ class PPOConfig:
     epochs: int = 4
     minibatches: int = 4
     actor_mean_bound: float = 2.  # Zero selects standard unbounded latent mean; tanh still bounds physical actions.
+    active_actions: int = 26
 
     def __post_init__(self):
         if self.mode not in MODES:
             raise ValueError("Unknown learner mode")
+        if type(self.active_actions) is not int or not 1 <= self.active_actions <= ACTION_SIZE:
+            raise ValueError("Require a bounded number of active policy coordinates")
+        if self.active_actions != ACTION_SIZE and self.mode != "scratch":
+            raise ValueError("Reduced action likelihoods are currently explicit scratch-policy contracts only")
         for name, value in asdict(self).items():
             if name in ("mode", "epochs", "minibatches"):
                 continue
@@ -154,26 +159,29 @@ def actor_critic(params, normalized_obs,mean_bound=2.):
     return mean, log_std, value
 
 
-def tanh_log_prob(latent, mean, log_std):
+def tanh_log_prob(latent, mean, log_std, active_actions=26):
+    latent,mean,log_std=(v[...,:active_actions] for v in (latent,mean,log_std))
     normal = -.5 * jp.square((latent - mean) * jp.exp(-log_std)) - log_std - .5 * math.log(2 * math.pi)
     log_jacobian = 2. * (math.log(2.) - latent - jax.nn.softplus(-2. * latent))
     return jp.sum(normal - log_jacobian, axis=-1)
 
 
-def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std):
+def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std, active_actions=26):
+    old_mean,old_log_std,new_mean,new_log_std=(v[...,:active_actions] for v in (old_mean,old_log_std,new_mean,new_log_std))
     return jp.sum(new_log_std - old_log_std + .5 * (
         jp.exp(2. * (old_log_std - new_log_std))
         + jp.square(old_mean - new_mean) * jp.exp(-2. * new_log_std) - 1.), axis=-1)
 
 
-def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.):
+def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.,active_actions=26):
     """Deterministic without key. A residual baseline is an action, not attachments."""
     mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations),mean_bound)
     latent = mean if key is None else mean + jp.exp(log_std) * jax.random.normal(key, mean.shape)
     action = jp.tanh(latent)
+    action = action.at[...,active_actions:].set(0.)
     if baseline is not None:
         action = jp.clip(jp.asarray(baseline) + residual_scale * action, -1., 1.)
-    return action, latent, tanh_log_prob(latent, mean, log_std), value, mean, log_std
+    return action, latent, tanh_log_prob(latent, mean, log_std,active_actions), value, mean, log_std
 
 
 def infer(learner, observations, *, config, baseline=None, key=None):
@@ -181,7 +189,7 @@ def infer(learner, observations, *, config, baseline=None, key=None):
         raise ValueError("Inference must match the restored residual/baseline contract")
     base_action = baseline(observations) if callable(baseline) else baseline
     return policy_action(learner, observations, key=key, baseline=base_action,
-        residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound)[0]
+        residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound,active_actions=config.active_actions)[0]
 
 
 def evaluate(env,state,learner,steps,*,config=PPOConfig(),baseline=None):
@@ -225,7 +233,7 @@ def collect_rollout(env, state, learner, horizon, config, baseline=None):
         key, action_key = jax.random.split(key)
         base_action = baseline(current if getattr(baseline,"uses_state",False) else current.obs) if callable(baseline) else baseline
         action, latent, log_prob, value, mean, log_std = policy_action(
-            learner, current.obs, key=action_key, baseline=base_action, residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound)
+            learner, current.obs, key=action_key, baseline=base_action, residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound,active_actions=config.active_actions)
         after = env.step(current, action)
         _, _, next_value = actor_critic(learner.params, normalize(learner.stats, after.obs),config.actor_mean_bound)
         terminated = getattr(after, "terminated", after.done)
@@ -249,14 +257,14 @@ def rollout_batch(rollout, stats, config):
 
 def ppo_loss(params, batch, config):
     mean, log_std, value = actor_critic(params, batch.obs,config.actor_mean_bound)
-    log_prob = tanh_log_prob(batch.latent, mean, log_std)
+    log_prob = tanh_log_prob(batch.latent, mean, log_std,config.active_actions)
     ratio = jp.exp(log_prob - batch.log_prob)
     policy_loss = -jp.mean(jp.minimum(ratio * batch.advantage,
         jp.clip(ratio, 1. - config.clip_ratio, 1. + config.clip_ratio) * batch.advantage))
     clipped_value = batch.value + jp.clip(value - batch.value, -config.clip_ratio, config.clip_ratio)
     value_loss = .5 * jp.mean(jp.maximum(jp.square(value - batch.returns), jp.square(clipped_value - batch.returns)))
     # This is latent Gaussian entropy, not a claim about clipped residual actions.
-    entropy = jp.mean(jp.sum(log_std + .5 * math.log(2. * math.pi * math.e), axis=-1))
+    entropy = jp.mean(jp.sum(log_std[...,:config.active_actions] + .5 * math.log(2. * math.pi * math.e), axis=-1))
     loss = policy_loss + config.value_coefficient * value_loss - config.entropy_coefficient * entropy
     return loss, dict(policy_loss=policy_loss, value_loss=value_loss, latent_entropy=entropy)
 
@@ -266,7 +274,7 @@ def transactional_update(learner, gradients, full_batch, config, *, loss_finite=
     changes, proposed_opt = optimizer(config).update(gradients, learner.opt_state, learner.params)
     proposed_params = optax.apply_updates(learner.params, changes)
     mean, log_std, value = actor_critic(proposed_params, full_batch.obs,config.actor_mean_bound)
-    kl = jp.mean(gaussian_kl(full_batch.mean, full_batch.log_std, mean, log_std))
+    kl = jp.mean(gaussian_kl(full_batch.mean, full_batch.log_std, mean, log_std,config.active_actions))
     leaves = jax.tree.leaves((gradients, proposed_params, proposed_opt))
     gradient_norm = optax.global_norm(gradients)
     finite = (jp.asarray(loss_finite) & jp.isfinite(kl) & jp.isfinite(gradient_norm)
@@ -364,7 +372,9 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
         simulated_seconds=learner.simulated_seconds - initial.simulated_seconds,
         mean_reward=reward_sum / updates, success_transitions=success_count,
         failure_transitions=failure_count, proposal_kl_max=kl_max, proposals_finite=proposals_finite,
-        bc=bc_metrics, physical_qualification=False)
+        bc=bc_metrics, physical_qualification=False, diagnostic_value_loss=metrics["value_loss"],
+        diagnostic_policy_loss=metrics["policy_loss"],diagnostic_gradient_norm=metrics["gradient_norm"],
+        diagnostic_latent_entropy=metrics["latent_entropy"])
     return state, learner, metrics
 
 

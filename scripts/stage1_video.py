@@ -3,11 +3,12 @@
 run(c, budget, output, supervisor) returns the report (including boolean complete)
 for stage1_worker to return and dispatch to seal as result.json. It never writes
 result.json itself. Successful exports contain comparison.mp4 and, only for a
-recorded full-six-second valid PPO world, learned-only.mp4. No CLI or rollout.
+recorded full-horizon valid PPO world, learned-only.mp4. No CLI or rollout.
 
-GPU arrays use a shared 0:.02:6 clock and a world axis; Native arrays have no world
-axis and retain their original clock, including 2.5 s preparation. Native's scored
-window is [2.5, 8.5]. Sealed hashes are supervisor-owned, not physics evidence.
+The default remains six seconds/rear/unprefixed. GPU arrays use a shared .02s
+clock and a world axis; Native arrays have no world axis and retain their original
+clock, including 2.5 s preparation. Native's default scored window is [2.5, 8.5].
+Sealed hashes are supervisor-owned, not physics evidence.
 Only recorded qpos/qvel/ctrl/eq_active are copied to display scratch data; force,
 contact, reward and dynamics quantities are neither copied nor reconstructed.
 """
@@ -83,7 +84,7 @@ def _model_xml(path):
     return xml, 0 if equality is None else len(equality)
 
 
-def _trace(path, neq, budget, *, native=False):
+def _trace(path, neq, budget, *, native=False, horizon_s=HORIZON):
     _check(budget)
     with np.load(path, allow_pickle=False) as archive:
         keys = ["time_s", *FIELDS] if native else ["time_s", "start_ids", *(
@@ -99,12 +100,13 @@ def _trace(path, neq, budget, *, native=False):
             or not np.isfinite(times).all() or times[0] != 0 or np.any(np.diff(times) <= 0)):
         raise ValueError("Invalid recorded time_s clock")
     if native:
-        if times[-1] > PREPARATION + HORIZON + 1e-6:
+        if times[-1] > PREPARATION + horizon_s + 1e-6:
             raise ValueError("Native clock exceeds preparation plus scored horizon")
         worlds = None
     else:
-        if len(times) > 301 or not np.allclose(times, np.arange(len(times)) * .02, rtol=0, atol=1e-6):
-            raise ValueError("GPU clock must be 0:.02:6 without gaps")
+        if (len(times) > math.floor((horizon_s + 1e-6) / .02) + 1
+                or not np.allclose(times, np.arange(len(times)) * .02, rtol=0, atol=1e-6)):
+            raise ValueError(f"GPU clock must be 0:.02:{horizon_s:g} without gaps")
         ids = arrays["start_ids"]
         if ids.ndim != 1 or not 1 <= len(ids) <= 32 or ids.dtype.kind not in "US":
             raise ValueError("start_ids must be a nonempty string world vector")
@@ -159,7 +161,7 @@ def _copy_state(mujoco, panel, index):
     mujoco.mj_camlight(panel["model"], data)
 
 
-def _camera(mujoco, panels, budget):
+def _camera(mujoco, panels, budget, *, view="rear"):
     """Conservative actor-geom spheres, unioned across every recorded panel pose."""
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
     for panel in panels:
@@ -191,27 +193,48 @@ def _camera(mujoco, panels, budget):
     return dict(minimum_world_m=lo.tolist(), maximum_world_m=hi.tolist(),
                 lookat_world_m=((lo + hi) / 2).tolist(),
                 distance_m=radius * 1.12 / math.sin(math.radians(fovy / 2)),
-                vertical_fov_deg=fovy, azimuth_deg=135., elevation_deg=-8.,
+                vertical_fov_deg=fovy, azimuth_deg={"front": 315., "side": 0., "rear": 135.}[view], elevation_deg=-8.,
                 framing_margin_factor=1.12, fixed_over_entire_recording=True,
                 wall_display="visible", bounds_method="union of recorded actor geom bounding spheres")
 
 
-def _qualified(metrics, arrays):
+def _qualified(metrics, arrays, horizon_s=HORIZON):
+    duration = float(metrics.get("duration_s", 0.))
     return (metrics["completed_horizon"] is True
-            and metrics.get("physical_valid", True) is True
+            and metrics.get("physical_valid", horizon_s == HORIZON) is True
             and metrics.get("operational_abort", False) is False
             and metrics.get("success", True) is True
             and metrics.get("failure", 0) == 0
-            and math.isclose(float(metrics.get("actual_duration_s", arrays["time_s"][-1])), HORIZON, abs_tol=1e-6)
-            and math.isclose(float(arrays["time_s"][-1]), HORIZON, abs_tol=1e-6)
+            and math.isclose(float(metrics.get("actual_duration_s", arrays["time_s"][-1])), horizon_s, rel_tol=0, abs_tol=1e-6)
+            and math.isclose(float(arrays["time_s"][-1]), horizon_s, rel_tol=0, abs_tol=1e-6)
+            and ((horizon_s == HORIZON and "goal_region" not in metrics) or (metrics.get("goal_region") is True
+                 and duration >= horizon_s - .01
+                 and metrics.get("valid_contact_s", 0.) / duration >= .999
+                 and metrics.get("stable_s", 0.) / duration >= .90
+                 and metrics.get("readiness_s", 0.) >= .5 - .002))
             and not np.any(arrays["failure"])
             and not np.any(arrays["done"][:-1]))
 
 
-def _headers(panel, cursor, index, matched):
+def _stable_goal_miss(metrics, arrays, horizon_s):
+    duration = float(metrics.get("duration_s", 0.))
+    return (metrics.get("failure") == 14 and metrics.get("goal_region") is False
+            and metrics.get("operational_abort", False) is False
+            and math.isclose(float(metrics.get("actual_duration_s", 0.)), horizon_s, rel_tol=0, abs_tol=1e-6)
+            and duration >= horizon_s - .01
+            and math.isclose(float(arrays["time_s"][-1]), horizon_s, rel_tol=0, abs_tol=1e-6)
+            and metrics.get("valid_contact_s", 0.) / duration >= .999
+            and metrics.get("stable_s", 0.) / duration >= .90
+            and metrics.get("readiness_s", 0.) >= .5 - .002
+            and not np.any(arrays["done"][:-1]) and arrays["done"][-1]
+            and not np.any(arrays["failure"][:-1]) and arrays["failure"][-1] == 14)
+
+
+def _headers(panel, cursor, index, matched, horizon_s=HORIZON):
     source = float(panel["arrays"]["time_s"][index])
     frozen = cursor + panel["offset"] > source and index == panel["last"]
-    title = panel["title"] + (" | VALID FULL 6s" if panel["qualified"] else " | INVALID / NOT QUALIFIED")
+    status = panel.get("status", f"VALID FULL {horizon_s:g}s" if panel["qualified"] else "INVALID / NOT QUALIFIED")
+    title = panel["title"] + " | " + status
     failure = int(panel["arrays"]["failure"][index]) if "failure" in panel["arrays"] else 0
     clock = f"score {cursor:.3f}s | recorded {source:.3f}s"
     if frozen:
@@ -222,10 +245,12 @@ def _headers(panel, cursor, index, matched):
             "Zero rates = scripted stance prior; NOT Native" if panel["name"] == "zero" else
             "Matched Native panel; cross-backend, NOT bit-matched" if matched else
             "No matched Native hybrid comparison available")
+    if panel.get("wall_hidden"):
+        note = "WALL HIDDEN (DISPLAY ONLY) | " + note
     return [title, clock, note]
 
 
-def _frames(mujoco, panels, camera, cursors, budget, *, matched_native=False):
+def _frames(mujoco, panels, camera, cursors, budget, *, matched_native=False, horizon_s=HORIZON):
     _check(budget)
     from PIL import Image, ImageDraw, ImageFont
 
@@ -245,7 +270,7 @@ def _frames(mujoco, panels, camera, cursors, budget, *, matched_native=False):
             renderer = panel["renderer"]
             renderer.update_scene(panel["data"], camera=view, scene_option=options)
             image.paste(Image.fromarray(renderer.render()), (column * SIZE, HEADER))
-            for line, text in enumerate(_headers(panel, float(cursor), index, matched_native)):
+            for line, text in enumerate(_headers(panel, float(cursor), index, matched_native, horizon_s)):
                 draw.text((column * SIZE + 8, 3 + line * 19), text, font=font,
                           fill=(218, 231, 240) if panel["qualified"] else (255, 181, 139))
         yield np.asarray(image)
@@ -327,30 +352,40 @@ def _probe(path, width, count, probe, budget, report):
                 encoded_duration_s=float(stream["duration"]), ffprobe=stream, verified=True)
 
 
-def run(c, budget, output, supervisor) -> dict:
+def run(c, budget, output, supervisor, *, horizon_s=HORIZON, view="rear", artifact_prefix="") -> dict:
     """Export report API. Malformed inputs/hard stops raise; headroom returns incomplete.
 
     Requires Stage1 WorkerBudget (check, job, _started_clock) and Supervisor
     (directory, integrity, get). Counters are never charged. Partial files on a
     stopped/failed attempt are diagnostic only, never qualified video artifacts.
     Rendering cannot certify physics or compare cross-backend force/effort rates.
+    Opt-in horizon/view/prefix do not mutate defaults or redirect the job output.
     """
+    if type(horizon_s) not in (int, float) or not math.isfinite(horizon_s) or not .5 <= horizon_s <= 30.:
+        raise ValueError("horizon_s must be a finite number in [0.5, 30]")
+    if view not in ("front", "side", "rear"):
+        raise ValueError("view must be front, side or rear")
+    if not isinstance(artifact_prefix, str) or any(
+            not (char.isascii() and (char.isalnum() or char in "_-")) for char in artifact_prefix):
+        raise ValueError("artifact_prefix must be a filename prefix without paths")
     output = Path(output)
     if (c != budget.job["config"] or c.get("mode") != "video_export" or not c.get("trace_job")
             or c.get("updates", 0) != 0 or c.get("decisions", 0) != 0 or c.get("nworld", 1) != 1
             or output != Path(budget.job["output"]) or output != output.resolve() or not output.is_dir()):
         raise ValueError("Require the current supervised video_export config/output and trace_job")
-    report = dict(complete=False, artifacts={}, commands=[], input_sha256={}, physics_steps_executed=0,
+    report = dict(complete=False, mode="video_export", horizon_s=horizon_s, view=view, artifact_prefix=artifact_prefix,
+                  artifacts={}, commands=[], input_sha256={}, physics_steps_executed=0,
                   dynamics_replayed=False, forces_recomputed=False, actor_calls=0, optimizer_calls=0,
+                  stats_adaptation=False,
                   fps=FPS, scene_resolution=[SIZE, SIZE], header_height=HEADER,
                   limitations=["Recorded-state kinematic display only; not new physical qualification.",
                                "30 fps literal past sample hold, no interpolation or future-state selection.",
-                               "Terminal/end states freeze visibly through the shared six-second score clock.",
+                               f"Terminal/end states freeze visibly through the shared {horizon_s:g}-second score clock.",
                                "GPU zero rates retain the scripted stance prior; they are not measured Native hybrid rates.",
                                "Native hybrid, if matched, is cross-backend evidence, not bit-matched physics.",
                                "Native has no per-sample failure flags: invalid qualification is labeled, and only the recorded end freezes."],
                   display_changes=["Common vertical FOV and at least 480x480 display framebuffer.",
-                                   "Sites hidden; wall alpha unchanged; no state or physical model parameter edits."])
+                                   "Sites hidden; no state or physical model parameter edits."])
     renderers = []
     try:
         _check(budget)
@@ -359,12 +394,17 @@ def run(c, budget, output, supervisor) -> dict:
         directory, hashes = _producer(supervisor, c["trace_job"], "gpu_eval", ("model.xml", "traces.npz", "evaluation.json"))
         report["input_sha256"].update(hashes)
         xml, neq = _model_xml(directory / "model.xml")
-        arrays = _trace(directory / "traces.npz", neq, budget)
+        arrays = _trace(directory / "traces.npz", neq, budget, horizon_s=horizon_s)
         world = c.get("candidate", 0)
         if type(world) is not int or not 0 <= world < len(arrays["start_ids"]):
             raise ValueError("candidate must select a recorded GPU world")
         start_id = str(arrays["start_ids"][world])
         evaluation = json.loads((directory / "evaluation.json").read_text())
+        report["evaluation_metadata"] = {key: value for key, value in evaluation.items() if key != "arms"}
+        for key in ("evaluation_scope", "excluded_test_start_ids", "policy_source", "checkpoint", "perturb"):
+            if key in evaluation:
+                report[key] = evaluation[key]
+        rest = horizon_s != HORIZON or "controller_spec" in evaluation.get("contracts", {})
         panels = []
         for arm in ("zero", "ppo"):
             metrics = evaluation.get("arms", {}).get(arm)
@@ -378,47 +418,71 @@ def run(c, budget, output, supervisor) -> dict:
             terminal = np.flatnonzero(selected["done"])
             panels.append(dict(name=arm, title="GPU ZERO RATES" if arm == "zero" else "GPU PPO POLICY",
                                arrays=selected, xml=xml, neq=neq, offset=0., row_offset=0, metrics=metrics[world],
-                               qualified=_qualified(metrics[world], selected),
+                               qualified=_qualified(metrics[world], selected, horizon_s),
                                last=int(terminal[0]) if len(terminal) else len(arrays["time_s"]) - 1))
+            if arm == "zero" and _stable_goal_miss(metrics[world], selected, horizon_s):
+                panels[-1]["status"] = "STABLE / REST GOAL MISSED"
         report.update(candidate=world, start_id=start_id, native_comparison="No Native qualification producer supplied")
         if c.get("bank_job") is not None:
             native_dir, hashes = _producer(supervisor, c["bank_job"], "native_qual",
                                           ("model.xml", "native-trace.npz", "qualification.json"))
             report["input_sha256"].update(hashes)
             native_xml, native_neq = _model_xml(native_dir / "model.xml")
-            native = _trace(native_dir / "native-trace.npz", native_neq, budget, native=True)
+            native = _trace(native_dir / "native-trace.npz", native_neq, budget, native=True, horizon_s=horizon_s)
             qualification = json.loads((native_dir / "qualification.json").read_text())
             if (not isinstance(qualification, dict) or not isinstance(qualification.get("pose_id"), str)
                     or type(qualification.get("physical_valid")) is not bool):
                 raise ValueError("Invalid Native qualification pose_id/physical_valid")
             if qualification["pose_id"] != start_id:
                 report["native_comparison"] = "Omitted: Native pose_id differs from selected GPU start_id; no hybrid comparison fabricated"
+            elif rest and (hashes[str(native_dir / "model.xml")] != report["input_sha256"][str(directory / "model.xml")]
+                    or not isinstance(evaluation.get("contracts", {}).get("fixture"), str)
+                    or qualification.get("fixture") != evaluation["contracts"]["fixture"]
+                    or not isinstance(qualification.get("controller"), dict)
+                    or not qualification["controller"]
+                    or qualification["controller"] != evaluation.get("contracts", {}).get("controller_spec")):
+                report["native_comparison"] = "Omitted: Native model.xml hash, fixture or actual controller descriptor differs/missing; pose_id alone is insufficient"
             elif native["time_s"][-1] <= PREPARATION:
                 report["native_comparison"] = "Omitted: Native trace ended during 2.5s preparation; no scored hybrid comparison"
             else:
                 first = int(_past_indices(native["time_s"], [PREPARATION])[0])
                 native = {key: value[first:] for key, value in native.items()}
-                valid = qualification["physical_valid"] and math.isclose(float(native["time_s"][-1]), PREPARATION + HORIZON, abs_tol=1e-6)
+                valid = qualification["physical_valid"] and math.isclose(
+                    float(native["time_s"][-1]), PREPARATION + horizon_s, rel_tol=0, abs_tol=1e-6)
                 panels.append(dict(name="native", title="NATIVE HYBRID", arrays=native, xml=native_xml,
                                    neq=native_neq, offset=PREPARATION, row_offset=first, qualified=valid,
                                    metrics=qualification, last=len(native["time_s"]) - 1))
-                report["native_comparison"] = "Matched pose_id; Native hybrid scored after 2.5s preparation; cross-backend, NOT bit-matched"
+                report["native_comparison"] = ("Matched pose_id, model.xml hash, fixture and actual controller descriptor; " if rest else "Matched pose_id; ") + "Native hybrid scored after 2.5s preparation; cross-backend, NOT bit-matched"
         _check(budget)
         # These are the only backend imports: no actor, fixture, optimizer or GPU env.
         import mujoco
 
         models = {}
+        hidden_geoms = []
         for panel in panels:
             _check(budget)
             if panel["xml"] not in models:
                 models[panel["xml"]] = mujoco.MjModel.from_xml_string(panel["xml"])
+                if view == "front":
+                    model = models[panel["xml"]]
+                    for geom in range(model.ngeom):
+                        name = model.geom(geom).name
+                        if name and (name.startswith("wall_") or name == "bench_wall_geom"):
+                            model.geom_rgba[geom, 3] = 0.
+                            hidden_geoms.append(name)
             model = models[panel["xml"]]
             if (model.nq, model.nv, model.nu, model.neq) != (32, 31, 25, panel["neq"]):
                 raise ValueError("Saved XML dimensions do not match recorded trace")
             _check(budget)
-            panel.update(model=model, data=mujoco.MjData(model))
-        camera = _camera(mujoco, panels, budget)
-        duration = max(HORIZON, *(float(p["arrays"]["time_s"][-1]) - p["offset"] for p in panels))
+            panel.update(model=model, data=mujoco.MjData(model), wall_hidden=bool(hidden_geoms))
+        camera = _camera(mujoco, panels, budget, view=view)
+        report["hidden_geoms"] = sorted(set(hidden_geoms))
+        if hidden_geoms:
+            camera["wall_display"] = "hidden in display model only"
+        report["display_changes"].append(
+            "Front-view occlusion removal: wall alpha zero in freshly loaded DISPLAY MODEL ONLY; input model.xml and holds unchanged."
+            if hidden_geoms else "Wall alpha unchanged.")
+        duration = max(horizon_s, *(float(p["arrays"]["time_s"][-1]) - p["offset"] for p in panels))
         cursors = np.arange(math.floor(duration * FPS) + 1) / FPS
         if cursors[-1] < duration:
             cursors = np.append(cursors, duration)  # Preserve even a float32 final timestamp, never round it into the future.
@@ -426,6 +490,7 @@ def run(c, budget, output, supervisor) -> dict:
             panel["indices"] = np.minimum(panel["last"], _past_indices(panel["arrays"]["time_s"], cursors + panel["offset"]))
         report.update(camera=camera, frame_cursor_s=cursors.tolist(), panels=[dict(
             name=p["name"], qualified=p["qualified"], metrics=p["metrics"], time_offset_s=p["offset"],
+            status=p.get("status", f"VALID FULL {horizon_s:g}s" if p["qualified"] else "INVALID / NOT QUALIFIED"),
             recorded_indices=(p["indices"] + p["row_offset"]).tolist(), recorded_time_s=p["arrays"]["time_s"][p["indices"]].tolist(),
             terminal_index=p["last"] + p["row_offset"]) for p in panels],
             learned_only_eligible=panels[1]["qualified"],
@@ -446,11 +511,12 @@ def run(c, budget, output, supervisor) -> dict:
             exports.append(("learned-only.mp4", [panels[1]]))
         for name, selected in exports:
             _check(budget)
+            name = artifact_prefix + name
             path, width = output / name, SIZE * len(selected)
             if path.exists() or path.is_symlink():
                 raise ValueError("Refuse to overwrite video output")
             _encode(path, _frames(mujoco, selected, camera, cursors, budget,
-                                  matched_native=any(p["name"] == "native" for p in panels)),
+                                  matched_native=any(p["name"] == "native" for p in panels), horizon_s=horizon_s),
                     width, encoder, budget, report)
             report["artifacts"][name] = _probe(path, width, len(cursors), probe, budget, report)
         _check(budget)
