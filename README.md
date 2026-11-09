@@ -4,6 +4,18 @@
 
 ## Macro 2 Status
 
+### Resting Benchmark Redesign
+
+The [geometry-based resting redesign](docs/verification/macro2-resting-layout-redesign.md)
+shows why the old high-hand layout cannot retain both hand anchors at the new
+0.804 m seated pelvis height. New symmetric and asymmetric four-hold layouts use
+lower hands, 17-degree elbows, 82-86-degree knees and wall-mounted supports.
+Front/side kinematic comparisons are provided, not new physical-success claims.
+Forces, effort, sustained support, inside-edge loading and limb unloading remain
+unmeasured on the new layouts. An explicit unapproved qualification proposal
+precedes any further optimization, physics, GPU work or teacher-free training.
+Historical layouts, ledgers and Macro 1 remain unchanged; no new PPO ran.
+
 ### Stage 1 Stances
 
 The [stance-only curriculum](docs/verification/macro2-stance-stage1.md) completed

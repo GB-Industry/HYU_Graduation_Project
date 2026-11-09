@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="780" viewBox="0 0 1500 780">
+<rect width="100%" height="100%" fill="#f5f3ee"/>
+<text x="30" y="32" font-family="monospace" font-size="20" fill="#172b34">RESTING BENCHMARK / SIDE / SAME METRE SCALE</text>
+<text x="30" y="57" font-family="monospace" font-size="13">OFFLINE KINEMATIC PROJECTIONS, NOT PHYSICAL VALIDATION. No force or contact patch is inferred.</text>
+<text x="25" y="95" font-family="monospace" font-size="17">historical_high_reach_C0</text>
+<line x1="174.800" y1="690.000" x2="452.000" y2="690.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="690.000" font-family="monospace" font-size="10">0.0m</text>
+<line x1="174.800" y1="634.000" x2="452.000" y2="634.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="634.000" font-family="monospace" font-size="10">0.2m</text>
+<line x1="174.800" y1="578.000" x2="452.000" y2="578.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="578.000" font-family="monospace" font-size="10">0.4m</text>
+<line x1="174.800" y1="522.000" x2="452.000" y2="522.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="522.000" font-family="monospace" font-size="10">0.6m</text>
+<line x1="174.800" y1="466.000" x2="452.000" y2="466.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="466.000" font-family="monospace" font-size="10">0.8m</text>
+<line x1="174.800" y1="410.000" x2="452.000" y2="410.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="410.000" font-family="monospace" font-size="10">1.0m</text>
+<line x1="174.800" y1="354.000" x2="452.000" y2="354.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="354.000" font-family="monospace" font-size="10">1.2m</text>
+<line x1="174.800" y1="298.000" x2="452.000" y2="298.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="298.000" font-family="monospace" font-size="10">1.4m</text>
+<line x1="174.800" y1="242.000" x2="452.000" y2="242.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="242.000" font-family="monospace" font-size="10">1.6m</text>
+<line x1="174.800" y1="186.000" x2="452.000" y2="186.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="186.000" font-family="monospace" font-size="10">1.8m</text>
+<line x1="174.800" y1="130.000" x2="452.000" y2="130.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="6" y="130.000" font-family="monospace" font-size="10">2.0m</text>
+<line x1="410.000" y1="690.000" x2="410.000" y2="116.000" stroke="#7f8a8d" stroke-width="6" />
+<text x="324.000" y="113.800" font-family="monospace" font-size="11" fill="#172b34">wall y=0</text>
+<circle cx="396.280" cy="159.384" r="5.600" fill="#213d4b"/>
+<circle cx="396.280" cy="159.384" r="5.600" fill="#213d4b"/>
+<rect x="290.949" y="614.978" width="28.000" height="16.800" fill="#547267"/>
+<rect x="290.949" y="614.978" width="28.000" height="16.800" fill="#547267"/>
+<line x1="275.071" y1="395.720" x2="326.223" y2="501.613" stroke="#157a9a" stroke-width="8" />
+<line x1="326.223" y1="501.613" x2="282.549" y2="604.899" stroke="#157a9a" stroke-width="8" />
+<line x1="259.913" y1="267.461" x2="332.556" y2="219.951" stroke="#157a9a" stroke-width="8" />
+<line x1="332.556" y1="219.951" x2="377.800" y2="159.384" stroke="#157a9a" stroke-width="8" />
+<line x1="377.800" y1="159.384" x2="389.000" y2="159.384" stroke="#157a9a" stroke-width="8" />
+<line x1="275.071" y1="382.000" x2="259.913" y2="267.461" stroke="#64757b" stroke-width="12" />
+<line x1="275.071" y1="382.000" x2="275.071" y2="395.720" stroke="#64757b" stroke-width="9" />
+<circle cx="332.556" cy="219.951" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<circle cx="326.223" cy="501.613" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<circle cx="275.071" cy="395.720" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<rect x="265.749" y="604.899" width="53.200" height="10.080" fill="#157a9a"/>
+<text x="342.556" y="214.951" font-family="monospace" font-size="11" fill="#157a9a">E 20.1 deg</text>
+<text x="336.223" y="496.613" font-family="monospace" font-size="11" fill="#157a9a">K 51.6 deg</text>
+<line x1="275.071" y1="395.720" x2="326.223" y2="501.613" stroke="#c16c30" stroke-width="8" />
+<line x1="326.223" y1="501.613" x2="282.549" y2="604.899" stroke="#c16c30" stroke-width="8" />
+<line x1="259.913" y1="267.461" x2="332.556" y2="219.951" stroke="#c16c30" stroke-width="8" />
+<line x1="332.556" y1="219.951" x2="377.800" y2="159.384" stroke="#c16c30" stroke-width="8" />
+<line x1="377.800" y1="159.384" x2="389.000" y2="159.384" stroke="#c16c30" stroke-width="8" />
+<line x1="275.071" y1="382.000" x2="259.913" y2="267.461" stroke="#64757b" stroke-width="12" />
+<line x1="275.071" y1="382.000" x2="275.071" y2="395.720" stroke="#64757b" stroke-width="9" />
+<circle cx="332.556" cy="219.951" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<circle cx="326.223" cy="501.613" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<circle cx="275.071" cy="395.720" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<rect x="265.749" y="604.899" width="53.200" height="10.080" fill="#c16c30"/>
+<circle cx="275.071" cy="382.000" r="8" fill="#9b476d"/>
+<text x="290.071" y="377.000" font-family="monospace" font-size="11" fill="#172b34">pelvis z=1.100m</text>
+<text x="25" y="727" font-family="monospace" font-size="11">Pelvis yaw 0.0 deg; shoes flat</text>
+<text x="25" y="746" font-family="monospace" font-size="11">Historic reference; old physical evidence</text>
+<text x="25" y="765" font-family="monospace" font-size="11">Left blue / right ochre; E=elbow, K=knee</text>
+<text x="525" y="95" font-family="monospace" font-size="17">resting_symmetric_v1</text>
+<line x1="674.800" y1="690.000" x2="952.000" y2="690.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="690.000" font-family="monospace" font-size="10">0.0m</text>
+<line x1="674.800" y1="634.000" x2="952.000" y2="634.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="634.000" font-family="monospace" font-size="10">0.2m</text>
+<line x1="674.800" y1="578.000" x2="952.000" y2="578.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="578.000" font-family="monospace" font-size="10">0.4m</text>
+<line x1="674.800" y1="522.000" x2="952.000" y2="522.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="522.000" font-family="monospace" font-size="10">0.6m</text>
+<line x1="674.800" y1="466.000" x2="952.000" y2="466.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="466.000" font-family="monospace" font-size="10">0.8m</text>
+<line x1="674.800" y1="410.000" x2="952.000" y2="410.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="410.000" font-family="monospace" font-size="10">1.0m</text>
+<line x1="674.800" y1="354.000" x2="952.000" y2="354.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="354.000" font-family="monospace" font-size="10">1.2m</text>
+<line x1="674.800" y1="298.000" x2="952.000" y2="298.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="298.000" font-family="monospace" font-size="10">1.4m</text>
+<line x1="674.800" y1="242.000" x2="952.000" y2="242.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="242.000" font-family="monospace" font-size="10">1.6m</text>
+<line x1="674.800" y1="186.000" x2="952.000" y2="186.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="186.000" font-family="monospace" font-size="10">1.8m</text>
+<line x1="674.800" y1="130.000" x2="952.000" y2="130.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="506" y="130.000" font-family="monospace" font-size="10">2.0m</text>
+<line x1="910.000" y1="690.000" x2="910.000" y2="116.000" stroke="#7f8a8d" stroke-width="6" />
+<text x="824.000" y="113.800" font-family="monospace" font-size="11" fill="#172b34">wall y=0</text>
+<circle cx="904.400" cy="276.286" r="5.600" fill="#213d4b"/>
+<rect x="868.000" y="614.978" width="42.000" height="16.800" fill="#547267"/>
+<circle cx="904.400" cy="276.286" r="5.600" fill="#213d4b"/>
+<rect x="868.000" y="614.978" width="42.000" height="16.800" fill="#547267"/>
+<line x1="742.659" y1="478.618" x2="859.377" y2="492.991" stroke="#157a9a" stroke-width="8" />
+<line x1="859.377" y1="492.991" x2="866.600" y2="604.898" stroke="#157a9a" stroke-width="8" />
+<line x1="742.659" y1="348.838" x2="824.798" y2="320.777" stroke="#157a9a" stroke-width="8" />
+<line x1="824.798" y1="320.777" x2="885.920" y2="276.286" stroke="#157a9a" stroke-width="8" />
+<line x1="885.920" y1="276.286" x2="897.120" y2="276.286" stroke="#157a9a" stroke-width="8" />
+<line x1="742.659" y1="464.898" x2="742.659" y2="348.838" stroke="#64757b" stroke-width="12" />
+<line x1="742.659" y1="464.898" x2="742.659" y2="478.618" stroke="#64757b" stroke-width="9" />
+<circle cx="824.798" cy="320.777" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<circle cx="859.377" cy="492.991" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<circle cx="742.659" cy="478.618" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<rect x="849.800" y="604.898" width="53.200" height="10.080" fill="#157a9a"/>
+<text x="834.798" y="315.777" font-family="monospace" font-size="11" fill="#157a9a">E 17.2 deg</text>
+<text x="869.377" y="487.991" font-family="monospace" font-size="11" fill="#157a9a">K 82.1 deg</text>
+<line x1="742.659" y1="478.618" x2="859.377" y2="492.991" stroke="#c16c30" stroke-width="8" />
+<line x1="859.377" y1="492.991" x2="866.600" y2="604.898" stroke="#c16c30" stroke-width="8" />
+<line x1="742.659" y1="348.838" x2="824.798" y2="320.777" stroke="#c16c30" stroke-width="8" />
+<line x1="824.798" y1="320.777" x2="885.920" y2="276.286" stroke="#c16c30" stroke-width="8" />
+<line x1="885.920" y1="276.286" x2="897.120" y2="276.286" stroke="#c16c30" stroke-width="8" />
+<line x1="742.659" y1="464.898" x2="742.659" y2="348.838" stroke="#64757b" stroke-width="12" />
+<line x1="742.659" y1="464.898" x2="742.659" y2="478.618" stroke="#64757b" stroke-width="9" />
+<circle cx="824.798" cy="320.777" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<circle cx="859.377" cy="492.991" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<circle cx="742.659" cy="478.618" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<rect x="849.800" y="604.898" width="53.200" height="10.080" fill="#c16c30"/>
+<circle cx="742.659" cy="464.898" r="8" fill="#9b476d"/>
+<text x="757.659" y="459.898" font-family="monospace" font-size="11" fill="#172b34">pelvis z=0.804m</text>
+<text x="525" y="727" font-family="monospace" font-size="11">Pelvis yaw 0.0 deg; shoes flat</text>
+<text x="525" y="746" font-family="monospace" font-size="11">NEW GEOMETRY ONLY / FORCES UNMEASURED</text>
+<text x="525" y="765" font-family="monospace" font-size="11">Left blue / right ochre; E=elbow, K=knee</text>
+<text x="1025" y="95" font-family="monospace" font-size="17">resting_asymmetric_v1</text>
+<line x1="1174.800" y1="690.000" x2="1452.000" y2="690.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="690.000" font-family="monospace" font-size="10">0.0m</text>
+<line x1="1174.800" y1="634.000" x2="1452.000" y2="634.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="634.000" font-family="monospace" font-size="10">0.2m</text>
+<line x1="1174.800" y1="578.000" x2="1452.000" y2="578.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="578.000" font-family="monospace" font-size="10">0.4m</text>
+<line x1="1174.800" y1="522.000" x2="1452.000" y2="522.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="522.000" font-family="monospace" font-size="10">0.6m</text>
+<line x1="1174.800" y1="466.000" x2="1452.000" y2="466.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="466.000" font-family="monospace" font-size="10">0.8m</text>
+<line x1="1174.800" y1="410.000" x2="1452.000" y2="410.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="410.000" font-family="monospace" font-size="10">1.0m</text>
+<line x1="1174.800" y1="354.000" x2="1452.000" y2="354.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="354.000" font-family="monospace" font-size="10">1.2m</text>
+<line x1="1174.800" y1="298.000" x2="1452.000" y2="298.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="298.000" font-family="monospace" font-size="10">1.4m</text>
+<line x1="1174.800" y1="242.000" x2="1452.000" y2="242.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="242.000" font-family="monospace" font-size="10">1.6m</text>
+<line x1="1174.800" y1="186.000" x2="1452.000" y2="186.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="186.000" font-family="monospace" font-size="10">1.8m</text>
+<line x1="1174.800" y1="130.000" x2="1452.000" y2="130.000" stroke="#d8dcd8" stroke-width="1" />
+<text x="1006" y="130.000" font-family="monospace" font-size="10">2.0m</text>
+<line x1="1410.000" y1="690.000" x2="1410.000" y2="116.000" stroke="#7f8a8d" stroke-width="6" />
+<text x="1324.000" y="113.800" font-family="monospace" font-size="11" fill="#172b34">wall y=0</text>
+<circle cx="1404.400" cy="276.286" r="5.600" fill="#213d4b"/>
+<rect x="1368.000" y="598.906" width="42.000" height="16.800" fill="#547267"/>
+<circle cx="1404.400" cy="276.286" r="5.600" fill="#213d4b"/>
+<rect x="1368.000" y="614.978" width="42.000" height="16.800" fill="#547267"/>
+<line x1="1235.236" y1="478.618" x2="1352.831" y2="477.535" stroke="#157a9a" stroke-width="8" />
+<line x1="1352.831" y1="477.535" x2="1366.600" y2="588.826" stroke="#157a9a" stroke-width="8" />
+<line x1="1242.659" y1="348.838" x2="1324.798" y2="320.777" stroke="#157a9a" stroke-width="8" />
+<line x1="1324.798" y1="320.777" x2="1385.920" y2="276.286" stroke="#157a9a" stroke-width="8" />
+<line x1="1385.920" y1="276.286" x2="1397.120" y2="276.286" stroke="#157a9a" stroke-width="8" />
+<line x1="1242.659" y1="464.898" x2="1242.659" y2="348.838" stroke="#64757b" stroke-width="12" />
+<line x1="1242.659" y1="464.898" x2="1235.236" y2="478.618" stroke="#64757b" stroke-width="9" />
+<circle cx="1324.798" cy="320.777" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<circle cx="1352.831" cy="477.535" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<circle cx="1235.236" cy="478.618" r="5" fill="#157a9a" stroke="#f5f3ee"/>
+<rect x="1349.800" y="588.826" width="53.200" height="10.080" fill="#157a9a"/>
+<text x="1334.798" y="315.777" font-family="monospace" font-size="11" fill="#157a9a">E 17.2 deg</text>
+<text x="1362.831" y="472.535" font-family="monospace" font-size="11" fill="#157a9a">K 86.3 deg</text>
+<line x1="1250.081" y1="478.618" x2="1366.828" y2="492.759" stroke="#c16c30" stroke-width="8" />
+<line x1="1366.828" y1="492.759" x2="1366.600" y2="604.898" stroke="#c16c30" stroke-width="8" />
+<line x1="1242.659" y1="348.838" x2="1324.798" y2="320.777" stroke="#c16c30" stroke-width="8" />
+<line x1="1324.798" y1="320.777" x2="1385.920" y2="276.286" stroke="#c16c30" stroke-width="8" />
+<line x1="1385.920" y1="276.286" x2="1397.120" y2="276.286" stroke="#c16c30" stroke-width="8" />
+<line x1="1242.659" y1="464.898" x2="1242.659" y2="348.838" stroke="#64757b" stroke-width="12" />
+<line x1="1242.659" y1="464.898" x2="1250.081" y2="478.618" stroke="#64757b" stroke-width="9" />
+<circle cx="1324.798" cy="320.777" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<circle cx="1366.828" cy="492.759" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<circle cx="1250.081" cy="478.618" r="5" fill="#c16c30" stroke="#f5f3ee"/>
+<rect x="1349.800" y="604.898" width="53.200" height="10.080" fill="#c16c30"/>
+<circle cx="1242.659" cy="464.898" r="8" fill="#9b476d"/>
+<text x="1257.659" y="459.898" font-family="monospace" font-size="11" fill="#172b34">pelvis z=0.804m</text>
+<text x="1025" y="727" font-family="monospace" font-size="11">Pelvis yaw 12.0 deg; shoes flat</text>
+<text x="1025" y="746" font-family="monospace" font-size="11">NEW GEOMETRY ONLY / FORCES UNMEASURED</text>
+<text x="1025" y="765" font-family="monospace" font-size="11">Left blue / right ochre; E=elbow, K=knee</text>
+</svg>

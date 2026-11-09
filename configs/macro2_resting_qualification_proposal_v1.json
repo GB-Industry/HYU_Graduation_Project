@@ -1,0 +1,269 @@
+{
+  "schema": "boulder_resting_qualification_proposal_v1",
+  "proposal_id": "macro2-resting-qualification-v1",
+  "status": "proposed_not_authorized",
+  "authorization": false,
+  "dispatch_authorized": false,
+  "approval": {
+    "approved": false,
+    "required": "Explicit user approval bound to the final proposal, protocol and source hashes; then independent verification of a new Supervisor before account creation or dispatch",
+    "authorization_receipt_created": false,
+    "supervisor_implemented_or_verified_by_this_proposal": false,
+    "account_created": false
+  },
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "protocol": "docs/resting-benchmark-protocol.md",
+  "purpose": "Qualify two new fixed resting layouts, one-foot unloading and measured medial sole loading before any task preparation or separately authorized teacher-free learning",
+  "scope_exclusions": [
+    "Any execution before explicit approval and new Supervisor verification",
+    "Training, sustained PPO, BC, imitation or replay-prior fitting",
+    "Cloud, paid resources, push or merge",
+    "Historical edits, account reopening, refunded reservations or reused unused time",
+    "Foot attachments, root wrenches, planned-reaction injection or physical threshold relaxation",
+    "Heuristic shoe redesign or unbounded controller refinement"
+  ],
+  "historical_preservation": {
+    "expanded_pin_count": 26,
+    "inventory_reference": {
+      "path": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/stage1_authorization_v1.json",
+      "sha256": "883d3aec26a5cf41027a9a9abd169bc7ddf4037e678cba50e993f50ec0791dc5",
+      "json_pointer": "/old_account_sha256",
+      "entry_count": 22
+    },
+    "additional_pins": [
+      {
+        "path": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/configs/stage1_authorization_v1.json",
+        "sha256": "883d3aec26a5cf41027a9a9abd169bc7ddf4037e678cba50e993f50ec0791dc5"
+      },
+      {
+        "path": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-stance-stage1-v1/ledger.sqlite3",
+        "sha256": "033ecdfcb3c1cb81995ddebd5c2c3f19350b2bad45fbd219c60258dfbad6479f"
+      },
+      {
+        "path": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-stance-stage1-v1/analysis-v1/report.json",
+        "sha256": "804bac6b6910f4001e7b9e90f4fc378f635aad20f24ebbc885a0ec03f6a24dde"
+      },
+      {
+        "path": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/outputs/macro2-stance-stage1-v1/CLOSED.json",
+        "sha256": "69791ecdcd4f17156d0f08998da609481b8f0665dd4c9e276269044ee8efd56f"
+      }
+    ],
+    "verification": "Expand and byte-hash the referenced inventory plus the four additional pins before dispatch and after cleanup; never use closed-account status/get or write-capable ledger APIs",
+    "stage1_unused_runtime_s_is_not_credit": 2964.4138356512412,
+    "historical_comparison_scope": "Descriptive only: new layouts change root/hand geometry, foot depth and eight holds to four, not height alone; no same-world causal improvement claim"
+  },
+  "input_sha256": {
+    "src/boulder_v1/resting_layouts.py": "f2d02285c4d94925a74e389b83f143486b0ed8670439bdefdab33f6025bad26c"
+  },
+  "fixtures": {
+    "module": "boulder_v1.resting_layouts",
+    "design_api": "layout_design('symmetric'|'asymmetric')",
+    "scene_api": "resting_scene(layout)",
+    "fixture_api": "make_resting_fixture(profile=None, timestep=0.002, layout=layout)",
+    "layout_ids": ["resting_symmetric_v1", "resting_asymmetric_v1"],
+    "world_policy": "Freeze each baseline-designed scene independently of candidates and profiles; never relocate holds to admit a pose",
+    "construction_only": true,
+    "source_admitted": false,
+    "physical_validated": false,
+    "mjx_validated": false,
+    "force_effort_and_unload": "UNMEASURED",
+    "fixture_data": "Compile-only fresh unadmitted data, not seeded or settled; seed returned separately; zero source compression",
+    "body_dimensions_nq_nv_nu": [32, 31, 25],
+    "support_hold_count": 4,
+    "hand_connect_count": 4,
+    "support_hold_ids": ["left_hand", "left_foot", "right_hand", "right_foot"],
+    "geometry_snapshot_approximate": {
+      "units": "metres and degrees; source arithmetic, not rounded values, owns fixture construction",
+      "root_position_m": [0.0, -0.597647056, 0.803934065],
+      "hand_hold_centers_m": [[-0.21, -0.02, 1.477549], [0.21, -0.02, 1.477549]],
+      "hand_site_anchor_y_m": -0.046,
+      "foothold_center_y_m": -0.075,
+      "foothold_half_size_m": [0.06, 0.075, 0.03],
+      "hold_back_faces_flush_with_wall_y_m": 0.0,
+      "source_foothold_top_z_m": 0.267934065,
+      "asymmetric_left_foot_raise_m": 0.0574,
+      "pelvis_yaw_deg_symmetric_asymmetric": [0.0, 12.0],
+      "waist_yaw_deg_symmetric_asymmetric": [0.0, -12.0],
+      "flat_shoe_surface_relative_yaw_deg": [0.0, 0.0],
+      "elbow_flexion_deg": 17.19,
+      "symmetric_knee_flexion_deg_left_right": [82.15, 82.15],
+      "asymmetric_knee_flexion_deg_left_right": [86.34, 86.07]
+    }
+  },
+  "budget": {
+    "aggregate_runtime_s": 1800,
+    "runtime_scope": "Sum process-start through verified cleanup and sealing, including imports, compilation, admission, failed starts, optimization, parity, export and encoding; stage ceilings are not additive retries",
+    "stage_runtime_s": {
+      "pose_opt": 420,
+      "native_qualification": 720,
+      "gpu_parity_and_qualification": 480,
+      "front_side_export": 180
+    },
+    "maximum_concurrent_expensive_workers": 1,
+    "maximum_concurrent_gpu_jobs": 1,
+    "maximum_application_processes_including_worker": 2,
+    "maximum_application_descendants_per_worker": 1,
+    "process_tree_rss_bytes": 4294967296,
+    "total_device_vram_bytes": 5368709120,
+    "minimum_gpu_free_bytes": 1073741824,
+    "cleanup_reserve_s": 5,
+    "cost_usd": 0,
+    "native": {
+      "maximum_episode_starts": 6,
+      "starts_nonrefundable": true,
+      "failed_launch_reset_or_admission_spends_reserved_start": true,
+      "per_episode_runtime_s": 120,
+      "maximum_intervals_per_episode_including_preparation": 8000,
+      "maximum_intervals_total": 48000,
+      "timestep_s": 0.002,
+      "preparation_s": 2.5,
+      "minimum_scored_duration_s": 6.0,
+      "one_ms_confirmation_included": false
+    },
+    "gpu": {
+      "maximum_worlds": 1,
+      "training_updates": 0,
+      "work": "Only approval-manifest-bound matched Native histories and frozen qualification; all preparation and integration charged within 480 seconds"
+    },
+    "on_exhaustion": "Stop the dependent work, preserve failures and partial evidence, report unrun cases; no automatic stage reallocation, retry, new account or continued execution"
+  },
+  "supervision_required_after_approval": [
+    "A new separately identified Supervisor and account; no account is created by this document",
+    "Independent nonphysical verification after approval and before account creation/activation",
+    "Atomic aggregate/stage reservations and nonrefundable Native starts, including failed preflight/reset",
+    "External cleanup-inclusive deadlines and process-tree RSS/total-device VRAM monitoring; one expensive worker and at most one serial application child",
+    "Five-second cleanup reserve inside every job cap; all application descendants included in accounting",
+    "Freeze source, proposal, protocol, fixture XML/scene, controller, observation ABI and input hashes before dispatch",
+    "Immutable evidence sealing, all 26 historical pins and create-once sticky resource/integrity/monitor/unknown-cleanup stops",
+    "No dependency, physics, collision-algorithm or threshold substitution to fit the budget; sampled monitoring is not instantaneous memory isolation"
+  ],
+  "pose_authoring": {
+    "layouts": ["symmetric", "asymmetric"],
+    "whole_body_families": ["neutral", "left_hip_turned", "right_hip_turned"],
+    "maximum_optimizer_invocations": 6,
+    "maximum_iterations_per_optimizer": 6,
+    "maximum_objective_evaluations_per_invocation": 40,
+    "maximum_ik_iterations_per_evaluation": 48,
+    "maximum_allocation_iterations_per_estimate": 2000,
+    "maximum_startup_iterations": 4,
+    "search_contract": "At most one bounded invocation per layout/family; freeze finite pose domains and iteration/evaluation caps in the approval-bound manifest; keep all proposals and rejections",
+    "soft_diagnostics_deg": {
+      "elbow_flexion": [10.0, 30.0],
+      "knee_flexion": [70.0, 110.0]
+    },
+    "objective": "Report capacity-normalized upper/all/leg effort estimates and whole-body tradeoffs with modest flexion diagnostics; no hard straight-arm, prescribed edging or maximum-foot-force objective",
+    "physical_limits": "Original compiled ROM, torque, grip, friction, slip, speed, reference-rate and acceleration gates unchanged",
+    "success_scope": "Constrained geometry and force estimates are not physical success; optimized poses are independent static references, not imitation labels or safe transitions",
+    "candidate_freeze": "Select one four-point source per layout and one declared probe reference per task before physical evaluation; no post-hoc held-out substitution or extra Native attempts"
+  },
+  "native_cases": [
+    {"id": "symmetric_four_point", "layout": "symmetric", "task": "four_point_hold", "requires": []},
+    {"id": "asymmetric_four_point", "layout": "asymmetric", "task": "four_point_hold", "requires": []},
+    {"id": "symmetric_left_unload", "layout": "symmetric", "task": "one_foot_unload", "probe_limb": "LEFT_FOOT", "requires": ["symmetric_four_point"]},
+    {"id": "asymmetric_left_unload", "layout": "asymmetric", "task": "one_foot_unload", "probe_limb": "LEFT_FOOT", "requires": ["asymmetric_four_point"]},
+    {"id": "symmetric_left_medial", "layout": "symmetric", "task": "medial_load_probe", "probe_limb": "LEFT_FOOT", "requires": ["symmetric_four_point"]},
+    {"id": "asymmetric_left_medial", "layout": "asymmetric", "task": "medial_load_probe", "probe_limb": "LEFT_FOOT", "requires": ["asymmetric_four_point"]}
+  ],
+  "physical_gates": {
+    "general": "Genuine owner-integrated motion only, with no state adoption, foot equality, root wrench or planned contact-reaction injection; preserve all negative cases",
+    "support": {"minimum_normal_load_N_strict": 5.0, "maximum_slip_m_s": 0.01, "minimum_normal_alignment": 0.9},
+    "four_point": {
+      "minimum_scored_duration_s": 6.0,
+      "minimum_both_epoch_valid_contact_fraction": 0.999,
+      "minimum_stable_fraction": 0.9,
+      "final_continuous_readiness_s": 0.5,
+      "physical_or_operational_failure_allowed": false
+    },
+    "unload": {
+      "probe_limb": "LEFT_FOOT",
+      "finite_source_surface_gap_m_strict": 0.0002,
+      "assembled_foot_contact_count": 0,
+      "maximum_total_foot_normal_force_N": 1.0,
+      "maximum_foot_external_force_norm_N": 1.0,
+      "continuous_duration_s": 0.5,
+      "both_applied_and_endpoint_epochs_required": true,
+      "remaining_supports": ["LEFT_HAND", "RIGHT_HAND", "RIGHT_FOOT"],
+      "readiness": "All remaining three supports valid throughout the window and task-specific sustained readiness; same root/hinge speed, capacity and unintended-contact limits; do not weaken the legacy both-feet ReadinessTracker",
+      "root_linear_speed_max_m_s": 0.02,
+      "root_angular_speed_max_rad_s": 0.05,
+      "hinge_speed_max_rad_s": 0.1,
+      "scope": "Real finite shoe/source separation plus contact absence and measured low force, not a changed support label or commanded unloading alone"
+    },
+    "medial": {
+      "probe_limb": "LEFT_FOOT",
+      "eligible_normal_load_N_strict": 5.0,
+      "minimum_medial_load_fraction": 0.7,
+      "outer_band_fraction_of_sole_width": 0.2,
+      "normalized_medial_band_start": 0.6,
+      "minimum_normalized_medial_centroid": 0.5,
+      "sole_local_z_normalized_max": -0.8,
+      "continuous_duration_s": 0.5,
+      "both_applied_and_endpoint_epochs_required": true,
+      "real_eligible_nonslipping_contacts_required": true,
+      "four_point_support_and_readiness_required": true,
+      "yaw_required": false,
+      "centroid_scope": "contact_style cop_normalized is the normal-force-weighted sole-local centroid, not a general COP/ZMP certificate",
+      "scope": "Report measured eligible medial loading and failures; no bilateral, right-foot, comfort or efficiency certification from this one-foot diagnostic"
+    }
+  },
+  "native_mjx_gate": {
+    "currently_passed": false,
+    "software_prerequisite": "Shared resting fixture selection and four-hold resting-task path on both backends, plus a new explicit observation ABI; current GpuStanceEnv hardcodes the old eight-hold fixture",
+    "model_hash_bypass_allowed": false,
+    "matching": "Same frozen XML/physical parameters, contact intent, cold initial state or explicitly matched preparation, controller/reference/rate history, per-native-interval held controls, fatigue and metric definitions; GPU integrates independently without overwriting poses from Native traces",
+    "collision_contract": "Preserve the Native CCD oracle and declare existing backend options; no silent switch to analytic BOX/BOX, relaxed solver settings or changed physics to obtain agreement",
+    "coverage": ["four-point hold on both layouts", "one-foot unloading on both layouts", "medial probe including negative outcomes on both layouts"],
+    "epochs": ["applied_interval", "fresh_endpoint"],
+    "existing_tolerances": {
+      "joint_position_rad": 0.002,
+      "root_position_m": 0.002,
+      "hinge_velocity_rad_s": 0.05,
+      "root_linear_velocity_m_s": 0.05,
+      "torque_Nm": 0.001,
+      "foot_normal_N": 30.0,
+      "loaded_slip_m_s": 0.002,
+      "hand_reaction_N": 20.0,
+      "stamina": 0.0001,
+      "signed_external_force_component_N": 30.0
+    },
+    "additional_acceptance": "Matching physical pass/failure decisions, support identity, contact presence and readiness; preserve patch-location/medial-fraction discrepancies, with quantitative patch tolerances frozen before approval; a 30 N force tolerance cannot override the 1 N unloading gate",
+    "no_extra_native_starts": "Use the six recorded Native witnesses as the reference. Any additional Native episode or unresolved backend instrumentation needs a separate amendment, not a seventh start"
+  },
+  "evidence_contract": {
+    "sampling": "Every actual Native interval, including preparation, scored probes, failed and terminal intervals; applied and endpoint epochs labeled separately; GPU uses matching sampling and definitions",
+    "required_fields": [
+      "layout/pose/task/limb IDs, scene/XML/profile/controller/ABI/source hashes and exact scored windows",
+      "native interval index, interval start/end time, preparation time, scored time and terminal/failure reason",
+      "qpos/qvel, accepted reference/rate/acceleration history, commanded and applied motor torque, original capacities",
+      "per-joint torque RMS Nm and normalized squared torque means/integrals for upper ten, all 25 and leg twelve motors; waist reported separately",
+      "both feet world pose, END-site position, toe/sole axes, surface normals, surface-relative yaw and sole tilt",
+      "applied/endpoint per-contact points, normals, assembled rows, eligibility, world force, normal load, slip and friction utilization",
+      "both-foot sole-local patches, medial/lateral/toe/heel fractions, normalized force centroids and availability flags at both epochs",
+      "signed four-limb world vectors and vertical force, hand equality and collision contributions separately, bodyweight and COM acceleration/force closure",
+      "finite source gap, foot assembled contact count, unloaded-foot normal/resultant force and continuous three-support readiness window",
+      "pelvis/root world pose and orientation in degrees with declared frame and Euler convention, displacement, speeds, elbow/knee angles",
+      "work, actual ROM/torque/speed/contact violations, fatigue/capacity, legacy four-point readiness and task-specific three-support readiness",
+      "estimated planned reactions explicitly separated from measured applied/endpoint forces; never substituted into support metrics"
+    ],
+    "incomplete_comparisons": "Never rank failed or shortened holds as efficient by smaller integrals. Physical feasibility, effort and medial diagnostics are separate outcomes",
+    "stored_stage1_limit": "Historical GPU traces have poses/controls and aggregate force/effort metrics, not recoverable per-contact medial histories; do not run fresh force reconstruction under read-only authority"
+  },
+  "display": {
+    "offline_svg": "Separate pure projection work only; geometry-only/not-physics labels, X-Z frontal and Y-Z side views, no force inference. No SVG is created by this proposal",
+    "future_gl_or_video_runtime_s": 180,
+    "future_gl_or_video_requires_new_approved_supervision": true,
+    "contract": "Saved-state kinematic display only, shared per-view framing across comparators, literal past-sample timing, visible terminal freezes, no force reconstruction or actor calls; front/side and optional shoe-local inset do not certify contact",
+    "display_changes": "Any wall hiding or transparency must be labeled display-only; never change physical geometry or hide a failed result"
+  },
+  "promotion": {
+    "task_preparation_active": false,
+    "requires_all": [
+      "Both layouts physically pass the four-point hold gate",
+      "Both layouts have genuine one-foot-unload proof with the other three supports valid and ready",
+      "Native/MJX parity passes for the approved histories and metric contract"
+    ],
+    "medial_results": "Report separately, including failed/unsupported cases; no automatic edging qualification from task-preparation readiness",
+    "next_phase": "Only after these gates, prepare a new bounded teacher-free phase proposal with separate explicit training authorization; this qualification proposal authorizes no training or Step 2",
+    "no_imitation": "Optimized static references are not imitation labels, existing stiff trajectories, a safe-transition dataset or a training prior"
+  }
+}
