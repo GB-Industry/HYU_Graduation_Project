@@ -11,7 +11,7 @@ REST_FIXTURES = ("symmetric", "asymmetric", "symmetric_slope15", "symmetric_slop
                  "asymmetric_slope15", "asymmetric_slope25")
 
 
-def climbing_model(profile="baseline", *, fixture=None, source_qpos=None):
+def climbing_model(profile="baseline", *, fixture=None, source_qpos=None, factory=None):
     """Capture a fresh source; resting overrides are coordinates, never checkpoints.
 
     None/high_reach retain the original case construction and admission path.
@@ -20,6 +20,8 @@ def climbing_model(profile="baseline", *, fixture=None, source_qpos=None):
     """
     if fixture is not None and (type(fixture) is not str or fixture not in ("high_reach", *REST_FIXTURES)):
         raise ValueError("Unknown climbing fixture")
+    if factory is not None and (not callable(factory) or profile != "baseline" or fixture != "symmetric_slope15"):
+        raise ValueError("Custom factory requires the baseline symmetric_slope15 fixture")
     if source_qpos is not None:
         values = np.asarray(source_qpos)
         if (fixture not in REST_FIXTURES or values.shape != (32,)
@@ -28,9 +30,12 @@ def climbing_model(profile="baseline", *, fixture=None, source_qpos=None):
         source_qpos = values.astype(float, copy=True)
     keys = {"baseline": "train_baseline", "longer": "known_longer_regression", "shorter": "train_compact"}
     if fixture in REST_FIXTURES:
-        from boulder_v1.natural_stance import make_fixture
-        model, data, scene, physical, seed, metadata = make_fixture(
-            fixture, profile=None if profile == "baseline" else case_profile(keys[profile]))
+        if factory is None:
+            from boulder_v1.natural_stance import make_fixture
+            model, data, scene, physical, seed, metadata = make_fixture(
+                fixture, profile=None if profile == "baseline" else case_profile(keys[profile]))
+        else:
+            model, data, scene, physical, seed, metadata = factory(profile=None)
         if source_qpos is not None:
             seed = source_qpos
     else:

@@ -235,9 +235,11 @@ class GpuStanceEnv(GpuClimbingEnv):
     Construction performs source solves and device preparation; supervise it.
     """
     def __init__(self, nworld=32, bank=None, split="train", horizon_s=None, perturb=False,
-                 *, seed=0, decimation=10, fixture=None):
+                 *, seed=0, decimation=10, fixture=None, factory=None):
         if fixture is not None and (type(fixture) is not str or fixture not in ("high_reach", *REST_FIXTURES)):
             raise ValueError("Unknown climbing fixture")
+        if factory is not None and (not callable(factory) or fixture != "symmetric_slope15"):
+            raise ValueError("Custom factory requires the baseline symmetric_slope15 fixture")
         self.fixture, self.resting = fixture, fixture in REST_FIXTURES
         self.measured_feedforward = False
         self.posture2, self.active_actions = False, 26
@@ -277,6 +279,8 @@ class GpuStanceEnv(GpuClimbingEnv):
             source = np.asarray(source_options["source_qpos"])
             if source.shape != (32,) or source.dtype.kind not in "fi" or not np.isfinite(source).all():
                 raise ValueError("First selected resting source must be a finite real [32] vector")
+        if factory is not None:
+            source_options["factory"] = factory
         # Native source capture/checks are constructor work, never a hot-path
         # allocation or a settled-reference adoption.
         super().__init__(nworld=nworld, profile="baseline", task="stance", decimation=decimation,

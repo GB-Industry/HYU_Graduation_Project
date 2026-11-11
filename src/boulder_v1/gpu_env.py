@@ -144,9 +144,11 @@ class GpuClimbingEnv:
 
     def __init__(self, nworld=16, profile="baseline", task="stance", backend="mjx-warp", decimation=10,
                  collision_mode="analytic_box",graph_mode="warp",warm_start=False,progress_reward=False,support_bank=False,lift_clearance=.002,lift_target_tolerance=0.,
-                 *, fixture=None, source_qpos=None):
+                 *, fixture=None, source_qpos=None, factory=None):
         if fixture is not None and (type(fixture) is not str or fixture not in ("high_reach", *REST_FIXTURES)):
             raise ValueError("Unknown climbing fixture")
+        if factory is not None and (not callable(factory) or profile != "baseline" or fixture != "symmetric_slope15"):
+            raise ValueError("Custom factory requires the baseline symmetric_slope15 fixture")
         if source_qpos is not None and fixture not in REST_FIXTURES:
             raise ValueError("Source overrides are resting-only")
         if backend != "mjx-warp" or not 1 <= nworld <= 4096 or task not in ("stance", "liftoff", "transfer", "route", "command"):
@@ -166,8 +168,11 @@ class GpuClimbingEnv:
         self.warm_seed=None
         self.decision_dt = self.dt*decimation
         if fixture in REST_FIXTURES:
+            source_options = dict(fixture=fixture, source_qpos=source_qpos)
+            if factory is not None:
+                source_options["factory"] = factory
             self.native, admitted, scene, physical, self.identity = climbing_model(
-                profile, fixture=fixture, source_qpos=source_qpos)
+                profile, **source_options)
         else:
             self.native, admitted, scene, physical, self.identity = climbing_model(profile)
         self.scene=scene

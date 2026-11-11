@@ -4,6 +4,24 @@
 
 ## Macro 2 Status
 
+### Stage 2 Weight Shifting
+
+The [autonomous Stage 2 campaign](docs/verification/macro2-stage2-campaign.md)
+implemented geometry-conditioned motor control and trained 52,224 scratch PPO
+interactions with zero BC. The evaluated policy achieves actual partial right-foot
+force redistribution in 5/6 episodes, versus 0/6 on the left. Arm/total effort rises;
+no bilateral, efficiency, three-point-support or layout-generalization win is claimed.
+
+The independent account is **HALTED after a supervisor SQLite locking/integrity
+failure**, with 1 h 32 min 44.56 s charged and three Native episodes. Unused time
+does not permit resumption. No video, unseen-layout policy test or Native closed-loop
+policy rollout followed the halt. Offline fixes and tested inference/export code
+are not fresh physical evidence. Historical accounts and frozen Macro1 are preserved.
+
+The [multi-layout contract](docs/verification/macro2-stage2-multilayout-contract.md)
+and [preregistration](docs/verification/macro2-stage2-preregistration.md) retain the
+mandatory objectives; diverse-layout training and Stage 3 readiness remain unmet.
+
 ### Natural Rest PPO
 
 The [autonomous resting campaign](docs/verification/macro2-natural-rest-campaign.md)
@@ -18,8 +36,9 @@ diverse-start/force-parity gate; loaded edging remains unqualified.
 
 The single six-hour account is closed after 2 h 51 min 36.82 s, with six Native starts,
 no new hard violation, 3,158,016 mixed-period PPO transitions and zero BC. Weight
-Shifting qualification is the recommended next scope, but no next-stage training,
-cloud, push or merge ran. Historical evidence and Macro1 remain preserved.
+Shifting did not run under that closed account. The separate Stage 2 account above
+has its own partial results and terminal halt; neither extends Natural Rest's
+allowance. Historical evidence and Macro1 remain preserved.
 
 ### Resting Benchmark Redesign
 

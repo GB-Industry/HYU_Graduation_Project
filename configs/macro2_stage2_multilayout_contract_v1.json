@@ -1,0 +1,86 @@
+{
+  "schema": "weight_shift_multilayout_contract_v1",
+  "status": "mandatory_requirements_not_execution_authority",
+  "execution_authorized": false,
+  "create_separate_campaign": false,
+  "reuse_closed_accounts": false,
+  "current_workspace": {
+    "base": "d2b6d83",
+    "stage2_worker_found": true,
+    "live_stage2_authorization_found": true,
+    "authorization": "configs/macro2_weight_shift_stage2_authorization_v1.json",
+    "blocker": null,
+    "history": "The subsequent explicit user grant creates one fresh Stage2 account; no closed Natural Rest allowance is reused."
+  },
+  "foundation": {
+    "fixture": "symmetric_slope15",
+    "geometry_id": "aa028d8dbf4c332dfb3f8bade4bc789320801c3dee7e68029aacdf64bc6537a5",
+    "source_bank": "outputs/macro2-natural-rest-v1/fdbe6b3ed7284014ad9371d9250c0781/bank.json",
+    "source_bank_sha256": "29e7ffa0271a312c541961a762669f7fd356fa5855286da7e96b204b8fa0dab3",
+    "source": "outputs/macro2-natural-rest-v1/analysis-v1/physical-references.json",
+    "resting_hold_qualified": true,
+    "stage2_left_right_unloading_qualified": false
+  },
+  "layout_parameters": ["hand_span_scale", "foot_span_scale", "hand_height_shift_m", "foot_height_delta_m", "hand_height_delta_m"],
+  "candidate_regions": [
+    {"id": "anchor15", "partition": "train", "center": [1.0, 1.0, 0.0, 0.0, 0.0]},
+    {"id": "wide_stagger15", "partition": "train", "center": [1.04, 1.08, 0.008, 0.0164, 0.0058]},
+    {"id": "validation_offset15", "partition": "validation", "center": [0.97, 0.94, -0.006, 0.0246, -0.008]},
+    {"id": "test_compact15", "partition": "test", "center": [0.92, 1.02, 0.012, -0.0205, 0.0116]}
+  ],
+  "randomization_half_width": [0.005, 0.01, 0.002, 0.002, 0.001],
+  "qualification": {
+    "minimum_scored_duration_s": 6.0,
+    "minimum_required_support_valid_fraction_both_epochs": 0.999,
+    "minimum_stable_fraction": 0.9,
+    "continuous_readiness_s": 0.5,
+    "maximum_loaded_slip_m_s": 0.01,
+    "minimum_stance_foot_normal_N_strict": 5.0,
+    "unload_gap_m_strict": 0.0002,
+    "unloaded_normal_force_N_max": 1.0,
+    "unloaded_force_resultant_N_max": 1.0,
+    "unloaded_assembled_contacts_max": 0,
+    "continuous_unload_s": 0.5,
+    "geometric_checks": ["reach", "compiled_ROM", "whole_shoe_clearance", "capture_geometry"],
+    "tasks": ["four_point_hold", "left_unload", "right_unload"],
+    "receipt_policy": "The operative supervised Stage2 caller must verify authority and sealed receipts. Structural metric validation alone is not physical certification.",
+    "backend_policy": "Freeze Native/MJX coverage and conformance in the operative campaign before execution, subject to its actual qualification budget. No backend substitution or tolerance relaxation.",
+    "randomized_child": "Every exact geometry needs its own admitted pose and sustained physics witnesses. A qualified seed or IK convergence never qualifies its neighborhood."
+  },
+  "curriculum": {
+    "stages": ["anchor", "layout_family", "qualified_randomization"],
+    "minimum_family_training_layouts": 2,
+    "target_validated_configurations": [2, 4],
+    "expand_after": {"minimum_validation_episodes_per_target_foot": 10, "minimum_valid_unload_success_rate_each_foot": 0.8},
+    "budget_shortfall": "Keep any fixed-layout success, but report layout generalization unmet; never fill a batch with unqualified or impossible geometry."
+  },
+  "partial_curriculum": {
+    "task": "redistribution",
+    "minimum_actual_target_force_reduction_fraction": 0.5,
+    "continuous_final_window_s": 0.5,
+    "competence_rate_key": "valid_redistribution_rate",
+    "scope": "Explicit partial learning target after failed strict releases. Loaded contact is permitted; success never qualifies contact-free unloading, three-point support, or Stage 3 readiness. All original mechanics and full-window stability gates remain."
+  },
+  "observation": {
+    "geometry_goal_extension_id": "weight_shift_relative_geometry_goal_v1",
+    "extension_size": 86,
+    "support_order": ["LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"],
+    "fields": ["body-relative contact anchors", "body-relative region and support normals", "hold dimensions and shape", "contact presence/validity and signed force/slip", "target-foot one-hot", "support/clearance/duration/lateral goal"],
+    "full_policy_state": "Add current joint/root motion, motor reference/history, fatigue and retained support intent. This extension is not a complete Markov observation or a compatible old checkpoint ABI."
+  },
+  "action": {
+    "required_coordinates": ["lateral_pelvis_goal", "target_support_intent_rate", "target_foot_clearance"],
+    "posture2_only_is_sufficient": false,
+    "authority_proof": "Real left/right unloading and lateral response under unchanged limits, before PPO. A coordinate name or commanded low load is not proof.",
+    "forbidden": ["root wrench injection", "physical root pose writes", "foot equality attachments", "planned reaction injection", "relaxed contact gates"]
+  },
+  "evaluation": {
+    "split_unit": "physical_hold_geometry_not_pose_profile_label_or_seed",
+    "episode_identity": "Every (receipt_id, episode_id) must resolve to one exact sealed episode; repeated episodes are rejected, not counted as more trials.",
+    "contact_force_order": ["LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"],
+    "selection": "Validation layouts only; freeze exact policy/checkpoint before any learned-policy test-layout rollout.",
+    "heldout": "Entire configurations or disjoint parameter regions, with no training children or mirrored aliases leaking into them.",
+    "metrics_by_layout_and_target_foot": ["full duration and valid unloading", "remaining support and stability", "signed forces", "upper absolute/normalized effort", "total and leg/waist effort", "mechanical work", "joint jerk and physical failures"],
+    "claim": "Unseen-layout generalization requires successful left AND right unloading on physically qualified test geometry disjoint from training. Same-layout new postures count only as posture generalization."
+  }
+}
