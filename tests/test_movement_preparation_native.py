@@ -1,0 +1,408 @@
+"""All Native integration is a fake; no engine, GPU, training or real account."""
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace as S
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts import movement_preparation_native as n
+from tests import test_stage2_native as fake
+from tests import test_movement_preparation_policy as policy
+
+
+class Budget(fake.Budget):
+    def __init__(self, job):
+        super().__init__()
+        self.job = job
+        self.actual = self.counts
+        self.begins = self.ends = 0
+
+    def check(self):
+        pass
+
+    def begin_native(self):
+        assert self.inside and self.counts["episodes"] == 1
+        self.begins += 1
+
+    def end_native(self):
+        assert self.inside
+        self.ends += 1
+
+
+class Backend(fake.PolicyBackend):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.canonical_geometry = lambda region: S(foot_surface_frame=S(rotation=np.eye(3), normal=np.array([0., 0., 1.])))
+        def jac(m, d, linear, angular, *rest):
+            if linear is not None:
+                linear[:] = 0.
+            if angular is not None:
+                angular[:] = 0.
+        self.mujoco.mj_jac = jac
+
+    def make_fixture(self, *args, **kwargs):
+        assert self.budget.begins == 1 and self.budget.ends == 0
+        return super().make_fixture(*args, **kwargs)
+
+    def step(self, *args):
+        assert self.budget.begins == 1 and self.budget.ends == 0
+        super().step(*args)
+
+
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp/opencode")))
+        self.enterContext(patch("builtins.__import__", side_effect=lambda name, *a, **kw:
+            policy.old.IMPORT(name, *a, **kw) if name == "jax" else policy.old.no_engines(name, *a, **kw)))
+
+    def execute(self, *, source="zero", interface="motor_rates", objective="redistribution", foot="LF",
+                backend_type=Backend, actor=None, observation=None, **options):
+        account = policy.Account(self.temp, self, interface=interface, objective=objective, foot=foot)
+        learned = source in ("closed_loop", "gpu_command_replay")
+        if learned:
+            account.export(self)
+        c = dict(account.c, native_control=source)
+        if not learned:
+            c.update(checkpoint_job=None, checkpoint=None, trace_job=None)
+        if source == "gpu_command_replay":
+            self.replay_source(account)
+            c["trace_job"] = "evaluation"
+        output, job = account.output("native", c)
+        budget = Budget(job)
+        backend = backend_type(budget, **options)
+        backend.target = c["target_foot"]
+        states = []
+        def observe(*args):
+            self.assertIsNot(args[1], backend.data)
+            self.assertEqual(args[1].time, backend.data.time)
+            states.append(deepcopy(args[-1]))
+            if observation is not None:
+                return observation(*args)
+            packet = np.zeros(718, np.float32)
+            packet[83:115] = args[1].qpos
+            packet[:4] = [args[-1][key] for key in ("ticks", "target_force_initial_N", "target_force_applied_N", "movement_phase")]
+            return packet
+        load = n.portable.load_np
+        def infer(*args):
+            original = load(*args)
+            if actor is None:
+                return original
+            result = lambda obs: np.asarray(actor(obs), np.float32)
+            result.metadata = original.metadata
+            return result
+        with patch.object(n, "_backend", return_value=backend), patch.object(n, "_measure", side_effect=backend.measure), \
+                patch.object(n, "_allocation", side_effect=backend.allocate), \
+                patch.object(n.portable, "native_observation", side_effect=observe), \
+                patch.object(n.portable, "load_np", side_effect=infer):
+            report = n.run(c, budget, output, account)
+        self.assertEqual(budget.begins, budget.ends)
+        self.assertFalse(budget.inside)
+        return report, budget, backend, account, output, states
+
+    def replay_source(self, account):
+        config = dict(account.c, operation="evaluate", mode="gpu_eval")
+        frozen = policy.w._legacy()._checkpoint(account.c, account)
+        actions = np.zeros((501, 6, 26), np.float32)
+        actions[1:, :, 0] = -.6
+        actions[1:, :, 25] = .4
+        directory = account.directory/"evaluation"
+        directory.mkdir()
+        with (directory/"traces.npz").open("xb") as stream:
+            np.savez(stream, ppo_policy_actions=actions)
+        rows = [dict(world=i, start_id=account.bank["starts"][0]["id"], target_foot=account.c["target_foot"],
+            movement_goal_sha256=policy.w._goals().goal_id(account.goals[0]), start_state_sha256="3"*64) for i in range(6)]
+        report = dict(complete=True, cooperative_headroom_stop=False, frozen_checkpoint=frozen, goal_binding=account.spec,
+            contracts=account.contracts, stats_adaptation=False, optimizer_updates=0,
+            arms=dict(ppo=dict(metrics=rows, status=dict(horizon_executed=True, cooperative_headroom_stop=False))))
+        account.seal("evaluation", config, {"evaluation.json": report, "model.xml": account.bank["fixture_metadata"]["mjcf_xml"].encode()})
+        account.jobs["evaluation"]["details"]["files"]["traces.npz"] = n.physical._sha(directory/"traces.npz")
+
+    def test_zero_full_horizon_is_mechanically_valid_not_goal_success(self):
+        report, budget, backend, _, output, _ = self.execute(unload=False)
+        self.assertTrue(report["complete"])
+        self.assertTrue(report["physical_valid"])
+        self.assertFalse(report["task_success"])
+        self.assertEqual(report["integrated_intervals"], 6250)
+        self.assertEqual(report["task_intervals"], 5000)
+        self.assertEqual(report["fatigue_steps"], 6250)
+        self.assertEqual(budget.counts, dict(episodes=1, policy_decisions=50))
+        self.assertEqual((budget.begins, budget.ends), (1, 1))
+        self.assertFalse(report["direction_gate"])
+        self.assertFalse(report["closed_loop_policy_inference"])
+        self.assertFalse(report["whole_episode_stability_gate"])
+        self.assertEqual(backend.mapper_calls, [])
+        self.assertEqual(report["controller"]["active_actions"], 26)
+        self.assertEqual(report["controller"]["action_scale"], .25)
+        self.assertFalse(report["controller"]["foot_pose_servo_enabled"])
+        self.assertEqual(json.loads((output/"qualification.json").read_text()), report)
+        self.assertAlmostEqual(sum(v["duration_s"] for v in report["phases"].values()), 10.)
+        self.assertGreater(report["quality_totals"]["arm_absolute_integral_Nm_s"], 0.)
+        self.assertIsNone(report["quality_totals"]["final_stable_quality"])
+
+    def test_positive_motor_diagnostic_and_strict_unload_without_direction_gate(self):
+        report, _, backend, _, output, _ = self.execute(source="positive", objective="unload", foot="RF", unload=True)
+        self.assertTrue(report["task_success"])
+        self.assertGreaterEqual(report["goal_ready_window_s"], .5)
+        self.assertFalse(report["closed_loop_policy_inference"])
+        self.assertFalse(report["physical_policy_qualification"])
+        self.assertTrue(all(call[3] == 1 for call in backend.mapper_calls))
+        with (output/"native-samples.jsonl").open() as stream:
+            task = [json.loads(line) for line in stream if '"task_interval_index": null' not in line]
+        self.assertTrue(all(row["command"][0] == 0. for row in task))
+        self.assertTrue(all(row["foot_tracking_motor_Nm"] == [0.]*25 for row in task))
+        self.assertEqual(report["criteria"]["gap_strictly_above_m"], .0002)
+
+    def test_actual_closed_loop_718_observations_full_26_actions_and_committed_history(self):
+        actor = lambda obs: np.r_[-.8, np.zeros(24), .4]
+        report, budget, backend, account, output, states = self.execute(source="closed_loop", actor=actor,
+            unload=False, release_at=1451)
+        self.assertFalse(report["physical_valid"])
+        self.assertTrue(report["closed_loop_policy_inference"])
+        self.assertFalse(report["learned_action_replay"])
+        self.assertEqual(report["inference_calls"], 3)
+        self.assertEqual(budget.counts, dict(episodes=1, policy_decisions=3))
+        self.assertEqual([state["ticks"] for state in states], [0, 100, 200])
+        self.assertEqual(states[0]["target_force_initial_N"], 0.)
+        self.assertEqual(states[1]["target_force_initial_N"], 200.)
+        self.assertAlmostEqual(states[1]["raw_action"][1], .4, places=6)
+        self.assertEqual(states[1]["raw_action"][0], 0.)
+        self.assertEqual(states[1]["previous_action"].shape, (26,))
+        self.assertLess(states[1]["previous_action"][0], 0.)
+        self.assertLess(states[1]["commands"][1], 1.)
+        self.assertEqual(states[0]["allocation_last_tick"], -50)
+        self.assertEqual(states[1]["allocation_last_tick"], 50)
+        np.testing.assert_array_equal(states[0]["cached_high_Nm"], account.bank["starts"][0]["stance_feedforward"])
+        self.assertEqual(backend.mapper_calls, [])
+        np.testing.assert_allclose(backend.knots[0][0], -.2)
+        self.assertEqual(backend.knots[0][-1], 0.)
+        with np.load(output/"native-policy-decisions.npz", allow_pickle=False) as trace:
+            self.assertEqual(trace["observations"].shape, (3, 718))
+            np.testing.assert_allclose(trace["actor_actions"][0], actor(None))
+
+    def test_posture_interface_redecodes_signed_world_commands_and_explicit_servo(self):
+        actor = lambda obs: np.r_[-.0005, .0004, .0001, np.full(23, np.nan)]
+        report, _, backend, _, output, states = self.execute(source="closed_loop", interface="posture_goals", actor=actor,
+            unload=False, release_at=1351)
+        self.assertTrue(report["closed_loop_policy_inference"])
+        self.assertTrue(report["controller"]["foot_pose_servo_enabled"])
+        self.assertTrue(backend.mapper_calls)
+        with (output/"native-samples.jsonl").open() as stream:
+            rows = [json.loads(line) for line in stream if '"task_interval_index": null' not in line]
+        self.assertLess(rows[0]["command"][0], 0.)
+        np.testing.assert_allclose(rows[1]["raw_action"], 0., atol=1e-7)
+        np.testing.assert_allclose(rows[0]["command"], rows[99]["command"], atol=1e-12)
+        np.testing.assert_allclose(states[1]["raw_action"], 0., atol=1e-12)
+
+    def test_inference_bad_observation_is_scientific_failure_no_fallback(self):
+        report, budget, backend, _, output, _ = self.execute(source="closed_loop", observation=lambda *a: np.zeros(671), unload=False)
+        self.assertEqual(report["status"], "PHYSICAL_FAILURE")
+        self.assertFalse(report["task_success"])
+        self.assertFalse(report["closed_loop_policy_inference"])
+        self.assertEqual(report["integrated_intervals"], 1250)
+        self.assertEqual(budget.counts, dict(episodes=1, policy_decisions=1))
+        self.assertEqual(report["policy_decisions"], 1)
+        self.assertFalse(report["policy_inference_error"]["positive_control_fallback"])
+        self.assertEqual(backend.mapper_calls, [])
+        with np.load(output/"native-policy-decisions.npz", allow_pickle=False) as trace:
+            self.assertEqual(trace["observations"].shape, (0, 718))
+
+    def test_nonfinite_active_actor_never_falls_back_or_claims_closed_loop(self):
+        report, budget, _, _, _, _ = self.execute(source="closed_loop", actor=lambda obs: np.full(26, np.nan), unload=False)
+        self.assertFalse(report["closed_loop_policy_inference"])
+        self.assertFalse(report["task_success"])
+        self.assertEqual(report["inference_calls"], 1)
+        self.assertEqual(report["policy_decisions"], 1)
+        self.assertEqual(report["integrated_intervals"], 1250)
+        self.assertEqual(budget.counts["episodes"], 1)
+
+    def test_goal_final_window_not_old_universal_point9_stability(self):
+        class Motion(Backend):
+            def step(self, model, data):
+                super().step(model, data)
+                data.qvel[0] = .03 if 1250 < self.steps < 5750 else 0.
+        report, _, _, _, _, _ = self.execute(backend_type=Motion, unload=False, partial=True)
+        self.assertTrue(report["task_success"])
+        self.assertLess(report["stable_fraction"], .9)
+        self.assertGreaterEqual(report["goal_ready_window_s"], .5)
+
+    def test_initial_physical_admission_reject_is_scientific_and_episode_nonrefundable(self):
+        class Rejected(Backend):
+            def initialize_static_reference(self, *args):
+                raise ValueError("measured cold source capture rejected")
+        report, budget, backend, _, _, _ = self.execute(backend_type=Rejected, unload=False)
+        self.assertEqual(report["status"], "PHYSICAL_FAILURE")
+        self.assertEqual(report["integrated_intervals"], 0)
+        self.assertEqual(budget.counts["episodes"], 1)
+        self.assertEqual(backend.steps, 0)
+
+    def test_unmeasured_failed_interval_is_not_dropped_or_given_zero_quality(self):
+        report, _, _, _, _, _ = self.execute(unload=False, measurement_failure_at=1251)
+        self.assertFalse(report["measurement_complete"])
+        self.assertEqual(report["task_intervals"], 1)
+        self.assertEqual(report["measured_task_intervals"], 0)
+        self.assertFalse(report["physical_valid"])
+        self.assertIsNone(report["quality_totals"]["total_work_J"])
+        self.assertFalse(report["failed_interval"]["measurement_complete"])
+
+    def test_gpu_command_replay_is_authenticated_and_never_labelled_closed_loop(self):
+        report, _, backend, _, _, states = self.execute(source="gpu_command_replay", unload=False, release_at=1351)
+        self.assertFalse(report["closed_loop_policy_inference"])
+        self.assertTrue(report["learned_action_replay"])
+        self.assertTrue(report["replay_proof"]["diagnostic_only"])
+        self.assertFalse(report["replay_proof"]["native_initial_state_matched_to_GPU"])
+        self.assertIn("NOT_Native_closed_loop", report["scope"])
+        self.assertEqual(states, [])
+        np.testing.assert_allclose(backend.knots[0][0], -.15, atol=1e-7)
+
+    def test_unsealed_changed_or_cross_account_replay_is_rejected_without_backend(self):
+        account = policy.Account(self.temp, self)
+        self.replay_source(account)
+        c = dict(account.c, trace_job="evaluation", native_control="gpu_command_replay")
+        n._load_replay(c, account, account.bank, 0, account.goals[0])
+        original = deepcopy(account.jobs["evaluation"])
+        for change in ("running", "changed_file", "different_account", "wrong_checkpoint"):
+            account.jobs["evaluation"] = deepcopy(original)
+            producer = account.jobs["evaluation"]
+            if change == "running":
+                producer["state"] = "running"
+            elif change == "changed_file":
+                producer["details"]["files"]["traces.npz"] = "0"*64
+            elif change == "different_account":
+                producer["output"] = str(self.temp/"not-current-account"/"evaluation")
+            else:
+                producer["config"]["checkpoint"] = "another-checkpoint"
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                n._load_replay(c, account, account.bank, 0, account.goals[0])
+
+    def test_unsupported_or_unsealed_modes_fail_before_backend_and_episode(self):
+        account = policy.Account(self.temp, self)
+        for changes in (dict(perturb=True), dict(native_control="unknown"), dict(movement_goals=[policy.goal(), policy.goal()]*3),
+                dict(phase="test"), dict(trace_job="not-an-export", checkpoint=None, checkpoint_job=None)):
+            c = dict(account.c, **changes)
+            if not c.get("trace_job") or c["trace_job"] == "export":
+                c.update(trace_job=None, checkpoint_job=None, checkpoint=None)
+            identity = "attempt"+str(len(account.jobs))
+            output, job = account.output(identity, c)
+            budget = Budget(job)
+            with patch.object(n, "_backend", side_effect=AssertionError("No backend admission")), self.assertRaises((ValueError, NotImplementedError)):
+                n.run(c, budget, output, account)
+            self.assertEqual(budget.counts["episodes"], 0)
+
+    def test_budget_stop_during_step_is_not_scientific_failure_and_fence_ends(self):
+        class Stop(RuntimeError):
+            pass
+        class Stopped(Backend):
+            def step(self, *args):
+                raise Stop("immutable STOP")
+        with self.assertRaisesRegex(Stop, "immutable STOP"):
+            self.execute(backend_type=Stopped, unload=False)
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_import_is_backend_free_without_mutating_frozen_native_module(self):
+        original = n.physical._backend
+        with patch("builtins.__import__", side_effect=policy.old.no_engines):
+            fresh = policy.old.module("_movement_native_import_test", ROOT/"scripts/movement_preparation_native.py")
+        self.assertIs(n.physical._backend, original)
+        self.assertIs(fresh.physical, n.physical)
+
+    def fixture(self, objective="redistribution", ratio=.3, window=.5):
+        g = policy.goal(objective=objective, **(dict(desired_force_ratio=ratio) if objective == "redistribution" else {}), stable_window_s=window)
+        state = dict(ticks=1, target_force_initial_N=100., ready_ticks=0, three_support_ready=False,
+            preparation_ticks=0, redistribution_ticks=0, unload_ticks=0)
+        foot = dict(source_normal_N=30., all_normal_N=30., resultant_N=30., gap_m=0., contacts=1,
+            assembled_contacts=1, source_contacts=1, tangential_speed_max_m_s=0., sensor=S(slipping=False))
+        sample = dict(support_valid=[True]*4, finite=True, unintended_contacts=[],
+            feet=dict(LEFT_FOOT=foot, RIGHT_FOOT=deepcopy(foot)))
+        return g, state, sample
+
+    def update(self, g, state, applied, end=None, **flags):
+        return n.update_readiness(g, state, applied, applied if end is None else end,
+            **(dict(stable=True, geometry_applied=True, geometry_endpoint=True) | flags))
+
+    def test_per_goal_ratio_both_epochs_and_first_sample_zero_duration(self):
+        g, state, sample = self.fixture()
+        for index in range(250):
+            state.update(self.update(g, state, sample))
+        self.assertFalse(state["goal_qualified"])
+        self.assertAlmostEqual(state["preparation_window_s"], .498)
+        state.update(self.update(g, state, sample))
+        self.assertTrue(state["goal_qualified"])
+        self.assertEqual(state["movement_phase"], 2)
+        end = deepcopy(sample)
+        end["feet"]["LEFT_FOOT"]["source_normal_N"] = 30.00001
+        state.update(self.update(g, state, sample, end))
+        self.assertFalse(state["goal_qualified"])
+        self.assertEqual(state["preparation_ticks"], 0)
+        self.assertGreater(state["redistribution_ticks"], 0)  # Frozen .5 plumbing is not the new .3 task.
+
+    def test_unload_requires_strict_both_epoch_gap_count_and_force(self):
+        g, state, sample = self.fixture("unload")
+        sample["feet"]["LEFT_FOOT"].update(source_normal_N=0., all_normal_N=0., resultant_N=0., gap_m=.001,
+            contacts=0, assembled_contacts=0, source_contacts=0)
+        sample["support_valid"][2] = False
+        self.assertTrue(self.update(g, state, sample)["released"])
+        for key, value in (("contacts", 1), ("assembled_contacts", 1), ("gap_m", .0002),
+                ("source_normal_N", 1.00001), ("all_normal_N", 1.00001), ("resultant_N", 1.00001)):
+            end = deepcopy(sample)
+            end["feet"]["LEFT_FOOT"][key] = value
+            with self.subTest(key=key):
+                self.assertFalse(self.update(g, state, sample, end)["released"])
+
+    def test_missing_pre_measurement_is_rejected_not_zero_filled(self):
+        _, _, sample = self.fixture()
+        n._foot_evidence(sample)
+        for key, value in (("source_normal_N", None), ("gap_m", np.nan), ("resultant_N", -1.), ("contacts", .5)):
+            changed = deepcopy(sample)
+            changed["feet"]["LEFT_FOOT"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                n._foot_evidence(changed)
+
+    def test_geometry_support_stability_hard_gate_and_rest_all_four(self):
+        g, state, sample = self.fixture()
+        for flags in (dict(stable=False), dict(geometry_applied=False), dict(geometry_endpoint=False), dict(hard_valid=False)):
+            self.assertFalse(self.update(g, state, sample, **flags)["goal_ready"])
+        sample["support_valid"][3] = False
+        self.assertFalse(self.update(g, state, sample)["goal_ready"])
+        g, state, sample = self.fixture("rest")
+        sample["support_valid"][2] = False
+        self.assertFalse(self.update(g, state, sample)["goal_ready"])
+        g, state, sample = self.fixture(window=.8)
+        state["preparation_ticks"] = 250
+        self.assertFalse(self.update(g, state, sample)["goal_qualified"])
+
+    def test_explicit_pose_servo_is_internal_motor_only_and_both_shoe_orientation(self):
+        budget = Budget({})
+        backend = Backend(budget)
+        model, pre = backend.model, backend.data
+        theta = .1
+        pre.geom_xmat[2] = np.array([[np.cos(theta), -np.sin(theta), 0.],
+            [np.sin(theta), np.cos(theta), 0.], [0., 0., 1.]]).ravel()
+        def jacobian(model, data, linear, angular, *args):
+            if linear is not None:
+                linear[:] = 0.
+                linear[2, 6] = 1.
+            if angular is not None:
+                angular[:] = 0.
+                angular[2, 7] = 1.
+        backend.mujoco.mj_jac = jacobian
+        cold = S(feet=np.array([pre.site(name.lower()+"_site").xpos for name in n.LIMBS[2:]]),
+            shoes=np.tile(np.eye(3), (2, 1, 1)))
+        before = deepcopy(pre)
+        torque = n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, .004)
+        np.testing.assert_allclose(torque[:2], [14., -5.], atol=1e-12)
+        np.testing.assert_array_equal(torque[2:], 0.)
+        for key in ("qpos", "qvel", "qfrc_applied", "xfrc_applied", "qfrc_actuator"):
+            np.testing.assert_array_equal(getattr(pre, key), getattr(before, key))
+        np.testing.assert_array_equal(n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, 0.), 0.)
+
+
+if __name__ == "__main__":
+    unittest.main()

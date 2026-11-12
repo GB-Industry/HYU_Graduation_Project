@@ -7,6 +7,7 @@ execution authority. There is no standalone launcher or legacy-policy transfer.
 """
 from copy import deepcopy
 from functools import cache, partial
+import gc
 import hashlib
 import importlib.util
 import inspect
@@ -64,6 +65,17 @@ def _device():
         fixture=make_fixture, mapper=weight_shift_requests, rotation=_root_rotation)
 
 
+def _catalog(c):
+    if "movement_goal_catalog" not in c:
+        return None
+    raw = c["movement_goal_catalog"]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 16:
+        raise ValueError("movement_goal_catalog requires 1..16 explicit goals")
+    api = _goals()
+    goals = [api.validate_goal(goal) for goal in raw]
+    return list({api.goal_id(goal): goal for goal in goals}.values())
+
+
 def _spec(c, bank):
     legacy, api = _legacy(), _goals()
     if PERTURBATION != api.PERTURBATION:
@@ -72,6 +84,10 @@ def _spec(c, bank):
     if not isinstance(raw, list) or len(raw) not in (1, c["nworld"]):
         raise ValueError("movement_goals requires one goal or one explicit goal per world")
     goals = [api.validate_goal(goal) for goal in raw]
+    catalog = _catalog(c)
+    coverage = goals if catalog is None else catalog
+    if not {api.goal_id(goal) for goal in goals} <= {api.goal_id(goal) for goal in coverage}:
+        raise ValueError("Actual movement_goals must be a subset of movement_goal_catalog")
     interface = c.get("movement_action", "motor_rates")
     if interface not in ("motor_rates", "posture_goals"):
         raise ValueError("Unknown movement_action")
@@ -83,7 +99,8 @@ def _spec(c, bank):
     sources = [start for start in bank["starts"] if c["operation"] != "train" or start["split"] == "train"]
     if not sources:
         raise ValueError("Movement requires source starts for the requested split")
-    for world, goal in enumerate(goals*c["nworld"] if len(goals) == 1 else goals):
+    contexts = catalog if catalog is not None else goals*c["nworld"] if len(goals) == 1 else goals
+    for world, goal in enumerate(contexts):
         layout = goal["context"].get("layout_geometry_id")
         if layout is not None and layout != bank["layout"]["geometry_id"]:
             raise ValueError("Goal context does not match actual bank geometry")
@@ -92,22 +109,23 @@ def _spec(c, bank):
             raise ValueError("Declared movement constraints differ from actual physical limits/protocol (preflight)")
         source_hash = goal["context"].get("source_contacts_sha256")
         if source_hash is not None:
-            # Training resets cycle through every training source for each world.
-            starts = sources if c["operation"] == "train" else [sources[world//2 % len(sources)]]
+            # Catalog witnesses cover heldout starts too; training resets cycle all training sources.
+            starts = (bank["starts"] if catalog is not None else sources if c["operation"] == "train"
+                else [sources[world//2 % len(sources)]])
             if any("contacts" not in start or source_hash != legacy._digest(start["contacts"]) for start in starts):
                 raise ValueError("Declared movement source contacts differ from the actual start")
     source = {key: bank[key] for key in ("layout", "fixture_metadata", "model_xml_sha256",
                                         "physical_parameters", "controller", "starts")}
     # Qualification binds coverage; returned goals retain exact execution order.
     return goals, dict(schema=QUALIFICATION_SCHEMA, goal_schema=api.SCHEMA,
-        movement_goal_sha256=sorted({api.goal_id(goal) for goal in goals}), seed=c["seed"],
+        movement_goal_sha256=sorted({api.goal_id(goal) for goal in coverage}), seed=c["seed"],
         perturb=c.get("perturb", False),
         perturbation=perturbation, physical_constraints_sha256=constraints_sha,
         controller_sources_sha256=control_sources,
         action_interface=interface, observation_size=718, controller_abi=ABI,
         source_geometry_sha256=legacy._digest(source), geometry_id=bank["layout"]["geometry_id"],
         goal_requirements={api.goal_id(goal): dict(objective=goal["objective"], target_foot=goal["target_foot"],
-            stable_window_s=goal["stable_window_s"]) for goal in goals},
+            stable_window_s=goal["stable_window_s"]) for goal in coverage},
         source_controller=deepcopy(bank["controller"]), positive_controller=deepcopy(POSITIVE_CONTROLLER),
         scenario_config_sha256=legacy._sha(SCENARIOS))
 
@@ -275,7 +293,7 @@ def _constraints_sha256(env):
     return constraints_sha
 
 
-def _trials(b, env, c, budget, output, policies):
+def _trials(b, env, c, budget, output, policies, *, batch=None):
     legacy = _legacy()
     constraints_sha = _constraints_sha256(env)
     initial = legacy._initial(b, env, c["seed"])
@@ -303,7 +321,8 @@ def _trials(b, env, c, budget, output, policies):
     policies = dict(zero=lambda state: b.jp.zeros((env.nworld, 26)), positive=_positive(b, env, initial), **policies)
     trials = {}
     for arm, policy in policies.items():
-        rows, trace, status = legacy.core.evaluate(env, initial, policy, budget, output, arm,
+        label = arm if batch is None else f"batch-{batch:02d}-{arm}"
+        rows, trace, status = legacy.core.evaluate(env, initial, policy, budget, output, label,
             backend=b, row_classifier=row_classifier)
         if len(rows) != env.nworld:
             raise ValueError("Every world must retain its actual result, including failures")
@@ -315,16 +334,88 @@ def _trials(b, env, c, budget, output, policies):
                     or row.get("task_goal") != goal["objective"]):
                 raise ValueError("Evaluator changed exact per-world goal/source binding")
             row.update(row_classifier(row))
-            row.update(world=world, arm=arm, seed=c["seed"], start_state_sha256=hashes[world],
+            if batch is not None:
+                row.update(batch=batch, batch_world=world)
+            row.update(world=world if batch is None else batch*env.nworld+world,
+                arm=arm, seed=c["seed"], start_state_sha256=hashes[world],
                 geometry_id=env.bank["layout"]["geometry_id"], scenario=goal["scenario"],
                 source_preparation_valid=bool(common["source_preparation_valid"][world]),
                 match_signature=dict(start_state_sha256=hashes[world], movement_goal_sha256=env.movement_goal_ids[world],
                     layout_geometry_id=env.bank["layout"]["geometry_id"], physical_constraints_sha256=constraints_sha))
         trials[arm] = dict(metrics=rows, status=status)
-        legacy.core._save_traces(output, {arm+"_"+key: value for key, value in (trace or {}).items()}, append=arm != "zero")
+        legacy.core._save_traces(output, {label+"_"+key: value for key, value in (trace or {}).items()},
+            append=arm != "zero" or batch is not None and batch > 0)
         if status["cooperative_headroom_stop"]:
             break
     return trials
+
+
+def _environment(b, c, bank, goals, spec, qualification):
+    env = b.Env(c["nworld"], bank, goals=goals, action_interface=spec["action_interface"], split="all",
+        fixture=c["fixture"], horizon_s=10., seed=c["seed"], perturb=c.get("perturb", False),
+        decimation=10, factory=partial(b.fixture, bank), reward_scale=.02, train_only=c["operation"] == "train")
+    if _constraints_sha256(env) != spec["physical_constraints_sha256"]:
+        raise ValueError("Movement physical constraints/protocol identity differs from preflight")
+    env.validate_preparation()
+    contract = binding(env, spec)
+    if qualification is not None and qualification["controller"] != contract["environment"]["controller"]:
+        raise ValueError("Qualified physical controller changed")
+    return env, contract
+
+
+def _catalog_trials(b, c, bank, batches, spec, qualification, checkpoint, budget, output):
+    """Serial fresh owners: goal arrays and compiled methods never change in place."""
+    legacy = _legacy()
+    trials, preparations, contract = {}, [], None
+    learner = cfg = None
+    stopped = False
+    for batch, goals in enumerate(batches):
+        budget.check()
+        env, current = _environment(b, c, bank, goals, spec, qualification)
+        try:
+            if contract is None:
+                contract = deepcopy(current)
+                with (output / "model.xml").open("x") as stream:
+                    stream.write(env.identity["xml"])
+                if checkpoint is not None:
+                    learner, cfg, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
+                    if int(learner.bc_attempts) or cfg.mode != "scratch" or cfg.active_actions != env.active_actions:
+                        raise ValueError("Frozen policy must be exact and teacher-free")
+                    if (bank["layout"]["partition"] != "train"
+                            and bank["layout"]["geometry_id"] in manifest["curriculum"]["trained_geometry_ids"]):
+                        raise ValueError("Heldout geometry was exposed during training")
+            elif current != contract:
+                raise ValueError("Movement catalog batch contract changed")
+            name = f"batch-{batch:02d}-preparation.json"
+            legacy._write(output / name, dict(report=env.prep_report, contracts=env.contracts, goal_binding=spec,
+                movement_goals=goals, batch=batch))
+            policies = {} if c["operation"] == "validate" else {"ppo": lambda state: b.g.infer(learner, state.obs, config=cfg)}
+            measured = _trials(b, env, c, budget, output, policies, batch=batch)
+            trial_name = f"batch-{batch:02d}-trials.json"
+            legacy._write(output / trial_name, measured)
+            preparations.append(dict(batch=batch, preparation=name, trials=trial_name))
+            for arm, trial in measured.items():
+                total = trials.setdefault(arm, dict(metrics=[], batch_statuses=[]))
+                total["metrics"].extend(trial["metrics"])
+                total["batch_statuses"].append(dict(batch=batch, **trial["status"]))
+            stopped = any(trial["status"]["cooperative_headroom_stop"] for trial in measured.values())
+        finally:
+            del env
+            b.jax.clear_caches()
+            gc.collect()
+        if stopped:
+            break
+    for trial in trials.values():
+        statuses = trial["batch_statuses"]
+        full = len(statuses) == len(batches) and all(status.get("horizon_executed") is True for status in statuses)
+        trial["status"] = dict(complete=True, status="COOPERATIVE_STOP" if stopped else "HORIZON" if full else "PHYSICAL_TERMINAL",
+            horizon_executed=full, cooperative_headroom_stop=stopped, planned_batches=len(batches),
+            executed_batches=len(statuses), completed_batches=sum(status.get("horizon_executed") is True for status in statuses),
+            expected_rows=len(batches)*c["nworld"], recorded_rows=len(trial["metrics"]),
+            policy_decisions=sum(status["policy_decisions"] for status in statuses))
+    legacy._write(output / "preparation.json", dict(contracts=contract, goal_binding=spec,
+        planned_batches=len(batches), batches=preparations))
+    return trials, contract
 
 
 def _qualification(spec, bank, trials, controller, require_gate=False):
@@ -464,6 +555,15 @@ def run(c, budget, output, supervisor):
     legacy, output = _legacy(), Path(output)
     bank = legacy.load_bank(c, supervisor, validated=operation != "validate")
     goals, spec = _spec(c, bank)
+    catalog = _catalog(c)
+    batches = [goals]
+    if catalog is not None and operation != "train":
+        batches = [[pair[world % len(pair)] for world in range(c["nworld"])]
+            for offset in range(0, len(catalog), 2) for pair in [catalog[offset:offset+2]]]
+        passes, limit = len(batches)*(2 if operation == "validate" else 3), 32 if operation == "validate" else 10
+        if passes > limit:
+            raise ValueError(f"Movement catalog requires {passes} passes; {operation} permits at most {limit}")
+        legacy.core._quota_room(budget, passes*c["nworld"]*500)
     if bank["layout"]["partition"] == "test" or c.get("phase") == "test":
         raise NotImplementedError("Test rollouts require POLICY_SELECTED for the exact new ABI; new selection adapter is not implemented")
     legacy._split_guard(c, bank, supervisor)
@@ -476,7 +576,8 @@ def run(c, budget, output, supervisor):
         raise ValueError("Validation/evaluation requires 6/8 worlds, all source starts, and >=500 decisions")
     if operation != "train":
         assigned = {(bank["starts"][world//2 % len(bank["starts"])]["id"], _goals().goal_id(goal))
-            for world, goal in enumerate(goals*c["nworld"] if len(goals) == 1 else goals)}
+            for batch_goals in batches
+            for world, goal in enumerate(batch_goals*c["nworld"] if len(batch_goals) == 1 else batch_goals)}
         required = {(start["id"], goal_sha) for start in bank["starts"] for goal_sha in spec["movement_goal_sha256"]}
         if not required <= assigned:
             raise ValueError("Single-batch validation/evaluation cannot cover the Cartesian source/goal assignments; multi-batch is unsupported")
@@ -485,29 +586,24 @@ def run(c, budget, output, supervisor):
     if operation != "train" and "row_classifier" not in inspect.signature(legacy.evaluate).parameters:
         raise NotImplementedError("Main evaluator must provide row_classifier before movement integration")
     b = _device()
-    env = b.Env(c["nworld"], bank, goals=goals, action_interface=spec["action_interface"], split="all",
-        fixture=c["fixture"], horizon_s=10., seed=c["seed"], perturb=c.get("perturb", False),
-        decimation=10, factory=partial(b.fixture, bank), reward_scale=.02, train_only=operation == "train")
-    if _constraints_sha256(env) != spec["physical_constraints_sha256"]:
-        raise ValueError("Movement physical constraints/protocol identity differs from preflight")
-    env.validate_preparation()
-    contract = binding(env, spec)
-    if qualification is not None and qualification["controller"] != contract["environment"]["controller"]:
-        raise ValueError("Qualified physical controller changed")
-    legacy._write(output / "preparation.json", dict(report=env.prep_report, contracts=env.contracts, goal_binding=spec))
-    with (output / "model.xml").open("x") as stream:
-        stream.write(env.identity["xml"])
-    if operation == "train":
-        return _train(b, env, c, budget, output, contract, qualification, checkpoint)
-    learner = cfg = None
-    if checkpoint is not None:
-        learner, cfg, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
-        if int(learner.bc_attempts) or cfg.mode != "scratch" or cfg.active_actions != env.active_actions:
-            raise ValueError("Frozen policy must be exact and teacher-free")
-        if bank["layout"]["partition"] != "train" and bank["layout"]["geometry_id"] in manifest["curriculum"]["trained_geometry_ids"]:
-            raise ValueError("Heldout geometry was exposed during training")
-    policies = {} if operation == "validate" else {"ppo": lambda state: b.g.infer(learner, state.obs, config=cfg)}
-    trials = _trials(b, env, c, budget, output, policies)
+    if catalog is not None and operation != "train":
+        trials, contract = _catalog_trials(b, c, bank, batches, spec, qualification, checkpoint, budget, output)
+    else:
+        env, contract = _environment(b, c, bank, goals, spec, qualification)
+        legacy._write(output / "preparation.json", dict(report=env.prep_report, contracts=env.contracts, goal_binding=spec))
+        with (output / "model.xml").open("x") as stream:
+            stream.write(env.identity["xml"])
+        if operation == "train":
+            return _train(b, env, c, budget, output, contract, qualification, checkpoint)
+        learner = cfg = None
+        if checkpoint is not None:
+            learner, cfg, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
+            if int(learner.bc_attempts) or cfg.mode != "scratch" or cfg.active_actions != env.active_actions:
+                raise ValueError("Frozen policy must be exact and teacher-free")
+            if bank["layout"]["partition"] != "train" and bank["layout"]["geometry_id"] in manifest["curriculum"]["trained_geometry_ids"]:
+                raise ValueError("Heldout geometry was exposed during training")
+        policies = {} if operation == "validate" else {"ppo": lambda state: b.g.infer(learner, state.obs, config=cfg)}
+        trials = _trials(b, env, c, budget, output, policies)
     if operation == "validate":
         report = _qualification(spec, bank, trials, contract["environment"]["controller"])
         accepted = deepcopy(bank)
