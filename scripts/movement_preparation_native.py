@@ -5,6 +5,7 @@ must install its integration fence before calling it. No STOP/authority mutation
 retry, reset, training, physical-root command or planned contact force injection.
 """
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -335,7 +336,22 @@ def run(c, budget, output, supervisor):
     decisions_count, policy_error = 0, None
     with _native_scope(budget):
         model, data, scene, profile, _, metadata = b.make_fixture(bank, profile=None)
-        if metadata != bank["fixture_metadata"] or profile.to_dict() != bank["physical_parameters"] or scene.to_dict() != metadata["scene"]:
+        sealed, layout = bank["fixture_metadata"], bank["layout"]
+        xml = metadata.get("mjcf_xml")
+        model_hash = hashlib.sha256(xml.encode()).hexdigest() if isinstance(xml, str) else None
+        actual_profile = profile.to_dict()
+        # The strict factory owns compilation/geometry validation. Bind its result
+        # to physical identity, not transient provenance or tuple/list encoding.
+        sealed_scene = physical._json(sealed["scene"])
+        if (model_hash is None or any(value != model_hash for value in
+                (bank["model_xml_sha256"], sealed["model_xml_sha256"], layout["model_sha256"], metadata.get("model_xml_sha256")))
+                or xml != sealed["mjcf_xml"]
+                or any(metadata.get(key) != sealed.get(key) or metadata.get(key) != bank["fixture"]
+                    for key in ("fixture", "base_fixture"))
+                or actual_profile != bank["physical_parameters"] or metadata.get("profile") != actual_profile
+                or legacy._digest(actual_profile) != layout["profile_sha256"]
+                or physical._json(metadata.get("scene")) != sealed_scene
+                or physical._json(layout["scene"]) != sealed_scene or physical._json(scene.to_dict()) != sealed_scene):
             raise ValueError("Native fixture differs from exact sealed source/model/profile")
         joints = model.actuator_trnid[:, 0]
         qi, vi = model.jnt_qposadr[joints], model.jnt_dofadr[joints]

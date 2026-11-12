@@ -1,4 +1,5 @@
 """All Native integration is a fake; no engine, GPU, training or real account."""
+import ast
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -54,6 +55,108 @@ class Backend(fake.PolicyBackend):
     def step(self, *args):
         assert self.budget.begins == 1 and self.budget.ends == 0
         super().step(*args)
+
+
+class FixtureBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp/opencode")))
+        self.enterContext(patch("builtins.__import__", side_effect=policy.old.no_engines))
+        self.enterContext(patch.dict(sys.modules, {"boulder_v1": policy.old.pure_package()}))
+        schema = policy.old.module("boulder_v1.schema", ROOT/"src/boulder_v1/schema.py")
+        namespace = {key: getattr(schema, key) for key in
+            ("BoulderScene", "WallSurface", "ContactRegion", "SourceType", "Affordance", "Limb")}
+        tree = ast.parse((ROOT/"src/boulder_v1/weight_shift_layout.py").read_text())
+        constructor = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_scene")
+        exec(compile(ast.Module(body=[constructor], type_ignores=[]), "pure_factory_scene", "exec"), namespace)
+        self.scene = namespace["_scene"]
+        self.document = policy.old.scene_document() | dict(coordinate_system="world", goal_regions=[], metadata={})
+        self.assertNotEqual(self.scene(self.document).to_dict(), self.document)
+
+    def attempt(self, change, *, accepted):
+        with tempfile.TemporaryDirectory(dir=self.temp) as directory:
+            catalog = [policy.goal(), policy.goal("RF")]
+            account = policy.Account(directory, self, interface="posture_rates", catalog=catalog, scene=self.document)
+            c = dict(account.c, checkpoint_job=None, checkpoint=None, trace_job=None, native_control="zero")
+            output, job = account.output("native", c)
+            budget = Budget(job)
+            construct_scene = self.scene
+            class ReturnedMetadata(Backend):
+                def make_fixture(self, bank, profile=None):
+                    result = list(super().make_fixture(bank, profile=profile))
+                    result[2] = construct_scene(bank["fixture_metadata"]["scene"])
+                    metadata = result[-1]
+                    metadata.update(scene=result[2].to_dict(), physical_validated=True, mjx_validated=True,
+                        native_steps=123, reconstruction_note="fresh_factory_not_sealed_provenance")
+                    change(result)
+                    self.returned_metadata = metadata
+                    return tuple(result)
+
+                def initialize_static_reference(self, model, data, scene, profile, qpos, intent):
+                    self.initializations += 1
+                    self.capture_qpos = np.array(qpos, copy=True)
+                    raise ValueError("fake capture boundary; no physics")
+            backend = ReturnedMetadata(budget)
+            before = deepcopy(account.bank)
+            with patch.object(n, "_backend", return_value=backend):
+                if accepted:
+                    report = n.run(c, budget, output, account)
+                    self.assertEqual(report["reason"], "Native cold-source admission: fake capture boundary; no physics")
+                    self.assertEqual(report["integrated_intervals"], 0)
+                    self.assertEqual(report["goal_binding"], account.spec)
+                    np.testing.assert_array_equal(backend.capture_qpos, account.bank["starts"][0]["qpos"])
+                    self.assertNotEqual(backend.returned_metadata, account.bank["fixture_metadata"])
+                    self.assertEqual((output/"model.xml").read_text(), account.bank["fixture_metadata"]["mjcf_xml"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "exact sealed source/model/profile"):
+                        n.run(c, budget, output, account)
+                    self.assertEqual(backend.initializations, 0)
+            self.assertEqual(backend.steps, 0)
+            self.assertEqual(budget.counts, dict(episodes=1, policy_decisions=0))
+            self.assertEqual((budget.begins, budget.ends), (1, 1))
+            self.assertEqual(account.bank, before)
+
+    def test_reconstructed_metadata_and_tuple_scene_encoding_are_accepted(self):
+        self.attempt(lambda result: None, accepted=True)
+
+    def test_changed_model_layout_profile_or_required_ids_are_rejected_before_capture(self):
+        def xml_changed(result):
+            result[-1]["mjcf_xml"] += " "
+            result[-1]["model_xml_sha256"] = n.hashlib.sha256(result[-1]["mjcf_xml"].encode()).hexdigest()
+        def actual_scene_changed(result):
+            document = deepcopy(self.document)
+            document["contact_regions"][0]["position"][0] += .001
+            result[2] = self.scene(document)
+            result[-1]["scene"] = result[2].to_dict()
+        def actual_profile_changed(result):
+            profile = deepcopy(result[-1]["profile"]) | dict(strength_scale=2.)
+            result[-1]["profile"] = profile
+            result[3] = S(to_dict=lambda: deepcopy(profile))
+        cases = dict(xml=xml_changed, layout=actual_scene_changed, profile=actual_profile_changed,
+            model_pin=lambda result: result[-1].update(model_xml_sha256="0"*64),
+            missing_model_pin=lambda result: result[-1].pop("model_xml_sha256"),
+            fixture=lambda result: result[-1].update(fixture="wrong_fixture"),
+            base_fixture=lambda result: result[-1].update(base_fixture="wrong_base"),
+            metadata_scene=lambda result: result[-1].update(scene={}),
+            metadata_profile=lambda result: result[-1]["profile"].update(strength_scale=2.))
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.attempt(change, accepted=False)
+
+    def test_native_only_source_pins_do_not_change_GPU_catalog_admission(self):
+        account = policy.Account(self.temp, self, interface="posture_rates", catalog=[policy.goal(), policy.goal("RF")])
+        worker = policy.w
+        native_sources = {"scripts/movement_preparation_native.py", "scripts/movement_preparation_policy.py"}
+        self.assertTrue(native_sources.isdisjoint(worker.CONTROL_SOURCES))
+        original = n.portable._sha
+        def changed(path):
+            return "0"*64 if str(Path(path).relative_to(ROOT)) in native_sources else original(path)
+        with patch.object(n.portable, "_sha", side_effect=changed):
+            self.assertEqual(n.portable.implementation_sources()["scripts/movement_preparation_native.py"], "0"*64)
+            goals, spec = worker._spec(account.c, account.bank)
+            self.assertEqual(len(goals), 1)
+            self.assertEqual(len(spec["movement_goal_sha256"]), 2)
+            self.assertEqual(spec, account.spec)
+            self.assertEqual(worker._admission(account.c, account.bank, account, spec), account.bank["goal_qualification"])
 
 
 class NativeTests(unittest.TestCase):

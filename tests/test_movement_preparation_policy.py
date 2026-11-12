@@ -84,7 +84,7 @@ def metadata_environment(bank, goals, interface):
 
 class Account:
     """In-memory supervisor with temporary, externally pinned synthetic producers."""
-    def __init__(self, directory, test, *, interface="motor_rates", objective="redistribution", foot="LF", catalog=None):
+    def __init__(self, directory, test, *, interface="motor_rates", objective="redistribution", foot="LF", catalog=None, scene=None):
         self.directory, self.jobs = Path(directory), {}
         test.enterContext(patch.object(w._legacy(), "_curriculum", return_value=host.Layouts()))
         self.c = host.config("native", mode="native_qual", movement_goals=[goal(foot, objective)],
@@ -94,6 +94,10 @@ class Account:
                 target_foot="LEFT_FOOT" if catalog[0]["target_foot"] == "LF" else "RIGHT_FOOT")
         self.bank = host.bank_document()
         self.bank["physical_parameters"] = deepcopy(p.physical.BASELINE)
+        self.bank["fixture_metadata"].update(fixture=self.bank["fixture"], base_fixture=self.bank["fixture"])
+        if scene is not None:
+            self.bank["fixture_metadata"]["scene"] = deepcopy(scene)
+            self.bank["layout"]["scene"] = deepcopy(scene)
         self.bank["fixture_metadata"]["profile"] = deepcopy(p.physical.BASELINE)
         self.bank["layout"]["profile_sha256"] = w._legacy()._digest(p.physical.BASELINE)
         self.bank["starts"] = [dict(id="synthetic-source", split="train", contacts={"actual": "source"},
