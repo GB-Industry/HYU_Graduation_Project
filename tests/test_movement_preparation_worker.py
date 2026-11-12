@@ -720,6 +720,21 @@ class MovementWorkerTests(unittest.TestCase):
         trials["positive"]["metrics"][0]["physical_valid"] = False
         self.assertFalse(w._qualification(spec, bank, trials, result["controller"])["training_gate"])
 
+    def test_actual_controlled_source_window_does_not_relabel_a_failed_zero_hold(self):
+        result, bank = self.qualify()
+        trials = deepcopy(result["trials"])
+        trials["zero"]["metrics"][0].update(physical_valid=False, failure=6, readiness_s=0.,
+            foot_load_applied_min_N=[300., 0.], foot_load_endpoint_min_N=[300., 0.])
+        for row in trials["positive"]["metrics"]:
+            row["four_support_source_window_max_s"] = .6
+        updated = w._qualification(result["binding"], bank, trials, result["controller"])
+        self.assertTrue(updated["training_gate"])
+        self.assertFalse(updated["source_evidence"][0]["zero_whole_horizon_hold_valid"])
+        self.assertTrue(updated["source_evidence"][0]["controlled_four_support_source_valid"])
+        self.assertFalse(updated["trials"]["zero"]["metrics"][0]["physical_valid"])
+        trials["positive"]["metrics"][0]["four_support_source_window_max_s"] = .499
+        self.assertFalse(w._qualification(result["binding"], bank, trials, result["controller"])["training_gate"])
+
     def test_each_goal_needs_every_source_start_and_both_requested_feet(self):
         goals = [goal("LF"), goal("RF")]*3
         result, bank = self.qualify(goals)

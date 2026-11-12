@@ -250,6 +250,15 @@ class MovementEnvironmentTests(unittest.TestCase):
             after = self.advance(env, state, sample, failure=code)
             np.testing.assert_array_equal(after.failure, [code, code])
 
+    def test_source_window_requires_both_epochs_all_four_actual_supports_and_stability(self):
+        env, state, sample = self.fixture()
+        after = jax.jit(lambda s: jax.lax.fori_loop(0, 251,
+            lambda _, current: self.advance(env, current, sample), s))(state)
+        np.testing.assert_allclose(after.stance.metrics["four_support_source_window_max_s"], .5)
+        for kwargs in (dict(end=self.target_load(state, sample, 0.)), dict(velocity=.2), dict(failure=6)):
+            stopped = self.advance(env, state, sample, **kwargs)
+            np.testing.assert_array_equal(stopped.stance.metrics["four_support_source_window_max_s"], 0.)
+
     def test_rest_and_recovery_reach_stabilization_without_claiming_unload(self):
         for objective in ("rest", "recovery"):
             env, state, sample = self.fixture(objective=objective)

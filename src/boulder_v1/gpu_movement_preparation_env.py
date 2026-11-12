@@ -130,7 +130,8 @@ class GpuMovementPreparationEnv(PhysicalController):
         m.update(preparation_ticks=jp.zeros(n, jp.int32), preparation_window_s=jp.zeros(n),
             movement_phase=jp.zeros(n, jp.int32), preparation_reach_margin_m=jp.zeros(n),
             preparation_geometry_valid=jp.zeros(n, bool), required_support_valid=jp.zeros(n, bool),
-            required_support_s=jp.zeros(n), movement_peak_motor_Nm=jp.zeros((n, 25)))
+            required_support_s=jp.zeros(n), four_support_source_ticks=jp.zeros(n, jp.int32),
+            four_support_source_window_max_s=jp.zeros(n), movement_peak_motor_Nm=jp.zeros((n, 25)))
         for key in ("duration_s", "arm_effort_integral_s", "leg_effort_integral_s",
                     "total_effort_integral_s", "arm_absolute_integral_Nm_s", "leg_absolute_integral_Nm_s",
                     "arm_normalized_integral_s", "leg_normalized_integral_s",
@@ -209,6 +210,12 @@ class GpuMovementPreparationEnv(PhysicalController):
             & self._three_support_valid(previous, applied, current.stamina)
             & self._three_support_valid(previous, end, current.stamina))
         stable = self._stable(current.data) & self._stable(endpoint)
+        source_ready = (jp.all(av & ev, axis=1) & valid & stable & (result.failure == 0)
+            & ~result.operational_abort & (old["unload_total_s"] == 0.))
+        source_ticks = jp.where(source_ready, old["four_support_source_ticks"]+1, 0)
+        m.update(four_support_source_ticks=source_ticks,
+            four_support_source_window_max_s=jp.maximum(old["four_support_source_window_max_s"],
+                jp.maximum(source_ticks-1, 0)*dt))
         ga, ma, _ = self._geometry_ready(pre)
         ge, me, region = self._geometry_ready(endpoint)
         baseline = m["target_force_initial_N"]

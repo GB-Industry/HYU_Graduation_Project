@@ -111,6 +111,14 @@ are explicit Native-only fields. Selection, final test, video and non-anchor
 training remain fail-closed until their dedicated adapters/gates exist; no old
 671 policy is silently migrated. Offline adapter tests are not physical evidence.
 
+Source admission requires actual prepared support plus either a full-horizon
+four-support zero hold or a measured continuous >=0.5 s all-four-support stable
+window before release under the independent comparator. Both epochs, all four
+real contacts and unchanged hard gates are required. A zero controller that later
+fails remains a failed baseline, not a successful hold. This separates source
+controllability from requiring one particular zero-rate controller to hold for
+the entire maneuver; strict unloading/three-support thresholds are unchanged.
+
 `legacy_probe` maps to `validate` only while calling inherited normalization, then
 restores its own operation identity for fingerprints/dispatch. It requires
 `gpu_validate`, absent `movement_goals` and `movement_action` (even null is

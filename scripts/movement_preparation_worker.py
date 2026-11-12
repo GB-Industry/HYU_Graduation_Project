@@ -455,12 +455,16 @@ def _qualification(spec, bank, trials, controller, require_gate=False):
             requirement = spec["goal_requirements"][goal_sha]
             pair = witnesses.get((start["id"], goal_sha), {})
             zero, positive = pair.get("zero", []), pair.get("positive", [])
-            source = bool(zero) and all(row_classifier(row)["physical_valid"]
+            zero_hold = bool(zero) and all(row_classifier(row)["physical_valid"]
                 and row.get("source_preparation_valid") is True and row.get("bad_contact_s") == 0
                 and row.get("readiness_s", -1) >= .5 and row.get("torque_measurement_valid") is True
                 and all(len(row.get("foot_load_"+epoch+"_min_N", [])) == 2
                     and all(np.isfinite(v) and v > 5 for v in row["foot_load_"+epoch+"_min_N"])
-                    for epoch in ("applied", "endpoint")) for row in zero)
+                     for epoch in ("applied", "endpoint")) for row in zero)
+            controlled_source = bool(positive) and all(row.get("source_preparation_valid") is True
+                and row_classifier(row)["physical_valid"] and row.get("torque_measurement_valid") is True
+                and row.get("four_support_source_window_max_s", 0.) >= .5-1e-6 for row in positive)
+            source = zero_hold or controlled_source
             matched = bool(zero and positive) and len(zero) == len(positive) and all(
                 z["start_state_sha256"] == p["start_state_sha256"] and z["world"] == p["world"]
                 and z.get("match_signature") == p.get("match_signature")
@@ -478,6 +482,7 @@ def _qualification(spec, bank, trials, controller, require_gate=False):
             nontrivial = bool(zero) and all(not row_classifier(row)["task_success"] for row in zero)
             maintenance = bool(positive) and all(row["task_goal"] in ("rest", "recovery") for row in positive)
             evidence.append(dict(start_id=start["id"], movement_goal_sha256=goal_sha, source_hold_valid=source,
+                zero_whole_horizon_hold_valid=zero_hold, controlled_four_support_source_valid=controlled_source,
                 matched=matched, positive_success=acquired, nontrivial=nontrivial,
                 maintenance_only=maintenance and not nontrivial,
                 qualified=source and matched and acquired and (nontrivial or maintenance)))
