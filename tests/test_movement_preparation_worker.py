@@ -1,11 +1,14 @@
-"""Fake-only worker tests. No accounts, backends, models or optimizer execution."""
+"""Fake workers plus isolated CPU-JAX initialization math; no physics or accounts."""
 from collections import namedtuple
 from copy import deepcopy
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -103,7 +106,13 @@ class Env(f.Env):
 
 class Learning(f.Learning):
     def init_learner(self, size, **options):
-        return super().init_learner(size, **options)._replace(opt_state=np.zeros(1))
+        learner = super().init_learner(size, **options)
+        params = dict(learner.params, log_std=np.full(26, np.log(options["config"].initial_std))) if "config" in options else learner.params
+        return learner._replace(params=params, opt_state=self.optimizer(None).init(params))
+
+    def optimizer(self, config):
+        return SimpleNamespace(init=lambda params: dict(count=np.array(0),
+            moments=[np.zeros_like(leaf) for leaf in f.Jax.tree.leaves(params)]))
 
     def train(self, env, state, *, learner, budget, horizon, **options):
         budget.charge("optimizer_updates", 4)
@@ -126,7 +135,7 @@ class Learning(f.Learning):
         if manifest["contracts"] != expected_contracts:
             raise ValueError("Exact contract mismatch")
         cfg = SimpleNamespace(**manifest["config"])
-        learner = self.init_learner(expected_contracts["observation"]["size"])._replace(rollouts=manifest.get("fake_rollouts", 0))
+        learner = self.init_learner(expected_contracts["observation"]["size"], config=cfg)._replace(rollouts=manifest.get("fake_rollouts", 0))
         return learner, cfg, manifest
 
     def infer(self, learner, obs, **options):
@@ -974,7 +983,7 @@ class MovementWorkerTests(unittest.TestCase):
     def checkpoint(self, contract, *, size=718):
         contract = deepcopy(contract)
         contract["observation"]["size"] = size
-        manifest = dict(config=dict(mode="scratch", active_actions=contract["action"]["active_actions"]),
+        manifest = dict(config=w._ppo_profile(contract["action"]["active_actions"]),
             contracts=contract, curriculum=dict(teacher_free=True, trained_geometry_ids=[]))
         self.supervisor.producer("policy"+str(size), "train", {"checkpoint-0000000001/manifest.json": manifest,
             "checkpoint-0000000001/state.npz": b"fake-not-a-model"})
@@ -1090,6 +1099,154 @@ class MovementWorkerTests(unittest.TestCase):
         manifest = json.loads(path.read_text())
         self.assertEqual(len(manifest["curriculum"]["qualification_history"]), 2)
         self.assertEqual(manifest["config"]["active_actions"], 3)
+
+    def test_only_training_variant_one_is_allowed_and_non_anchor_gate_stays_closed(self):
+        for operation in w.OPERATIONS:
+            for variant in (-1, 2, True, 1., "1", None, *(() if operation == "train" else (1,))):
+                with self.subTest(operation=operation, variant=variant), \
+                        patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
+                    with self.assertRaisesRegex(ValueError, "forbidden parameter transfer"):
+                        w.run(config(operation, variant=variant), self.budget, self.root, self.supervisor)
+        with patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
+            with self.assertRaisesRegex(NotImplementedError, "only anchor"):
+                w.run(config("train", variant=1, phase="layout_family"), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(self.budget.actual, dict(policy_decisions=0, optimizer_updates=0))
+
+    def test_fresh_exploration_profiles_keep_exact_718_contract_and_zero_counters(self):
+        bank, b = f.bank_document(), self.backend()
+        for interface, baseline_std in (("motor_rates", .4), ("posture_goals", .2), ("posture_rates", .2)):
+            goals, spec = w._spec(config(movement_action=interface), bank)
+            contract = w.binding(Env(6, bank, goals=goals, action_interface=interface), spec)
+            for variant, std, entropy in ((0, baseline_std, .001), (1, .5, .01)):
+                with self.subTest(interface=interface, variant=variant):
+                    learner, cfg, history = w._learner(b, config("train", variant=variant), contract, None)
+                    self.assertEqual(cfg.initial_std, std)
+                    self.assertEqual(cfg.entropy_coefficient, entropy)
+                    self.assertEqual(cfg.actor_mean_bound, 2.)
+                    np.testing.assert_allclose(np.exp(learner.params["log_std"]), std)
+                    for name in ("step", "accepted", "rejected", "rollouts", "environment_transitions", "simulated_seconds", "bc_attempts"):
+                        self.assertEqual(getattr(learner, name), 0)
+                    self.assertEqual(history["trained_geometry_ids"], [])
+                    self.assertNotIn("parameter_initialization", history)
+
+    def test_variant_zero_continues_exploration_configuration_between_jobs(self):
+        self.qualify(interface="posture_rates")
+        with patch.object(w, "_device", return_value=self.backend()):
+            first = w.run(config("train", bank_job="qualified", movement_action="posture_rates", nworld=32,
+                updates=1, variant=1), self.budget, self.output("exploration"), self.supervisor)
+        name = first["final_checkpoint"]
+        manifest = json.loads((self.root / "exploration" / name / "manifest.json").read_text())
+        self.assertEqual(manifest["config"], w._ppo_profile(3, exploration=True))
+        self.supervisor.producer("exploration-source", "train", {name+"/manifest.json": manifest,
+            name+"/state.npz": b"fake-exploration"}, movement_goals=[goal()], movement_action="posture_rates", variant=1)
+        with patch.object(w, "_device", return_value=self.backend()):
+            resumed = w.run(config("train", bank_job="qualified", movement_action="posture_rates", nworld=32,
+                updates=1, variant=0, checkpoint_job="exploration-source", checkpoint=name),
+                self.budget, self.output("continued"), self.supervisor)
+        continued = json.loads((self.root / "continued" / resumed["final_checkpoint"] / "manifest.json").read_text())
+        self.assertEqual(continued["config"], manifest["config"])
+        self.assertEqual(continued["fake_rollouts"], 2)
+        self.assertEqual(len(continued["curriculum"]["qualification_history"]), 2)
+        self.assertEqual(resumed["RL_transitions"], 32*64)
+        self.assertFalse(resumed["physical_policy_qualification"])
+
+    def test_variant_one_authenticates_same_718_source_and_records_initialization_not_resume(self):
+        name = self.trained_policy("posture_rates")
+        source_manifest = json.loads((self.root / "train" / name / "manifest.json").read_text())
+        self.budget.job["id"] = "parameter-initialized"
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("train", bank_job="qualified", movement_action="posture_rates", nworld=32,
+                updates=1, variant=1, checkpoint_job="trained", checkpoint=name),
+                self.budget, self.output("initialized"), self.supervisor)
+        manifest = json.loads((self.root / "initialized" / result["final_checkpoint"] / "manifest.json").read_text())
+        self.assertEqual(manifest["contracts"], source_manifest["contracts"])
+        self.assertEqual(manifest["config"], w._ppo_profile(3, exploration=True))
+        self.assertEqual(manifest["fake_rollouts"], 1)
+        history, record = manifest["curriculum"], manifest["curriculum"]["parameter_initialization"]
+        self.assertEqual(history["jobs"], ["parameter-initialized"])
+        self.assertEqual(len(history["qualification_history"]), 1)
+        self.assertEqual(record["status"], "PARAMETER_INITIALIZATION_NOT_RESUME")
+        self.assertFalse(record["qualified_resume"])
+        self.assertEqual(record["source_manifest_config"], source_manifest["config"])
+        self.assertEqual(record["source_curriculum_provenance"], source_manifest["curriculum"])
+        frozen = self.legacy._checkpoint(config("train", checkpoint_job="trained", checkpoint=name), self.supervisor)
+        self.assertEqual(record["source"], frozen)
+        self.assertEqual(record["inherited_interactions"], 0)
+        self.assertTrue(record["deterministic_actor_mean_preserved"])
+        self.assertTrue(record["deterministic_action_probe"]["exact_equal"])
+        self.assertEqual(result["retained_checkpoint_RL_transitions"], 32*64)
+        self.assertEqual(result["PPO_optimizer_attempts"], 4)
+        self.assertEqual(result["BC_attempts"], 0)
+
+    def test_parameter_initialization_copies_only_actor_hidden_stats_and_rebuilds_optimizer(self):
+        b, bank = self.backend(), f.bank_document()
+        goals, spec = w._spec(config(movement_action="posture_rates"), bank)
+        contract = w.binding(Env(6, bank, goals=goals, action_interface="posture_rates"), spec)
+        cfg = b.g.PPOConfig(**w._ppo_profile(3))
+        source = b.g.init_learner(718, config=cfg)
+        stats_type = namedtuple("Stats", "count mean m2")
+        source = source._replace(params=dict(hidden=[np.full((718, 2), .25)],
+            actor=dict(w=np.full((2, 26), .03), b=np.arange(26)/100), critic=dict(w=np.full((2, 1), 9.)),
+            log_std=np.full(26, -3.)), stats=stats_type(200., np.linspace(-.1, .1, 718), np.ones(718)),
+            opt_state=dict(count=np.array(568), moments=[np.ones(3)]), step=568, accepted=562, rejected=6,
+            rollouts=142, environment_transitions=290816, simulated_seconds=5816.32)
+        history = dict(teacher_free=True, stage=w.FAMILY, qualification_history=[dict(old="seal")],
+            trained_geometry_ids=["source-geometry"], jobs=["source-job"])
+        manifest = dict(config=w._ppo_profile(3), contracts=contract, curriculum=history)
+        checkpoint = (self.root / "synthetic-source", dict(state_sha256="a"*64, checkpoint_manifest_sha256="b"*64), manifest)
+        with patch.object(b.g, "load_checkpoint", return_value=(source, cfg, manifest)) as load:
+            learner, new_cfg, current = w._learner(b, config("train", variant=1), contract, checkpoint)
+        load.assert_called_once_with(checkpoint[0], expected_contracts=contract)
+        for key in ("hidden", "actor"):
+            for actual, expected in zip(f.Jax.tree.leaves(learner.params[key]), f.Jax.tree.leaves(source.params[key]), strict=True):
+                np.testing.assert_array_equal(actual, expected)
+        self.assertIs(learner.stats, source.stats)
+        np.testing.assert_array_equal(learner.params["critic"]["w"], 1.)
+        np.testing.assert_allclose(np.exp(learner.params["log_std"]), .5)
+        self.assertEqual(new_cfg.entropy_coefficient, .01)
+        for value in f.Jax.tree.leaves(learner.opt_state):
+            np.testing.assert_array_equal(value, 0)
+        for name in ("step", "accepted", "rejected", "rollouts", "environment_transitions", "simulated_seconds", "bc_attempts"):
+            self.assertEqual(getattr(learner, name), 0)
+        self.assertEqual(source.environment_transitions, 290816)
+        self.assertEqual(int(source.opt_state["count"]), 568)
+        self.assertEqual(current["jobs"], [])
+        self.assertEqual(current["trained_geometry_ids"], [])
+        self.assertEqual(current["qualification_history"], [])
+        self.assertTrue(w._exposed_geometry(dict(curriculum=current), dict(layout=dict(partition="validation", geometry_id="source-geometry"))))
+        for bad_source, bad_cfg, bad_manifest, message in (
+                (source._replace(bc_attempts=1), cfg, manifest, "BC is forbidden"),
+                (source, cfg, manifest | dict(curriculum=history | dict(teacher_free=False)), "teacher-free"),
+                (source, cfg, manifest | dict(contracts=contract | dict(profile="changed")), "authenticated")):
+            with self.subTest(message=message), patch.object(b.g, "load_checkpoint", return_value=(bad_source, bad_cfg, bad_manifest)):
+                with self.assertRaisesRegex(ValueError, message):
+                    w._learner(b, config("train", variant=1), contract, checkpoint)
+        with patch.object(b.g, "load_checkpoint", return_value=(source, cfg, manifest)), \
+                patch.object(b.g, "infer", side_effect=lambda policy, obs, config: np.full((8, 26), config.initial_std)):
+            with self.assertRaisesRegex(ValueError, "changed deterministic actor"):
+                w._learner(b, config("train", variant=1), contract, checkpoint)
+
+    def test_unknown_checkpoint_profiles_and_671_initialization_rejected_before_backend(self):
+        result, bank = self.qualify(interface="posture_rates")
+        contract = w.binding(self.envs[0], result["binding"])
+        profile = w._ppo_profile(3)
+        invalid = [dict(profile, **{field: value}) for field, value in (("initial_std", .3),
+            ("entropy_coefficient", .01), ("learning_rate", .001), ("actor_mean_bound", 0.), ("epochs", 3), ("unknown", 1))]
+        for index, cfg in enumerate(invalid):
+            manifest = dict(config=cfg, contracts=contract, curriculum=dict(teacher_free=True, trained_geometry_ids=[]))
+            identity = "unknown-profile-"+str(index)
+            self.supervisor.producer(identity, "train", {"checkpoint/manifest.json": manifest, "checkpoint/state.npz": b"fake"})
+            for variant in (0, 1):
+                with self.subTest(config=cfg, variant=variant), self.assertRaisesRegex(ValueError, "known movement PPO"):
+                    w.run(config("train", bank_job="qualified", movement_action="posture_rates", updates=1,
+                        checkpoint_job=identity, checkpoint="checkpoint", variant=variant), self.budget, self.root, self.supervisor)
+        identity = self.checkpoint(contract, size=671)
+        with self.assertRaisesRegex(ValueError, "718-feature"):
+            w.run(config("train", bank_job="qualified", movement_action="posture_rates", updates=1,
+                checkpoint_job=identity, checkpoint="checkpoint-0000000001", variant=1), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(len(self.envs), 1)
 
     def test_short_stable_window_missing_source_or_motionless_acquisition_cannot_qualify(self):
         result, bank = self.qualify()
@@ -1362,6 +1519,120 @@ class MovementWorkerTests(unittest.TestCase):
                 self.assertEqual(row["unload_success"], physical and success and objective == "unload")
                 self.assertEqual(row["redistribution_success"], physical and success and objective == "redistribution")
                 self.assertEqual(row["failure"], 14)
+
+
+class MovementInitializationCpuTests(unittest.TestCase):
+    def test_real_jax_actor_only_initialization_and_both_exact_resume_profiles(self):
+        if importlib.util.find_spec("jax") is None or importlib.util.find_spec("optax") is None:
+            self.skipTest("CPU initialization math requires JAX and Optax")
+        code = r'''
+            import builtins, importlib.util, os, sys
+            from pathlib import Path
+            from types import SimpleNamespace
+            from unittest.mock import patch
+            os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
+            original_import = builtins.__import__
+            def no_engines(name, *args, **kwargs):
+                if name.split('.')[0] in ('boulder_v1', 'mujoco', 'warp', 'torch', 'cuda', 'nvidia') or name.startswith('jax_plugins.'):
+                    raise AssertionError('CPU initialization crossed engine/plugin boundary: '+name)
+                return original_import(name, *args, **kwargs)
+            builtins.__import__ = no_engines
+            import jax
+            from jax._src import xla_bridge
+            patch.object(xla_bridge, 'discover_pjrt_plugins', return_value=None).start()
+            import jax.numpy as jp
+            import numpy as np
+            import optax
+            assert jax.default_backend() == 'cpu'
+            spec = importlib.util.spec_from_file_location('movement_learning_cpu', Path.cwd()/'src/boulder_v1/gpu_learning.py')
+            g = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = g
+            spec.loader.exec_module(g)
+            from scripts import movement_preparation_worker as w
+            b = SimpleNamespace(jax=jax, jp=jp, g=g)
+            root = Path(os.environ['MOVEMENT_INITIALIZATION_TEST_TMP'])
+            probe = jp.asarray(np.linspace(-1., 1., 8*718, dtype=np.float32).reshape(8, 718))
+            def same(a, b):
+                assert jax.tree.structure(a) == jax.tree.structure(b)
+                for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True):
+                    np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+            def frozen(path, manifest):
+                return (path, dict(policy_job='synthetic-only', checkpoint=path.name,
+                    state_sha256=g._sha(path/'state.npz'), checkpoint_manifest_sha256=g._sha(path/'manifest.json')), manifest)
+            for active in (3, 26):
+                contract = dict(model_abi=dict(family=w.FAMILY, nq=32, nv=31, nu=25),
+                    observation=dict(id='synthetic_movement718', size=718),
+                    action=dict(id=w.ABI, interface='posture_rates' if active == 3 else 'motor_rates', size=26, active_actions=active),
+                    profile='baseline', environment=dict(physical_fixture='synthetic_only_no_engine'))
+                cfg = g.PPOConfig(**w._ppo_profile(active))
+                old = g.init_learner(718, seed=0, config=cfg)
+                params = dict(old.params, actor=dict(old.params['actor'], b=jp.linspace(-.1, .1, 26)),
+                    critic=jax.tree.map(lambda x: x+2., old.params['critic']), log_std=jp.full(26, -3.))
+                old = old._replace(params=params, stats=g.update_stats(old.stats, probe), key=jax.random.PRNGKey(99),
+                    opt_state=jax.tree.map(lambda x: jp.ones_like(x)*5, old.opt_state),
+                    step=jp.asarray(568), accepted=jp.asarray(562), rejected=jp.asarray(6), rollouts=jp.asarray(142),
+                    environment_transitions=jp.asarray(290816), simulated_seconds=jp.asarray(5816.32))
+                history = dict(teacher_free=True, stage=w.FAMILY, trained_geometry_ids=['source-only'],
+                    qualification_history=[dict(scope='synthetic-provenance-only')], jobs=['source-job'])
+                path = root/('baseline-'+str(active))
+                manifest = g.save_checkpoint(path, old, config=cfg, contracts=contract, curriculum=history)
+                checkpoint = frozen(path, manifest)
+                resumed, resume_cfg, resume_history = w._learner(b, dict(seed=7, variant=0), contract, checkpoint)
+                same(resumed, old)
+                assert resume_cfg == cfg and resume_history == history
+                learner, new_cfg, current = w._learner(b, dict(seed=7, variant=1), contract, checkpoint)
+                fresh = g.init_learner(718, seed=7, config=new_cfg)
+                assert new_cfg == g.PPOConfig(**w._ppo_profile(active, exploration=True))
+                same(learner.params['hidden'], old.params['hidden'])
+                same(learner.params['actor'], old.params['actor'])
+                same(learner.stats, old.stats)
+                same(learner.params['critic'], fresh.params['critic'])
+                same(learner.params['log_std'], fresh.params['log_std'])
+                same(learner.key, fresh.key)
+                same(learner.opt_state, g.optimizer(new_cfg).init(learner.params))
+                for name in ('step', 'accepted', 'rejected', 'rollouts', 'environment_transitions',
+                        'simulated_seconds', 'bc_attempts', 'bc_accepted', 'bc_samples'):
+                    assert float(getattr(learner, name)) == 0., name
+                np.testing.assert_allclose(np.exp(learner.params['log_std']), .5)
+                old_mean = g.actor_critic(old.params, g.normalize(old.stats, probe), cfg.actor_mean_bound)[0]
+                new_mean = g.actor_critic(learner.params, g.normalize(learner.stats, probe), new_cfg.actor_mean_bound)[0]
+                same(old_mean, new_mean)
+                same(g.infer(old, probe, config=cfg), g.infer(learner, probe, config=new_cfg))
+                assert current['jobs'] == current['trained_geometry_ids'] == current['qualification_history'] == []
+                record = current['parameter_initialization']
+                assert record['status'] == 'PARAMETER_INITIALIZATION_NOT_RESUME'
+                assert record['source_curriculum_provenance'] == history
+                assert record['inherited_interactions'] == 0 and record['deterministic_actor_mean_preserved']
+                assert w._exposed_geometry(dict(curriculum=current), dict(layout=dict(partition='validation', geometry_id='source-only')))
+                learner = learner._replace(step=jp.asarray(4), accepted=jp.asarray(4), rollouts=jp.asarray(1),
+                    environment_transitions=jp.asarray(2048), simulated_seconds=jp.asarray(409.6))
+                path = root/('exploration-'+str(active))
+                manifest = g.save_checkpoint(path, learner, config=new_cfg, contracts=contract, curriculum=current)
+                continued, continued_cfg, continued_history = w._learner(b, dict(seed=7, variant=0), contract, frozen(path, manifest))
+                same(continued, learner)
+                assert continued_cfg == new_cfg and continued_history == current
+                assert int(continued.environment_transitions) == 2048 and int(continued.rollouts) == 1
+                bad = old._replace(bc_accepted=jp.asarray(1))
+                path = root/('bc-counter-'+str(active))
+                manifest = g.save_checkpoint(path, bad, config=cfg, contracts=contract, curriculum=history)
+                try:
+                    w._learner(b, dict(seed=7, variant=1), contract, frozen(path, manifest))
+                except ValueError as error:
+                    assert 'BC is forbidden' in str(error)
+                else:
+                    raise AssertionError('Nonzero BC counters must reject initialization')
+                assert int(old.environment_transitions) == 290816 and int(old.step) == 568
+            assert not any(name.split('.')[0] in ('boulder_v1', 'mujoco', 'warp', 'torch', 'nvidia', 'cuda')
+                or name.startswith('jax_plugins.') for name in sys.modules)
+            print('Real CPU-JAX initialization and exact resumes passed')
+        '''
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+            result = subprocess.run([sys.executable, "-B", "-c", textwrap.dedent(code)], cwd=ROOT,
+                env=dict(os.environ, JAX_PLATFORMS="cpu", CUDA_VISIBLE_DEVICES="", JAX_ENABLE_X64="false",
+                    XLA_PYTHON_CLIENT_PREALLOCATE="false", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+                    JAX_COMPILATION_CACHE_DIR=str(Path(directory) / "jax-cache"),
+                    MOVEMENT_INITIALIZATION_TEST_TMP=directory), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
 
 
 if __name__ == "__main__":

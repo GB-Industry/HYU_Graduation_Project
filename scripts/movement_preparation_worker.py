@@ -184,6 +184,8 @@ def _checkpoint(c, supervisor, spec):
             or cfg.get("mode") != "scratch" or cfg.get("active_actions") != action["active_actions"]
             or manifest.get("curriculum", {}).get("teacher_free") is not True):
         raise ValueError("Require an exact new 718-feature teacher-free checkpoint; no 671/715 reinterpretation")
+    if cfg not in (_ppo_profile(action["active_actions"]), _ppo_profile(action["active_actions"], exploration=True)):
+        raise ValueError("Require an exact known movement PPO baseline/exploration profile")
     return path, frozen, manifest
 
 
@@ -418,8 +420,7 @@ def _catalog_trials(b, c, bank, batches, spec, qualification, checkpoint, budget
                     learner, cfg, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
                     if int(learner.bc_attempts) or cfg.mode != "scratch" or cfg.active_actions != env.active_actions:
                         raise ValueError("Frozen policy must be exact and teacher-free")
-                    if (bank["layout"]["partition"] != "train"
-                            and bank["layout"]["geometry_id"] in manifest["curriculum"]["trained_geometry_ids"]):
+                    if _exposed_geometry(manifest, bank):
                         raise ValueError("Heldout geometry was exposed during training")
             elif current != contract:
                 raise ValueError("Movement catalog batch contract changed")
@@ -511,20 +512,81 @@ def _qualification(spec, bank, trials, controller, require_gate=False):
         quality_scope="phase_and_whole_measurements_only_no_unmatched_ranking")
 
 
+def _ppo_profile(active, *, exploration=False):
+    if type(active) is not int or active not in (3, 26):
+        raise ValueError("Movement PPO requires 3 or 26 active actions")
+    return dict(mode="scratch", learning_rate=.0002, initial_std=.5 if exploration else .4 if active == 26 else .2,
+        clip_ratio=.2, value_coefficient=.5, entropy_coefficient=.01 if exploration else .001,
+        max_grad_norm=.5, max_kl=.02, gamma=.999, gae_lambda=.995, discount_dt=.02, residual_scale=.1,
+        epochs=2, minibatches=2, actor_mean_bound=2., active_actions=active)
+
+
+def _exposed_geometry(manifest, bank):
+    history = manifest["curriculum"]
+    exposed = set(history["trained_geometry_ids"]) | set(history.get("parameter_initialization", {}).get("source_exposed_geometry_ids", []))
+    return bank["layout"]["partition"] != "train" and bank["layout"]["geometry_id"] in exposed
+
+
+def _learner(b, c, contract, checkpoint):
+    """Exact resume or explicit same-contract parameter initialization, never BC."""
+    variant = c.get("variant", 0)
+    if type(variant) is not int or variant not in (0, 1):
+        raise ValueError("Movement learner supports only exact resume or variant=1 initialization")
+    active = contract["action"]["active_actions"]
+    if (contract["observation"]["size"] != 718 or contract["model_abi"]["family"] != FAMILY
+            or contract["action"]["size"] != 26):
+        raise ValueError("Parameter initialization/resume requires the exact 718-feature movement ABI")
+    cfg = b.g.PPOConfig(**_ppo_profile(active, exploration=variant == 1))
+    history = dict(teacher_free=True, stage=FAMILY, qualification_history=[], trained_geometry_ids=[], jobs=[])
+    if checkpoint is None:
+        return b.g.init_learner(718, seed=c["seed"], config=cfg), cfg, history
+    old, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
+    declared = manifest.get("config", {})
+    if (manifest != checkpoint[2] or manifest.get("contracts") != contract
+            or declared not in (_ppo_profile(active), _ppo_profile(active, exploration=True))
+            or restored != b.g.PPOConfig(**declared)
+            or any(int(getattr(old, name)) for name in old._fields if name.startswith("bc_"))
+            or manifest.get("curriculum", {}).get("teacher_free") is not True):
+        raise ValueError("Resume/initialization requires exact authenticated teacher-free contract and known PPO profile; BC is forbidden")
+    if not variant:
+        return old, restored, deepcopy(manifest["curriculum"])
+    fresh = b.g.init_learner(718, seed=c["seed"], config=cfg)
+    params = dict(fresh.params, hidden=old.params["hidden"], actor=old.params["actor"])
+    learner = fresh._replace(params=params, stats=old.stats, opt_state=b.g.optimizer(cfg).init(params))
+    for name in ("hidden", "actor"):
+        if not all(np.array_equal(np.asarray(a), np.asarray(v)) for a, v in zip(
+                b.jax.tree.leaves(old.params[name]), b.jax.tree.leaves(learner.params[name]), strict=True)):
+            raise ValueError("Parameter initialization changed actor parameters")
+    if (not all(np.array_equal(np.asarray(a), np.asarray(v)) for a, v in zip(
+            b.jax.tree.leaves(old.stats), b.jax.tree.leaves(learner.stats), strict=True))
+            or not all(np.asarray(value).dtype.kind in "bifuc" and np.isfinite(np.asarray(value)).all()
+                for value in b.jax.tree.leaves(learner))):
+        raise ValueError("Nonfinite or changed parameter-initialization statistics/state")
+    observations = np.linspace(-1., 1., 8*718, dtype=np.float32).reshape(8, 718)
+    before = np.asarray(b.g.infer(old, b.jp.asarray(observations), config=restored))
+    after = np.asarray(b.g.infer(learner, b.jp.asarray(observations), config=cfg))
+    if (before.shape != (8, 26) or after.shape != before.shape or not np.isfinite(before).all()
+            or not np.isfinite(after).all() or not np.array_equal(before, after)):
+        raise ValueError("Parameter initialization changed deterministic actor means/actions")
+    source_history = manifest["curriculum"]
+    exposed = set(source_history["trained_geometry_ids"]) | set(
+        source_history.get("parameter_initialization", {}).get("source_exposed_geometry_ids", []))
+    history["parameter_initialization"] = dict(status="PARAMETER_INITIALIZATION_NOT_RESUME", qualified_resume=False,
+        source=deepcopy(checkpoint[1]), source_checkpoint=str(checkpoint[0]), source_manifest_config=deepcopy(declared),
+        source_curriculum_provenance=deepcopy(source_history), source_exposed_geometry_ids=sorted(exposed),
+        copied=["hidden", "actor", "observation_stats"],
+        reset=["critic", "log_std", "optimizer", "RNG", "all_training_and_BC_counters"],
+        inherited_interactions=0, teacher_targets=False, trajectory_labels=False,
+        actor_parameters_and_stats_exact=True, deterministic_actor_mean_preserved=True,
+        deterministic_action_probe=dict(shape=[8, 718], bounds=[-1., 1.],
+            observations_sha256=_legacy()._digest(observations.tolist()), exact_equal=True))
+    return learner, cfg, history
+
+
 def _train(b, env, c, budget, output, contract, qualification, checkpoint):
     from scripts.rest_worker import headroom, PolicyPeriod
     legacy = _legacy()
-    cfg = b.g.PPOConfig(mode="scratch", learning_rate=c["policy_lr"],
-        initial_std=.4 if env.active_actions == 26 else .2, epochs=2, minibatches=2,
-        gamma=.999, gae_lambda=.995, active_actions=env.active_actions, entropy_coefficient=.001)
-    if checkpoint is None:
-        learner = b.g.init_learner(env.observation_size, seed=c["seed"], config=cfg)
-        history = dict(teacher_free=True, stage=FAMILY, qualification_history=[], trained_geometry_ids=[], jobs=[])
-    else:
-        learner, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
-        if restored != cfg:
-            raise ValueError("Resume requires exact teacher-free configuration")
-        history = deepcopy(manifest["curriculum"])
+    learner, cfg, history = _learner(b, c, contract, checkpoint)
     if int(learner.bc_attempts):
         raise ValueError("BC/teacher state is forbidden")
     history["qualification_history"].append(dict(bank_job=c["bank_job"], binding=qualification["binding"],
@@ -584,7 +646,9 @@ def run(c, budget, output, supervisor):
     operation = c.get("operation")
     if operation not in OPERATIONS:
         raise NotImplementedError("New 718 movement ABI requires dedicated Native/export/select/video adapters; never reinterpret 671")
-    if (c.get("mode") != OPERATIONS[operation] or c.get("variant", 0)
+    variant = c.get("variant", 0)
+    if (c.get("mode") != OPERATIONS[operation] or type(variant) is not int
+            or variant not in ((0, 1) if operation == "train" else (0,))
             or c.get("action_scale", 1.) != 1. or c.get("reward_variant", "rest") != "rest"):
         raise ValueError("Movement operation/mode mismatch or forbidden parameter transfer")
     budget.check()
@@ -642,7 +706,7 @@ def run(c, budget, output, supervisor):
             learner, cfg, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
             if int(learner.bc_attempts) or cfg.mode != "scratch" or cfg.active_actions != env.active_actions:
                 raise ValueError("Frozen policy must be exact and teacher-free")
-            if bank["layout"]["partition"] != "train" and bank["layout"]["geometry_id"] in manifest["curriculum"]["trained_geometry_ids"]:
+            if _exposed_geometry(manifest, bank):
                 raise ValueError("Heldout geometry was exposed during training")
         policies = {} if operation == "validate" else {"ppo": lambda state: b.g.infer(learner, state.obs, config=cfg)}
         trials = _trials(b, env, c, budget, output, policies)
