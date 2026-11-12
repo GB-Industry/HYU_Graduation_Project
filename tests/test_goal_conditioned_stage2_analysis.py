@@ -5,6 +5,7 @@ Run: PYTHONDONTWRITEBYTECODE=1 python -B tests/test_goal_conditioned_stage2_anal
 import ast
 import builtins
 import contextlib
+from copy import deepcopy
 import csv
 import hashlib
 import io
@@ -168,12 +169,12 @@ class FakeAccount:
         self.seal(job, "result.json", dict(complete=True, actual_resources=actual))
         return job
 
-    def checkpoint(self, job, name, values, *, object_array=False):
+    def checkpoint(self, job, name, values, *, object_array=False, contracts=None, curriculum=None, config=None):
         data, inventory = npz_bytes(values, object_array=object_array)
         self.seal(job, name + "/state.npz", data)
-        self.seal(job, name + "/manifest.json", dict(schema="boulder_gpu_learner_v1", contracts=CONTRACT,
-            arrays=inventory, state_sha256=hashlib.sha256(data).hexdigest(), config=dict(mode="scratch", active_actions=3),
-            dynamics_state_saved=False, curriculum=dict(teacher_free=True, stage=a.FAMILY, jobs=[job["id"]])))
+        self.seal(job, name + "/manifest.json", dict(schema="boulder_gpu_learner_v1", contracts=contracts or CONTRACT,
+            arrays=inventory, state_sha256=hashlib.sha256(data).hexdigest(), config=config or dict(mode="scratch", active_actions=3),
+            dynamics_state_saved=False, curriculum=curriculum or dict(teacher_free=True, stage=a.FAMILY, jobs=[job["id"]])))
         return dict(policy_job=job["id"], checkpoint=name, state_sha256=hashlib.sha256(data).hexdigest(),
             checkpoint_manifest_sha256=job["details"]["files"][name + "/manifest.json"])
 
@@ -195,6 +196,83 @@ class FakeAccount:
             retained_checkpoint_RL_transitions=256, BC_attempts=0, actual_resources=actual)
         self.seal(job, "result.json", result)
         return job, reference, values
+
+    def initialized_training(self, variant=2):
+        source_contract = deepcopy(CONTRACT)
+        source_contract["observation"]["id"] = "movement_preparation_observation_v1"
+        source_contract["environment"] = dict(original_physical_limits=True,
+            reward_spec=dict(id="movement_preparation_task_reward_v1", valid_support_per_s=1.,
+                measured_force_progress_per_s=2., preparation_ready_per_s=1., attained_per_s=6., physical_failure_base=100.,
+                physical_failure_remaining_per_s=50., task_miss=10., learning_reward_scale=.02,
+                quality_costs="report_only_no_universal_penalties"),
+            controller=dict(id=a.ABI, revision=1, action_interface="posture_rates", active_actions=3,
+                actor_to_world="identity_hinge_rates_or_signed_world_primitive_no_foot_side_transform",
+                command_frame="physical_world_no_supportward_requirement", archived_controller_detail="preserve_exactly"))
+        target_contract = deepcopy(source_contract)
+        for contract in ([target_contract] if variant == 2 else [source_contract, target_contract] if variant == 3 else []):
+            contract["observation"]["id"] = "movement_preparation_canonical_lf_observation_v2"
+            contract["action"]["id"] = a.CANONICAL_ABI
+            contract["environment"]["controller"].update(id=a.CANONICAL_ABI, revision=2,
+                canonical_input="LF", command_frame="canonical_LF_actor_to_physical_world_once",
+                actor_to_world="LF_identity_RF_negate_channel_0_signed_world_X_channels_1_2_unchanged_3_26_ignored",
+                source_observation_version="movement_preparation_observation_v1",
+                observation_reflection=dict(source_observation_version="movement_preparation_observation_v1",
+                    canonical_target="LF", physical_state_unchanged=True))
+        if variant == 3:
+            target_contract["environment"]["reward_spec"] = dict(id="movement_preparation_progress_reward_v2",
+                valid_support_per_s=1., preparation_ready_per_s=1., attained_per_s=20., measured_force_potential_gain=30.,
+                potential_discount_per_0_02s=.999, physical_failure_base=100., physical_failure_remaining_per_s=0.,
+                task_miss=10., learning_reward_scale=.02, quality_costs="report_only_no_universal_penalties")
+        actual = ZERO | dict(optimizer_updates=568, policy_decisions=290816)
+        source_job = self.job("source", "gpu_train", actual=actual, operation="train", variant=0)
+        source_values = dict(step=568, accepted=562, rejected=6, rollouts=142, environment_transitions=290816,
+            simulated_seconds=5816.32, bc_attempts=0, bc_accepted=0, bc_samples=0)
+        source_history = dict(teacher_free=True, stage=a.FAMILY, jobs=[source_job["id"]],
+            trained_geometry_ids=["source-geometry"], qualification_history=[])
+        source_ref = self.checkpoint(source_job, "checkpoint-0000000142", source_values,
+            contracts=source_contract, curriculum=source_history)
+        rows = [dict(cycle=i, metrics=dict(optimizer_attempted=4, optimizer_accepted=3 if i < 6 else 4,
+            optimizer_rejected=1 if i < 6 else 0, environment_transitions=2048)) for i in range(142)]
+        self.seal(source_job, "metrics.jsonl", ("\n".join(json.dumps(r) for r in rows)+"\n").encode())
+        self.seal(source_job, "result.json", dict(contracts=source_contract, final_checkpoint=source_ref["checkpoint"],
+            completed_updates=142, PPO_optimizer_attempts=568, RL_transitions=290816,
+            retained_checkpoint_RL_transitions=290816, BC_attempts=0, teacher_targets=False, imitation=False, actual_resources=actual))
+        actual = ZERO | dict(optimizer_updates=8, policy_decisions=256)
+        config = dict(operation="train", variant=variant, checkpoint_job=source_job["id"], checkpoint=source_ref["checkpoint"])
+        if variant in (2, 3):
+            config["movement_frame"] = "canonical_LF_v2"
+        if variant == 3:
+            config["movement_reward"] = "progress_v2"
+        job = self.job("initialized", "gpu_train", actual=actual, **config)
+        record = dict(status="PARAMETER_INITIALIZATION_NOT_RESUME", qualified_resume=False,
+            source=deepcopy(source_ref), source_checkpoint=str(self.account / source_job["id"] / source_ref["checkpoint"]),
+            source_manifest_config=dict(mode="scratch", active_actions=3), source_curriculum_provenance=deepcopy(source_history),
+            source_exposed_geometry_ids=["source-geometry"], copied=["hidden", "actor", "observation_stats"],
+            reset=["critic", "log_std", "optimizer", "RNG", "all_training_and_BC_counters"], inherited_interactions=0,
+            teacher_targets=False, trajectory_labels=False, actor_parameters_and_stats_exact=True,
+            deterministic_actor_mean_preserved=True, deterministic_action_probe=dict(shape=[8, 718], bounds=[-1., 1.],
+                observations_sha256="f"*64, exact_equal=True))
+        if variant == 2:
+            record.update(frame_from="physical_world", frame_to="canonical_LF_v2")
+            record["deterministic_action_probe"]["frame"] = "LF_raw_full_718"
+        elif variant == 3:
+            record.update(reward_from="v1", reward_to="progress_v2",
+                reward_spec_from=deepcopy(source_contract["environment"]["reward_spec"]),
+                reward_spec_to=deepcopy(target_contract["environment"]["reward_spec"]))
+            record["deterministic_action_probe"].update(frame="canonical_LF_v2", feet=["LF", "RF"])
+        history = dict(teacher_free=True, stage=a.FAMILY, jobs=[job["id"]], trained_geometry_ids=["target-geometry"],
+            qualification_history=[], parameter_initialization=record)
+        values = dict(step=8, accepted=8, rejected=0, rollouts=2, environment_transitions=256,
+            simulated_seconds=51.2, bc_attempts=0, bc_accepted=0, bc_samples=0)
+        ref = self.checkpoint(job, "checkpoint-0000000002", values, contracts=target_contract, curriculum=history,
+            config=dict(mode="scratch", active_actions=3, initial_std=.5))
+        rows = [dict(cycle=i, metrics=dict(optimizer_attempted=4, optimizer_accepted=4,
+            optimizer_rejected=0, environment_transitions=128)) for i in range(2)]
+        self.seal(job, "metrics.jsonl", ("\n".join(json.dumps(r) for r in rows)+"\n").encode())
+        self.seal(job, "result.json", dict(contracts=target_contract, final_checkpoint=ref["checkpoint"], completed_updates=2,
+            PPO_optimizer_attempts=8, RL_transitions=256, retained_checkpoint_RL_transitions=256,
+            BC_attempts=0, teacher_targets=False, imitation=False, actual_resources=actual))
+        return (source_job, source_ref, source_values), (job, ref, values)
 
     def qualification(self, *, missing=False):
         goals = [GOAL, "d"*64]
@@ -364,6 +442,120 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["training"][1]["checkpoint_delta"]["step"], 8)
         self.assertEqual(len(report["training_curves"]), 4)
         self.assertEqual(report["evaluation_episodes"], [])
+
+    def test_variant_two_canonical_initialization_uses_verified_zero_not_source_562_6(self):
+        source, initialized = self.fake.initialized_training(variant=2)
+        before = self.snapshot()
+        with self.read_guard():
+            report = self.analyze()
+        self.assertEqual(before, self.snapshot())
+        own = report["training"][1]
+        self.assertEqual(own["checkpoint_delta"], initialized[2])
+        self.assertEqual((own["PPO_accepted"], own["PPO_rejected"]), (8, 0))
+        self.assertEqual(own["counter_baseline"], "verified_parameter_initialization_zero")
+        self.assertIsNone(own["resume"])
+        self.assertEqual(own["parameter_initialization"]["source"], source[1])
+        for key, total in (("PPO_accepted", 570), ("PPO_rejected", 6), ("PPO_optimizer_attempts", 576),
+                ("completed_updates", 144), ("RL_transitions", 291072), ("BC_attempts", 0)):
+            self.assertEqual(report["training_totals"][key]["total"], total)
+
+    def test_variant_one_same_contract_reset_profile_excludes_source_counters(self):
+        self.fake.initialized_training(variant=1)
+        report = self.analyze()
+        self.assertEqual(report["training"][1]["checkpoint_delta"]["rejected"], 0)
+        self.assertEqual(report["training_totals"]["PPO_optimizer_attempts"]["total"], 576)
+
+    def test_canonical_reset_counters_can_be_read_from_npz_without_metrics(self):
+        _, (job, _, _) = self.fake.initialized_training(variant=2)
+        job["details"]["files"].pop("metrics.jsonl")
+        self.fake.save(job)
+        report = self.analyze()
+        own = report["training"][1]
+        self.assertIsNone(own["recorded_cycles"])
+        self.assertEqual(own["checkpoint_delta"]["environment_transitions"], 256)
+        self.assertEqual((own["PPO_accepted"], own["PPO_rejected"]), (8, 0))
+        self.assertEqual(report["training_totals"]["PPO_accepted"]["total"], 570)
+
+    def test_future_variant_three_reward_only_reset_uses_exact_sealed_canonical_controller(self):
+        _, initialized = self.fake.initialized_training(variant=3)
+        report = self.analyze()
+        self.assertEqual(report["training"][1]["PPO_accepted"], 8)
+        manifest = report["checkpoints"][1]["manifest"]
+        self.assertEqual(manifest["contracts"]["environment"]["reward_spec"]["id"], "movement_preparation_progress_reward_v2")
+        self.assertEqual(manifest["contracts"]["environment"]["controller"]["archived_controller_detail"], "preserve_exactly")
+        job, ref, _ = initialized
+        manifest["contracts"]["environment"]["controller"]["archived_controller_detail"] = "changed"
+        self.fake.seal(job, ref["checkpoint"] + "/manifest.json", manifest)
+        result = a.read_json(self.fake.account / job["id"] / "result.json")
+        result["contracts"] = manifest["contracts"]
+        self.fake.seal(job, "result.json", result)
+        with self.assertRaisesRegex(a.AuditError, "exact canonical source and reward-only"):
+            self.analyze()
+
+    def test_future_variant_three_requires_explicit_bound_reward_provenance(self):
+        _, (job, ref, _) = self.fake.initialized_training(variant=3)
+        manifest = a.read_json(self.fake.account / job["id"] / ref["checkpoint"] / "manifest.json")
+        for key, value in (("reward_from", "unknown"), ("reward_to", "unknown"),
+                ("reward_spec_from", {}), ("reward_spec_to", {})):
+            with self.subTest(key=key):
+                bad = deepcopy(manifest)
+                bad["curriculum"]["parameter_initialization"][key] = value
+                self.fake.seal(job, ref["checkpoint"] + "/manifest.json", bad)
+                with self.assertRaisesRegex(a.AuditError, "exact canonical source and reward-only"):
+                    self.analyze()
+        self.fake.seal(job, ref["checkpoint"] + "/manifest.json", manifest)
+        job["config"].pop("movement_reward")
+        self.fake.save(job)
+        with self.assertRaisesRegex(a.AuditError, "exact canonical source and reward-only"):
+            self.analyze()
+
+    def test_variant_zero_after_initialization_is_resume_not_another_counter_reset(self):
+        _, initialized = self.fake.initialized_training(variant=2)
+        job, ref, values = self.fake.training("resume", resume=initialized)
+        initial_manifest = a.read_json(self.fake.account / initialized[0]["id"] / initialized[1]["checkpoint"] / "manifest.json")
+        history = deepcopy(initial_manifest["curriculum"])
+        history["jobs"].append(job["id"])
+        self.fake.checkpoint(job, ref["checkpoint"], values, contracts=initial_manifest["contracts"],
+            curriculum=history, config=initial_manifest["config"])
+        result = a.read_json(self.fake.account / job["id"] / "result.json")
+        result["contracts"] = initial_manifest["contracts"]
+        self.fake.seal(job, "result.json", result)
+        report = self.analyze()
+        own = report["training"][-1]
+        self.assertEqual(own["counter_baseline"], "sealed_source_delta")
+        self.assertIsNone(own["parameter_initialization"])
+        self.assertEqual(own["resume"], initialized[1])
+        self.assertEqual((own["PPO_accepted"], own["PPO_rejected"]), (5, 3))
+        self.assertEqual(report["training_totals"]["PPO_optimizer_attempts"]["total"], 584)
+        self.assertEqual(report["training_totals"]["PPO_accepted"]["total"], 575)
+
+    def test_parameter_initialization_requires_complete_authenticated_reset_provenance(self):
+        _, (job, ref, _) = self.fake.initialized_training()
+        manifest = a.read_json(self.fake.account / job["id"] / ref["checkpoint"] / "manifest.json")
+        changes = (
+            ("source", dict(policy_job="source", checkpoint="checkpoint-0000000142", state_sha256="0"*64,
+                checkpoint_manifest_sha256="0"*64)),
+            ("status", "RESUME"), ("qualified_resume", True), ("inherited_interactions", 12),
+            ("inherited_interactions", False), ("reset", ["critic", "optimizer"]), ("copied", ["actor"]),
+            ("source_manifest_config", dict(mode="bc_initialized")), ("source_curriculum_provenance", {}),
+            ("source_checkpoint", "/unbound/checkpoint"), ("source_exposed_geometry_ids", []),
+            ("teacher_targets", True), ("trajectory_labels", True), ("actor_parameters_and_stats_exact", False),
+            ("deterministic_actor_mean_preserved", False), ("frame_from", "canonical_LF_v2"))
+        for key, value in changes:
+            with self.subTest(key=key, value=value):
+                bad = deepcopy(manifest)
+                bad["curriculum"]["parameter_initialization"][key] = value
+                self.fake.seal(job, ref["checkpoint"] + "/manifest.json", bad)
+                with self.assertRaises(a.AuditError):
+                    self.analyze()
+
+    def test_negative_normal_resume_delta_is_still_rejected(self):
+        first = self.fake.training()
+        job, ref, values = self.fake.training("resume", resume=first)
+        values.update(step=8, accepted=8, rejected=0)
+        self.fake.checkpoint(job, ref["checkpoint"], values)
+        with self.assertRaisesRegex(a.AuditError, "Invalid nonnegative checkpoint counter delta rejected"):
+            self.analyze()
 
     def test_dropped_proposal_charges_not_fabricated_as_rejected(self):
         self.fake.training(dropped=4)

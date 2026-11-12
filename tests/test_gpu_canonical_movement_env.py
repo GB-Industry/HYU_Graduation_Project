@@ -17,7 +17,7 @@ from boulder_v1.gpu_canonical_movement_env import (GpuCanonicalMovementEnv, ABI,
     OBSERVATION_VERSION, OBSERVATION_SIZE, SOURCE_OBSERVATION_VERSION, REWARD_VERSION)
 from boulder_v1.gpu_env import GpuClimbingEnv, motor_reference
 from boulder_v1.gpu_movement_preparation_env import GpuMovementPreparationEnv, PhysicalController
-from boulder_v1.movement_preparation import goal_arrays
+from boulder_v1.movement_preparation import goal_arrays, movement_reward_spec
 from boulder_v1.movement_symmetry import canonicalize_observation
 from boulder_v1.weight_shift_posture import MOTOR_NAMES
 from tests import test_gpu_movement_preparation_env as physical
@@ -31,8 +31,8 @@ class CanonicalMovementEnvironmentTests(unittest.TestCase):
     advance = physical.MovementEnvironmentTests.advance
     target_load = physical.MovementEnvironmentTests.target_load
 
-    def fixture(self, interface="motor_rates"):
-        original, state, sample = physical.MovementEnvironmentTests().fixture(interface=interface)
+    def fixture(self, interface="motor_rates", reward_profile="v1"):
+        original, state, sample = physical.MovementEnvironmentTests().fixture(interface=interface, reward_profile=reward_profile)
         env = object.__new__(GpuCanonicalMovementEnv)
         env.__dict__.update(original.__dict__)
         env._canonical_ready = True
@@ -103,8 +103,12 @@ class CanonicalMovementEnvironmentTests(unittest.TestCase):
             owner.contracts = dict(controller=dict(foot_tracking=dict(enabled=True)), source_contract="unchanged")
             owner.identity = dict(source_identity="unchanged")
         with patch.object(PhysicalController, "__init__", parent):
-            for interface, active in (("motor_rates", 26), ("posture_rates", 3), ("posture_goals", 3)):
-                env = GpuCanonicalMovementEnv(nworld=2, goals=[physical.goal()], action_interface=interface, train_only=True)
+            for interface, active, profile in (("motor_rates", 26, "v1"), ("posture_rates", 3, "v1"),
+                    ("posture_goals", 3, "v1"), ("motor_rates", 26, "progress_v2"),
+                    ("posture_rates", 3, "progress_v2"), ("posture_goals", 3, "progress_v2")):
+                env = GpuCanonicalMovementEnv(nworld=2, goals=[physical.goal()], action_interface=interface, train_only=True,
+                    **({} if profile == "v1" else dict(reward_profile=profile)))
+                spec = movement_reward_spec(profile)
                 self.assertTrue(env._canonical_ready)
                 self.assertEqual(env.observation_size, OBSERVATION_SIZE)
                 self.assertEqual(env.active_actions, active)
@@ -119,8 +123,13 @@ class CanonicalMovementEnvironmentTests(unittest.TestCase):
                     self.assertEqual(metadata["observation_frame"], "canonical_LF_policy_physical_state_unchanged")
                 self.assertEqual(env.identity["stance_abi"], ABI)
                 self.assertEqual(env.identity["stance_observation_version"], OBSERVATION_VERSION)
-                self.assertEqual(env.identity["stance_reward_version"], REWARD_VERSION)
-                self.assertEqual(env.reward_spec["id"], REWARD_VERSION)
+                self.assertEqual(env.identity["stance_reward_version"], spec["id"])
+                self.assertEqual(env.reward_spec["id"], spec["id"])
+                self.assertEqual(env.contracts["reward_spec"], spec)
+                self.assertEqual(env.identity["reward_spec"], spec)
+                self.assertEqual(env.movement_reward_spec, spec)
+                if profile == "v1":
+                    self.assertEqual(spec["id"], REWARD_VERSION)
                 self.assertEqual(env.contracts["source_contract"], "unchanged")
                 self.assertEqual(env.identity["source_identity"], "unchanged")
                 descriptor = env.contracts["controller"]
@@ -143,6 +152,7 @@ class CanonicalMovementEnvironmentTests(unittest.TestCase):
                 self.assertTrue(reflection["physical_state_unchanged"])
                 self.assertEqual(env.contracts["readiness_contract"], "goal_conditioned_support_and_preparation_v1")
         self.assertTrue(all(call["train_only"] and call["target_foot"] == "alternating" for call in calls))
+        self.assertTrue(all("reward_profile" not in call for call in calls))
 
     def test_compiled_reset_uses_physical_goal_foot_not_alternating_world_index(self):
         env, original, _, _ = self.fixture()
@@ -255,13 +265,35 @@ class CanonicalMovementEnvironmentTests(unittest.TestCase):
             self.assertIs(getattr(GpuCanonicalMovementEnv, name), getattr(GpuMovementPreparationEnv, name))
 
     def test_same_physical_transitions_rewards_and_readiness_for_both_targets(self):
-        env, original, state, sample = self.fixture()
-        relieved = self.target_load(state, sample, 50.)
-        actual = jax.jit(lambda s: self.advance(env, s, relieved))(state)
-        baseline = jax.jit(lambda s: self.advance(original, s, relieved))(state)
-        self.assert_physical_equal(actual, baseline)
-        np.testing.assert_array_equal(actual.reward, baseline.reward)
-        np.testing.assert_array_equal(actual.stance.metrics["preparation_ticks"], baseline.stance.metrics["preparation_ticks"])
+        for profile in ("v1", "progress_v2"):
+            env, original, state, sample = self.fixture(reward_profile=profile)
+            relieved = self.target_load(state, sample, 50.)
+            actual = jax.jit(lambda s: self.advance(env, s, relieved))(state)
+            baseline = jax.jit(lambda s: self.advance(original, s, relieved))(state)
+            self.assert_physical_equal(actual, baseline)
+            np.testing.assert_array_equal(actual.reward, baseline.reward)
+            np.testing.assert_array_equal(actual.stance.metrics["preparation_ticks"], baseline.stance.metrics["preparation_ticks"])
+
+    def test_progress_profile_does_not_change_canonical_actions_observations_or_physical_gates(self):
+        for interface in ("motor_rates", "posture_rates", "posture_goals"):
+            env, _, state, sample = self.fixture(interface)
+            other, _, _, _ = self.fixture(interface, reward_profile="progress_v2")
+            action = jp.linspace(-.6, .6, 52).reshape(2, 26)
+            with self.fake_mapper(), patch.object(env, "_refresh_feedforward", side_effect=lambda s: s), \
+                    patch.object(other, "_refresh_feedforward", side_effect=lambda s: s), \
+                    patch.object(GpuClimbingEnv, "_native", lambda e, s, a: s._replace(previous_action=a)):
+                baseline, actual = env._native(state, action), other._native(state, action)
+            self.assert_physical_equal(actual, baseline)
+            relieved = self.target_load(state, sample, 150.)
+            for failure in (0, 3, 13):
+                baseline = self.advance(env, state, relieved, failure=failure)
+                actual = self.advance(other, state, relieved, failure=failure)
+                np.testing.assert_array_equal(env._observe(baseline, baseline.data, relieved).obs,
+                    other._observe(actual, actual.data, relieved).obs)
+                metrics = dict(actual.stance.metrics, raw_episode_return=baseline.stance.metrics["raw_episode_return"],
+                    episode_return=baseline.stance.metrics["episode_return"])
+                self.assert_physical_equal(actual._replace(reward=baseline.reward,
+                    stance=actual.stance._replace(metrics=metrics)), baseline)
 
 
 if __name__ == "__main__":

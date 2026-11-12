@@ -65,7 +65,7 @@ class Supervisor(long.Supervisor):
             raise ValueError("Goal-conditioned Stage2 operation/mode mismatch")
         if operation == "legacy_probe" and any(k in config for k in ("movement_goals", "movement_action", "movement_goal_catalog", "movement_frame")):
             raise ValueError("legacy_probe requires absent movement goals/action; frozen comparisons only")
-        optional = ("movement_goal_catalog", "native_control", "trace_world", "movement_frame")
+        optional = ("movement_goal_catalog", "native_control", "trace_world", "movement_frame", "movement_reward")
         inherited = {k: v for k, v in config.items() if k != "quota_contract" and k not in optional}
         rate_interface = inherited.get("movement_action") == "posture_rates"
         if rate_interface:
@@ -84,6 +84,11 @@ class Supervisor(long.Supervisor):
             if config["movement_frame"] != "canonical_LF_v2" or not c.get("movement_goals"):
                 raise ValueError("Require explicit canonical_LF_v2 movement goals")
             c["movement_frame"] = config["movement_frame"]
+        if "movement_reward" in config:
+            if (config["movement_reward"] != "progress_v2" or c.get("movement_frame") != "canonical_LF_v2"
+                    or c.get("movement_action") != "posture_rates" or operation not in ("validate", "train", "evaluate")):
+                raise ValueError("Progress reward requires explicit canonical posture-rate GPU work")
+            c["movement_reward"] = config["movement_reward"]
         if catalog is not None:
             import importlib.util
             spec = importlib.util.spec_from_file_location("_goal_campaign_contract", ROOT / "src/boulder_v1/movement_preparation.py")

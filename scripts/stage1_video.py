@@ -276,7 +276,10 @@ def _frames(mujoco, panels, camera, cursors, budget, *, matched_native=False, ho
         yield np.asarray(image)
 
 
-def _tools(budget, report):
+def _tools(budget, report, *, query_timeout_s=2.):
+    if (type(query_timeout_s) not in (int, float) or not math.isfinite(query_timeout_s)
+            or not 0 < query_timeout_s <= 10.):
+        raise ValueError("query_timeout_s must be a finite positive number <= 10")
     _check(budget)
     # Resolve the bundled binary directly: discovery can spawn a hidden -version
     # child. Never use imageio's automatic codec queries while an encoder is live.
@@ -297,7 +300,7 @@ def _tools(budget, report):
             report.setdefault("tool_sha256", {})[str(executable)] = hashlib.file_digest(stream, "sha256").hexdigest()
         command = [str(executable), "-version"]
         report["commands"].append(command)
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=2.)
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=query_timeout_s)
         versions[name] = result.stdout.splitlines()[0]
     report["versions"] = versions
     return str(encoder), str(probe)
@@ -334,13 +337,16 @@ def _encode(path, frames, width, encoder, budget, report):
         process.wait(timeout=1.)
 
 
-def _probe(path, width, count, probe, budget, report):
+def _probe(path, width, count, probe, budget, report, *, query_timeout_s=2.):
+    if (type(query_timeout_s) not in (int, float) or not math.isfinite(query_timeout_s)
+            or not 0 < query_timeout_s <= 10.):
+        raise ValueError("query_timeout_s must be a finite positive number <= 10")
     _check(budget)
     command = [probe, "-v", "error", "-threads", "1", "-count_frames", "-select_streams", "v:0",
                "-show_entries", "stream=codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,nb_read_frames,duration",
                "-of", "json", str(path)]
     report["commands"].append(command)
-    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=2.)
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=query_timeout_s)
     stream, = json.loads(result.stdout)["streams"]
     rates = [float(a) / float(b) for a, b in (stream[k].split("/") for k in ("avg_frame_rate", "r_frame_rate"))]
     if (int(stream["nb_read_frames"]) != count or stream["width"] != width or stream["height"] != SIZE + HEADER

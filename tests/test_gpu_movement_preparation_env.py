@@ -16,7 +16,7 @@ from boulder_v1.gpu_env import GpuClimbingEnv, motor_reference
 from boulder_v1.gpu_movement_preparation_env import (GpuMovementPreparationEnv, OBSERVATION_SIZE,
     ABI, OBSERVATION_VERSION, REWARD_VERSION, PhysicalController)
 from boulder_v1.gpu_weight_shift_env import GpuWeightShiftEnv
-from boulder_v1.movement_preparation import goal_arrays, goal_id, validate_goal
+from boulder_v1.movement_preparation import goal_arrays, goal_id, movement_reward_spec, validate_goal
 from scripts.stage2_policy import OBSERVATION_BLOCKS
 from tests import test_gpu_bilateral_shift_env as frozen
 from tests import test_gpu_weight_shift_env as measured
@@ -37,7 +37,7 @@ class MovementEnvironmentTests(unittest.TestCase):
     fake_mapper = measured.WeightShiftTests.fake_mapper
     unloaded = measured.WeightShiftTests.unloaded
 
-    def fixture(self, objective="redistribution", interface="motor_rates"):
+    def fixture(self, objective="redistribution", interface="motor_rates", reward_profile="v1"):
         original, _, sample = frozen.BilateralTests().fixture(task_goal="unload")
         env = object.__new__(GpuMovementPreparationEnv)
         env.__dict__.update(original.__dict__)
@@ -54,12 +54,15 @@ class MovementEnvironmentTests(unittest.TestCase):
             offset += size
         env.observation_layout["movement_preparation_goal"] = [0, 47]
         env.observation_size = OBSERVATION_SIZE
-        env.reward_spec = dict(original.reward_spec, learning_reward_scale=.02)
+        env.reward_profile = reward_profile
+        env.movement_reward_spec = movement_reward_spec(reward_profile)
+        env.reward_spec = dict(original.reward_spec, **env.movement_reward_spec)
         env._geometry_ready = lambda data: (jp.ones(2, bool), jp.ones(2)*.1, jp.ones(2, bool))
         state = env._make_state(jp.arange(2), jax.random.split(jax.random.PRNGKey(8), 2),
             jp.zeros(2, jp.int32), prepared=True)
         m = dict(state.stance.metrics, intervals=jp.ones(2, jp.int32),
-            target_force_initial_N=jp.full(2, 200.))
+            target_force_initial_N=jp.full(2, 200.), target_force_applied_N=jp.full(2, 200.),
+            target_force_endpoint_N=jp.full(2, 200.))
         return env, state._replace(stance=state.stance._replace(metrics=m)), sample
 
     def test_new_goal_context_and_target_foot_are_observable_without_changing_physics(self):
@@ -79,6 +82,8 @@ class MovementEnvironmentTests(unittest.TestCase):
         def parent(owner, **kwargs):
             self.assertEqual(kwargs["target_foot"], "alternating")
             self.assertEqual(kwargs["task_goal"], "unload")
+            self.assertNotIn("reward_profile", kwargs)
+            self.assertFalse(owner._preparation_ready)
             owner.native = S(joint=lambda name: S(id={
                 "left_shoulder_pitch": 0, "right_shoulder_pitch": 1,
                 "left_hip_pitch": 2, "right_hip_pitch": 3}[name]))
@@ -94,14 +99,21 @@ class MovementEnvironmentTests(unittest.TestCase):
                     positive_lateral_intent="old_direction", rate_scales=[1., 1., 1.]))
             owner.identity = dict(normalization_abi="old", stance_reward_version="old", task_goal="unload")
         with patch.object(PhysicalController, "__init__", parent):
-            for interface, active in (("motor_rates", 26), ("posture_goals", 3), ("posture_rates", 3)):
-                env = GpuMovementPreparationEnv(nworld=2, goals=[goal()], action_interface=interface)
+            for interface, active, profile in (("motor_rates", 26, "v1"), ("posture_goals", 3, "v1"),
+                    ("posture_rates", 3, "v1"), ("motor_rates", 26, "progress_v2"),
+                    ("posture_goals", 3, "progress_v2"), ("posture_rates", 3, "progress_v2")):
+                env = GpuMovementPreparationEnv(nworld=2, goals=[goal()], action_interface=interface,
+                    **({} if profile == "v1" else dict(reward_profile=profile, reward_scale=.03)))
+                spec = movement_reward_spec(profile, .02 if profile == "v1" else .03)
                 self.assertEqual(env.observation_size, 718)
                 self.assertEqual(env.contracts["abi"], ABI)
                 self.assertEqual(env.contracts["normalization_abi"], OBSERVATION_VERSION)
                 self.assertEqual(env.identity["normalization_abi"], OBSERVATION_VERSION)
-                self.assertEqual(env.identity["stance_reward_version"], REWARD_VERSION)
-                self.assertEqual(env.contracts["reward_spec"], env.movement_reward_spec)
+                self.assertEqual(env.identity["stance_reward_version"], spec["id"])
+                self.assertEqual(env.contracts["reward_spec"], spec)
+                self.assertEqual(env.identity["reward_spec"], spec)
+                self.assertEqual(env.movement_reward_spec, spec)
+                self.assertEqual(env.reward_spec, dict(spec, legacy_plumbing_reward_discarded=True))
                 self.assertEqual(env.contracts["task_goal"], "per_goal_objective")
                 self.assertEqual(env.contracts["perturbation"]["enabled"], False)
                 self.assertEqual(env.contracts["perturbation"]["capacity_fraction"], .05)
@@ -139,6 +151,7 @@ class MovementEnvironmentTests(unittest.TestCase):
         with patch.object(PhysicalController, "__init__", side_effect=AssertionError("No backend")):
             for kwargs in (dict(goals=[]), dict(goals=[goal()]*3), dict(goals=[goal()], horizon_s=.4),
                     dict(goals=[goal()], action_interface="scripted_pose"),
+                    dict(goals=[goal()], reward_profile="v2"),
                     dict(goals=[goal() | dict(stable_window_s=10.)]),
                     dict(goals=[goal() | dict(stable_window_s=9.999)])):
                 with self.assertRaises(ValueError):
@@ -430,15 +443,16 @@ class MovementEnvironmentTests(unittest.TestCase):
         self.assertTrue(np.all(np.asarray(after.stance.metrics["preparation_window_s"]) >= .5))
 
     def test_arm_loading_changes_quality_measurements_not_universal_reward(self):
-        env, state, sample = self.fixture()
-        sample = self.target_load(state, sample, 50.)
-        low = self.advance(env, state, sample, torque=.1)
-        high = self.advance(env, state, sample, torque=.5)
-        np.testing.assert_allclose(low.reward, high.reward)
-        self.assertTrue(np.all(np.asarray(high.stance.metrics["phase_arm_effort_integral_s"]).sum(axis=1)
-            > np.asarray(low.stance.metrics["phase_arm_effort_integral_s"]).sum(axis=1)))
-        self.assertTrue(np.all(np.asarray(high.stance.metrics["movement_peak_motor_Nm"])
-            > np.asarray(low.stance.metrics["movement_peak_motor_Nm"])))
+        for profile in ("v1", "progress_v2"):
+            env, state, sample = self.fixture(reward_profile=profile)
+            sample = self.target_load(state, sample, 50.)
+            low = self.advance(env, state, sample, torque=.1)
+            high = self.advance(env, state, sample, torque=.5)
+            np.testing.assert_array_equal(low.reward, high.reward)
+            self.assertTrue(np.all(np.asarray(high.stance.metrics["phase_arm_effort_integral_s"]).sum(axis=1)
+                > np.asarray(low.stance.metrics["phase_arm_effort_integral_s"]).sum(axis=1)))
+            self.assertTrue(np.all(np.asarray(high.stance.metrics["movement_peak_motor_Nm"])
+                > np.asarray(low.stance.metrics["movement_peak_motor_Nm"])))
 
     def test_preparation_and_transition_can_include_necessary_nonready_motion(self):
         env, state, sample = self.fixture()
@@ -535,6 +549,176 @@ class MovementEnvironmentTests(unittest.TestCase):
         env._gap = lambda data, holds: jp.full((2, 4), .0002)
         strict = self.advance(env, state, empty)
         np.testing.assert_array_equal(strict.stance.metrics["preparation_ticks"], 0)
+
+    def test_profiles_keep_identical_actions_observations_physics_and_hard_gates(self):
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
+            env, state, _ = self.fixture(interface=interface)
+            other, _, _ = self.fixture(interface=interface, reward_profile="progress_v2")
+            action = jp.linspace(-.7, .7, 52).reshape(2, 26)
+            with self.fake_mapper(), patch.object(env, "_refresh_feedforward", side_effect=lambda s: s), \
+                    patch.object(other, "_refresh_feedforward", side_effect=lambda s: s), \
+                    patch.object(GpuClimbingEnv, "_native", lambda e, s, a: s._replace(previous_action=a)):
+                for a, b in zip(jax.tree.leaves(env._native(state, action)), jax.tree.leaves(other._native(state, action))):
+                    np.testing.assert_array_equal(a, b)
+        for objective in ("redistribution", "unload", "rest", "recovery"):
+            env, state, sample = self.fixture(objective=objective)
+            other, _, _ = self.fixture(objective=objective, reward_profile="progress_v2")
+            for case in ("partial", "goal", "unstable", "failure", "support", "horizon_miss", "horizon_success", "geometry"):
+                s = state
+                measured = sample if objective in ("rest", "recovery") else self.target_load(s, sample, 150.)
+                if case in ("goal", "horizon_success", "geometry"):
+                    measured = (self.unloaded(env, s, sample) if objective == "unload" else
+                        sample if objective in ("rest", "recovery") else self.target_load(s, sample, 50.))
+                if case == "support":
+                    measured = measured._replace(hand_active=jp.zeros_like(measured.hand_active))
+                if case.startswith("horizon"):
+                    s = s._replace(ticks=jp.full(2, env.horizon_ticks-1, jp.int32),
+                        stance=s.stance._replace(metrics=dict(s.stance.metrics,
+                            preparation_ticks=jp.full(2, 250 if case == "horizon_success" else 0, jp.int32))))
+                for owner in (env, other):
+                    owner._gap = lambda data, holds: jp.full((2, 4), .001)
+                    owner._geometry_ready = lambda data: (jp.full(2, case != "geometry"), jp.ones(2)*.1, jp.ones(2, bool))
+                kwargs = dict(failure=3 if case == "failure" else 0, velocity=.2 if case == "unstable" else 0.)
+                baseline = self.advance(env, s, measured, **kwargs)
+                actual = self.advance(other, s, measured, **kwargs)
+                np.testing.assert_array_equal(env._observe(baseline, baseline.data, measured).obs,
+                    other._observe(actual, actual.data, measured).obs)
+                metrics = dict(actual.stance.metrics)
+                for key in ("raw_episode_return", "episode_return"):
+                    metrics[key] = baseline.stance.metrics[key]
+                actual = actual._replace(reward=baseline.reward, stance=actual.stance._replace(metrics=metrics))
+                self.assertEqual(jax.tree.structure(actual), jax.tree.structure(baseline))
+                for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(baseline)):
+                    np.testing.assert_array_equal(a, b, err_msg=f"{objective}/{case}")
+
+    def test_progress_potential_uses_previous_measured_interval_and_discounted_native_dt(self):
+        for dt in (.002, .02, .04):
+            env, state, sample = self.fixture(reward_profile="progress_v2")
+            env.dt = dt
+            sample = self.target_load(state, sample, jp.array([150., 175.]))
+            phi = jp.array([.5, .25])
+            discount = .999**(dt/.02)
+            first = jax.jit(lambda s: self.advance(env, s, sample))(state)
+            np.testing.assert_allclose(first.reward/.02, 2.*dt+30.*discount*phi, rtol=1e-6)
+            held = self.advance(env, first, sample)
+            np.testing.assert_allclose(held.reward/.02, 2.*dt+30.*(discount*phi-phi), atol=2e-6)
+            regressed = self.advance(env, held, self.target_load(state, sample, jp.array([175., 200.])))
+            np.testing.assert_allclose(regressed.reward/.02,
+                2.*dt+30.*(discount*jp.array([.25, 0.])-phi), atol=2e-6)
+
+    def test_progress_potential_is_zero_at_reset_and_invalid_baselines_or_forces_are_finite(self):
+        env, state, sample = self.fixture(reward_profile="progress_v2")
+        reset = jax.jit(env._reset)()
+        first = self.advance(env, reset, self.target_load(reset, sample, jp.array([40., 60.])))
+        np.testing.assert_array_equal(first.stance.metrics["target_force_initial_N"], [40., 60.])
+        np.testing.assert_allclose(first.reward/.02, 2.*env.dt)
+        for baseline in (0., 5., jp.nan, jp.inf, -jp.inf):
+            s = state._replace(stance=state.stance._replace(metrics=dict(state.stance.metrics,
+                target_force_initial_N=jp.full(2, baseline))))
+            after = self.advance(env, s, self.target_load(s, sample, 1.))
+            np.testing.assert_allclose(after.reward/.02, 2.*env.dt)
+        for invalid in (-1., jp.nan, jp.inf, -jp.inf):
+            bad = self.target_load(state, sample, invalid)
+            for applied, endpoint in ((bad, sample), (sample, bad)):
+                after = jax.jit(lambda s: self.advance(env, s, applied, end=endpoint))(state)
+                self.assertTrue(np.all(np.isfinite(after.reward)))
+        for objective in ("rest", "recovery"):
+            env, state, sample = self.fixture(objective=objective, reward_profile="progress_v2")
+            after = self.advance(env, state, self.target_load(state, sample, 50.))
+            np.testing.assert_allclose(after.reward/.02, 2.*env.dt)
+
+    def test_partial_hover_terminal_and_reset_cannot_farm_force_potential_or_cheap_failure(self):
+        env, state, sample = self.fixture(objective="unload", reward_profile="progress_v2")
+        env.horizon_s, env.horizon_ticks = .6, 300
+        partial = self.target_load(state, sample, 150.)
+        loaded = self.target_load(state, sample, 200.)
+        run = jax.jit(lambda s, measured: jax.lax.fori_loop(0, env.horizon_ticks,
+            lambda _, current: self.advance(env, current, measured), s))
+        hovered, no_progress = run(state, partial), run(state, loaded)
+        np.testing.assert_array_equal(hovered.failure, 14)
+        np.testing.assert_array_equal(hovered.success, False)
+        self.assertTrue(np.all(np.asarray(hovered.stance.metrics["raw_episode_return"])
+            <= np.asarray(no_progress.stance.metrics["raw_episode_return"])))
+        np.testing.assert_allclose(hovered.reward/.02, 2.*env.dt-30.*.25-10., atol=2e-6)
+        frozen = self.advance(env, hovered, partial)
+        np.testing.assert_array_equal(frozen.reward, 0.)
+        for key in hovered.stance.metrics:
+            np.testing.assert_array_equal(frozen.stance.metrics[key], hovered.stance.metrics[key])
+        progressed = self.advance(env, state, partial)
+        failed = self.advance(env, progressed, self.target_load(state, sample, 0.), failure=3)
+        np.testing.assert_allclose(failed.reward/.02, 2.*env.dt-30.*.25-100., atol=1e-5)
+        self.assertTrue(np.all(np.asarray(failed.stance.metrics["raw_episode_return"]) < 0.))
+        self.assertTrue(np.all(np.asarray(failed.stance.metrics["raw_episode_return"])
+            < np.asarray(no_progress.stance.metrics["raw_episode_return"])))
+        for tick in (0, 100, env.horizon_ticks-1):
+            immediate = self.advance(env, state._replace(ticks=jp.full(2, tick, jp.int32)), partial, failure=3)
+            np.testing.assert_allclose(immediate.reward/.02, 2.*env.dt-100., atol=1e-5)
+        reset = jax.jit(env._reset_done)(hovered)
+        np.testing.assert_array_equal(reset.stance.metrics["intervals"], 0)
+        np.testing.assert_array_equal(reset.stance.metrics["raw_episode_return"], 0.)
+        restarted = self.advance(env, reset, partial)
+        np.testing.assert_allclose(restarted.reward/.02, 2.*env.dt)
+
+    def test_progress_full_goal_bonus_requires_strict_continuous_measured_release_window(self):
+        env, state, sample = self.fixture(objective="unload", reward_profile="progress_v2")
+        empty = self.unloaded(env, state, sample)
+        env._gap = lambda data, holds: jp.full((2, 4), .001)
+        before = jax.jit(lambda s: jax.lax.fori_loop(0, 250,
+            lambda _, current: self.advance(env, current, empty), s))(state)
+        np.testing.assert_allclose(before.stance.metrics["preparation_window_s"], .498)
+        discount = .999**(env.dt/.02)
+        np.testing.assert_allclose(before.reward/.02, 2.*env.dt+30.*(discount-1.), atol=2e-6)
+        qualified = self.advance(env, before, empty)
+        np.testing.assert_allclose(qualified.stance.metrics["preparation_window_s"], .5)
+        np.testing.assert_allclose(qualified.reward/.02, 22.*env.dt+30.*(discount-1.), atol=2e-6)
+        for case in ("gap", "contacts", "normal", "resultant", "endpoint", "geometry", "stability"):
+            applied, end = empty, empty
+            env._gap = lambda data, holds: jp.full((2, 4), .0002 if case == "gap" else .001)
+            env._geometry_ready = lambda data: (jp.full(2, case != "geometry"), jp.ones(2)*.1, jp.ones(2, bool))
+            if case == "contacts":
+                applied = applied._replace(assembled_contacts=sample.assembled_contacts)
+            if case == "normal":
+                applied = self.target_load(state, applied, 1.0001)
+            if case == "resultant":
+                applied = applied._replace(external_world=applied.external_world.at[jp.arange(2), state.moving, 0].set(1.0001))
+            if case == "endpoint":
+                end = sample
+            broken = self.advance(env, qualified, applied, end=end, velocity=.2 if case == "stability" else 0.)
+            np.testing.assert_array_equal(broken.stance.metrics["preparation_ticks"], 0, err_msg=case)
+            self.assertTrue(np.all(np.asarray(broken.reward/.02) < 20.*env.dt))
+        env._geometry_ready = lambda data: (jp.ones(2, bool), jp.ones(2)*.1, jp.ones(2, bool))
+        terminal = qualified._replace(ticks=jp.full(2, env.horizon_ticks-1, jp.int32))
+        success = self.advance(env, terminal, empty)
+        np.testing.assert_array_equal(success.success, True)
+        np.testing.assert_allclose(success.reward/.02, 22.*env.dt-30., atol=2e-6)
+
+    def test_progress_profile_does_not_replace_source_preparation_reward(self):
+        env, _, _ = self.fixture(reward_profile="progress_v2")
+        for ready, preparing in ((False, False), (False, True), (True, True)):
+            env._preparation_ready, env._preparing = ready, preparing
+            sentinel = object()
+            with patch.object(PhysicalController, "_native_transition", return_value=sentinel) as parent:
+                self.assertIs(env._native_transition(*([None]*6)), sentinel)
+                parent.assert_called_once_with(*([None]*6))
+
+    def test_v1_reward_arithmetic_goldens_are_unchanged(self):
+        env, state, sample = self.fixture()
+        self.assertEqual(env.reward_spec["id"], REWARD_VERSION)
+        sample = self.target_load(state, sample, jp.array([100., 150.]))
+        after = self.advance(env, state, sample)
+        np.testing.assert_array_equal(after.stance.metrics["raw_episode_return"], jp.array([.008, .006]))
+        np.testing.assert_array_equal(after.reward, jp.array([.008, .006])*.02)
+        failed = self.advance(env, state, sample, failure=3)
+        expected = jp.array([.008, .006])-(100.+50.*jp.maximum(10.-jp.array([1, 1])*env.dt, 0.))
+        np.testing.assert_array_equal(failed.stance.metrics["raw_episode_return"], expected)
+        np.testing.assert_array_equal(failed.reward, expected*.02)
+        terminal = state._replace(ticks=jp.full(2, env.horizon_ticks-1, jp.int32),
+            stance=state.stance._replace(metrics=dict(state.stance.metrics, preparation_ticks=jp.full(2, 250, jp.int32))))
+        after = self.advance(env, terminal, sample)
+        # Original float32 dt*10 is one ULP above a literal float32 .02.
+        expected = jp.array([.020000001415610313, .006])-jp.array([0., 10.])
+        np.testing.assert_array_equal(after.stance.metrics["raw_episode_return"], expected)
+        np.testing.assert_array_equal(after.reward, expected*.02)
 
 
 if __name__ == "__main__":

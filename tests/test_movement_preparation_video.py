@@ -169,7 +169,8 @@ class MovementVideoTests(unittest.TestCase):
         (bank_dir / "validated-bank.json").write_text(json.dumps(self.bank))
         self.seal(self.bank_id, dict(operation="validate", mode="gpu_validate"))
 
-    def fake_tools(self, budget, report):
+    def fake_tools(self, budget, report, *, query_timeout_s):
+        self.assertEqual(query_timeout_s, 10.)
         report["versions"] = {}
         return "owned-encoder", "owned-probe"
 
@@ -177,7 +178,8 @@ class MovementVideoTests(unittest.TestCase):
         self.assertEqual(encoder, "owned-encoder")
         self.encoded.append((path.name, width, sum(1 for _ in frames)))
 
-    def fake_probe(self, path, width, count, probe, budget, report):
+    def fake_probe(self, path, width, count, probe, budget, report, *, query_timeout_s):
+        self.assertEqual(query_timeout_s, 10.)
         self.assertEqual(probe, "owned-probe")
         return dict(verified=True, frame_count=count, encoded_duration_s=count / 30., resolution=[width, 540])
 
@@ -206,6 +208,7 @@ class MovementVideoTests(unittest.TestCase):
         self.assertEqual([p["trace_prefix"] for p in report["panels"]], [f"batch-01-{arm}_" for arm in video.ARMS])
         self.assertEqual(self.encoded, [("front-comparison.mp4", 1440, 300), ("side-comparison.mp4", 1440, 300)])
         self.assertEqual(report["duration_s"], 10.)
+        self.assertEqual(report["query_timeout_s"], 10.)
         self.assertEqual(report["frame_cursor_s"][-1], 299 / 30.)
         for panel in report["panels"]:
             self.assertEqual(panel["recorded_indices"][-1], 498)
@@ -712,7 +715,7 @@ class MovementVideoTests(unittest.TestCase):
 
         def query(command, **kwargs):
             self.assertFalse(any(p.returncode is None for p in children), "queries never overlap encoder")
-            self.assertEqual(kwargs["timeout"], 2.)
+            self.assertEqual(kwargs["timeout"], 10.)
             if "-version" in command:
                 events.append("version")
                 return SimpleNamespace(stdout="fake tool version\n")
@@ -747,6 +750,28 @@ class MovementVideoTests(unittest.TestCase):
         self.probe.assert_not_called()
         self.assertEqual(self.encode.call_count, 1)
         self.assertTrue(all(r.closed for r in self.renderers))
+
+    def test_version_query_timeout_propagates_as_ordinary_error_without_encoding(self):
+        self.tools.side_effect = v.subprocess.TimeoutExpired(["/usr/bin/ffprobe", "-version"], 10.)
+        with self.assertRaises(v.subprocess.TimeoutExpired):
+            self.run_video()
+        self.assertEqual(self.tools.call_args.kwargs, dict(query_timeout_s=10.))
+        self.encode.assert_not_called()
+        self.probe.assert_not_called()
+        self.mj.Renderer.assert_not_called()
+        self.budget.charge.assert_not_called()
+        self.assertFalse((self.output / "video.json").exists())
+
+    def test_decode_query_timeout_closes_renderer_and_skips_second_export(self):
+        self.probe.side_effect = v.subprocess.TimeoutExpired(["owned-probe"], 10.)
+        with self.assertRaises(v.subprocess.TimeoutExpired):
+            self.run_video()
+        self.assertEqual(self.probe.call_args.kwargs, dict(query_timeout_s=10.))
+        self.assertEqual(self.encode.call_count, 1)
+        self.assertEqual(self.probe.call_count, 1)
+        self.assertTrue(all(r.closed for r in self.renderers))
+        self.budget.charge.assert_not_called()
+        self.assertFalse((self.output / "video.json").exists())
 
     def test_hard_stop_during_encoding_only_cleans_up(self):
         self.encode.side_effect = RuntimeError("hard stop during encoder")

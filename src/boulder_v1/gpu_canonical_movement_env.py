@@ -23,12 +23,13 @@ class GpuCanonicalMovementEnv(GpuMovementPreparationEnv):
 
     def __init__(self, nworld=32, bank=None, split="train", fixture="symmetric_slope15",
                  horizon_s=10., seed=0, perturb=False, *, goals, action_interface="motor_rates",
-                 decimation=10, factory=None, reward_scale=.02, stiffness_scale=3., train_only=False):
+                 decimation=10, factory=None, reward_scale=.02, stiffness_scale=3., train_only=False,
+                 reward_profile="v1"):
         self._canonical_ready = False
         super().__init__(nworld=nworld, bank=bank, split=split, fixture=fixture,
             horizon_s=horizon_s, seed=seed, perturb=perturb, goals=goals, action_interface=action_interface,
             decimation=decimation, factory=factory, reward_scale=reward_scale,
-            stiffness_scale=stiffness_scale, train_only=train_only)
+            stiffness_scale=stiffness_scale, train_only=train_only, reward_profile=reward_profile)
         self._physical_obs_layout = {name: tuple(bounds) for name, bounds in self.observation_layout.items()}
         self._canonical_motor_names = tuple(self.motor_names)
         if self.observation_size != OBSERVATION_SIZE:

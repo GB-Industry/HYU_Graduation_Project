@@ -28,7 +28,34 @@ def concrete_goal(scenario="near_hold", objective="redistribution", kind="next_c
 def strategy(**metrics):
     return dict(match_signature=dict(start_state_sha256="1" * 64, movement_goal_sha256="2" * 64,
                                     layout_geometry_id="fixed-layout", physical_constraints_sha256="3" * 64),
-                physical_valid=True, task_success=True, totals=metrics)
+                 physical_valid=True, task_success=True, totals=metrics)
+
+
+class RewardSpecTests(unittest.TestCase):
+    def test_default_v1_metadata_is_exactly_the_original_declaration(self):
+        expected = dict(id="movement_preparation_task_reward_v1", valid_support_per_s=1.,
+            measured_force_progress_per_s=2., preparation_ready_per_s=1., attained_per_s=6.,
+            physical_failure_base=100., physical_failure_remaining_per_s=50., task_miss=10.,
+            learning_reward_scale=.02, quality_costs="report_only_no_universal_penalties")
+        self.assertEqual(movement.movement_reward_spec(), expected)
+        self.assertEqual(list(movement.movement_reward_spec().items()), list(expected.items()))
+        self.assertEqual(movement.movement_reward_spec("v1", .03), dict(expected, learning_reward_scale=.03))
+
+    def test_progress_v2_is_explicit_fresh_finite_metadata_without_quality_penalties(self):
+        expected = dict(id="movement_preparation_progress_reward_v2", valid_support_per_s=1.,
+            preparation_ready_per_s=1., attained_per_s=20., measured_force_potential_gain=30.,
+            potential_discount_per_0_02s=.999, physical_failure_base=100.,
+            physical_failure_remaining_per_s=0., task_miss=10.,
+            learning_reward_scale=.02, quality_costs="report_only_no_universal_penalties")
+        self.assertEqual(movement.movement_reward_spec("progress_v2"), expected)
+        self.assertEqual(json.loads(json.dumps(expected, allow_nan=False)), expected)
+        for profile in ("v1", "progress_v2"):
+            spec = movement.movement_reward_spec(profile)
+            spec["attained_per_s"] = -1.
+            self.assertGreater(movement.movement_reward_spec(profile)["attained_per_s"], 0.)
+        for profile in (None, "", "v2", "progress_v1", True):
+            with self.assertRaisesRegex(ValueError, "reward_profile"):
+                movement.movement_reward_spec(profile)
 
 
 class GoalContractTests(unittest.TestCase):

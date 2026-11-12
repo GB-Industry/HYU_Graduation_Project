@@ -141,6 +141,12 @@ class GoalConditionedTests(unittest.TestCase):
         self.assertEqual(self.s.validate_config(rate), rate)
         framed = self.s.validate_config(rate | dict(movement_frame="canonical_LF_v2"))
         self.assertEqual(self.s.validate_config(framed), framed)
+        progress = self.s.validate_config(framed | dict(movement_reward="progress_v2"))
+        self.assertEqual(self.s.validate_config(progress), progress)
+        self.assertNotIn("movement_reward", framed)
+        for reward in (None, "v1", "unversioned", True):
+            with self.assertRaises(ValueError):
+                self.s.validate_config(framed | dict(movement_reward=reward))
         self.assertNotIn("movement_frame", rate)
         for frame in (None, "canonical_RF", "physical", True):
             with self.assertRaises(ValueError):

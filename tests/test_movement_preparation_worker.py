@@ -91,7 +91,8 @@ class Env(f.Env):
             observation_layout=dict(movement_preparation_goal=[0, 47], legacy=[47, 718]),
             controller=dict(w.PHYSICAL_CONTROLLER_FIELDS, action_interface=self.action_interface,
                 active_actions=self.active_actions, direction_gate=False))
-        self.reward_spec = dict(id="movement_preparation_task_reward_v1", quality_costs="report_only_no_universal_penalties")
+        self.reward_spec = w._goals().movement_reward_spec(options.get("reward_profile", "v1"), options.get("reward_scale", .02))
+        self.contracts["reward_spec"] = deepcopy(self.reward_spec)
         self.weight_shift_hand_points = np.zeros((3, 2, 3))
         self.weight_shift_hand_normals = np.ones((3, 2, 3))
         self.weight_shift_foot_rotations = np.broadcast_to(np.eye(3), (3, 2, 3, 3))
@@ -233,12 +234,14 @@ class MovementWorkerTests(unittest.TestCase):
         self.supervisor.producer("bank", "author", {"bank.json": bank})
         return bank
 
-    def qualify(self, goals=None, interface="motor_rates", nworld=6, catalog=None, frame=None):
+    def qualify(self, goals=None, interface="motor_rates", nworld=6, catalog=None, frame=None, reward=None):
         self.author()
         c = config(movement_goals=goals or [goal()], movement_action=interface, nworld=nworld)
         extra = {} if catalog is None else dict(movement_goal_catalog=catalog)
         if frame is not None:
             extra["movement_frame"] = frame
+        if reward is not None:
+            extra["movement_reward"] = reward
         c.update(extra)
         output = self.output("validation")
         with patch.object(w, "_device", return_value=self.backend()):
@@ -472,6 +475,147 @@ class MovementWorkerTests(unittest.TestCase):
         del no_frame["movement_frame"]
         with self.assertRaisesRegex(ValueError, "Variant=2"):
             w.run(no_frame, self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_progress_reward_is_explicit_and_scoped_without_normalizing_old_specs(self):
+        bank = f.bank_document()
+        base = config(movement_frame=w.CANONICAL_FRAME, movement_action="posture_rates")
+        _, old = w._spec(base, bank)
+        _, new = w._spec(base | dict(movement_reward="progress_v2"), bank)
+        self.assertNotIn("movement_reward", old)
+        self.assertEqual(set(new), set(old) | {"movement_reward"})
+        self.assertEqual(new["movement_reward"], "progress_v2")
+        for key in set(old):
+            self.assertEqual(new[key], old[key])
+        self.assertNotIn("movement_reward", base)
+        for reward in (None, "v1", "", "unknown", True, {}):
+            with self.subTest(reward=reward), self.assertRaisesRegex(ValueError, "explicit movement_reward"):
+                w._spec(base | dict(movement_reward=reward), bank)
+        for changes in (dict(movement_frame=None), dict(movement_action="motor_rates"), dict(movement_action="posture_goals")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                w._spec(base | dict(movement_reward="progress_v2") | changes, bank)
+        no_frame = config(movement_action="posture_rates", movement_reward="progress_v2")
+        with self.assertRaisesRegex(ValueError, "canonical_LF_v2 posture_rates"):
+            w._spec(no_frame, bank)
+        for operation in ("native", "export", "select", "video"):
+            with self.subTest(operation=operation), patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
+                with self.assertRaises(NotImplementedError):
+                    w.run(no_frame | dict(operation=operation), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_reward_initializer_allows_only_exact_canonical_v1_to_progress_spec_change(self):
+        bank = f.bank_document()
+        goals, spec = w._spec(config(movement_frame=w.CANONICAL_FRAME, movement_action="posture_rates"), bank)
+        source = w.binding(CanonicalEnv(6, bank, goals=goals, action_interface="posture_rates"), spec)
+        target = deepcopy(source)
+        target["environment"]["reward_spec"] = w._goals().movement_reward_spec("progress_v2")
+        original = deepcopy((target, source))
+        self.assertEqual(w._reward_source_contract(target, source), source)
+        self.assertEqual((target, source), original)
+        paths = [("observation", key) for key in target["observation"]]
+        paths += [("action", key) for key in target["action"]]
+        paths += [("model_abi", key) for key in target["model_abi"]]
+        paths += [("environment", key) for key in target["environment"] if key not in ("controller", "reward_spec")]
+        paths += [("environment", "controller", key) for key in target["environment"]["controller"]]
+        paths += [("environment", "reward_spec", key) for key in target["environment"]["reward_spec"]]
+        paths += [("profile",), ("unknown",), ("environment", "reward_spec", "unknown_knob"),
+            ("environment", "controller", "contact_threshold_N"), ("environment", "controller"), ("environment", "reward_spec")]
+        for path in paths:
+            changed = deepcopy(target)
+            node = changed
+            for key in path[:-1]:
+                node = node[key]
+            node[path[-1]] = "mutated"
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                w._reward_source_contract(changed, source)
+        for key in source["environment"]["reward_spec"]:
+            changed = deepcopy(source)
+            changed["environment"]["reward_spec"][key] = "mutated"
+            with self.subTest(source_reward=key), self.assertRaises(ValueError):
+                w._reward_source_contract(target, changed)
+        for size in (617, 671, 715, 718.):
+            changed = deepcopy(source)
+            changed["observation"]["size"] = size
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                w._reward_source_contract(target, changed)
+        physical = deepcopy(source)
+        physical["observation"]["id"], physical["action"]["id"] = w.OBSERVATION, w.ABI
+        for a, z in ((target, physical), (source, target), (target, target), (source, source)):
+            with self.assertRaises(ValueError):
+                w._reward_source_contract(a, z)
+        # The existing cross-frame migration must not acquire a reward exception.
+        physical["environment"]["controller"].update(w.PHYSICAL_CONTROLLER_FIELDS)
+        for key in ("canonical_input", "source_observation_version", "observation_reflection"):
+            physical["environment"]["controller"].pop(key)
+        with self.assertRaises(ValueError):
+            w._canonical_source_contract(target, physical)
+        for value in (np.nan, np.inf, -np.inf):
+            a, z = deepcopy(target), deepcopy(source)
+            a["environment"]["bad"] = z["environment"]["bad"] = value
+            with self.assertRaises(ValueError):
+                w._reward_source_contract(a, z)
+
+    def test_variant_three_requires_new_qualification_and_exact_v1_source_then_initializes_and_resumes(self):
+        qualification, bank = self.qualify(interface="posture_rates", frame=w.CANONICAL_FRAME, reward="progress_v2")
+        env = self.envs[0]
+        self.assertEqual(env.options["reward_profile"], "progress_v2")
+        target = w.binding(env, qualification["binding"])
+        source = deepcopy(target)
+        source["environment"]["reward_spec"] = w._goals().movement_reward_spec("v1")
+        manifest = dict(config=w._ppo_profile(3, exploration=True), contracts=source, fake_rollouts=142,
+            curriculum=dict(teacher_free=True, stage=w.FAMILY, jobs=["past"], qualification_history=[], trained_geometry_ids=["source-geometry"]))
+        self.supervisor.producer("v1-source", "train", {"checkpoint/manifest.json": manifest, "checkpoint/state.npz": b"fake-v1"})
+        c = config("train", bank_job="qualified", checkpoint_job="v1-source", checkpoint="checkpoint", nworld=32,
+            movement_action="posture_rates", movement_frame=w.CANONICAL_FRAME, movement_reward="progress_v2", variant=3, updates=1)
+        for variant in (0, 1, 2):
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                w.run(c | dict(variant=variant), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(c, self.budget, self.output("reward-train"), self.supervisor)
+        name = result["final_checkpoint"]
+        saved = json.loads((self.root / "reward-train" / name / "manifest.json").read_text())
+        self.assertEqual(saved["contracts"], target)
+        self.assertEqual(saved["config"], w._ppo_profile(3, exploration=True))
+        self.assertEqual(saved["fake_rollouts"], 1)
+        record = saved["curriculum"]["parameter_initialization"]
+        self.assertEqual(record["status"], "PARAMETER_INITIALIZATION_NOT_RESUME")
+        self.assertEqual((record["reward_from"], record["reward_to"]), ("v1", "progress_v2"))
+        self.assertEqual(record["reward_spec_from"], source["environment"]["reward_spec"])
+        self.assertEqual(record["reward_spec_to"], target["environment"]["reward_spec"])
+        self.assertFalse(record["qualified_resume"])
+        self.assertEqual(record["inherited_interactions"], 0)
+        self.assertEqual(record["deterministic_action_probe"]["feet"], ["LF", "RF"])
+        self.assertEqual(saved["curriculum"]["qualification_history"][-1]["binding"], qualification["binding"])
+        self.assertEqual(result["retained_checkpoint_RL_transitions"], 32*64)
+        self.assertFalse(result["physical_policy_qualification"])
+        self.supervisor.producer("progress-source", "train", {name+"/manifest.json": saved, name+"/state.npz": b"fake-v2"})
+        with self.assertRaisesRegex(ValueError, "declared movement reward"):
+            w.run(c | dict(checkpoint_job="progress-source", checkpoint=name), self.budget, self.root, self.supervisor)
+        with patch.object(w, "_device", return_value=self.backend()):
+            resumed = w.run(c | dict(variant=0, checkpoint_job="progress-source", checkpoint=name),
+                self.budget, self.output("reward-resume"), self.supervisor)
+        continued = json.loads((self.root / "reward-resume" / resumed["final_checkpoint"] / "manifest.json").read_text())
+        self.assertEqual(continued["config"], saved["config"])
+        self.assertEqual(continued["fake_rollouts"], 2)
+
+    def test_variant_three_has_no_qualification_scope_or_checkpoint_exemptions(self):
+        result, _ = self.qualify(interface="posture_rates", frame=w.CANONICAL_FRAME)
+        source = w.binding(self.envs[0], result["binding"])
+        self.assertEqual(self.envs[0].options["reward_profile"], "v1")
+        job = self.checkpoint(source)
+        c = config("train", bank_job="qualified", checkpoint_job=job, checkpoint="checkpoint-0000000001", updates=1,
+            movement_action="posture_rates", movement_frame=w.CANONICAL_FRAME, movement_reward="progress_v2", variant=3)
+        with self.assertRaisesRegex(ValueError, "CURRENT"):
+            w.run(c, self.budget, self.root, self.supervisor)
+        for changes in (dict(movement_reward=None), dict(movement_action="motor_rates"), dict(movement_action="posture_goals"),
+                dict(movement_frame=None), dict(checkpoint_job=None)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                w.run(c | changes, self.budget, self.root, self.supervisor)
+        without_reward = dict(c)
+        without_reward.pop("movement_reward")
+        with self.assertRaisesRegex(ValueError, "Variant=3"):
+            w.run(without_reward, self.budget, self.root, self.supervisor)
         self.device.assert_not_called()
 
     def test_catalog_bounds_membership_and_invalid_goals_fail_before_backend(self):
@@ -1333,7 +1477,7 @@ class MovementWorkerTests(unittest.TestCase):
 
     def test_only_explicit_training_variants_are_allowed_and_non_anchor_gate_stays_closed(self):
         for operation in w.OPERATIONS:
-            for variant in (-1, 3, True, 1., "1", None, *(() if operation == "train" else (1, 2))):
+            for variant in (-1, 4, True, 1., "1", None, *(() if operation == "train" else (1, 2, 3))):
                 with self.subTest(operation=operation, variant=variant), \
                         patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
                     with self.assertRaisesRegex(ValueError, "forbidden parameter transfer"):
@@ -1794,7 +1938,7 @@ class MovementInitializationCpuTests(unittest.TestCase):
                 contract = dict(model_abi=dict(family=w.FAMILY, nq=32, nv=31, nu=25),
                     observation=dict(id=w.OBSERVATION, size=718),
                     action=dict(id=w.ABI, interface='posture_rates' if active == 3 else 'motor_rates', size=26, active_actions=active),
-                    profile='baseline', environment=dict(physical_fixture='synthetic_only_no_engine',
+                    profile='baseline', environment=dict(physical_fixture='synthetic_only_no_engine', reward_spec=w._goals().movement_reward_spec('v1'),
                         controller=dict(w.PHYSICAL_CONTROLLER_FIELDS, action_interface='posture_rates' if active == 3 else 'motor_rates',
                             active_actions=active)))
                 cfg = g.PPOConfig(**w._ppo_profile(active))
@@ -1866,6 +2010,62 @@ class MovementInitializationCpuTests(unittest.TestCase):
                         movement_frame=w.CANONICAL_FRAME), target, frozen(path, canonical_manifest))
                     same(continued, canonical)
                     assert continued_cfg == canonical_cfg
+                    reward_old = canonical._replace(params=dict(canonical.params,
+                        critic=jax.tree.map(lambda x: x+3., canonical.params['critic']), log_std=jp.full(26, -4.)),
+                        key=jax.random.PRNGKey(123), step=jp.asarray(568), accepted=jp.asarray(562), rejected=jp.asarray(6),
+                        rollouts=jp.asarray(142), environment_transitions=jp.asarray(290816), simulated_seconds=jp.asarray(5816.32),
+                        opt_state=jax.tree.map(lambda x: jp.ones_like(x)*11, canonical.opt_state))
+                    path = root/'canonical-v1-reward-source'
+                    reward_manifest = g.save_checkpoint(path, reward_old, config=canonical_cfg,
+                        contracts=target, curriculum=canonical_history)
+                    progress_target = copy.deepcopy(target)
+                    progress_target['environment']['reward_spec'] = w._goals().movement_reward_spec('progress_v2')
+                    progress_config = dict(operation='train', seed=7, variant=3, movement_frame=w.CANONICAL_FRAME,
+                        movement_action='posture_rates', movement_reward='progress_v2')
+                    progress, progress_cfg, progress_history = w._learner(b, progress_config,
+                        progress_target, frozen(path, reward_manifest))
+                    fresh_progress = g.init_learner(718, seed=7, config=progress_cfg)
+                    assert progress_cfg.initial_std == .5 and progress_cfg.entropy_coefficient == .01
+                    same(progress.params['hidden'], reward_old.params['hidden'])
+                    same(progress.params['actor'], reward_old.params['actor'])
+                    same(progress.stats, reward_old.stats)
+                    same(progress.params['critic'], fresh_progress.params['critic'])
+                    same(progress.params['log_std'], fresh_progress.params['log_std'])
+                    same(progress.key, fresh_progress.key)
+                    same(progress.opt_state, g.optimizer(progress_cfg).init(progress.params))
+                    for name in ('step', 'accepted', 'rejected', 'rollouts', 'environment_transitions',
+                            'simulated_seconds', 'bc_attempts', 'bc_accepted', 'bc_samples'):
+                        assert float(getattr(progress, name)) == 0., name
+                    different_rf = symmetry.canonicalize_observation(rf.at[:, 22].add(.025), layout, symmetry.MOTOR_NAMES, xp=jp)
+                    for foot, observations in (('LF', canonical_lf), ('RF', different_rf)):
+                        same(g.actor_critic(reward_old.params, g.normalize(reward_old.stats, observations), canonical_cfg.actor_mean_bound)[0],
+                            g.actor_critic(progress.params, g.normalize(progress.stats, observations), progress_cfg.actor_mean_bound)[0])
+                        old_action = g.infer(reward_old, observations, config=canonical_cfg)
+                        new_action = g.infer(progress, observations, config=progress_cfg)
+                        same(old_action, new_action)
+                        if foot == 'RF':
+                            same(old_action.at[:, 0].multiply(-1.), new_action.at[:, 0].multiply(-1.))
+                    record = progress_history['parameter_initialization']
+                    assert (record['reward_from'], record['reward_to']) == ('v1', 'progress_v2')
+                    assert record['status'] == 'PARAMETER_INITIALIZATION_NOT_RESUME' and not record['qualified_resume']
+                    assert record['inherited_interactions'] == 0 and record['deterministic_action_probe']['feet'] == ['LF', 'RF']
+                    assert record['source_curriculum_provenance'] == canonical_history
+                    path = root/'progress-initialized'
+                    progress_manifest = g.save_checkpoint(path, progress, config=progress_cfg,
+                        contracts=progress_target, curriculum=progress_history)
+                    continued, continued_cfg, _ = w._learner(b, progress_config | dict(variant=0),
+                        progress_target, frozen(path, progress_manifest))
+                    same(continued, progress)
+                    assert continued_cfg == progress_cfg
+                    path = root/'progress-bc-counter'
+                    bad_reward_manifest = g.save_checkpoint(path, reward_old._replace(bc_accepted=jp.asarray(1)),
+                        config=canonical_cfg, contracts=target, curriculum=canonical_history)
+                    try:
+                        w._learner(b, progress_config, progress_target, frozen(path, bad_reward_manifest))
+                    except ValueError as error:
+                        assert 'BC is forbidden' in str(error)
+                    else:
+                        raise AssertionError('Reward initialization must reject nonzero BC counters')
                 learner, new_cfg, current = w._learner(b, dict(seed=7, variant=1), contract, checkpoint)
                 fresh = g.init_learner(718, seed=7, config=new_cfg)
                 assert new_cfg == g.PPOConfig(**w._ppo_profile(active, exploration=True))

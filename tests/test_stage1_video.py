@@ -549,6 +549,55 @@ class Stage1VideoTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "verification"):
                 video._probe(self.output / "mock.mp4", 960, 181, "fake-ffprobe", self.budget, report)
 
+    def test_query_timeout_default_two_and_opt_in_ten_forward_without_command_or_report_changes(self):
+        self.mock_tools()
+        stream = dict(codec_name="h264", pix_fmt="yuv420p", width=960, height=540,
+            avg_frame_rate="30/1", r_frame_rate="30/1", nb_read_frames="181", duration=str(181 / 30))
+        timeouts = []
+        def query(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            self.assertEqual(kwargs, dict(check=True, capture_output=True, text=True, timeout=kwargs["timeout"]))
+            return SimpleNamespace(stdout="fake version\n" if "-version" in command else json.dumps(dict(streams=[stream])))
+        self.query.side_effect = query
+        baseline = None
+        for options in ({}, dict(query_timeout_s=2.), dict(query_timeout_s=10.),
+                dict(query_timeout_s=10), dict(query_timeout_s=.01)):
+            with self.subTest(options=options):
+                timeouts.clear()
+                report = dict(commands=[])
+                _, probe = video._tools(self.budget, report, **options)
+                artifact = video._probe(self.output / "mock.mp4", 960, 181, probe, self.budget, report, **options)
+                self.assertEqual(timeouts, [options.get("query_timeout_s", 2.)] * 3)
+                if baseline is None:
+                    baseline = report, artifact
+                self.assertEqual((report, artifact), baseline)
+        self.popen.assert_not_called()
+
+    def test_invalid_query_timeouts_fail_before_any_subprocess(self):
+        for timeout in (0, -1., 10.001, float("nan"), float("inf"), float("-inf"), True, False, None, "10"):
+            for helper in ("tools", "probe"):
+                with self.subTest(timeout=timeout, helper=helper):
+                    report = dict(commands=[])
+                    with self.assertRaisesRegex(ValueError, "query_timeout_s"):
+                        if helper == "tools":
+                            video._tools(self.budget, report, query_timeout_s=timeout)
+                        else:
+                            video._probe(self.output / "mock.mp4", 960, 181, "fake-ffprobe", self.budget, report,
+                                query_timeout_s=timeout)
+                    self.assertEqual(report, dict(commands=[]))
+                    self.query.assert_not_called()
+                    self.popen.assert_not_called()
+
+    def test_opt_in_query_timeout_never_bypasses_worker_hard_stop(self):
+        self.budget.check.side_effect = RuntimeError("hard worker stop")
+        with self.assertRaisesRegex(RuntimeError, "hard worker stop"):
+            video._tools(self.budget, dict(commands=[]), query_timeout_s=10.)
+        with self.assertRaisesRegex(RuntimeError, "hard worker stop"):
+            video._probe(self.output / "mock.mp4", 960, 181, "fake-ffprobe", self.budget, dict(commands=[]),
+                query_timeout_s=10.)
+        self.query.assert_not_called()
+        self.popen.assert_not_called()
+
     def test_copy_and_camera_preserve_literal_states_ignore_forces_and_union_all_poses(self):
         model = FakeModel()
         panels = []

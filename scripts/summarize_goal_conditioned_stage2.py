@@ -9,6 +9,7 @@ are read directly from NPZ; no learner, engine, supervisor, or pickle is loaded.
 import argparse
 import ast
 from collections import Counter
+from copy import deepcopy
 import csv
 import hashlib
 from html import escape
@@ -31,6 +32,7 @@ COUNTERS = ("episodes", "evaluation", "teacher", "policy_decisions", "native_int
 FINAL = {"succeeded", "failed", "cancelled", "uncertain"}
 STATES = FINAL | {"reserved", "running"}
 ABI = "movement_preparation_motor_v1"
+CANONICAL_ABI = "movement_preparation_canonical_lf_motor_v2"
 FAMILY = "movement_preparation_policy_v1"
 PHASES = ("movement_preparation", "contact_transition", "post_movement_stabilization")
 SIGNATURE = ("start_state_sha256", "movement_goal_sha256", "layout_geometry_id", "physical_constraints_sha256")
@@ -206,10 +208,17 @@ def abi718(contracts):
     interface = action.get("interface")
     active = 26 if interface == "motor_rates" else 3
     if (contracts.get("model_abi", {}).get("family") != FAMILY or obs.get("size") != 718
-            or action.get("id") != ABI or action.get("size") != 26
+            or action.get("id") not in (ABI, CANONICAL_ABI) or action.get("size") != 26
             or interface not in ("motor_rates", "posture_goals", "posture_rates")
             or action.get("active_actions") != active):
         raise AuditError("Require exact movement718 observation/action ABI")
+    if action["id"] == CANONICAL_ABI:
+        controller = contracts.get("environment", {}).get("controller", {})
+        if (obs.get("id") != "movement_preparation_canonical_lf_observation_v2"
+                or controller.get("id") != CANONICAL_ABI or controller.get("revision") != 2
+                or controller.get("canonical_input") != "LF"
+                or controller.get("command_frame") != "canonical_LF_actor_to_physical_world_once"):
+            raise AuditError("Require sealed canonical LF observation/controller ABI")
 
 
 def numeric_npz(path, inventory):
@@ -308,6 +317,113 @@ def checkpoint(evidence, jobs, fields, identity, name, expected=None):
             raise AuditError("Forbidden actual BC counters")
     return dict(reference=reference, manifest=manifest, counters=counters,
         counter_scope="archived_LearnerState_numeric_tail" if counters is not None else "unknown_archived_state_ABI")
+
+
+def parameter_initialization(account, job, initial, final):
+    """Authenticate a new reset profile, not an inherited flag on a normal resume."""
+    variant = job["config"].get("variant", 0)
+    if type(variant) is not int or variant not in (0, 1, 2, 3):
+        raise AuditError("Unknown training initialization variant")
+    target = final["manifest"]
+    history = target["curriculum"]
+    record = history.get("parameter_initialization")
+    if initial is None:
+        if record is not None or variant in (2, 3):
+            raise AuditError("Parameter initialization lacks sealed source checkpoint")
+        return None
+    source = initial["manifest"]
+    if variant == 0:
+        if target["contracts"] != source["contracts"] or target["config"] != source["config"]:
+            raise AuditError("Resume contracts/config mismatch")
+        if record != source["curriculum"].get("parameter_initialization"):
+            raise AuditError("Resume changed inherited parameter-initialization provenance")
+        return None
+    reference = initial["reference"]
+    source_history = source["curriculum"]
+    exposed = sorted(set(source_history.get("trained_geometry_ids", [])) | set(
+        source_history.get("parameter_initialization", {}).get("source_exposed_geometry_ids", [])))
+    if (not isinstance(record, dict) or record.get("status") != "PARAMETER_INITIALIZATION_NOT_RESUME"
+            or record.get("qualified_resume") is not False
+            or record.get("source") != reference
+            or record.get("source_checkpoint") != str(account / reference["policy_job"] / reference["checkpoint"])
+            or record.get("source_manifest_config") != source["config"]
+            or record.get("source_curriculum_provenance") != source_history
+            or record.get("source_exposed_geometry_ids") != exposed
+            or history.get("jobs") != [job["id"]]
+            or source_history.get("teacher_free") is not True or history.get("teacher_free") is not True
+            or type(record.get("inherited_interactions")) is not int or record["inherited_interactions"] != 0
+            or record.get("teacher_targets") is not False or record.get("trajectory_labels") is not False
+            or record.get("actor_parameters_and_stats_exact") is not True
+            or record.get("deterministic_actor_mean_preserved") is not True):
+        raise AuditError("Parameter initialization provenance/source/teacher-free mismatch")
+    for key, inventory in (("copied", ["hidden", "actor", "observation_stats"]),
+            ("reset", ["critic", "log_std", "optimizer", "RNG", "all_training_and_BC_counters"])):
+        if not isinstance(record.get(key), list) or sorted(record[key]) != sorted(inventory):
+            raise AuditError("Parameter initialization " + key + " inventory mismatch")
+    probe = record.get("deterministic_action_probe", {})
+    if probe.get("exact_equal") is not True or probe.get("shape") != [8, 718] or probe.get("bounds") != [-1., 1.]:
+        raise AuditError("Parameter initialization lacks recorded exact actor probe")
+    digest_value(probe.get("observations_sha256"))
+    for manifest in (source, target):
+        if (manifest["config"].get("mode") != "scratch" or manifest["curriculum"].get("stage") != FAMILY
+                or any(manifest.get(key, False) is not False for key in ("teacher_targets", "imitation"))):
+            raise AuditError("Parameter initialization is not teacher-free scratch state")
+    before, after = source["contracts"], target["contracts"]
+    if variant == 1:
+        if before != after:
+            raise AuditError("Same-contract parameter initialization changed contracts")
+    elif variant == 2:
+        physical = dict(id=ABI, revision=1,
+            actor_to_world="identity_hinge_rates_or_signed_world_primitive_no_foot_side_transform",
+            command_frame="physical_world_no_supportward_requirement")
+        old_controller = before.get("environment", {}).get("controller", {})
+        new_controller = after.get("environment", {}).get("controller", {})
+        added = ("canonical_input", "source_observation_version", "observation_reflection")
+        reflection = new_controller.get("observation_reflection", {})
+        if (job["config"].get("movement_frame") != "canonical_LF_v2"
+                or before["action"].get("id") != ABI or after["action"].get("id") != CANONICAL_ABI
+                or before["observation"].get("id") != "movement_preparation_observation_v1"
+                or any(c["action"].get("interface") != "posture_rates" for c in (before, after))
+                or any(old_controller.get(key) != value for key, value in physical.items())
+                or any(key in old_controller for key in added) or any(key.startswith("canonical") for key in old_controller)
+                or new_controller.get("actor_to_world") != "LF_identity_RF_negate_channel_0_signed_world_X_channels_1_2_unchanged_3_26_ignored"
+                or new_controller.get("source_observation_version") != before["observation"]["id"]
+                or reflection.get("source_observation_version") != before["observation"]["id"]
+                or reflection.get("canonical_target") != "LF" or reflection.get("physical_state_unchanged") is not True
+                or record.get("frame_from") != "physical_world" or record.get("frame_to") != "canonical_LF_v2"
+                or probe.get("frame") != "LF_raw_full_718"):
+            raise AuditError("Canonical parameter initialization frame/controller mismatch")
+        comparable = deepcopy(after)
+        comparable["observation"]["id"] = before["observation"]["id"]
+        comparable["action"]["id"] = ABI
+        controller = comparable["environment"]["controller"]
+        controller.update(physical)
+        for key in added:
+            controller.pop(key, None)
+        if comparable != before:
+            raise AuditError("Canonical parameter initialization changed physical contracts")
+    else:
+        # Variant 3 is an explicit reward-only reset of the sealed canonical ABI.
+        # Bind the full controller to the source manifest, never today's policy code.
+        old_reward = before.get("environment", {}).get("reward_spec")
+        new_reward = after.get("environment", {}).get("reward_spec")
+        comparable = deepcopy(after)
+        comparable.get("environment", {}).pop("reward_spec", None)
+        source_physics = deepcopy(before)
+        source_physics.get("environment", {}).pop("reward_spec", None)
+        if (job["config"].get("movement_frame") != "canonical_LF_v2"
+                or job["config"].get("movement_reward") != "progress_v2"
+                or before["action"].get("id") != CANONICAL_ABI or after["action"].get("id") != CANONICAL_ABI
+                or any(c["action"].get("interface") != "posture_rates" for c in (before, after))
+                or not isinstance(old_reward, dict) or not isinstance(new_reward, dict)
+                or old_reward.get("id") != "movement_preparation_task_reward_v1"
+                or new_reward.get("id") != "movement_preparation_progress_reward_v2"
+                or record.get("reward_from") != "v1" or record.get("reward_to") != "progress_v2"
+                or record.get("reward_spec_from") != old_reward or record.get("reward_spec_to") != new_reward
+                or probe.get("frame") != "canonical_LF_v2" or probe.get("feet") != ["LF", "RF"]
+                or old_reward == new_reward or comparable != source_physics):
+            raise AuditError("Reward parameter initialization requires exact canonical source and reward-only change")
+    return record
 
 
 def measured_rows(trials, job, *, binding=None):
@@ -568,15 +684,17 @@ def analyze(account=RUNS, authorization=AUTH):
             initial = None
             if config.get("checkpoint_job"):
                 initial = checkpoint(evidence, jobs, fields, config["checkpoint_job"], config.get("checkpoint"))
-            delta = None
+            delta, initialization = None, None
             if final:
                 checkpoints.append(dict(job=identity, **final))
                 if result.get("contracts") != final["manifest"]["contracts"]:
                     raise AuditError("Training receipt/checkpoint contracts mismatch")
-                if initial and initial["manifest"]["contracts"] != final["manifest"]["contracts"]:
-                    raise AuditError("Resume contracts mismatch")
-                if final["counters"] is not None and (initial is None or initial["counters"] is not None):
-                    delta = {key: final["counters"][key] - (initial["counters"][key] if initial else 0) for key in LEARNER_TAIL}
+                initialization = parameter_initialization(account, job, initial, final)
+                if final["counters"] is not None and (initial is None or initialization is not None or initial["counters"] is not None):
+                    # Only authenticated resets start from zero; ordinary resumes
+                    # subtract the sealed source even when it carries an old reset flag.
+                    base = initial["counters"] if initial and initialization is None else None
+                    delta = {key: final["counters"][key] - (base[key] if base else 0) for key in LEARNER_TAIL}
                     for key, value in delta.items():
                         number(value, "checkpoint counter delta " + key, integer=key != "simulated_seconds")
                     for metric, state_key in zip(METRIC_COUNTERS, ("step", "accepted", "rejected", "environment_transitions")):
@@ -609,7 +727,10 @@ def analyze(account=RUNS, authorization=AUTH):
                 PPO_optimizer_attempts=attempted, PPO_accepted=totals["optimizer_accepted"], PPO_rejected=totals["optimizer_rejected"],
                 BC_attempts=result.get("BC_attempts"), retained_metrics=totals, checkpoint_delta=delta,
                 unretained_optimizer_attempts=attempted-totals["optimizer_attempted"] if attempted is not None and totals["optimizer_attempted"] is not None else None,
-                final_checkpoint=final["reference"] if final else None, resume=initial["reference"] if initial else None,
+                final_checkpoint=final["reference"] if final else None,
+                resume=initial["reference"] if initial and initialization is None else None,
+                parameter_initialization=initialization,
+                counter_baseline="verified_parameter_initialization_zero" if initialization else "sealed_source_delta" if initial else "fresh_zero",
                 accepted_rejected_scope="retained_numeric_checkpoint_delta_or_sealed_training_metrics_not_discarded_proposals"))
         q = evidence.json(job, "qualification.json")
         if mode == "gpu_validate" and q and "trials" in q:
@@ -665,6 +786,7 @@ def analyze(account=RUNS, authorization=AUTH):
             reference = actor.get("frozen_checkpoint", {})
             frozen = checkpoint(evidence, jobs, fields, reference.get("policy_job"), reference.get("checkpoint"), reference)
             if (actor.get("schema") != "movement_preparation_portable_actor_v1" or actor.get("controller_id") != ABI
+                    or actor["contracts"]["action"]["id"] != ABI
                     or actor.get("portable_policy_sha256") != sha256(actor_path)
                     or actor.get("contracts") != frozen["manifest"]["contracts"]
                     or actor.get("config") != frozen["manifest"]["config"]

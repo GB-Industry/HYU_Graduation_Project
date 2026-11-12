@@ -14,7 +14,7 @@ from .gpu_env import GpuClimbingEnv
 from .gpu_weight_shift_env import GpuWeightShiftEnv
 from .gpu_bilateral_shift_env_v2 import GpuBilateralShiftEnv as PhysicalController
 from .movement_preparation import (FEATURE_NAMES, FEATURE_SIZE, OBJECTIVES, PHASE_NAMES, QUALITY_MEASUREMENTS, PERTURBATION,
-    classify_phase, goal_arrays, goal_features, goal_id, preparation_region_contains, validate_goal)
+    classify_phase, goal_arrays, goal_features, goal_id, movement_reward_spec, preparation_region_contains, validate_goal)
 
 ABI = "movement_preparation_motor_v1"
 OBSERVATION_VERSION = "movement_preparation_observation_v1"
@@ -35,9 +35,11 @@ class GpuMovementPreparationEnv(PhysicalController):
 
     def __init__(self, nworld=32, bank=None, split="train", fixture="symmetric_slope15",
                  horizon_s=10., seed=0, perturb=False, *, goals, action_interface="motor_rates",
-                 decimation=10, factory=None, reward_scale=.02, stiffness_scale=3., train_only=False):
+                 decimation=10, factory=None, reward_scale=.02, stiffness_scale=3., train_only=False,
+                 reward_profile="v1"):
         if action_interface not in ("motor_rates", "posture_goals", "posture_rates"):
             raise ValueError("Declare motor_rates, posture_goals or posture_rates action authority")
+        reward_spec = movement_reward_spec(reward_profile, reward_scale)
         normalized = [validate_goal(goal) for goal in goals]
         if not normalized or len(normalized) not in (1, nworld):
             raise ValueError("Supply one explicit goal or one goal per world")
@@ -51,6 +53,7 @@ class GpuMovementPreparationEnv(PhysicalController):
         self.movement_goal_ids = [goal_id(goal) for goal in normalized]
         self.goal_arrays = goal_arrays(normalized, xp=jp)
         self.action_interface = action_interface
+        self.reward_profile = reward_profile
         self._preparation_ready = False
         super().__init__(nworld=nworld, bank=bank, split=split, fixture=fixture,
             horizon_s=horizon_s, seed=seed, perturb=perturb, target_foot="alternating",
@@ -65,10 +68,7 @@ class GpuMovementPreparationEnv(PhysicalController):
             for name, (lo, hi) in self.observation_layout.items()}
         self.observation_layout["movement_preparation_goal"] = [0, FEATURE_SIZE]
         self.observation_size = OBSERVATION_SIZE
-        self.movement_reward_spec = dict(id=REWARD_VERSION, valid_support_per_s=1.,
-            measured_force_progress_per_s=2., preparation_ready_per_s=1., attained_per_s=6.,
-            physical_failure_base=100., physical_failure_remaining_per_s=50., task_miss=10.,
-            learning_reward_scale=reward_scale, quality_costs="report_only_no_universal_penalties")
+        self.movement_reward_spec = reward_spec
         self.reward_spec = dict(self.reward_spec, **self.movement_reward_spec, legacy_plumbing_reward_discarded=True)
         descriptor = dict(self.contracts["controller"], id=ABI, revision=1,
             action_interface=action_interface, active_actions=self.active_actions,
@@ -122,7 +122,7 @@ class GpuMovementPreparationEnv(PhysicalController):
             checkpoint_policy="new_ABI_no_silent_legacy_checkpoint_reinterpretation",
             target_readiness="necessary_outer_reach_or_declared_region_not_future_landing_certification")
         self.identity.update(stance_abi=ABI, stance_observation_version=OBSERVATION_VERSION,
-            normalization_abi=OBSERVATION_VERSION, stance_reward_version=REWARD_VERSION,
+            normalization_abi=OBSERVATION_VERSION, stance_reward_version=self.movement_reward_spec["id"],
             task="movement_preparation", active_actions=self.active_actions, reward_spec=self.movement_reward_spec,
             task_goal="per_goal_objective", target_foot="per_goal_explicit_target_foot",
             weight_shift_controller=descriptor)
@@ -276,10 +276,32 @@ class GpuMovementPreparationEnv(PhysicalController):
         m["phase_leg_peak_Nm"] = jp.maximum(old["phase_leg_peak_Nm"],
             phase_mask*jp.sqrt(jp.sum(jp.square(torque)*self.leg_mask, axis=1))[:, None])
         m["movement_peak_motor_Nm"] = jp.maximum(old["movement_peak_motor_Nm"], jp.abs(torque))
-        progress = jp.where(rest, 0., jp.clip((baseline-force)/jp.maximum(baseline*(1.-a["desired_force_ratios"]), 1.), 0., 1.))
-        raw_reward = dt*(valid + 2.*jp.where(valid, progress, 0.) + (ga & ge & valid) + 6.*qualified)
-        raw_reward -= ((failure > 0) & (failure != 14))*(100.+50.*jp.maximum(self.horizon_s-current.ticks*dt, 0.))
-        raw_reward -= (failure == 14)*10.
+        if self.reward_profile == "progress_v2":
+            spec = self.movement_reward_spec
+            potentials = []
+            for metrics in (old, m):
+                initial = metrics["target_force_initial_N"]
+                applied_force, endpoint_force = metrics["target_force_applied_N"], metrics["target_force_endpoint_N"]
+                measurable = (~rest & (metrics["intervals"] > 0) & jp.isfinite(initial) & (initial > 5.)
+                    & jp.isfinite(applied_force) & (applied_force >= 0.)
+                    & jp.isfinite(endpoint_force) & (endpoint_force >= 0.))
+                relief = (initial-jp.maximum(applied_force, endpoint_force))/jp.maximum(
+                    initial*(1.-a["desired_force_ratios"]), 1.)
+                potentials.append(jp.where(measurable, jp.clip(relief, 0., 1.), 0.))
+            phi_previous, phi_next = potentials
+            # Close the potential on every terminal outcome, including horizon misses.
+            phi_next = jp.where((failure > 0) | success | result.operational_abort, 0., phi_next)
+            raw_reward = dt*(spec["valid_support_per_s"]*valid
+                + spec["preparation_ready_per_s"]*(ga & ge & valid) + spec["attained_per_s"]*qualified)
+            raw_reward += spec["measured_force_potential_gain"]*(
+                spec["potential_discount_per_0_02s"]**(dt/.02)*phi_next-phi_previous)
+            raw_reward -= ((failure > 0) & (failure != 14))*spec["physical_failure_base"]
+            raw_reward -= (failure == 14)*spec["task_miss"]
+        else:
+            progress = jp.where(rest, 0., jp.clip((baseline-force)/jp.maximum(baseline*(1.-a["desired_force_ratios"]), 1.), 0., 1.))
+            raw_reward = dt*(valid + 2.*jp.where(valid, progress, 0.) + (ga & ge & valid) + 6.*qualified)
+            raw_reward -= ((failure > 0) & (failure != 14))*(100.+50.*jp.maximum(self.horizon_s-current.ticks*dt, 0.))
+            raw_reward -= (failure == 14)*10.
         raw_reward = jp.where(result.operational_abort, 0., jp.nan_to_num(raw_reward, nan=-100., posinf=-100., neginf=-100.))
         reward = raw_reward*self.reward_spec["learning_reward_scale"]
         m["raw_episode_return"] = old["raw_episode_return"]+raw_reward

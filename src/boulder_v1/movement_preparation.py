@@ -72,6 +72,27 @@ _READINESS_KEYS = ("reach_margin_m", "goal_ready_window_s", "preparation_region_
 _CONTEXT_KEYS = ("layout_geometry_id", "source_contacts_sha256", "physical_constraints_sha256")
 
 
+def movement_reward_spec(profile="v1", reward_scale=.02):
+    """Return a fresh reward declaration; profiles never alter physical gates.
+
+    V1 retains its original metadata exactly. progress_v2 replaces the dense
+    force-level reward with discounted potential differences, with zero next
+    potential at terminal outcomes. Quality costs remain reporting only.
+    """
+    if profile == "v1":
+        return dict(id="movement_preparation_task_reward_v1", valid_support_per_s=1.,
+            measured_force_progress_per_s=2., preparation_ready_per_s=1., attained_per_s=6.,
+            physical_failure_base=100., physical_failure_remaining_per_s=50., task_miss=10.,
+            learning_reward_scale=reward_scale, quality_costs="report_only_no_universal_penalties")
+    if profile == "progress_v2":
+        return dict(id="movement_preparation_progress_reward_v2", valid_support_per_s=1.,
+            preparation_ready_per_s=1., attained_per_s=20., measured_force_potential_gain=30.,
+            potential_discount_per_0_02s=.999, physical_failure_base=100.,
+            physical_failure_remaining_per_s=0., task_miss=10.,
+            learning_reward_scale=reward_scale, quality_costs="report_only_no_universal_penalties")
+    raise ValueError("reward_profile must be 'v1' or 'progress_v2'")
+
+
 def _keys(value, allowed, required, label):
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be a dict")

@@ -23,6 +23,7 @@ from scripts import stage1_video as v
 ARMS = ("zero", "positive", "ppo")
 HORIZON, INNER_DT, FRAME_COUNT = 10., .02, 300
 NATIVE_DT = .002
+QUERY_TIMEOUT_S = 10.
 CONTACTS = ("target_contacts_applied", "target_contacts_endpoint")
 
 
@@ -309,6 +310,7 @@ def video(c, budget, output, supervisor):
         raise ValueError("Refuse to overwrite video output")
     report = dict(complete=False, status="COOPERATIVE_STOP", mode="video_export", artifacts={}, commands=[],
         input_sha256={}, fps=v.FPS, frame_count=FRAME_COUNT, duration_s=HORIZON, observation_size=718,
+        query_timeout_s=QUERY_TIMEOUT_S,
         physics_steps_executed=0, actor_calls=0, optimizer_calls=0, optimizer_updates=0,
         dynamics_replayed=False, forces_recomputed=False, stats_adaptation=False,
         native_closed_loop_claimed=False, native_conformance_claimed=False,
@@ -368,7 +370,7 @@ def video(c, budget, output, supervisor):
             v._check(budget)
             panel.update(model=model, data=mujoco.MjData(model))
         cameras = {view: v._camera(mujoco, panels, budget, view=view) for view in ("front", "side")}
-        encoder, probe = v._tools(budget, report)
+        encoder, probe = v._tools(budget, report, query_timeout_s=QUERY_TIMEOUT_S)
         report["versions"]["mujoco"] = mujoco.__version__
         v._check(budget)
         renderer = mujoco.Renderer(model, height=v.SIZE, width=v.SIZE)
@@ -379,7 +381,8 @@ def video(c, budget, output, supervisor):
             v._check(budget)
             name, width = view + "-comparison.mp4", v.SIZE * len(panels)
             v._encode(output / name, _frames(mujoco, panels, camera, cursors, budget), width, encoder, budget, report)
-            report["artifacts"][name] = v._probe(output / name, width, FRAME_COUNT, probe, budget, report)
+            report["artifacts"][name] = v._probe(output / name, width, FRAME_COUNT, probe, budget, report,
+                query_timeout_s=QUERY_TIMEOUT_S)
         v._check(budget)
         report.update(complete=True, status="EXPORTED", cameras=cameras)
     except v._Stopped as exc:
