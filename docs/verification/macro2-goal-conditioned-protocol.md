@@ -111,6 +111,13 @@ are explicit Native-only fields. Selection, final test, video and non-anchor
 training remain fail-closed until their dedicated adapters/gates exist; no old
 671 policy is silently migrated. Offline adapter tests are not physical evidence.
 
+`posture_rates` is an additional explicit three-action signed-world rate interface
+for migration comparisons. It uses the original bounded reference integrator and
+clearance-gated foot impedance, without supportward sign rectification or named
+joint trajectories. The separate full-motor interface remains available. An
+always-live primitive foot-servo ablation was physically worse and withdrawn;
+its sealed failures remain evidence, not silently erased code history.
+
 Source admission requires actual prepared support plus either a full-horizon
 four-support zero hold or a measured continuous >=0.5 s all-four-support stable
 window before release under the independent comparator. Both epochs, all four

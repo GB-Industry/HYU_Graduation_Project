@@ -189,20 +189,24 @@ class PortableTests(unittest.TestCase):
             p.physical.array_shapes(718)
 
     def test_descriptor_is_exact_actual_constructor_not_V5(self):
-        for interface in ("motor_rates", "posture_goals"):
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
             with tempfile.TemporaryDirectory(dir=self.temp) as directory:
                 account = Account(directory, self, interface=interface)
                 env = metadata_environment(account.bank, account.goals, interface)
                 descriptor = env.contracts["controller"]
                 self.assertEqual(descriptor, p.controller_descriptor(interface))
                 self.assertEqual(descriptor["revision"], 1)
-                self.assertEqual(descriptor["foot_tracking"]["gate"], "live_posture_primitive")
-                self.assertEqual(descriptor["foot_tracking"]["enabled"], interface == "posture_goals")
+                self.assertEqual(descriptor["foot_tracking"]["gate"], "positive_clearance_and_live_unload_only")
+                self.assertEqual(descriptor["foot_tracking"]["enabled"], interface != "motor_rates")
+                if interface == "posture_rates":
+                    self.assertEqual(descriptor["coordinates"], ["signed_world_lateral_goal_rate", "target_support_intent_rate", "normal_clearance_rate"])
+                    self.assertEqual(descriptor["rate_scales"], [.025, .5, .01])
+                    self.assertEqual(descriptor["normalized_action_bounds"], [[-1., 1.]]*3)
                 self.assertNotIn("observation_reflection", descriptor)
                 self.assertNotIn("positive_lateral_intent", descriptor)
 
     def test_expected_contracts_match_actual_environment_constructor_metadata(self):
-        for interface in ("motor_rates", "posture_goals"):
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
             with tempfile.TemporaryDirectory(dir=self.temp) as directory:
                 account = Account(directory, self, interface=interface)
                 for nworld in (6, 32):
@@ -259,7 +263,7 @@ class PortableTests(unittest.TestCase):
         # Fake JAX restore boundary, all inference arithmetic is real NumPy.
         self.enterContext(patch("builtins.__import__", side_effect=lambda name, *a, **kw:
             old.IMPORT(name, *a, **kw) if name == "jax" else old.no_engines(name, *a, **kw)))
-        for interface in ("motor_rates", "posture_goals"):
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
             with tempfile.TemporaryDirectory(dir=self.temp) as directory:
                 account = Account(directory, self, interface=interface)
                 result = account.export(self)
@@ -295,6 +299,26 @@ class PortableTests(unittest.TestCase):
         account.jobs["train"]["details"]["files"][account.checkpoint+"/state.npz"] = "0"*64
         with self.assertRaises(ValueError):
             p._prove(account.c, account)
+
+    def test_posture_rates_cannot_be_reinterpreted_as_absolute_goals(self):
+        self.enterContext(patch("builtins.__import__", side_effect=lambda name, *a, **kw:
+            old.IMPORT(name, *a, **kw) if name == "jax" else old.no_engines(name, *a, **kw)))
+        account = Account(self.temp, self, interface="posture_rates")
+        feedback = account.spec["positive_controller"]
+        self.assertEqual(feedback["goal_policy"], "scripts.long_stage2_worker._world_goal_policy")
+        self.assertEqual(feedback["feedback"], w._legacy().POSITIVE_CONTROL_POLICY)
+        self.assertEqual(feedback["rate_horizon_s"], .2)
+        with self.assertRaises(ValueError):
+            p._prove(account.c | dict(movement_action="posture_goals"), account)
+        result = account.export(self)
+        path = self.temp/"export/portable-policy.npz"
+        metadata_path = path.with_suffix(".json")
+        metadata = json.loads(metadata_path.read_text())
+        metadata["contracts"]["action"]["interface"] = "posture_goals"
+        metadata_path.chmod(0o600)
+        metadata_path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            p.load_np(path, result["files"] | {metadata_path.name: p._sha(metadata_path)})
 
     def test_array_validation_does_not_accept_671_or_invalid_normalizers(self):
         for key, value in (("hidden0_w", np.zeros((671, 128), np.float32)), ("stats_mean", np.zeros(718, np.float64)),

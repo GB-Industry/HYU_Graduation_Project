@@ -67,6 +67,9 @@ class Supervisor(long.Supervisor):
             raise ValueError("legacy_probe requires absent movement goals/action; frozen comparisons only")
         optional = ("movement_goal_catalog", "native_control", "trace_world")
         inherited = {k: v for k, v in config.items() if k != "quota_contract" and k not in optional}
+        rate_interface = inherited.get("movement_action") == "posture_rates"
+        if rate_interface:
+            inherited["movement_action"] = "posture_goals"
         catalog = config.get("movement_goal_catalog")
         if "movement_goal_catalog" in config:
             if not isinstance(catalog, list) or not 1 <= len(catalog) <= 16:
@@ -75,6 +78,8 @@ class Supervisor(long.Supervisor):
         if operation == "legacy_probe":
             inherited["operation"] = "validate"
         c = super().validate_config(inherited)
+        if rate_interface:
+            c["movement_action"] = "posture_rates"
         if catalog is not None:
             import importlib.util
             spec = importlib.util.spec_from_file_location("_goal_campaign_contract", ROOT / "src/boulder_v1/movement_preparation.py")

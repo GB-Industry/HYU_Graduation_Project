@@ -45,11 +45,11 @@ def observation_layout():
 
 def controller_descriptor(interface):
     """Rebuild the actual movement/V2 descriptor, never the canonical V5 one."""
-    if interface not in ("motor_rates", "posture_goals"):
-        raise ValueError("Declare motor_rates or posture_goals")
+    if interface not in ("motor_rates", "posture_goals", "posture_rates"):
+        raise ValueError("Declare motor_rates, posture_goals or posture_rates")
     motor, active = interface == "motor_rates", 26 if interface == "motor_rates" else 3
     tracking = dict(enabled=not motor, kp_N_m=3500., kd_N_s_m=35., normal_force_bounds_N=[-30., 80.],
-        gate="live_posture_primitive", tangent_kp_N_m=500., tangent_kd_N_s_m=40.,
+        gate="positive_clearance_and_live_unload_only", tangent_kp_N_m=500., tangent_kd_N_s_m=40.,
         tangent_force_max_N=20., translation_scope="selected_foot_normal_and_tangent",
         orientation_kp_Nm_rad=80., orientation_kd_Nm_s_rad=2., moment_max_Nm=5., orientation_scope="both_feet",
         desired_orientation="per_start_cold_shoe_geom_rotations_world",
@@ -59,9 +59,10 @@ def controller_descriptor(interface):
         jacobian="current_pre_cdof_actual_END_motor_rows_6_31_only",
         application="PD_plus_planned_FF_plus_tracking_motor_torque_before_original_gear_clamp",
         force_kind="internal_task_space_motor_control_not_injected_ground_reaction")
-    return dict(id=ABI, revision=1, task_goal="per_goal_objective", target_ratio="per_goal_desired_force_ratio",
+    descriptor = dict(id=ABI, revision=1, task_goal="per_goal_objective", target_ratio="per_goal_desired_force_ratio",
         active_actions=active, carrier_actions=26, likelihood_channels=list(range(active)),
         coordinates=["bounded_hinge_reference_rate"]*25+["target_support_intent_rate"] if motor else
+            ["signed_world_lateral_goal_rate", "target_support_intent_rate", "normal_clearance_rate"] if interface == "posture_rates" else
             ["signed_world_lateral_goal", "target_support_relief_goal", "normal_clearance_goal"],
         command_bounds="original_compiled_hinge_ROM" if motor else [[-.1, .1], [0., 1.], [0., .01]],
         clearance_authority="discovered_hinge_coordination_not_a_decoded_clearance_goal" if motor else True,
@@ -90,8 +91,12 @@ def controller_descriptor(interface):
         foot_tracking=tracking, decomposition_feedforward="planned_FF_plus_tracking_motor_Nm_plus_declared_pulse",
         action_interface=interface, command_frame="physical_world_no_supportward_requirement", technique="not_prescribed",
         target_landing_required=False, foot_pose_servo_enabled=not motor,
-        normalized_action_bounds=[[-1., 1.]]*26 if motor else [[-1., 1.], [0., 1.], [0., 1.]],
+        normalized_action_bounds=[[-1., 1.]]*(26 if motor else 3) if interface != "posture_goals" else
+            [[-1., 1.], [0., 1.], [0., 1.]],
         reference_velocity_limit_rad_s=.5, reference_acceleration_limit_rad_s2=2.)
+    if interface == "posture_rates":
+        descriptor.update(rate_scales=[.025, .5, .01], zero_goal="zero_rates_hold_current_posture_commands_and_support_fraction")
+    return descriptor
 
 
 def reward_descriptor():

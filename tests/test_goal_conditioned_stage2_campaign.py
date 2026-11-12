@@ -136,6 +136,9 @@ class GoalConditionedTests(unittest.TestCase):
         self.assertEqual(len(c["movement_goals"]), 6)
         self.assertEqual([goal["target_foot"] for goal in c["movement_goals"]], ["LF", "RF"]*3)
         self.assertEqual(self.s.validate_config(c), c)
+        rate = self.s.validate_config(c | dict(movement_action="posture_rates"))
+        self.assertEqual(rate["movement_action"], "posture_rates")
+        self.assertEqual(self.s.validate_config(rate), rate)
         native = self.s.validate_config(dict(operation="native", mode="native_qual", movement_goals=[GOAL],
             native_control="positive", trace_world=0))
         self.assertEqual(self.s.validate_config(native), native)

@@ -102,8 +102,19 @@ def _spec(c, bank):
     if not {api.goal_id(goal) for goal in goals} <= {api.goal_id(goal) for goal in coverage}:
         raise ValueError("Actual movement_goals must be a subset of movement_goal_catalog")
     interface = c.get("movement_action", "motor_rates")
-    if interface not in ("motor_rates", "posture_goals"):
+    if interface not in ("motor_rates", "posture_goals", "posture_rates"):
         raise ValueError("Unknown movement_action")
+    positive = deepcopy(POSITIVE_CONTROLLER)
+    if interface == "posture_rates":
+        positive = dict(id="movement_preparation_posture_rates_feedback_v1", revision=1,
+            branch="posture_rates_feedback", scope="independent_feasibility_comparator_only_unqualified_until_integrated",
+            source="cold_source_FK", goal_policy="scripts.long_stage2_worker._world_goal_policy",
+            lateral_clip_m=POSITIVE_CONTROLLER["lateral_clip_m"], unload_clearance_m=POSITIVE_CONTROLLER["unload_clearance_m"],
+            lateral_target=POSITIVE_CONTROLLER["lateral_target"], support_target=POSITIVE_CONTROLLER["support_target"],
+            clearance_target=POSITIVE_CONTROLLER["clearance_target"],
+            goal_rate_scales_per_s=[.025, -.5, .01], rate_horizon_s=.2,
+            feedback=deepcopy(legacy.POSITIVE_CONTROL_POLICY),
+            direction_gate=False, trajectory_labels=False, teacher_targets=False)
     if type(c.get("perturb", False)) is not bool:
         raise ValueError("Movement perturb must be boolean")
     perturbation = dict(PERTURBATION, enabled=c.get("perturb", False))
@@ -139,7 +150,7 @@ def _spec(c, bank):
         source_geometry_sha256=legacy._digest(source), geometry_id=bank["layout"]["geometry_id"],
         goal_requirements={api.goal_id(goal): dict(objective=goal["objective"], target_foot=goal["target_foot"],
             stable_window_s=goal["stable_window_s"]) for goal in coverage},
-        source_controller=deepcopy(bank["controller"]), positive_controller=deepcopy(POSITIVE_CONTROLLER),
+        source_controller=deepcopy(bank["controller"]), positive_controller=positive,
         scenario_config_sha256=legacy._sha(SCENARIOS))
 
 
@@ -212,6 +223,8 @@ def _positive(b, env, initial):
     unload = a["objective_codes"] == _goals().OBJECTIVES.index("unload")
     fraction = xp.where(a["objective_codes"] >= 2, 1., a["desired_force_ratios"])
     clearance = xp.where(unload, POSITIVE_CONTROLLER["unload_clearance_m"], 0.)
+    if env.action_interface == "posture_rates":
+        return _legacy()._world_goal_policy(b, env, xp.stack((lateral, fraction, clearance), axis=1))
     target_x = cold[:, 0] + lateral
     def policy(state):
         m = state.stance.metrics

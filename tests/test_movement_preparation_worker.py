@@ -60,6 +60,7 @@ class Env(f.Env):
 
     def __init__(self, nworld, bank, **options):
         super().__init__(nworld, bank, **options)
+        self.task_goal = "unload"  # The real movement environment retains the unload parent plumbing.
         self.perturb = options.get("perturb", False)
         self.contracts["perturbation"] = dict(enabled=self.perturb, kind="motor_only_waist_pulse",
             start_s=2., end_s=2.1, capacity_fraction=.05, recovery_ready_s=.5)
@@ -700,6 +701,104 @@ class MovementWorkerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CURRENT"):
                     w.run(config("train", bank_job="qualified", updates=1), self.budget, self.root, self.supervisor)
         self.device.assert_not_called()
+
+    def test_posture_rates_positive_exactly_matches_legacy_world_goals_and_restorative_rates(self):
+        bank, b = f.bank_document(), self.backend()
+        raw = [goal("LF", "unload", "preparation_region", -.004),
+            goal("RF", "unload", "preparation_region", .004),
+            goal("LF", x=-.1275-.003) | dict(desired_force_ratio=.3),
+            goal("RF", x=.1275+.003) | dict(desired_force_ratio=.7),
+            goal("LF", "rest", "preparation_region", .008),
+            goal("RF", "recovery", "preparation_region", -.008)]
+        raw[3]["next_contact"]["limb"] = "RH"
+        goals, _ = w._spec(config(movement_action="posture_rates", movement_goals=raw), bank)
+        env = Env(6, bank, goals=goals, action_interface="posture_rates")
+        self.assertEqual(env.task_goal, "unload")
+        state = self.legacy._initial(b, env, 0)
+        cold = env._bank_qpos[state.stance.start_index]
+        origins = cold[:, 0] + np.array([0., 0., -.1275, .1275, 0., 0.])
+        lateral = np.clip(env.goal_arrays["target_positions_m"][:, 0]-origins, -.08, .08)
+        fractions = np.asarray(env.goal_arrays["desired_force_ratios"])
+        clearances = np.array([.01, .01, 0., 0., 0., 0.])
+        rows = np.stack((lateral, fractions, clearances), axis=1)
+        expected = self.legacy._world_goal_policy(b, env, rows)
+        actual = w._positive(b, env, state)
+        m = state.stance.metrics
+        state.data.qpos[:, 0] = cold[:, 0] + lateral
+        m["lateral_command_m"][:] = lateral - np.array([.001, -.001, .0005, -.0005, .00025, -.00025])
+        state = state._replace(support_fraction=fractions + np.array([.03, .04, .02, .02, -.03, -.04]))
+        m["clearance_command_m"][:] = [.009, .0095, .0005, .001, .0005, .001]
+        state.rate[:, 0] = .03
+        m["target_force_applied_N"][:] = m["target_force_endpoint_N"][:] = 150.
+        action = actual(state)
+        np.testing.assert_array_equal(action, expected(state))
+        np.testing.assert_allclose(action[:, :3], np.array([[.2, .3, .5], [-.2, .4, .25],
+            [.1, .2, -.25], [-.1, .2, -.5], [.05, -.3, -.25], [-.05, -.4, -.5]]))
+        np.testing.assert_array_equal(action[:, 3:], 0.)
+        state.data.qpos[0, 0] += .02
+        m["three_support_ready"][[1, 4]] = False
+        state.rate[2, -1] = -.030001
+        state.rate[5, -1] = np.nan
+        m["target_force_applied_N"][0] = 150.0001
+        m["target_force_endpoint_N"][3] = np.inf
+        action = actual(state)
+        np.testing.assert_array_equal(action, expected(state))
+        np.testing.assert_allclose(action[:, 1], [0., 0., 0., .2, -.3, -.4])
+        np.testing.assert_allclose(action[:, 2], [0., 0., -.25, -.5, -.25, -.5])
+        # Signed lateral rates are not reflected into a universal supportward direction.
+        m["lateral_command_m"][:] = 0.
+        action = actual(state)
+        np.testing.assert_array_equal(action, expected(state))
+        self.assertLess(action[0, 0], 0.)
+        self.assertGreater(action[1, 0], 0.)
+        self.assertEqual(self.mapper_calls, [])
+        self.device.assert_not_called()
+
+    def test_posture_rates_feedback_proof_is_bound_readonly_and_distinct_from_absolute_goals(self):
+        proof = deepcopy(self.legacy.POSITIVE_CONTROL_POLICY)
+        result, bank = self.qualify(interface="posture_rates")
+        descriptor = result["binding"]["positive_controller"]
+        self.assertEqual(descriptor["id"], "movement_preparation_posture_rates_feedback_v1")
+        self.assertEqual(descriptor["branch"], "posture_rates_feedback")
+        self.assertEqual(descriptor["rate_horizon_s"], .2)
+        self.assertEqual(descriptor["goal_rate_scales_per_s"], [.025, -.5, .01])
+        self.assertEqual(descriptor["feedback"], proof)
+        self.assertEqual(descriptor["feedback"]["clearance_gate"]["target_force_max_N"], 150.)
+        self.assertFalse(descriptor["direction_gate"])
+        self.assertFalse(descriptor["teacher_targets"])
+        self.assertFalse(descriptor["trajectory_labels"])
+        self.assertEqual(self.legacy.POSITIVE_CONTROL_POLICY, proof)
+        descriptor["feedback"]["clearance_gate"]["target_force_max_N"] = 9.
+        self.assertEqual(self.legacy.POSITIVE_CONTROL_POLICY, proof)
+        for interface in ("posture_goals", "motor_rates"):
+            with self.assertRaisesRegex(ValueError, "CURRENT"):
+                w.run(config("train", bank_job="qualified", updates=1, movement_action=interface),
+                    self.budget, self.root, self.supervisor)
+        _, spec = w._spec(config(movement_action="posture_rates"), bank)
+        self.assertEqual(spec["positive_controller"]["feedback"], proof)
+        self.assertTrue(w._admission(config("train", bank_job="qualified", movement_action="posture_rates"),
+            bank, self.supervisor, spec)["training_gate"])
+        self.device.assert_not_called()
+
+    def test_posture_rates_718_active3_teacher_free_training_and_frozen_evaluation(self):
+        name = self.trained_policy("posture_rates")
+        self.assertEqual(self.learning.configs[-1].active_actions, 3)
+        self.assertEqual(self.learning.configs[-1].initial_std, .2)
+        self.assertEqual(self.learning.sizes, [718])
+        self.calls.clear()
+        updates = self.budget.actual["optimizer_updates"]
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("evaluate", phase="validation", bank_job="qualified", checkpoint_job="trained",
+                checkpoint=name, movement_action="posture_rates"), self.budget, self.output("evaluation"), self.supervisor)
+        self.assertEqual(result["contracts"]["action"], dict(id=w.ABI, interface="posture_rates", size=26, active_actions=3))
+        self.assertEqual(result["contracts"]["observation"]["size"], 718)
+        self.assertEqual(result["goal_binding"]["positive_controller"]["branch"], "posture_rates_feedback")
+        self.assertEqual([call[0] for call in self.calls], ["zero", "positive", "ppo"])
+        np.testing.assert_array_equal(self.calls[-1][1], 0.)
+        self.assertEqual(self.mapper_calls, [])
+        self.assertEqual(self.budget.actual["optimizer_updates"], updates)
+        self.assertFalse(result["stats_adaptation"])
+        self.assertTrue(result["task_success"])
 
     def test_nontrivial_acquisition_vs_rest_maintenance_and_failed_physical(self):
         result, _ = self.qualify()

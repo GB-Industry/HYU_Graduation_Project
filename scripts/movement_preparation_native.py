@@ -161,6 +161,7 @@ def update_readiness(goal, state, applied, endpoint, *, stable, geometry_applied
     phase = int(api.classify_phase(goal["objective"], bool(attained and valid and ga and ge), bool(released), qualified))
     return dict(ticks=state["ticks"]+1, target_force_initial_N=baseline, target_force_applied_N=float(forces[0]),
         target_force_endpoint_N=float(forces[1]), target_gap_endpoint_m=feet[1]["gap_m"],
+        target_contacts_applied=feet[0]["contacts"], target_contacts_endpoint=feet[1]["contacts"],
         ready_ticks=state["ready_ticks"]+1 if ready and state["three_support_ready"] else 0,
         three_support_ready=ready, redistribution_ticks=state["redistribution_ticks"]+1 if legacy_reduced else 0,
         unload_ticks=state["unload_ticks"]+1 if released and ready else 0,
@@ -173,7 +174,6 @@ def positive_action(b, model, pre, q0, state, cold, goal, names):
     """Signed geometry proposal gated by actual committed GPU-equivalent feedback."""
     from scripts import movement_preparation_worker as worker
     descriptor = worker.POSITIVE_CONTROLLER
-    feedback = descriptor["feedback"]
     api = portable._pure("movement_preparation")
     a = api.goal_arrays([goal])
     side = int(a["next_limb_codes"][0]) % 2
@@ -183,6 +183,21 @@ def positive_action(b, model, pre, q0, state, cold, goal, names):
     lateral = np.clip(float(a["target_positions_m"][0, 0])-origin_x, -descriptor["lateral_clip_m"], descriptor["lateral_clip_m"])
     fraction = 1. if goal["objective"] in ("rest", "recovery") else float(a["desired_force_ratios"][0])
     clearance = descriptor["unload_clearance_m"] if goal["objective"] == "unload" else 0.
+    if state["action_interface"] == "posture_rates":
+        legacy = worker._legacy()
+        command = state["commands"]
+        metrics = dict(lateral_command_m=np.array([command[0]]), clearance_command_m=np.array([command[2]]),
+            three_support_ready=np.array([state["three_support_ready"]]),
+            target_force_applied_N=np.array([state["target_force_applied_N"]], float),
+            target_force_endpoint_N=np.array([state["target_force_endpoint_N"]], float))
+        for name in legacy.POSITIVE_CONTROL_POLICY["clearance_gate"]["assembled_contact_counts"]:
+            metrics[name] = [state[name]]
+        env = SimpleNamespace(nworld=1, task_goal="unload", _bank_qpos=np.asarray(q0)[None])
+        current = SimpleNamespace(data=SimpleNamespace(qpos=np.asarray(pre.qpos)[None]), rate=np.asarray(state["rate"])[None],
+            support_fraction=np.array([command[1]]), stance=SimpleNamespace(start_index=np.array([0]), metrics=metrics))
+        policy = legacy._world_goal_policy(SimpleNamespace(jp=np), env, np.array([[lateral, fraction, clearance]]))
+        return np.asarray(policy(current))[0]
+    feedback = descriptor["feedback"]
     rate = np.asarray(state["rate"])
     settled = bool(np.isfinite(rate).all() and np.max(np.abs(rate), initial=0.) <= feedback["reference_rate_max_abs_rad_s"])
     ready = bool(state["three_support_ready"])
@@ -204,8 +219,10 @@ def positive_action(b, model, pre, q0, state, cold, goal, names):
 
 
 def _tracking(b, model, pre, scene, cold, target, clearance):
-    """Bounded cold-foot motor impedance; the caller owns the live primitive gate."""
+    """Original positive-clearance foot impedance within the live primitive gate."""
     motor = np.zeros(25)
+    if clearance <= 0.:
+        return motor
     for foot, name in enumerate(LIMBS[2:]):
         site = pre.site(name.lower()+"_site")
         body = int(model.site_bodyid[site.id])
@@ -376,6 +393,7 @@ def run(c, budget, output, supervisor):
             perturb=False, bank_index=candidate, nworld=1, cold_foot_positions=cold.feet.copy(), source_foot_normals=source_normals,
             movement_goal=goal, movement_goal_sha256=api.goal_id(goal), source_contacts_sha256=legacy._digest(pose.get("contacts", physical._json(intent))),
             action_interface=interface, target_force_initial_N=0., target_force_applied_N=0., target_force_endpoint_N=0.,
+            target_contacts_applied=0, target_contacts_endpoint=0,
             target_gap_endpoint_m=0., three_support_ready=False, redistribution_ticks=0, unload_ticks=0,
             preparation_ticks=0, preparation_window_s=0., movement_phase=0)
         qref, vref, actor = q0.copy(), np.zeros(31), np.zeros(26)
@@ -435,7 +453,7 @@ def run(c, budget, output, supervisor):
                         command[1] = np.clip(command[1]-.5*DT*decoded[25], 0., 1.)
                         raw[1] = decoded[25]
                     else:
-                        raw = portable.decode_rates(actor, command)
+                        raw = np.clip(actor[:3], -1., 1.) if interface == "posture_rates" else portable.decode_rates(actor, command)
                         command = physical.integrate_rates(command, raw)
                         mapper = b.weight_shift_requests(q0, qref[qi], command[0], command[2], int(target_name == "RIGHT_FOOT"),
                             cold.hands, cold.normals, cold.feet, cold.shoes, model.jnt_range[joints], names,
@@ -473,7 +491,7 @@ def run(c, budget, output, supervisor):
                     blend = blend*blend*(3.-2.*blend)
                     ff = (1.-blend)*preload+blend*fixed
                 tracking = (_tracking(b, model, pre, scene, cold, target, command[2])
-                    if task and interface == "posture_goals" else np.zeros(25))
+                    if task and interface in ("posture_goals", "posture_rates") else np.zeros(25))
                 control = b.compute_pose_control(model, data, dict(zip(names, next_qref[qi])), kp=kp, kd=kd,
                     target_velocity=dict(zip(names, controller["reference_velocity_scale"]*next_vref[vi])),
                     feedforward=dict(zip(names, ff+tracking)))

@@ -27,17 +27,17 @@ class GpuMovementPreparationEnv(PhysicalController):
 
     motor_rates: 25 bounded hinge-reference rates plus target support-intent rate.
     posture_goals: signed WORLD-X displacement, relief, and normal-clearance goals.
-    Neither interface constrains pelvis direction relative to the remaining foot.
+    posture_rates: signed WORLD-X, support-intent, and normal-clearance rates.
+    No interface constrains pelvis direction relative to the remaining foot.
     The full motor interface disables the optional cold-shoe pose servo, allowing
     independently discovered hip/leg coordination under unchanged physical gates.
-    The posture primitive keeps bounded foot impedance live even at zero clearance.
     """
 
     def __init__(self, nworld=32, bank=None, split="train", fixture="symmetric_slope15",
                  horizon_s=10., seed=0, perturb=False, *, goals, action_interface="motor_rates",
                  decimation=10, factory=None, reward_scale=.02, stiffness_scale=3., train_only=False):
-        if action_interface not in ("motor_rates", "posture_goals"):
-            raise ValueError("Declare motor_rates or posture_goals action authority")
+        if action_interface not in ("motor_rates", "posture_goals", "posture_rates"):
+            raise ValueError("Declare motor_rates, posture_goals or posture_rates action authority")
         normalized = [validate_goal(goal) for goal in goals]
         if not normalized or len(normalized) not in (1, nworld):
             raise ValueError("Supply one explicit goal or one goal per world")
@@ -74,22 +74,24 @@ class GpuMovementPreparationEnv(PhysicalController):
             action_interface=action_interface, active_actions=self.active_actions,
             coordinates=(["bounded_hinge_reference_rate"] * 25 + ["target_support_intent_rate"]
                 if action_interface == "motor_rates" else
+                ["signed_world_lateral_goal_rate", "target_support_intent_rate", "normal_clearance_rate"]
+                if action_interface == "posture_rates" else
                 ["signed_world_lateral_goal", "target_support_relief_goal", "normal_clearance_goal"]),
             command_frame="physical_world_no_supportward_requirement",
             task_goal="per_goal_objective", target_ratio="per_goal_desired_force_ratio",
             target_foot="per_goal_explicit_target_foot",
             technique="not_prescribed", target_landing_required=False,
-            foot_pose_servo_enabled=action_interface == "posture_goals")
-        descriptor["foot_tracking"] = dict(descriptor["foot_tracking"], enabled=action_interface == "posture_goals",
-            gate="live_posture_primitive")
+            foot_pose_servo_enabled=action_interface != "motor_rates")
+        descriptor["foot_tracking"] = dict(descriptor["foot_tracking"], enabled=action_interface != "motor_rates",
+            gate="positive_clearance_and_live_unload_only")
         descriptor.pop("positive_lateral_intent", None)
         descriptor.pop("rate_scales", None)
         descriptor.update(actor_to_world="identity_hinge_rates_or_signed_world_primitive_no_foot_side_transform",
             raw_action_history="decoded_full_carrier_in_previous_action_legacy_raw3_support_intent_only",
             likelihood_channels=list(range(self.active_actions)),
             unused_channels="none" if self.active_actions == 26 else "3:26_ignored_even_if_nonfinite",
-            normalized_action_bounds=([[-1., 1.]]*26 if action_interface == "motor_rates" else
-                [[-1., 1.], [0., 1.], [0., 1.]]),
+            normalized_action_bounds=([[-1., 1.], [0., 1.], [0., 1.]] if action_interface == "posture_goals" else
+                [[-1., 1.]]*self.active_actions),
             command_bounds="original_compiled_hinge_ROM" if action_interface == "motor_rates" else
                 [[-.1, .1], [0., 1.], [0., .01]],
             reference_velocity_limit_rad_s=.5, reference_acceleration_limit_rad_s2=2.)
@@ -98,6 +100,9 @@ class GpuMovementPreparationEnv(PhysicalController):
                 zero_goal="zero_rates_hold_current_hinge_reference_and_support_fraction",
                 contact_targets="unchanged_source_supports_next_contact_is_metadata_only",
                 clearance_authority="discovered_hinge_coordination_not_a_decoded_clearance_goal")
+        elif action_interface == "posture_rates":
+            descriptor.update(rate_scales=[.025, .5, .01],
+                zero_goal="zero_rates_hold_current_posture_commands_and_support_fraction")
         self.contracts.pop("effort_reward", None)
         self.contracts.pop("redistribution_qualification", None)
         self.contracts.update(abi=ABI, controller=descriptor, task="movement_preparation",
@@ -156,33 +161,19 @@ class GpuMovementPreparationEnv(PhysicalController):
         return self._observe(s, endpoint, self.measure(endpoint, s.source, s.source, s.moving))
 
     def _foot_tracking(self, s, pre):
-        if self.action_interface == "posture_goals":
-            if self._preparation_ready and not self._preparing:
-                # Lift only V2's clearance gate in a local view, never the command.
-                clearance = s.stance.metrics["clearance_command_m"]
-                m = dict(s.stance.metrics, clearance_command_m=jp.where(clearance == 0., 1e-12, clearance))
-                s = s._replace(stance=s.stance._replace(metrics=m))
+        if self.action_interface in ("posture_goals", "posture_rates"):
             return super()._foot_tracking(s, pre)
         scalar = jp.zeros((self.nworld, 2))
         vector = jp.zeros((self.nworld, 2, 3))
         return jp.zeros((self.nworld, 25)), scalar, scalar, vector, scalar, vector
-
-    def motor_control(self, s, pre, measurement, ref, rate, action, admitted):
-        if not self._preparation_ready or self._preparing or self.action_interface != "posture_goals":
-            return super().motor_control(s, pre, measurement, ref, rate, action, admitted)
-        control, fraction, valid = GpuWeightShiftEnv.motor_control(self, s, pre, measurement, ref, rate, action, admitted)
-        tracking = self._foot_tracking(s, pre)[0]
-        velocity = self.controller_spec["reference_velocity_scale"]
-        requested = (self.kp*(ref-s.data.qpos[:, 7:])
-            + self.kd*(velocity*rate-s.data.qvel[:, 6:])+self._feedforward(s))+tracking
-        live = ~s.done & ~s.operational_abort
-        return jp.where(live[:, None], jp.clip(requested/self.gear, -1., 1.), control), fraction, valid
 
     def _native(self, s, action):
         if not self._preparation_ready or self._preparing:
             return super()._native(s, action)
         if action.shape != (self.nworld, 26):
             raise ValueError("Movement preparation retains the 26-channel carrier")
+        if self.action_interface == "posture_rates":
+            return GpuWeightShiftEnv._native(self, s, action)
         if self.action_interface == "posture_goals":
             m = s.stance.metrics
             raw = action[:, :3]
