@@ -1041,6 +1041,30 @@ class Stage2WorkerTests(unittest.TestCase):
         self.assertEqual(status["status"], "PHYSICAL_TERMINAL")
         self.assertTrue(status["complete"])
 
+    def test_explicit_task_classifier_bypasses_only_legacy_task_labels(self):
+        env = FakeEnv(fail_after=1)
+        summarize = env.summarize
+        def columns(state):
+            result = summarize(state)
+            result.update(task_goal=["rest"]*6, physical_valid=[False]*6, task_success=[False]*6,
+                phases=[dict(contact_transition=dict(duration_s=.02))]*6)
+            return result
+        env.summarize = columns
+        from scripts.movement_preparation_worker import row_classifier
+        with patch.dict(sys.modules, {"scripts.rest_worker": SimpleNamespace(headroom=lambda *a: True)}), \
+                patch.object(w, "task_success", side_effect=AssertionError("No legacy classifier")), \
+                patch.object(w, "unload_success", side_effect=AssertionError("No legacy release label")):
+            rows, _, status = w.evaluate(env, env.initial(), lambda s: np.zeros((6, 26)), Budget(),
+                self.output, "movement", backend=SimpleNamespace(jax=FakeJax, jp=np), row_classifier=row_classifier)
+        self.assertEqual(env.calls, 1)
+        self.assertEqual(status["status"], "PHYSICAL_TERMINAL")
+        for row in rows:
+            self.assertEqual(row["failure"], 3)
+            self.assertFalse(row["physical_valid"])
+            self.assertFalse(row["task_success"])
+            self.assertFalse(row["unload_success"])
+            self.assertEqual(row["phases"], dict(contact_transition=dict(duration_s=.02)))
+
     def test_generic_evaluator_does_not_gate_free_policy_support_or_clearance_rates(self):
         env = FakeEnv(fail_after=1)
         initial = env.initial()._replace(rate=np.full((6, 25), .2))

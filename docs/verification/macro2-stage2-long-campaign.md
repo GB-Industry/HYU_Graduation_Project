@@ -1,5 +1,12 @@
 # Long Stage 2 Results
 
+**Historical task scope:** the later [task-conditioned amendment](macro2-task-conditioned-movement.md)
+retires a universal supportward-direction requirement. Direction/effort statements
+below describe the old objective and measured tradeoffs, not an inherent judgment
+that outward motion or temporary arm loading is unnatural. These trials lack an
+intended next-contact/preparation goal; their contextual utility is unassessed.
+Sealed measurements and old-protocol qualifications remain unchanged.
+
 Base `52dc48d`. One independently authorized 24-active-hour campaign ran **6 h
 16 min 32.41 s** of expensive work, including three normally completed long PPO
 jobs and automatic checkpoint continuation. The account is now **HALTED by an
@@ -7,8 +14,8 @@ admission-integrity failure**. Stage 2 is incomplete and Stage 3 is not ready.
 
 **Main result:** an independent GPU motor controller achieves genuine bilateral
 contact-free support in six of six qualification cases. Learned force relief
-improves, but the strongest old-interface left-foot behavior moves the body in the
-wrong direction and uses excessive arm effort. The later direction-constrained
+improves, but the strongest old-interface left-foot behavior misses the historical
+supportward objective and uses more arm effort. The later direction-constrained
 policy remains one-sided. No learned three-point or unseen-layout policy is
 qualified. The prospective full-observation symmetry remedy was not executed.
 
@@ -89,7 +96,7 @@ The executed and prospective revisions have different claims:
 | Interface | Actual Finding | Status |
 | --- | --- | --- |
 | Prior 635-feature world-X rates | Eight worlds per foot, but initial negative lateral action helps RF and opposes LF; LF barely unloads | Preserved baseline |
-| 671-feature V2 goal-relative rates | Better force-based bilateral scores, but LF moves away from the remaining foot; accumulated commands later reach limits and fail ROM checks | Executed, not a natural bilateral win |
+| 671-feature V2 goal-relative rates | Better force-based bilateral scores, but LF moves away from the remaining foot; accumulated commands later reach limits and fail ROM checks | Executed force relief; contextual utility unassessed |
 | V5 absolute bounded supportward goals | Prevents outward command/accumulator drift and adds actual direction to task success, but LF learns a conservative near-motionless strategy | Executed, still one-sided |
 | V6 complete canonical-RF observation | Mirrors LF policy input using exact rig reflection, including joints, polar/axial vectors, forces, histories, poses and limits; physical state/actions unchanged | CPU-tested, **unexecuted** |
 
@@ -97,7 +104,8 @@ Initial sample counts were not the root problem. The initial policy eventually
 corrected its LF lateral sign, but retained support fractions around 0.95-1 while
 RF reached about 0.18-0.31. A goal-relative action alone did not prevent separate
 strategies through the large left/right-ordered observation. Force-only success
-also permitted arm-dominant relief while moving the wrong way.
+also permitted arm-dominant relief opposite the historical supportward objective.
+This is not inherently incorrect for a different intended next contact.
 
 V5 uses absolute targets with bounded slew, plus actual supportward displacement
 at least 5 mm simultaneous with the force/stability window. This is an additional
@@ -177,10 +185,12 @@ controllers from common physical starts with original cold references retained:
 | Independent positive control | 4/6 | 5/6 |
 | V2 checkpoint 64 | 5/6 | 6/6 |
 
-The last row is **not bilateral task success**: all its successful LF movements
+The last row does **not establish the later direction-qualified task**: its successful LF movements
 have final supportward displacement approximately **-52 to -65 mm**, opposite the
-required direction. Source limits remain valid, but the goal/naturalness criterion
-is wrong. That failure motivated the later direction gate. Failed trials remain
+historically required direction. Source limits remain valid and the recorded
+force-only successes stand. This observation motivated the later direction gate,
+but cannot establish naturalness or preparation usefulness without an intended
+contact/goal. Failed trials remain
 in every denominator, including early contact failures of the positive control.
 
 The best force-only evidence snapshot is V2 `checkpoint-0000000064` from job
@@ -193,8 +203,10 @@ separately in the analysis. `POLICY_SELECTED.json` was never written.
 
 For a matched nominal LF example, V2 PPO versus zero uses normalized arm effort
 0.29383 versus 0.01437, all-motor effort 1.81316 versus 0.78454, work 19.364 J versus
-0.895 J, and filtered squared-jerk integral 15006 versus 6714. Force relief is
-therefore **not an efficiency win**, particularly with wrong-direction movement.
+0.895 J, and filtered squared-jerk integral 15006 versus 6714. These are measured
+cost increases, **not an established efficiency win or loss for a preparation
+task**. Zero action did not achieve the same force objective, and no intended
+next-contact goal was recorded; this pair cannot rank task-equivalent strategies.
 The report retains absolute arm/leg RMS, per-joint integrals, leg/waist effort,
 work, jerk, pelvis/hip/shoe motion, signed forces, slip and saturation. Short failed
 episodes are not credited as cheap successful motion. Stage1 force order is

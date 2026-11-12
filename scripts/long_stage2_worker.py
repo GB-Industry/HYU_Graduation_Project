@@ -791,6 +791,11 @@ def run(c, budget, output, supervisor):
         return dict(complete=True, status="MONITOR_PROBE_COMPLETED", monitor_enabled=True,
             models_constructed=False, physics_intervals=0, optimizer_updates=0, RL_transitions=0,
             backend_import_scope="Native integration fence only; no physics owner constructed")
+    if c.get("movement_goals"):
+        from scripts.movement_preparation_worker import run as preparation_run
+        return preparation_run(c, budget, output, supervisor)
+    if operation in ("validate", "train"):
+        raise ValueError("New Stage2 tasks require movement_goals; supportward-only protocols are frozen historical evidence")
     _task_goal(c)
     if c.get("model_variant") == "goal_relative_rates" and operation not in ("validate", "evaluate", "video"):
         raise ValueError("Persisted rate-interface policies are explicit frozen comparators only")

@@ -1,0 +1,538 @@
+"""Lazy 718-feature worker adapter. Importing this module owns no backend/account.
+
+Only validate/train/evaluate are implemented. Qualification is goal/seed/source
+specific; the policy ABI is a goal-conditioned family, not target coordinates.
+The existing supervisor, immutable halt, quotas and physical integrator own all
+execution authority. There is no standalone launcher or legacy-policy transfer.
+"""
+from copy import deepcopy
+from functools import cache, partial
+import hashlib
+import importlib.util
+import inspect
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+SCENARIOS = ROOT / "configs/macro2_movement_scenarios_v1.json"
+ABI, FAMILY = "movement_preparation_motor_v1", "movement_preparation_policy_v1"
+QUALIFICATION_SCHEMA = "movement_preparation_qualification_v1"
+OPERATIONS = dict(validate="gpu_validate", train="gpu_train", evaluate="gpu_eval")
+POSITIVE_CONTROLLER = dict(id="movement_preparation_constant_geometry_v1", revision=1,
+    scope="independent_constant_geometry_comparator_unqualified_until_integrated",
+    source="cold_source_FK", lateral_clip_m=.08, unload_clearance_m=.01,
+    direction_gate=False, trajectory_labels=False, teacher_targets=False)
+PERTURBATION = dict(kind="motor_only_waist_pulse", start_s=2., end_s=2.1,
+    capacity_fraction=.05, recovery_ready_s=.5)
+CONTROL_SOURCES = ("scripts/movement_preparation_worker.py", "scripts/long_stage2_worker.py", "scripts/stage2_worker.py",
+    "src/boulder_v1/gpu_movement_preparation_env.py", "src/boulder_v1/movement_preparation.py",
+    "src/boulder_v1/gpu_bilateral_shift_env_v2.py", "src/boulder_v1/gpu_weight_shift_env.py",
+    "src/boulder_v1/gpu_stance_env.py", "src/boulder_v1/gpu_env.py", "src/boulder_v1/gpu_support.py",
+    "src/boulder_v1/weight_shift_posture.py", "src/boulder_v1/runtime.py",
+    "src/boulder_v1/gpu_model.py", "src/boulder_v1/bilateral_layout.py",
+    "src/boulder_v1/weight_shift_layout.py", "src/boulder_v1/natural_stance.py",
+    "src/boulder_v1/static_state.py", "src/boulder_v1/static_control.py",
+    "src/boulder_v1/contact_geometry.py")
+
+
+def _legacy():
+    from scripts import long_stage2_worker as legacy
+    return legacy
+
+
+@cache
+def _goals():
+    spec = importlib.util.spec_from_file_location("movement_worker_goal_contract",
+        ROOT / "src/boulder_v1/movement_preparation.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _device():
+    import jax
+    import jax.numpy as jp
+    from boulder_v1 import gpu_learning as g
+    from boulder_v1.gpu_movement_preparation_env import GpuMovementPreparationEnv
+    from boulder_v1.bilateral_layout import make_fixture
+    from boulder_v1.weight_shift_posture import weight_shift_requests, _root_rotation
+    return SimpleNamespace(jax=jax, jp=jp, g=g, Env=GpuMovementPreparationEnv,
+        fixture=make_fixture, mapper=weight_shift_requests, rotation=_root_rotation)
+
+
+def _spec(c, bank):
+    legacy, api = _legacy(), _goals()
+    if PERTURBATION != api.PERTURBATION:
+        raise ValueError("Movement perturbation source protocol drift")
+    raw = c.get("movement_goals")
+    if not isinstance(raw, list) or len(raw) not in (1, c["nworld"]):
+        raise ValueError("movement_goals requires one goal or one explicit goal per world")
+    goals = [api.validate_goal(goal) for goal in raw]
+    interface = c.get("movement_action", "motor_rates")
+    if interface not in ("motor_rates", "posture_goals"):
+        raise ValueError("Unknown movement_action")
+    if type(c.get("perturb", False)) is not bool:
+        raise ValueError("Movement perturb must be boolean")
+    perturbation = dict(PERTURBATION, enabled=c.get("perturb", False))
+    control_sources = _control_sources()
+    constraints_sha = _expected_constraints_sha256(bank, perturbation, control_sources)
+    sources = [start for start in bank["starts"] if c["operation"] != "train" or start["split"] == "train"]
+    if not sources:
+        raise ValueError("Movement requires source starts for the requested split")
+    for world, goal in enumerate(goals*c["nworld"] if len(goals) == 1 else goals):
+        layout = goal["context"].get("layout_geometry_id")
+        if layout is not None and layout != bank["layout"]["geometry_id"]:
+            raise ValueError("Goal context does not match actual bank geometry")
+        declared = goal["context"].get("physical_constraints_sha256")
+        if declared is not None and declared != constraints_sha:
+            raise ValueError("Declared movement constraints differ from actual physical limits/protocol (preflight)")
+        source_hash = goal["context"].get("source_contacts_sha256")
+        if source_hash is not None:
+            # Training resets cycle through every training source for each world.
+            starts = sources if c["operation"] == "train" else [sources[world//2 % len(sources)]]
+            if any("contacts" not in start or source_hash != legacy._digest(start["contacts"]) for start in starts):
+                raise ValueError("Declared movement source contacts differ from the actual start")
+    source = {key: bank[key] for key in ("layout", "fixture_metadata", "model_xml_sha256",
+                                        "physical_parameters", "controller", "starts")}
+    # Qualification binds coverage; returned goals retain exact execution order.
+    return goals, dict(schema=QUALIFICATION_SCHEMA, goal_schema=api.SCHEMA,
+        movement_goal_sha256=sorted({api.goal_id(goal) for goal in goals}), seed=c["seed"],
+        perturb=c.get("perturb", False),
+        perturbation=perturbation, physical_constraints_sha256=constraints_sha,
+        controller_sources_sha256=control_sources,
+        action_interface=interface, observation_size=718, controller_abi=ABI,
+        source_geometry_sha256=legacy._digest(source), geometry_id=bank["layout"]["geometry_id"],
+        goal_requirements={api.goal_id(goal): dict(objective=goal["objective"], target_foot=goal["target_foot"],
+            stable_window_s=goal["stable_window_s"]) for goal in goals},
+        source_controller=deepcopy(bank["controller"]), positive_controller=deepcopy(POSITIVE_CONTROLLER),
+        scenario_config_sha256=legacy._sha(SCENARIOS))
+
+
+def _admission(c, bank, supervisor, spec):
+    legacy = _legacy()
+    producer = legacy._producer(supervisor, c["bank_job"], ("gpu_validate",),
+        ("validated-bank.json", "qualification.json"))
+    qualification = legacy._read(Path(producer["output"]) / "qualification.json")
+    if (producer["config"].get("operation") != "validate" or not producer["config"].get("movement_goals")
+            or bank.get("goal_qualification") != qualification or qualification.get("binding") != spec
+            or _spec(producer["config"], bank)[1] != spec
+            or qualification.get("training_gate") is not True):
+        raise ValueError("Require sealed CURRENT movement goal/seed/source/controller qualification, not pose IK or legacy scope")
+    _qualification(spec, bank, qualification["trials"], qualification["controller"], require_gate=True)
+    return qualification
+
+
+def _checkpoint(c, supervisor, spec):
+    legacy = _legacy()
+    frozen = legacy._checkpoint(c, supervisor)
+    job = supervisor.get(c["checkpoint_job"])
+    path = Path(job["output"]) / c["checkpoint"]
+    manifest = legacy._read(path / "manifest.json")
+    contract, cfg = manifest.get("contracts", {}), manifest.get("config", {})
+    obs, action = contract.get("observation", {}), contract.get("action", {})
+    if (contract.get("model_abi", {}).get("family") != FAMILY or obs.get("size") != 718
+            or obs.get("goal_schema") != spec["goal_schema"]
+            or obs.get("scenario_config_sha256") != spec["scenario_config_sha256"]
+            or action.get("interface") != spec["action_interface"] or action.get("size") != 26
+            or action.get("active_actions") != (26 if spec["action_interface"] == "motor_rates" else 3)
+            or cfg.get("mode") != "scratch" or cfg.get("active_actions") != action["active_actions"]
+            or manifest.get("curriculum", {}).get("teacher_free") is not True):
+        raise ValueError("Require an exact new 718-feature teacher-free checkpoint; no 671/715 reinterpretation")
+    return path, frozen, manifest
+
+
+def binding(env, spec):
+    if (env.observation_size != 718 or env.contracts["abi"] != ABI
+            or env.active_actions != (26 if spec["action_interface"] == "motor_rates" else 3)
+            or env.identity["model_xml_sha256"] != env.bank["model_xml_sha256"]):
+        raise ValueError("Movement environment/controller/718 ABI mismatch")
+    return dict(model_abi=dict(family=FAMILY, nq=32, nv=31, nu=25,
+            physical_parameters=env.bank["physical_parameters"]),
+        observation=dict(id=env.contracts["observation_version"], size=718,
+            layout=env.contracts["observation_layout"], goal_schema=spec["goal_schema"],
+            scenario_config_sha256=spec["scenario_config_sha256"]),
+        action=dict(id=ABI, interface=spec["action_interface"], size=26, active_actions=env.active_actions), profile="baseline",
+        environment=dict(controller=deepcopy(env.contracts["controller"]),
+            layout_family_contract_sha256=_legacy()._digest(_legacy()._curriculum().contract()),
+              bank_controller=deepcopy(env.bank["controller"]), reward_spec=deepcopy(env.contracts.get("reward_spec", env.reward_spec)),
+             quality_measurements=deepcopy(_goals().QUALITY_MEASUREMENTS),
+            gpu_option_overrides=env.identity["gpu_option_overrides"], original_physical_limits=True,
+            horizon_s=10., inner_period_s=.02, policy_period_s=.2,
+            episode_geometry_binding="strict_V2_factory_plus_goal_qualification_history"))
+
+
+def _positive(b, env, initial):
+    """Constant geometric proposal, never a physical feasibility certificate."""
+    xp, a = b.jp, env.goal_arrays
+    indices = initial.stance.start_index
+    cold = env._bank_qpos[indices]
+    rotation = b.rotation(cold[:, 3:7], xp)
+    side = a["next_limb_codes"] % 2
+    hip_offset = xp.stack((xp.where(side == 0, -.1275, .1275),
+                           xp.zeros(env.nworld), xp.full((env.nworld,), -.049)), axis=1)
+    hip = cold[:, :3] + (rotation @ hip_offset[..., None])[..., 0]
+    lateral = xp.clip(a["target_positions_m"][:, 0] - xp.where(a["kind_codes"] == 1,
+        cold[:, 0], hip[:, 0]), -.08, .08)
+    unload = a["objective_codes"] == _goals().OBJECTIVES.index("unload")
+    fraction = xp.where(a["objective_codes"] >= 2, 1., a["desired_force_ratios"])
+    clearance = xp.where(unload, .01, 0.)
+    if env.action_interface == "posture_goals":
+        action = xp.concatenate((xp.stack((lateral/.1, 1.-fraction, clearance/.01), axis=1),
+                                 xp.zeros((env.nworld, 23))), axis=1)
+        return lambda state: action
+    def policy(state):
+        mapped = b.mapper(cold, state.reference, lateral, clearance, initial.moving-2,
+            env.weight_shift_hand_points[indices], env.weight_shift_hand_normals[indices],
+            env.weight_shift_foot_points[indices], env.weight_shift_foot_rotations[indices],
+            env.ranges, env.motor_names, reference_tau_s=env.reference_tau_s,
+            action_scale=env.weight_shift_action_scale, xp=xp)
+        intent = xp.clip((state.support_fraction-fraction)/(.5*.2), -.5, .5)
+        return xp.concatenate((mapped.motor_requests, intent[:, None]), axis=1)
+    return policy
+
+
+def row_classifier(row):
+    """Preserve the new summary predicates; never call legacy .9-stability rules."""
+    physical = row.get("physical_valid") is True
+    success = physical and row.get("task_success") is True
+    return dict(physical_valid=physical, task_success=success, success=success,
+        unload_success=success and row.get("task_goal") == "unload",
+        redistribution_success=success and row.get("task_goal") == "redistribution")
+
+
+def strategy_record(row):
+    """Select measured quality fields without inventing absent phase evidence."""
+    api = _goals()
+    return dict(match_signature=deepcopy(row["match_signature"]),
+        physical_valid=row.get("physical_valid"), task_success=row.get("task_success"),
+        phases={name: {key: values.get(key) for key in api.QUALITY_METRICS}
+            for name, values in row.get("phases", {}).items()},
+        totals={key: row.get("quality_totals", {}).get(key) for key in api.QUALITY_METRICS})
+
+
+def _control_sources():
+    return {path: _legacy()._sha(ROOT / path) for path in CONTROL_SOURCES}
+
+
+def _physical_constraints_sha256(bank, gpu_options, perturbation, control_sources):
+    return _legacy()._digest(dict(model_xml_sha256=bank["model_xml_sha256"],
+        physical_parameters=bank["physical_parameters"], gpu_option_overrides=gpu_options,
+        perturbation=perturbation, controller_sources_sha256=control_sources,
+        reference_speed_max_rad_s=.5, reference_acceleration_max_rad_s2=2.,
+        root_linear_speed_max_m_s=.1, root_angular_speed_max_rad_s=.5, hinge_speed_max_rad_s=1.,
+        loaded_slip_max_m_s=.01, stance_normal_min_N_strict=5.,
+        quality_measurements=_goals().QUALITY_MEASUREMENTS,
+        horizon_s=10., native_period_s=.002, decimation=10, inner_period_s=.02, policy_period_s=.2))
+
+
+def _expected_constraints_sha256(bank, perturbation, control_sources):
+    """Pure native-collision preflight; never compile XML or trust claimed options."""
+    xml = bank["fixture_metadata"]["mjcf_xml"]
+    if hashlib.sha256(xml.encode()).hexdigest() != bank["model_xml_sha256"]:
+        raise ValueError("Movement preflight XML identity mismatch")
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as error:
+        raise ValueError("Unsupported movement physical-constraints preflight XML/options") from error
+    options = root.findall("option")
+    # Only the current self-contained, flag-free MJCF subset has pure option semantics.
+    if (root.tag != "mujoco" or "<!DOCTYPE" in xml or len(options) > 1
+            or len(list(root.iter("option"))) != len(options)
+            or any(node.tag in ("include", "attach", "model", "extension", "plugin", "flag")
+                or "}" in node.tag for node in root.iter())):
+        raise ValueError("Unsupported movement physical-constraints preflight XML/options")
+    option = options[0] if options else ET.Element("option")
+    if (list(option) or set(option.attrib) - {"timestep", "gravity", "integrator", "iterations",
+            "tolerance", "cone", "ccd_tolerance"}
+            or option.get("cone", "pyramidal") != "pyramidal"):
+        raise ValueError("Unsupported movement physical-constraints preflight XML/options")
+    try:
+        tolerance = float(option.get("ccd_tolerance", "1e-6"))
+        timestep = float(option.get("timestep", ".002"))
+    except ValueError as error:
+        raise ValueError("Unsupported movement physical-constraints preflight XML/options") from error
+    if not np.isfinite(tolerance) or tolerance <= 0 or timestep != .002:
+        raise ValueError("Unsupported movement physical-constraints preflight XML/options")
+    # Stance selects native collision: neither the tolerance nor disableflags is overridden.
+    gpu_options = dict(collision_mode="native", ccd_tolerance=tolerance, disableflags=0,
+        native_ccd_tolerance=tolerance, native_disableflags=0)
+    return _physical_constraints_sha256(bank, gpu_options, perturbation, control_sources)
+
+
+def _constraints_sha256(env):
+    if env.contracts["perturbation"]["enabled"] != env.perturb:
+        raise ValueError("Movement perturbation identity differs from actual protocol")
+    constraints_sha = _physical_constraints_sha256(env.bank, env.identity["gpu_option_overrides"],
+        env.contracts["perturbation"], _control_sources())
+    for goal in env.movement_goals:
+        declared = goal["context"].get("physical_constraints_sha256")
+        if declared is not None and declared != constraints_sha:
+            raise ValueError("Declared movement constraints differ from actual physical limits")
+    return constraints_sha
+
+
+def _trials(b, env, c, budget, output, policies):
+    legacy = _legacy()
+    constraints_sha = _constraints_sha256(env)
+    initial = legacy._initial(b, env, c["seed"])
+    common = {name: np.asarray(getattr(initial.data, name)) for name in ("qpos", "qvel", "ctrl", "eq_active")}
+    common.update(stamina=np.asarray(initial.stamina), start_index=np.asarray(initial.stance.start_index),
+        ticks=np.asarray(initial.ticks), source_preparation_valid=np.asarray(env.prep_valid)[np.asarray(initial.stance.start_index)]
+            & ~np.asarray(initial.done) & ~np.asarray(initial.operational_abort),
+        start_ids=[env.starts[int(i)]["id"] for i in np.asarray(initial.stance.start_index)])
+    for world, goal in enumerate(env.movement_goals):
+        source_hash = goal["context"].get("source_contacts_sha256")
+        start = env.starts[int(common["start_index"][world])]
+        if source_hash is not None and ("contacts" not in start or source_hash != legacy._digest(start["contacts"])):
+            raise ValueError("Declared movement source contacts differ from the actual start")
+    hashes, leaves = [], [np.asarray(leaf) for leaf in b.jax.tree.leaves(initial)]
+    base_sha = legacy.core._initial_state_sha256(common)
+    for world in range(env.nworld):
+        digest = hashlib.sha256(base_sha.encode())
+        for value in leaves:
+            value = value[world] if value.ndim and value.shape[0] == env.nworld else value
+            if value.dtype.hasobject:
+                raise ValueError("Full initial-state hashing refuses object arrays")
+            digest.update(json.dumps([str(value.dtype), list(value.shape)]).encode())
+            digest.update(np.ascontiguousarray(value).tobytes())
+        hashes.append(digest.hexdigest())
+    policies = dict(zero=lambda state: b.jp.zeros((env.nworld, 26)), positive=_positive(b, env, initial), **policies)
+    trials = {}
+    for arm, policy in policies.items():
+        rows, trace, status = legacy.core.evaluate(env, initial, policy, budget, output, arm,
+            backend=b, row_classifier=row_classifier)
+        if len(rows) != env.nworld:
+            raise ValueError("Every world must retain its actual result, including failures")
+        for world, row in enumerate(rows):
+            goal = env.movement_goals[world]
+            if (row.get("movement_goal_sha256") != env.movement_goal_ids[world]
+                    or row.get("start_id") != common["start_ids"][world]
+                    or row.get("target_foot") != legacy.FEET[0 if goal["target_foot"] == "LF" else 1]
+                    or row.get("task_goal") != goal["objective"]):
+                raise ValueError("Evaluator changed exact per-world goal/source binding")
+            row.update(row_classifier(row))
+            row.update(world=world, arm=arm, seed=c["seed"], start_state_sha256=hashes[world],
+                geometry_id=env.bank["layout"]["geometry_id"], scenario=goal["scenario"],
+                source_preparation_valid=bool(common["source_preparation_valid"][world]),
+                match_signature=dict(start_state_sha256=hashes[world], movement_goal_sha256=env.movement_goal_ids[world],
+                    layout_geometry_id=env.bank["layout"]["geometry_id"], physical_constraints_sha256=constraints_sha))
+        trials[arm] = dict(metrics=rows, status=status)
+        legacy.core._save_traces(output, {arm+"_"+key: value for key, value in (trace or {}).items()}, append=arm != "zero")
+        if status["cooperative_headroom_stop"]:
+            break
+    return trials
+
+
+def _qualification(spec, bank, trials, controller, require_gate=False):
+    """All source/goal pairs, including heldout poses, must have actual witnesses."""
+    witnesses = {}
+    for arm in ("zero", "positive"):
+        for row in trials.get(arm, {}).get("metrics", []):
+            key = (row["start_id"], row["movement_goal_sha256"])
+            witnesses.setdefault(key, {}).setdefault(arm, []).append(row)
+    evidence = []
+    for start in bank["starts"]:
+        for goal_sha in dict.fromkeys(spec["movement_goal_sha256"]):
+            requirement = spec["goal_requirements"][goal_sha]
+            pair = witnesses.get((start["id"], goal_sha), {})
+            zero, positive = pair.get("zero", []), pair.get("positive", [])
+            source = bool(zero) and all(row_classifier(row)["physical_valid"]
+                and row.get("source_preparation_valid") is True and row.get("bad_contact_s") == 0
+                and row.get("readiness_s", -1) >= .5 and row.get("torque_measurement_valid") is True
+                and all(len(row.get("foot_load_"+epoch+"_min_N", [])) == 2
+                    and all(np.isfinite(v) and v > 5 for v in row["foot_load_"+epoch+"_min_N"])
+                    for epoch in ("applied", "endpoint")) for row in zero)
+            matched = bool(zero and positive) and len(zero) == len(positive) and all(
+                z["start_state_sha256"] == p["start_state_sha256"] and z["world"] == p["world"]
+                and z.get("match_signature") == p.get("match_signature")
+                and z.get("match_signature", {}).get("movement_goal_sha256") == goal_sha
+                and z.get("match_signature", {}).get("start_state_sha256") == z["start_state_sha256"]
+                and z.get("match_signature", {}).get("layout_geometry_id") == spec["geometry_id"]
+                and z.get("match_signature", {}).get("physical_constraints_sha256") == spec["physical_constraints_sha256"]
+                and z["target_foot"] == p["target_foot"] == _legacy().FEET[0 if requirement["target_foot"] == "LF" else 1]
+                and z["seed"] == p["seed"] == spec["seed"] and z["geometry_id"] == p["geometry_id"] == spec["geometry_id"]
+                for z, p in zip(zero, positive))
+            acquired = bool(positive) and all(row_classifier(row)["task_success"]
+                and row.get("task_goal") == requirement["objective"]
+                and row.get("goal_ready_window_s", -1) >= requirement["stable_window_s"]-1e-6
+                and row.get("required_support_fraction", 0) >= .999 for row in positive)
+            nontrivial = bool(zero) and all(not row_classifier(row)["task_success"] for row in zero)
+            maintenance = bool(positive) and all(row["task_goal"] in ("rest", "recovery") for row in positive)
+            evidence.append(dict(start_id=start["id"], movement_goal_sha256=goal_sha, source_hold_valid=source,
+                matched=matched, positive_success=acquired, nontrivial=nontrivial,
+                maintenance_only=maintenance and not nontrivial,
+                qualified=source and matched and acquired and (nontrivial or maintenance)))
+    gate = bool(evidence) and all(row["qualified"] for row in evidence) and all(
+        arm in trials and trials[arm]["status"].get("horizon_executed") is True
+        and not trials[arm]["status"].get("cooperative_headroom_stop", True) for arm in ("zero", "positive"))
+    if (controller.get("id") != ABI or controller.get("action_interface") != spec["action_interface"]
+            or require_gate and not gate):
+        raise ValueError("Movement qualification lacks actual matched source/goal/controller evidence")
+    return dict(binding=deepcopy(spec), controller=deepcopy(controller), trials=trials,
+        source_evidence=evidence, training_gate=gate, physical_qualified=gate,
+        status="GOAL_QUALIFIED" if gate else "UNQUALIFIED", stage3_qualified=False,
+        quality_scope="phase_and_whole_measurements_only_no_unmatched_ranking")
+
+
+def _train(b, env, c, budget, output, contract, qualification, checkpoint):
+    from scripts.rest_worker import headroom, PolicyPeriod
+    legacy = _legacy()
+    cfg = b.g.PPOConfig(mode="scratch", learning_rate=c["policy_lr"],
+        initial_std=.4 if env.active_actions == 26 else .2, epochs=2, minibatches=2,
+        gamma=.999, gae_lambda=.995, active_actions=env.active_actions, entropy_coefficient=.001)
+    if checkpoint is None:
+        learner = b.g.init_learner(env.observation_size, seed=c["seed"], config=cfg)
+        history = dict(teacher_free=True, stage=FAMILY, qualification_history=[], trained_geometry_ids=[], jobs=[])
+    else:
+        learner, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
+        if restored != cfg:
+            raise ValueError("Resume requires exact teacher-free configuration")
+        history = deepcopy(manifest["curriculum"])
+    if int(learner.bc_attempts):
+        raise ValueError("BC/teacher state is forbidden")
+    history["qualification_history"].append(dict(bank_job=c["bank_job"], binding=qualification["binding"],
+        qualification_sha256=legacy._digest(qualification)))
+    history["jobs"] = list(dict.fromkeys([*history["jobs"], budget.job["id"]]))
+    state, completed, attempted, reason, last = env.reset(), 0, 0, None, 0.
+    initial_transitions, initial_attempts = int(learner.environment_transitions), budget.actual["optimizer_updates"]
+    rollout = PolicyPeriod(env, legacy.POLICY_PERIOD)
+    kernels = b.g.training_kernels(rollout, c["horizon"], cfg)
+    def save():
+        name = f"checkpoint-{int(learner.rollouts):010d}"
+        if not (output / name).exists():
+            b.g.save_checkpoint(output / name, learner, config=cfg, contracts=contract, curriculum=history)
+        return name
+    import time
+    with (output / "metrics.jsonl").open("x") as log:
+        for cycle in range(c["updates"]):
+            if not headroom(budget, 360. + 2.5*last + 60.):
+                break
+            amount = c["nworld"]*c["horizon"]
+            legacy.core._quota_room(budget, amount)
+            budget.charge("policy_decisions", amount)
+            before = time.monotonic()
+            next_state, proposal, metric = b.g.train(rollout, state, updates=1, horizon=c["horizon"],
+                budget=budget, learner=learner, config=cfg, kernels=kernels)
+            b.jax.block_until_ready(proposal)
+            attempted += 1
+            last = time.monotonic()-before
+            finite = all(np.isfinite(np.asarray(value)).all() for value in b.jax.tree.leaves((proposal, metric))
+                if np.asarray(value).dtype.kind in "bifuc")
+            if not finite or not bool(metric.get("proposals_finite", False)):
+                reason = "Nonfinite PPO proposal; retained last valid checkpoint"
+                break
+            state, learner = next_state, proposal
+            completed += 1
+            history["trained_geometry_ids"] = sorted(set(history["trained_geometry_ids"]) | {env.bank["layout"]["geometry_id"]})
+            rows = legacy.column_metrics(env, state)
+            for row in rows:
+                row.update(row_classifier(row))
+            log.write(json.dumps(dict(cycle=cycle, metrics={key: np.asarray(value).tolist() for key, value in metric.items()},
+                goal_phase_rows=rows, physical_policy_qualification=False), allow_nan=False)+"\n")
+            log.flush()
+            if completed % 16 == 0:
+                save()
+    return dict(complete=True, status="SCIENTIFIC_FAILURE" if reason else
+        "PLANNED_CYCLES_COMPLETED" if completed == c["updates"] else "COOPERATIVE_STOP",
+        reason=reason, final_checkpoint=save(), completed_updates=completed, teacher_targets=False,
+        imitation=False, BC_attempts=int(learner.bc_attempts), physical_policy_qualification=False,
+        RL_transitions=attempted*c["nworld"]*c["horizon"],
+        retained_checkpoint_RL_transitions=int(learner.environment_transitions)-initial_transitions,
+        PPO_optimizer_attempts=budget.actual["optimizer_updates"]-initial_attempts,
+        stage3_qualified=False, contracts=contract, actual_resources=deepcopy(budget.actual))
+
+
+def run(c, budget, output, supervisor):
+    """Supervised validate/train/evaluate only; no authority or halt mutation."""
+    operation = c.get("operation")
+    if operation not in OPERATIONS:
+        raise NotImplementedError("New 718 movement ABI requires dedicated Native/export/select/video adapters; never reinterpret 671")
+    if (c.get("mode") != OPERATIONS[operation] or c.get("variant", 0)
+            or c.get("action_scale", 1.) != 1. or c.get("reward_variant", "rest") != "rest"):
+        raise ValueError("Movement operation/mode mismatch or forbidden parameter transfer")
+    budget.check()
+    if type(c.get("repeats", 1)) is not int or c.get("repeats", 1) != 1:
+        raise ValueError("Movement requires repeats=1; repeated trials are not implemented")
+    if c.get("model_variant", "goal_relative") != "goal_relative":
+        raise ValueError("Movement supports only model_variant='goal_relative'; select the new interface with movement_action")
+    if operation == "train" and c.get("phase") != "anchor":
+        raise NotImplementedError("Movement training expansion is not implemented; only anchor phase is supported")
+    legacy, output = _legacy(), Path(output)
+    bank = legacy.load_bank(c, supervisor, validated=operation != "validate")
+    goals, spec = _spec(c, bank)
+    if bank["layout"]["partition"] == "test" or c.get("phase") == "test":
+        raise NotImplementedError("Test rollouts require POLICY_SELECTED for the exact new ABI; new selection adapter is not implemented")
+    legacy._split_guard(c, bank, supervisor)
+    qualification = None if operation == "validate" else _admission(c, bank, supervisor, spec)
+    checkpoint = _checkpoint(c, supervisor, spec) if c.get("checkpoint_job") is not None else None
+    if operation == "evaluate" and checkpoint is None:
+        raise ValueError("Frozen exact new checkpoint required")
+    if operation != "train" and (c["nworld"] not in (6, 8) or c["decisions"] < 500
+            or 2*len(bank["starts"]) > c["nworld"]):
+        raise ValueError("Validation/evaluation requires 6/8 worlds, all source starts, and >=500 decisions")
+    if operation != "train":
+        assigned = {(bank["starts"][world//2 % len(bank["starts"])]["id"], _goals().goal_id(goal))
+            for world, goal in enumerate(goals*c["nworld"] if len(goals) == 1 else goals)}
+        required = {(start["id"], goal_sha) for start in bank["starts"] for goal_sha in spec["movement_goal_sha256"]}
+        if not required <= assigned:
+            raise ValueError("Single-batch validation/evaluation cannot cover the Cartesian source/goal assignments; multi-batch is unsupported")
+    if operation == "train" and (c["updates"] < 1 or c["horizon"] != 64 or c["policy_lr"] != .0002):
+        raise ValueError("Teacher-free training requires H64, positive cycles and LR=2e-4")
+    if operation != "train" and "row_classifier" not in inspect.signature(legacy.evaluate).parameters:
+        raise NotImplementedError("Main evaluator must provide row_classifier before movement integration")
+    b = _device()
+    env = b.Env(c["nworld"], bank, goals=goals, action_interface=spec["action_interface"], split="all",
+        fixture=c["fixture"], horizon_s=10., seed=c["seed"], perturb=c.get("perturb", False),
+        decimation=10, factory=partial(b.fixture, bank), reward_scale=.02, train_only=operation == "train")
+    if _constraints_sha256(env) != spec["physical_constraints_sha256"]:
+        raise ValueError("Movement physical constraints/protocol identity differs from preflight")
+    env.validate_preparation()
+    contract = binding(env, spec)
+    if qualification is not None and qualification["controller"] != contract["environment"]["controller"]:
+        raise ValueError("Qualified physical controller changed")
+    legacy._write(output / "preparation.json", dict(report=env.prep_report, contracts=env.contracts, goal_binding=spec))
+    with (output / "model.xml").open("x") as stream:
+        stream.write(env.identity["xml"])
+    if operation == "train":
+        return _train(b, env, c, budget, output, contract, qualification, checkpoint)
+    learner = cfg = None
+    if checkpoint is not None:
+        learner, cfg, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
+        if int(learner.bc_attempts) or cfg.mode != "scratch" or cfg.active_actions != env.active_actions:
+            raise ValueError("Frozen policy must be exact and teacher-free")
+        if bank["layout"]["partition"] != "train" and bank["layout"]["geometry_id"] in manifest["curriculum"]["trained_geometry_ids"]:
+            raise ValueError("Heldout geometry was exposed during training")
+    policies = {} if operation == "validate" else {"ppo": lambda state: b.g.infer(learner, state.obs, config=cfg)}
+    trials = _trials(b, env, c, budget, output, policies)
+    if operation == "validate":
+        report = _qualification(spec, bank, trials, contract["environment"]["controller"])
+        accepted = deepcopy(bank)
+        for key in ("stage2_qualification", "qualification", "stage2_task_qualifications"):
+            accepted.pop(key, None)
+        accepted.update(goal_qualification=report, training_gate=report["training_gate"], physical_qualified=report["physical_qualified"],
+            qualification_scope="goal_qualification_only_inherited_pose_flags_are_provenance_not_current_evidence")
+        legacy._write(output / "validated-bank.json", accepted)
+        legacy._write(output / "qualification.json", report)
+    else:
+        stopped = any(trial["status"]["cooperative_headroom_stop"] for trial in trials.values())
+        policy_rows = trials.get("ppo", {}).get("metrics", [])
+        comparisons = []
+        for left, right in (("zero", "positive"), ("zero", "ppo"), ("positive", "ppo")):
+            for a, other in zip(trials.get(left, {}).get("metrics", []), trials.get(right, {}).get("metrics", [])):
+                comparisons.append(dict(arms=[left, right], world=a["world"],
+                    **_goals().compare_strategies(strategy_record(a), strategy_record(other))))
+        report = dict(complete=True, status="COOPERATIVE_STOP" if stopped else "EVALUATION_FINISHED", arms=trials, contracts=contract,
+            strategy_comparisons=comparisons,
+            frozen_checkpoint=checkpoint[1], stats_adaptation=False, optimizer_updates=0,
+            cooperative_headroom_stop=stopped,
+            physical_valid=bool(policy_rows) and not stopped and all(row_classifier(row)["physical_valid"] for row in policy_rows),
+            task_success=bool(policy_rows) and not stopped and all(row_classifier(row)["task_success"] for row in policy_rows),
+            goal_binding=spec, physical_policy_qualification=False, stage3_qualified=False,
+            legacy_comparators=dict(available=False, fabricated_zero=False, reason="incompatible_goal_context_and_ABI"),
+            quality_scope="matched_goal_source_and_phase_measurements_no_scalar_ranking")
+        legacy._write(output / "evaluation.json", report)
+    return dict(report, complete=True)

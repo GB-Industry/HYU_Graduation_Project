@@ -392,7 +392,7 @@ def _quota_room(budget, amount):
         raise ValueError("Insufficient reserved policy decisions for the next bounded chunk")
 
 
-def evaluate(env, initial, policy, budget, output, label, *, backend=None, record=True, minimum_headroom_s=180.):
+def evaluate(env, initial, policy, budget, output, label, *, backend=None, record=True, minimum_headroom_s=180., row_classifier=None):
     """No resets: terminal worlds freeze; only actual batched env.step calls charge."""
     from scripts.rest_worker import headroom
     b = _device() if backend is None else backend
@@ -450,6 +450,9 @@ def evaluate(env, initial, policy, budget, output, label, *, backend=None, recor
         actual_inner_steps=actual, policy_decisions=actual * env.nworld, planned_inner_steps=STEPS)
     metrics = column_metrics(env, state)
     for row in metrics:
+        if row_classifier is not None:
+            row.update(row_classifier(row))
+            continue
         weight_shift = row.get("task_goal") in TASK_GOALS
         row.update(stage2_qualification_applicable=weight_shift,
             unload_success=weight_shift and unload_success(row),

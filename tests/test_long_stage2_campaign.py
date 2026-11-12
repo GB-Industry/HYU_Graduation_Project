@@ -72,6 +72,25 @@ class LongStage2Tests(unittest.TestCase):
         with patch.object(stage.base, "clock", return_value=100. + duration):
             return self.s.close(job["id"], "succeeded", verified_end=True)
 
+    def test_movement_goal_fields_are_optional_and_legacy_rows_remain_unchanged(self):
+        old = self.s.validate_config(dict(mode="gpu_validate"))
+        self.assertNotIn("movement_goals", old)
+        self.assertNotIn("movement_action", old)
+        goal = dict(schema="movement_preparation_goal_v1", id="cross-goal", scenario="cross_body",
+            objective="unload", target_foot="LF", next_contact=dict(limb="LF",
+                position_m3=[.3, -.1, .4], normal3=[0., -1., 0.], half_size_m3=[.06, .075, .03]))
+        new = self.s.validate_config(dict(mode="gpu_validate", movement_goals=[goal]))
+        self.assertEqual(new["task_goal"], "movement_preparation")
+        self.assertEqual(new["movement_action"], "motor_rates")
+        self.assertEqual(self.s.validate_config(new), new)
+        self.assertEqual(self.s.validate_config(old), old)
+        self.assertFalse(new["movement_goals"][0]["target_landing_required"])
+        for changes in (dict(movement_goals=[]), dict(movement_action="motor_rates"),
+                dict(movement_goals=[goal], movement_action="scripted_backstep"),
+                dict(movement_goals=[goal | dict(pelvis_supportward=True)])):
+            with self.assertRaises(ValueError):
+                self.s.validate_config(dict(mode="gpu_validate") | changes)
+
     def toy_commands(self, job, *, exitcode=0, checkpoint=False, cooperative=False, sleep=.65, hard_sleep=False):
         # Both children install backend fences before importing supervisor code.
         guard = textwrap.dedent(f"""

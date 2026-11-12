@@ -128,14 +128,16 @@ class Supervisor(stage2.Supervisor):
         operation = config.get("operation")
         if operation is not None and (not isinstance(operation, str) or operation not in OPERATIONS):
             raise ValueError("Unknown long Stage2 operation")
-        inherited = {k: v for k, v in config.items() if k not in extras and k != "quota_version"}
+        optional = ("movement_goals", "movement_action")
+        inherited = {k: v for k, v in config.items() if k not in extras and k != "quota_version" and k not in optional}
         if operation in ("import", "monitor_probe"):
             inherited["operation"] = "author"
         c = super().validate_config(inherited)
         if operation is not None:
             c["operation"] = operation
         c.update(extras | {k: v for k, v in config.items() if k in extras})
-        if not isinstance(c["task_goal"], str) or c["task_goal"] not in ("redistribution", "unload"):
+        tasks = ("redistribution", "unload", "movement_preparation", "rest", "recovery") if "movement_goals" in config else ("redistribution", "unload")
+        if not isinstance(c["task_goal"], str) or c["task_goal"] not in tasks:
             raise ValueError("Invalid Stage2 task_goal")
         if not isinstance(c["model_variant"], str) or c["model_variant"] not in ("goal_relative", "goal_relative_rates", "legacy"):
             raise ValueError("Invalid Stage2 model_variant")
@@ -145,6 +147,22 @@ class Supervisor(stage2.Supervisor):
             if type(config["quota_version"]) is not int or config["quota_version"] not in (1, 2):
                 raise ValueError("Invalid Stage2 quota_version")
             c["quota_version"] = config["quota_version"]
+        if "movement_action" in config and "movement_goals" not in config:
+            raise ValueError("movement_action requires explicit movement_goals")
+        if "movement_goals" in config:
+            import importlib.util
+            path = SCRIPT.parents[1] / "src/boulder_v1/movement_preparation.py"
+            spec = importlib.util.spec_from_file_location("_movement_goal_contract", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            goals = config["movement_goals"]
+            if not isinstance(goals, list) or len(goals) not in (1, c["nworld"]):
+                raise ValueError("Supply one movement goal or one per world")
+            c["movement_goals"] = [module.validate_goal(goal) for goal in goals]
+            c["task_goal"] = "movement_preparation"
+            c["movement_action"] = config.get("movement_action", "motor_rates")
+            if c["movement_action"] not in ("motor_rates", "posture_goals"):
+                raise ValueError("Unknown movement action interface")
         return c
 
     def status(self):

@@ -25,7 +25,8 @@ AUTH = ROOT / "configs/macro2_stage2_long_authorization_v1.json"
 AuditError = base.AuditError
 DIRECTION_SCOPE = ("MEASURED_DIRECTION_DIAGNOSTIC: final minus initial pelvis world-X, "
     "LEFT_FOOT positive / RIGHT_FOOT negative, >=0.005 m. Endpoint diagnostic only; "
-    "not retroactive continuous direction qualification, full release, or a naturalness win.")
+    "historical supportward objective only, not a universal climbing requirement; "
+    "not retroactive continuous qualification, full release, or a naturalness judgment.")
 OBJECTIVE_SCOPE = ("Historical force_only and later direction-qualified objectives are incompatible; "
     "do not pool them for promotion. Training tail states are not frozen episode qualification.")
 
@@ -87,7 +88,11 @@ def _measured(row, contracts, **context):
         stage1=context.get("arm") == "stage1"), **context,
         objective=objective, historical_force_success=force,
         recorded_objective_success=bool(force and (objective == "force_only" or continuous)),
-        measured_direction=direction)
+        measured_direction=direction,
+        movement_context_available=bool(row.get("movement_goal_sha256")),
+        contextual_preparation_usefulness=("requires_goal_conditioned_phase_evidence" if row.get("movement_goal_sha256")
+            else "unassessed_without_recorded_preparation_goal"),
+        contextual_naturalness="not_inferred_from_pelvis_direction_or_arm_effort")
 
 
 def _foot_summary(rows):

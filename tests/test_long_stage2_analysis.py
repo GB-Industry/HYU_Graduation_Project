@@ -356,6 +356,10 @@ class LongStage2AnalysisTests(unittest.TestCase):
         self.assertTrue(old["historical_force_success"])
         self.assertFalse(old["measured_direction"]["endpoint_supportward_ge_005m"])
         self.assertIn("not retroactive", old["measured_direction"]["scope"])
+        self.assertIn("not a universal climbing requirement", old["measured_direction"]["scope"])
+        self.assertFalse(old["movement_context_available"])
+        self.assertEqual(old["contextual_preparation_usefulness"], "unassessed_without_recorded_preparation_goal")
+        self.assertEqual(old["contextual_naturalness"], "not_inferred_from_pelvis_direction_or_arm_effort")
 
     def test_frozen_both_feet_objectives_raw_rows_and_quality_not_pooled(self):
         self.fake.training("v2")

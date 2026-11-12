@@ -4,6 +4,17 @@
 
 ## Macro 2 Status
 
+### Task-Conditioned Movement Amendment
+
+The [movement-preparation amendment](docs/verification/macro2-task-conditioned-movement.md)
+replaces universal supportward-pelvis and fixed arm-effort preferences for new
+tasks with intended-contact/preparation geometry and phase-aware success/quality.
+The new offline task exposes unrestricted bounded motor coordination or an
+explicit signed primitive, without prescribing named techniques. Historical
+direction scores are not universal naturalness judgments. New scenarios and the
+718-feature policy interface are not physically qualified; the existing campaign
+remains halted, with no new execution authority or sealed-evidence changes.
+
 ### Long-Running Stage 2
 
 The [fresh long Stage 2 campaign](docs/verification/macro2-stage2-long-campaign.md)
@@ -13,8 +24,10 @@ An independent GPU controller achieves genuine bilateral release in 6/6 cases,
 with about 5.4 s contact-free support. **This is not learned three-point support.**
 
 The strongest force-only policy scores 5/6 left and 6/6 right, but its left body
-movement is in the wrong direction and arm effort rises. The later stricter model
-remains one-sided; no diverse-layout policy is qualified. The account is **HALTED**
+movement misses the historical supportward objective and arm effort rises. No
+next-contact goal was recorded, so contextual preparation utility is unassessed.
+The later stricter model remains one-sided; no diverse-layout policy is qualified.
+The account is **HALTED**
 after an unversioned quota-code change invalidated admission checks against old
 reservations. It charged 6 h 16 min 32.41 s, not the full 24-hour maximum. Historical
 bytes are intact. Offline quota versioning does not authorize resumption.

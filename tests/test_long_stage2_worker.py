@@ -480,6 +480,18 @@ class LongWorkerTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 15)
         self.assertGreaterEqual(self.budget.checks, 16)
 
+    def test_new_movement_dispatch_requires_context_and_never_reuses_supportward_protocol(self):
+        with patch.object(w, "_device", side_effect=AssertionError("No backend")):
+            for operation in ("validate", "train"):
+                with self.assertRaisesRegex(ValueError, "movement_goals"):
+                    w.run(config(operation), self.budget, self.output, self.s)
+        from scripts import movement_preparation_worker as preparation
+        sentinel = dict(complete=True, task_schema="movement_preparation_goal_v1")
+        c = config("validate", movement_goals=[dict(id="validated-by-supervisor")])
+        with patch.object(preparation, "run", return_value=sentinel) as dispatch:
+            self.assertIs(w.run(c, self.budget, self.output, self.s), sentinel)
+        dispatch.assert_called_once_with(c, self.budget, self.output, self.s)
+
     def test_exact_resume_checks_contract_config_and_does_not_relabel_legacy(self):
         b = self.backend()
         fresh = b.g.init_learner(671)

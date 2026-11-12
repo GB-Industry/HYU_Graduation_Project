@@ -1,0 +1,100 @@
+{
+  "schema": "macro2_movement_scenarios_v1",
+  "scope": "UNQUALIFIED",
+  "campaign_status": "HALTED",
+  "physical_qualified": false,
+  "description": "Coverage-only task templates, not evidence, authorization, named techniques, posture scripts or validated concrete goals.",
+  "geometry_scope": "Offsets are unvalidated world-frame proposals relative to a caller-selected source reference. A caller must explicitly author a concrete next_contact or oriented PELVIS preparation_region. No target collision object, landing requirement or source/support modification is implied.",
+  "readiness_scope": "Next contacts require a measured outer-reach margin only as a necessary condition, not future ROM/collision/support certification. Regions require the measured pelvis inside the whole declared oriented BOX, not a prescribed posture. Main checks actual roots, supports, objective measurements and continuous stability.",
+  "stable_window_minimum_s": 0.5,
+  "scenario_labels_are_prescriptive": false,
+  "scenarios": [
+    {
+      "scenario": "near_hold",
+      "scope": "UNQUALIFIED",
+      "description": "Prospective nearby contacts on either side; proximity alone does not establish reachability or support.",
+      "goal_kinds": ["next_contact"],
+      "objectives": ["redistribution", "unload"],
+      "goal_geometry": {
+        "scope": "PROPOSAL_ONLY",
+        "position_offsets_m3": [[-0.08, 0.0, 0.05], [0.08, 0.0, 0.05]],
+        "normal3": [0.0, -1.0, 0.0],
+        "half_size_m3": [0.06, 0.04, 0.025],
+        "shape": "BOX"
+      }
+    },
+    {
+      "scenario": "wide_lateral",
+      "scope": "UNQUALIFIED",
+      "description": "Wider prospective contact separation in both lateral directions, with no prescribed body-motion direction.",
+      "goal_kinds": ["next_contact"],
+      "objectives": ["redistribution", "unload"],
+      "goal_geometry": {
+        "scope": "PROPOSAL_ONLY",
+        "position_offsets_m3": [[-0.35, 0.0, 0.05], [0.35, 0.0, 0.05]],
+        "normal3": [0.0, -1.0, 0.0],
+        "half_size_m3": [0.06, 0.04, 0.025],
+        "shape": "BOX"
+      }
+    },
+    {
+      "scenario": "cross_body",
+      "scope": "UNQUALIFIED",
+      "description": "Explicitly selected limb and opposite-side prospective contact. The label does not prove crossing or prescribe joint angles.",
+      "goal_kinds": ["next_contact"],
+      "objectives": ["redistribution", "unload"],
+      "goal_geometry": {
+        "scope": "PROPOSAL_ONLY",
+        "position_offsets_m3": [[-0.2, 0.0, 0.12], [0.2, 0.0, 0.12]],
+        "normal3": [0.0, -1.0, 0.0],
+        "half_size_m3": [0.06, 0.04, 0.025],
+        "shape": "BOX"
+      }
+    },
+    {
+      "scenario": "asymmetric_support",
+      "scope": "UNQUALIFIED",
+      "required_source_condition": "Caller must establish actually asymmetric source-contact geometry from measured source data; this label and these offsets are not evidence of asymmetry.",
+      "description": "Task coverage on independently supplied asymmetric sources, without altering the source contacts.",
+      "goal_kinds": ["next_contact", "preparation_region"],
+      "objectives": ["redistribution", "unload", "rest", "recovery"],
+      "goal_geometry": {
+        "scope": "PROPOSAL_ONLY",
+        "position_offsets_m3": [[-0.12, 0.0, 0.08], [0.12, 0.0, -0.08]],
+        "normal3": [0.0, -1.0, 0.0],
+        "half_size_m3": [0.08, 0.05, 0.04],
+        "shape": "BOX"
+      }
+    },
+    {
+      "scenario": "rest",
+      "scope": "UNQUALIFIED",
+      "required_source_condition": "All four actual source contacts are required.",
+      "description": "An explicitly declared pelvis region for a rest task, not a single resting posture or universal arm-effort threshold.",
+      "goal_kinds": ["preparation_region"],
+      "objectives": ["rest"],
+      "goal_geometry": {
+        "scope": "PROPOSAL_ONLY",
+        "position_offsets_m3": [[0.0, 0.0, -0.06]],
+        "normal3": [0.0, 0.0, 1.0],
+        "half_size_m3": [0.12, 0.08, 0.06],
+        "shape": "BOX"
+      }
+    },
+    {
+      "scenario": "recovery",
+      "scope": "UNQUALIFIED",
+      "required_source_condition": "All four actual source contacts are required.",
+      "description": "An explicitly declared pelvis region for recovery, with task-conditioned measured quality rather than a technique script.",
+      "goal_kinds": ["preparation_region"],
+      "objectives": ["recovery"],
+      "goal_geometry": {
+        "scope": "PROPOSAL_ONLY",
+        "position_offsets_m3": [[0.0, 0.0, 0.0]],
+        "normal3": [0.0, 0.0, 1.0],
+        "half_size_m3": [0.14, 0.09, 0.08],
+        "shape": "BOX"
+      }
+    }
+  ]
+}

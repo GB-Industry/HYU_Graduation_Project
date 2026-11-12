@@ -1,0 +1,850 @@
+"""Fake-only worker tests. No accounts, backends, models or optimizer execution."""
+from collections import namedtuple
+from copy import deepcopy
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts import movement_preparation_worker as w
+from tests import test_long_stage2_worker as f
+
+
+def goal(foot="LF", objective="redistribution", kind="next_contact", x=-.2):
+    target = dict(limb="LH" if kind == "next_contact" else "PELVIS", normal3=[0, -1, 0],
+                  half_size_m3=[.1, .05, .04])
+    target["position_m3" if kind == "next_contact" else "center_m3"] = [x, 0, .8]
+    return dict(schema="movement_preparation_goal_v1", id="goal-"+foot, scenario="near_hold",
+                objective=objective, target_foot=foot, **{kind: target})
+
+
+def config(operation="validate", **changes):
+    return f.config(operation, movement_goals=[goal()], movement_action="motor_rates") | changes
+
+
+def bank_with_xml(xml):
+    bank = f.bank_document()
+    digest = w.hashlib.sha256(xml.encode()).hexdigest()
+    bank["fixture_metadata"].update(mjcf_xml=xml, model_xml_sha256=digest)
+    bank["model_xml_sha256"] = bank["layout"]["model_sha256"] = digest
+    return bank
+
+
+State = namedtuple("MovementState", (*f.State._fields, "reference", "support_request", "source"))
+
+
+class Env(f.Env):
+    observation_size = 718
+    reference_offset = 0.
+
+    def __init__(self, nworld, bank, **options):
+        super().__init__(nworld, bank, **options)
+        self.perturb = options.get("perturb", False)
+        self.contracts["perturbation"] = dict(enabled=self.perturb, kind="motor_only_waist_pulse",
+            start_s=2., end_s=2.1, capacity_fraction=.05, recovery_ready_s=.5)
+        option = ET.fromstring(bank["fixture_metadata"]["mjcf_xml"]).find("option")
+        tolerance = float(option.get("ccd_tolerance", "1e-6")) if option is not None else 1e-6
+        self.identity["gpu_option_overrides"] = dict(collision_mode="native", ccd_tolerance=tolerance,
+            disableflags=0, native_ccd_tolerance=tolerance, native_disableflags=0)
+        self.action_interface = options["action_interface"]
+        goals = options["goals"]
+        self.movement_goals = goals*nworld if len(goals) == 1 else goals
+        self.movement_goal_ids = [w._goals().goal_id(item) for item in self.movement_goals]
+        self.goal_arrays = w._goals().goal_arrays(self.movement_goals)
+        self.active_actions = 26 if self.action_interface == "motor_rates" else 3
+        self.contracts.update(abi=w.ABI, observation_version="movement_preparation_observation_v1",
+            observation_layout=dict(movement_preparation_goal=[0, 47], legacy=[47, 718]),
+            controller=dict(id=w.ABI, action_interface=self.action_interface,
+                active_actions=self.active_actions, direction_gate=False))
+        self.reward_spec = dict(id="movement_preparation_task_reward_v1", quality_costs="report_only_no_universal_penalties")
+        self.weight_shift_hand_points = np.zeros((3, 2, 3))
+        self.weight_shift_hand_normals = np.ones((3, 2, 3))
+        self.weight_shift_foot_rotations = np.broadcast_to(np.eye(3), (3, 2, 3, 3))
+        self.ranges, self.motor_names = np.tile([-3., 3.], (25, 1)), ["fake"+str(i) for i in range(25)]
+        self.reference_tau_s, self.weight_shift_action_scale, self.decision_dt = 1.5, .25, .02
+
+    def _make_state(self, indices, keys, episodes, *, prepared):
+        state = super()._make_state(indices, keys, episodes, prepared=prepared)
+        state = state._replace(moving=self.goal_arrays["target_foot_codes"]+2)
+        return State(*state, reference=state.data.qpos[:, 7:]+self.reference_offset,
+                     support_request=np.ones(self.nworld), source=np.tile(np.arange(4), (self.nworld, 1)))
+
+    def summarize(self, state):
+        columns = super().summarize(state)
+        columns.update(movement_goal_sha256=self.movement_goal_ids,
+            task_goal=[item["objective"] for item in self.movement_goals],
+            phase_duration_s=[[0., 0., 0.]]*self.nworld,
+            physical_valid=[False]*self.nworld, task_success=[False]*self.nworld,
+            unload_success=[True]*self.nworld, redistribution_success=[True]*self.nworld)
+        return columns
+
+
+class Learning(f.Learning):
+    def init_learner(self, size, **options):
+        return super().init_learner(size, **options)._replace(opt_state=np.zeros(1))
+
+    def train(self, env, state, *, learner, budget, horizon, **options):
+        budget.charge("optimizer_updates", 4)
+        return state, learner._replace(step=learner.step+4, accepted=learner.accepted+4,
+            rollouts=learner.rollouts+1, environment_transitions=learner.environment_transitions+env.nworld*horizon), dict(
+                proposals_finite=self.finite, mode="scratch")
+
+    def save_checkpoint(self, directory, learner, **options):
+        if options["contracts"].get("profile") != "baseline":
+            raise AssertionError("The real checkpoint API requires an explicit profile contract")
+        directory.mkdir()
+        (directory / "state.npz").write_bytes(b"fake-state-not-a-model")
+        f.write(directory / "manifest.json", dict(config=vars(options["config"]), contracts=options["contracts"],
+            curriculum=options["curriculum"], fake_rollouts=int(learner.rollouts)))
+        self.saved.append(learner)
+        self.configs.append(options["config"])
+
+    def load_checkpoint(self, directory, *, expected_contracts):
+        manifest = json.loads((directory / "manifest.json").read_text())
+        if manifest["contracts"] != expected_contracts:
+            raise ValueError("Exact contract mismatch")
+        cfg = SimpleNamespace(**manifest["config"])
+        learner = self.init_learner(expected_contracts["observation"]["size"])._replace(rollouts=manifest.get("fake_rollouts", 0))
+        return learner, cfg, manifest
+
+    def infer(self, learner, obs, **options):
+        return np.zeros((len(obs), 26))
+
+
+class MovementWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.supervisor, self.budget = f.Supervisor(self.root), f.Budget()
+        self.legacy = w._legacy()
+        self.enterContext(patch("builtins.__import__", side_effect=f.no_engines))
+        self.enterContext(patch.object(self.legacy, "_curriculum", return_value=f.Layouts()))
+        self.enterContext(patch.object(self.legacy, "_write", side_effect=f.write))
+        self.device = self.enterContext(patch.object(w, "_device", side_effect=AssertionError("No real devices")))
+        self.enterContext(patch.object(self.legacy.core, "_save_traces"))
+        self.enterContext(patch.object(self.legacy, "evaluate", self.evaluate))
+        self.enterContext(patch.object(self.legacy.core, "evaluate", self.evaluate))
+        self.enterContext(patch("scripts.rest_worker.headroom", return_value=True))
+        self.enterContext(patch("scripts.rest_worker.PolicyPeriod", side_effect=lambda env, count: env))
+        self.maintenance = self.fail_positive = self.fail_ppo = self.fail_physical = self.stop = False
+        self.calls, self.envs, self.mapper_calls = [], [], []
+        self.learning = Learning()
+
+    def output(self, name="current"):
+        path = self.root / name
+        path.mkdir()
+        return path
+
+    def backend(self):
+        def constructor(*args, **kwargs):
+            env = Env(*args, **kwargs)
+            self.envs.append(env)
+            return env
+        def mapper(*args, **kwargs):
+            self.mapper_calls.append((args, kwargs))
+            return SimpleNamespace(motor_requests=np.full((len(args[0]), 25), .125))
+        return SimpleNamespace(jax=f.Jax, jp=np, g=self.learning, Env=constructor,
+            fixture=lambda bank, *args: None, mapper=mapper,
+            rotation=lambda q, xp: np.broadcast_to(np.eye(3), (len(q), 3, 3)))
+
+    def evaluate(self, env, initial, policy, budget, output, label, *, backend=None, row_classifier=None, **kwargs):
+        self.assertIs(row_classifier, w.row_classifier)
+        action = policy(initial)
+        self.calls.append((label, action, initial))
+        rows = []
+        for world, start in enumerate(initial.stance.start_index):
+            item = env.movement_goals[world]
+            successful = self.maintenance if label == "zero" else not (self.fail_positive if label == "positive" else self.fail_ppo)
+            work = dict(zero=8., positive=6., ppo=0. if self.fail_ppo else 4.)[label]
+            row = f.row(env.starts[int(start)]["id"], self.legacy.FEET[int(initial.moving[world])-2],
+                item["objective"], stable_s=.1, physical_valid=not self.fail_physical, task_success=successful,
+                movement_goal_sha256=env.movement_goal_ids[world], scenario=item["scenario"],
+                goal_ready_window_s=.6 if successful else 0., required_support_fraction=1.,
+                phase_duration_s=[3., 6.4, .6], phase_work_J=[1., 2., 3.],
+                phase_arm_absolute_integral_Nm_s=[2., 3., 4.],
+                phases=dict(contact_transition=dict(total_work_J=work/2, arm_peak_Nm=None, source="fake_measured")),
+                quality_totals=dict(total_work_J=work, duration_s=10., final_stable_quality=None))
+            row.update(row_classifier(row))
+            rows.append(row)
+        budget.charge("policy_decisions", 500*env.nworld)
+        status = dict(horizon_executed=True, cooperative_headroom_stop=self.stop, policy_decisions=500*env.nworld)
+        f.write(output / (label+".json"), dict(metrics=rows, status=status))
+        return rows, {}, status
+
+    def author(self, bank=None):
+        bank = deepcopy(bank or f.bank_document())
+        self.supervisor.producer("bank", "author", {"bank.json": bank})
+        return bank
+
+    def qualify(self, goals=None, interface="motor_rates", nworld=6):
+        self.author()
+        c = config(movement_goals=goals or [goal()], movement_action=interface, nworld=nworld)
+        output = self.output("validation")
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(c, self.budget, output, self.supervisor)
+        files = {name: json.loads((output/name).read_text()) for name in ("validated-bank.json", "qualification.json")}
+        self.supervisor.producer("qualified", "validate", files, movement_goals=c["movement_goals"],
+            movement_action=c["movement_action"], nworld=nworld)
+        return result, files["validated-bank.json"]
+
+    def test_import_is_lazy_and_does_not_import_legacy_or_backend(self):
+        spec = importlib.util.spec_from_file_location("isolated_movement_worker", ROOT / "scripts/movement_preparation_worker.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"scripts.long_stage2_worker": None}):
+            spec.loader.exec_module(module)
+        self.assertEqual(module.OPERATIONS, dict(validate="gpu_validate", train="gpu_train", evaluate="gpu_eval"))
+
+    def test_unsupported_dispatch_and_halt_are_fail_closed_before_any_producer_or_backend(self):
+        for operation in ("native", "export", "select", "video", "author", "import", None):
+            with patch.object(w, "_legacy", side_effect=AssertionError("No legacy access")):
+                with self.assertRaisesRegex(NotImplementedError, "718.*adapters"):
+                    w.run(dict(operation=operation), self.budget, self.root, self.supervisor)
+        with patch.object(self.budget, "check", side_effect=RuntimeError("IMMUTABLE HALT")):
+            with self.assertRaisesRegex(RuntimeError, "IMMUTABLE HALT"):
+                w.run(config(), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_validate_uses_new_predicates_two_measured_passes_and_unchanged_scene(self):
+        source = self.author(f.bank_document(qualified=True))
+        original = deepcopy(source)
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config(), self.budget, self.output(), self.supervisor)
+        self.assertTrue(result["training_gate"])
+        self.assertEqual([call[0] for call in self.calls], ["zero", "positive"])
+        self.assertEqual(self.budget.actual["policy_decisions"], 2*6*500)
+        self.assertEqual(self.budget.actual["optimizer_updates"], 0)
+        self.assertEqual(source, original)
+        env = self.envs[0]
+        self.assertEqual(env.bank["fixture_metadata"]["scene"], source["fixture_metadata"]["scene"])
+        self.assertTrue(callable(env.options["factory"].func))
+        self.assertEqual(env.options["factory"].args, (env.bank,))
+        self.assertFalse(any(key in env.options for key in ("target_collision", "next_contact_object", "model")))
+        accepted = json.loads((self.root / "current/validated-bank.json").read_text())
+        self.assertNotIn("stage2_qualification", accepted)
+        self.assertEqual(accepted["fixture_metadata"]["mjcf_xml"], source["fixture_metadata"]["mjcf_xml"])
+        self.assertEqual(accepted["starts"], source["starts"])
+        self.assertEqual(len(result["source_evidence"]), 3)
+        for zero, positive in zip(result["trials"]["zero"]["metrics"], result["trials"]["positive"]["metrics"]):
+            self.assertEqual(zero["start_state_sha256"], positive["start_state_sha256"])
+            self.assertEqual(zero["match_signature"], positive["match_signature"])
+            self.assertEqual(positive["phase_work_J"], [1., 2., 3.])
+            self.assertTrue(positive["task_success"])
+            self.assertEqual(positive["stable_s"], .1)  # No legacy whole-episode .9 gate.
+
+    def test_non_anchor_training_cannot_bypass_unimplemented_expansion_gate(self):
+        for phase in ("layout_family", "qualified_randomization", "validation", "test"):
+            with self.subTest(phase=phase), patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
+                with self.assertRaisesRegex(NotImplementedError, "expansion.*only anchor"):
+                    w.run(config("train", phase=phase, updates=1, checkpoint_job="policy", trace_job="evidence"),
+                        self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(self.budget.actual, dict(policy_decisions=0, optimizer_updates=0))
+
+    def test_unsupported_repeats_and_model_variants_fail_before_backend(self):
+        for operation in ("validate", "train", "evaluate"):
+            for changes, message in ((dict(repeats=2), "repeats=1"), (dict(repeats=0), "repeats=1"),
+                                     (dict(repeats=True), "repeats=1"),
+                                     (dict(model_variant="goal_relative_rates"), "model_variant='goal_relative'"),
+                                     (dict(model_variant="legacy"), "model_variant='goal_relative'"),
+                                     (dict(model_variant="unknown"), "model_variant='goal_relative'")):
+                with self.subTest(operation=operation, changes=changes), \
+                        patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
+                    with self.assertRaisesRegex(ValueError, message):
+                        w.run(config(operation, **changes), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_omitted_inherited_knobs_use_supported_defaults(self):
+        self.author()
+        c = config()
+        for key in ("repeats", "model_variant"):
+            del c[key]
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(c, self.budget, self.output(), self.supervisor)
+        self.assertTrue(result["training_gate"])
+
+    def test_positive_free_rates_use_cold_mapper_and_signed_posture_goals_have_no_direction_gate(self):
+        bank = f.bank_document()
+        for interface in ("motor_rates", "posture_goals"):
+            c = config(movement_action=interface, movement_goals=[goal(x=-.5)])
+            goals, _ = w._spec(c, bank)
+            env = Env(6, bank, goals=goals, action_interface=interface)
+            b = self.backend()
+            state = self.legacy._initial(b, env, 0)
+            action = w._positive(b, env, state)(state)
+            if interface == "motor_rates":
+                np.testing.assert_array_equal(action[:, :25], .125)
+                np.testing.assert_array_equal(action[:, 25], .5)
+                args, kwargs = self.mapper_calls[-1]
+                np.testing.assert_array_equal(args[0], env._bank_qpos[state.stance.start_index])
+                np.testing.assert_array_equal(args[2], -.08)
+                np.testing.assert_array_equal(args[3], 0.)
+            else:
+                np.testing.assert_allclose(action[:, :3], [[-.8, .5, 0]]*6)
+                np.testing.assert_array_equal(action[:, 3:], 0.)
+        region = goal(kind="preparation_region", objective="unload", x=.03)
+        env = Env(6, bank, goals=[w._goals().validate_goal(region)], action_interface="posture_goals")
+        state = self.legacy._initial(b, env, 0)
+        np.testing.assert_allclose(w._positive(b, env, state)(state)[:, :3], [[.3, 1., 1.]]*6)
+
+    def test_nontrivial_acquisition_vs_rest_maintenance_and_failed_physical(self):
+        result, _ = self.qualify()
+        self.assertTrue(all(row["nontrivial"] for row in result["source_evidence"]))
+        self.maintenance = True
+        goals = [goal(objective="rest", kind="preparation_region")]
+        bank = f.bank_document()
+        _, spec = w._spec(config(movement_goals=goals), bank)
+        trials = deepcopy(result["trials"])
+        for trial in trials.values():
+            for row in trial["metrics"]:
+                row.update(task_goal="rest", task_success=True, goal_ready_window_s=.6,
+                    movement_goal_sha256=spec["movement_goal_sha256"][0])
+                row["match_signature"]["movement_goal_sha256"] = spec["movement_goal_sha256"][0]
+        maintenance = w._qualification(spec, bank, trials, result["controller"])
+        self.assertTrue(maintenance["training_gate"])
+        self.assertTrue(all(row["maintenance_only"] and not row["nontrivial"] for row in maintenance["source_evidence"]))
+        trials["positive"]["metrics"][0]["physical_valid"] = False
+        self.assertFalse(w._qualification(spec, bank, trials, result["controller"])["training_gate"])
+
+    def test_each_goal_needs_every_source_start_and_both_requested_feet(self):
+        goals = [goal("LF"), goal("RF")]*3
+        result, bank = self.qualify(goals)
+        self.assertTrue(result["training_gate"])
+        self.assertEqual(len(result["source_evidence"]), 6)
+        del result["trials"]["positive"]["metrics"][1]
+        self.assertFalse(w._qualification(result["binding"], bank, result["trials"], result["controller"])["training_gate"])
+
+    def test_old_bank_qualification_and_goal_layout_mismatch_refused_before_backend(self):
+        self.supervisor.producer("old", "validate", {"validated-bank.json": f.bank_document(qualified=True), "qualification.json": {}})
+        with self.assertRaisesRegex(ValueError, "CURRENT"):
+            w.run(config("train", bank_job="old", updates=1), self.budget, self.output(), self.supervisor)
+        self.author()
+        g = goal()
+        g["context"] = dict(layout_geometry_id="different-actual-geometry")
+        with self.assertRaisesRegex(ValueError, "actual bank geometry"):
+            w.run(config(movement_goals=[g]), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_goal_seed_source_controller_and_interface_mismatches_rejected_before_backend(self):
+        goals = [goal("LF"), goal("RF")]*3
+        _, bank = self.qualify(goals)
+        for changes in (dict(movement_goals=[goal(x=.4)]), dict(seed=1), dict(perturb=True),
+                        dict(movement_action="posture_goals")):
+            with self.assertRaisesRegex(ValueError, "CURRENT"):
+                w.run(config("train", bank_job="qualified", updates=1, movement_goals=goals) | changes,
+                    self.budget, self.root, self.supervisor)
+        for key, value in (("starts", [dict(bank["starts"][0], qpos=[0.]*32), *bank["starts"][1:]]),
+                           ("controller", dict(bank["controller"], changed=True))):
+            changed = deepcopy(bank)
+            changed[key] = value
+            with patch.object(self.legacy, "load_bank", return_value=changed):
+                with self.assertRaisesRegex(ValueError, "CURRENT"):
+                    w.run(config("train", bank_job="qualified", updates=1, movement_goals=goals), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_production_control_source_drift_invalidates_seals_before_backend(self):
+        result, _ = self.qualify()
+        sources = result["binding"]["controller_sources_sha256"]
+        self.assertEqual(set(sources), set(w.CONTROL_SOURCES))
+        for path, digest in sources.items():
+            self.assertTrue(path.startswith(("scripts/", "src/boulder_v1/")))
+            self.assertNotIn("tests/", path)
+            self.assertEqual(digest, self.legacy._sha(ROOT / path))
+        sha = self.legacy._sha
+        self.calls.clear()
+        for source in w.CONTROL_SOURCES:
+            def changed(path):
+                return "f"*64 if Path(path) == ROOT / source else sha(path)
+            for operation in ("train", "evaluate"):
+                with self.subTest(source=source, operation=operation), patch.object(self.legacy, "_sha", side_effect=changed):
+                    with self.assertRaisesRegex(ValueError, "CURRENT"):
+                        w.run(config(operation, bank_job="qualified", updates=1,
+                            phase="anchor" if operation == "train" else "validation"), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(len(self.envs), 1)
+        self.assertEqual(self.calls, [])
+
+    def test_six_world_coverage_reused_for_ordered_mixed_16_and_32_world_training(self):
+        goals = [goal("LF"), goal("RF")]*3
+        qualification, bank = self.qualify(goals)
+        expected_ids = sorted({w._goals().goal_id(item) for item in goals})
+        self.assertEqual(qualification["binding"]["movement_goal_sha256"], expected_ids)
+        for worlds in (16, 32):
+            ordered = [goal("RF")]*3 + [goal("LF")]* (worlds-3)
+            with self.subTest(nworld=worlds), patch.object(w, "_device", return_value=self.backend()):
+                result = w.run(config("train", nworld=worlds, bank_job="qualified", updates=1, movement_goals=ordered),
+                    self.budget, self.output("train"+str(worlds)), self.supervisor)
+            self.assertEqual(result["completed_updates"], 1)
+            self.assertEqual(self.envs[-1].movement_goal_ids, [w._goals().goal_id(item) for item in ordered])
+            self.assertTrue(self.envs[-1].options["train_only"])
+            self.assertEqual(self.learning.configs[-1].active_actions, 26)
+        _, broadcast = w._spec(config(movement_goals=[goal()]), bank)
+        _, repeated = w._spec(config("train", nworld=32, movement_goals=[goal()]*32), bank)
+        self.assertEqual(broadcast, repeated)
+
+    def test_eight_world_coverage_reused_without_weakening_each_source_goal_witness(self):
+        goals = [goal("LF"), goal("RF")]*4
+        _, bank = self.qualify(goals, nworld=8)
+        for worlds in (16, 32):
+            c = config("train", bank_job="qualified", nworld=worlds, updates=1,
+                movement_goals=[goal("RF"), goal("LF")]* (worlds//2))
+            _, spec = w._spec(c, bank)
+            self.assertTrue(w._admission(c, bank, self.supervisor, spec)["training_gate"])
+            for missing_start in (None, "h"):
+                report = deepcopy(bank["goal_qualification"])
+                missing_goal = w._goals().goal_id(goal("RF"))
+                for trial in report["trials"].values():
+                    trial["metrics"] = [row for row in trial["metrics"] if not (
+                        row["movement_goal_sha256"] == missing_goal and (missing_start is None or row["start_id"] == missing_start))]
+                changed = dict(bank, goal_qualification=report)
+                identity = "missing-"+str(worlds)+"-"+str(missing_start)
+                self.supervisor.producer(identity, "validate", {"qualification.json": report, "validated-bank.json": changed},
+                    movement_goals=goals, nworld=8)
+                with patch.object(self.legacy, "load_bank", return_value=changed):
+                    with self.assertRaisesRegex(ValueError, "actual matched source/goal/controller evidence"):
+                        w.run(c | dict(bank_job=identity), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_test_phase_guard_never_accepts_legacy_selection_or_crosses_backend(self):
+        self.author()
+        f.write(self.root / "POLICY_SELECTED.json", dict(observation_size=671, policy_job="old"))
+        with self.assertRaisesRegex(NotImplementedError, "POLICY_SELECTED.*selection adapter"):
+            w.run(config(phase="test"), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_missing_evaluator_callback_fails_before_backend(self):
+        self.author()
+        with patch.object(self.legacy, "evaluate", lambda *args: None):
+            with self.assertRaisesRegex(NotImplementedError, "row_classifier"):
+                w.run(config(), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_fresh_training_dynamic_718_active26_or3_checkpoint_history_and_no_stage3(self):
+        qualification, bank = self.qualify()
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("train", bank_job="qualified", updates=17), self.budget, self.output("train"), self.supervisor)
+        self.assertEqual(self.learning.sizes, [718])
+        self.assertEqual(len(self.learning.saved), 2)
+        self.assertEqual(self.learning.configs[-1].active_actions, 26)
+        self.assertEqual(self.learning.configs[-1].initial_std, .4)
+        self.assertEqual(result["completed_updates"], 17)
+        self.assertEqual(result["PPO_optimizer_attempts"], 68)
+        self.assertFalse(result["stage3_qualified"])
+        self.assertEqual(result["contracts"]["profile"], "baseline")
+        metrics = json.loads((self.root / "train/metrics.jsonl").read_text().splitlines()[0])
+        self.assertIn("phase_duration_s", metrics["goal_phase_rows"][0])
+        for row in metrics["goal_phase_rows"]:
+            for key in ("success", "task_success", "unload_success", "redistribution_success"):
+                self.assertFalse(row[key])
+        manifest = json.loads((self.root / "train" / result["final_checkpoint"] / "manifest.json").read_text())
+        self.assertEqual(manifest["curriculum"]["qualification_history"][0]["binding"], qualification["binding"])
+        self.assertNotIn("movement_goal_sha256", manifest["contracts"]["observation"])
+        goals, spec = w._spec(config(movement_action="posture_goals"), bank)
+        env = Env(6, bank, goals=goals, action_interface="posture_goals")
+        self.assertEqual(w.binding(env, spec)["action"]["active_actions"], 3)
+
+    def checkpoint(self, contract, *, size=718):
+        contract = deepcopy(contract)
+        contract["observation"]["size"] = size
+        manifest = dict(config=dict(mode="scratch", active_actions=contract["action"]["active_actions"]),
+            contracts=contract, curriculum=dict(teacher_free=True, trained_geometry_ids=[]))
+        self.supervisor.producer("policy"+str(size), "train", {"checkpoint-0000000001/manifest.json": manifest,
+            "checkpoint-0000000001/state.npz": b"fake-not-a-model"})
+        return "policy"+str(size)
+
+    def trained_policy(self, interface="motor_rates"):
+        self.qualify(interface=interface)
+        output = self.output("train")
+        with patch.object(w, "_device", return_value=self.backend()):
+            trained = w.run(config("train", bank_job="qualified", movement_action=interface, updates=1),
+                self.budget, output, self.supervisor)
+        name = trained["final_checkpoint"]
+        manifest = json.loads((output / name / "manifest.json").read_text())
+        self.supervisor.producer("trained", "train", {name+"/manifest.json": manifest,
+            name+"/state.npz": b"fake-not-a-model"}, movement_goals=[goal()], movement_action=interface)
+        return name
+
+    def test_frozen_evaluation_only_three_new_arms_and_physical_or_task_failure_retained(self):
+        name = self.trained_policy()
+        self.calls.clear()
+        self.fail_physical = True
+        before = self.budget.actual["optimizer_updates"]
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("evaluate", phase="validation", bank_job="qualified",
+                checkpoint_job="trained", checkpoint=name), self.budget, self.output("evaluation"), self.supervisor)
+        self.assertEqual(list(result["arms"]), ["zero", "positive", "ppo"])
+        self.assertEqual([call[0] for call in self.calls], ["zero", "positive", "ppo"])
+        self.assertFalse(result["task_success"])
+        self.assertFalse(result["physical_valid"])
+        self.assertFalse(result["legacy_comparators"]["available"])
+        self.assertFalse(result["legacy_comparators"]["fabricated_zero"])
+        self.assertFalse(result["stats_adaptation"])
+        self.assertEqual(self.budget.actual["optimizer_updates"], before)
+        self.assertEqual(result["arms"]["ppo"]["metrics"][0]["phase_duration_s"], [3., 6.4, .6])
+        self.assertEqual(len(result["strategy_comparisons"]), 18)
+        for comparison in result["strategy_comparisons"]:
+            self.assertFalse(comparison["eligible"])
+            self.assertEqual(comparison["pareto_relation"], "ineligible")
+            self.assertIsNone(comparison["metric_deltas_b_minus_a"])
+            self.assertFalse(comparison["strategies"]["b"]["physical_valid"])
+
+    def test_evaluation_compares_only_matched_measured_quality_without_universal_ranking(self):
+        name = self.trained_policy()
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("evaluate", phase="validation", bank_job="qualified", checkpoint_job="trained", checkpoint=name),
+                self.budget, self.output("evaluation"), self.supervisor)
+        comparisons = result["strategy_comparisons"]
+        self.assertEqual(len(comparisons), 18)
+        for comparison in comparisons:
+            self.assertEqual(comparison["pareto_metrics"], {})
+            self.assertNotIn("score", comparison)
+            if comparison["arms"][0] == "zero":
+                self.assertFalse(comparison["eligible"])
+                self.assertIn("a.task_success", comparison["ineligible_reasons"])
+                continue
+            self.assertEqual(comparison["arms"], ["positive", "ppo"])
+            self.assertTrue(comparison["eligible"])
+            self.assertEqual(comparison["pareto_relation"], "not_requested")
+            self.assertEqual(comparison["match_signature"],
+                result["arms"]["ppo"]["metrics"][comparison["world"]]["match_signature"])
+            deltas = comparison["metric_deltas_b_minus_a"]
+            self.assertEqual(deltas["totals"]["total_work_J"], -2.)
+            self.assertEqual(deltas["phases"]["contact_transition"]["total_work_J"], -1.)
+            self.assertIsNone(deltas["totals"]["final_stable_quality"])
+            self.assertIsNone(deltas["phases"]["contact_transition"]["arm_peak_Nm"])
+            self.assertIsNone(deltas["phases"]["movement_preparation"]["total_work_J"])
+            self.assertIsNone(comparison["strategies"]["b"]["phases"]["movement_preparation"]["total_work_J"])
+        saved = json.loads((self.root / "evaluation/evaluation.json").read_text())
+        self.assertEqual(saved["strategy_comparisons"], comparisons)
+
+    def test_failed_cheap_ppo_and_missing_arms_are_not_efficiency_wins(self):
+        name = self.trained_policy()
+        self.fail_ppo = True
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("evaluate", phase="validation", bank_job="qualified", checkpoint_job="trained", checkpoint=name),
+                self.budget, self.output("failed-eval"), self.supervisor)
+        self.assertFalse(result["task_success"])
+        for comparison in result["strategy_comparisons"]:
+            if comparison["arms"][1] == "ppo":
+                self.assertFalse(comparison["eligible"])
+                self.assertIn("b.task_success", comparison["ineligible_reasons"])
+                self.assertEqual(comparison["strategies"]["b"]["totals"]["total_work_J"], 0.)
+                self.assertIsNone(comparison["metric_deltas_b_minus_a"])
+        self.stop = True
+        with patch.object(w, "_device", return_value=self.backend()):
+            stopped = w.run(config("evaluate", phase="validation", bank_job="qualified", checkpoint_job="trained", checkpoint=name),
+                self.budget, self.output("stopped-eval"), self.supervisor)
+        self.assertEqual(stopped["status"], "COOPERATIVE_STOP")
+        self.assertEqual(stopped["strategy_comparisons"], [])
+        self.assertEqual(list(stopped["arms"]), ["zero"])
+
+    def test_evaluation_refuses_mismatched_comparison_signatures(self):
+        name = self.trained_policy()
+        original = w._trials
+        def changed(*args, **kwargs):
+            trials = original(*args, **kwargs)
+            trials["ppo"]["metrics"][0]["match_signature"]["physical_constraints_sha256"] = "f"*64
+            return trials
+        with patch.object(w, "_device", return_value=self.backend()), patch.object(w, "_trials", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "match_signature mismatch"):
+                w.run(config("evaluate", phase="validation", bank_job="qualified", checkpoint_job="trained", checkpoint=name),
+                    self.budget, self.output("evaluation"), self.supervisor)
+        self.assertFalse((self.root / "evaluation/evaluation.json").exists())
+
+    def test_exact_resume_preserves_qualification_history_and_posture_active3_std(self):
+        name = self.trained_policy("posture_goals")
+        self.assertEqual(self.learning.configs[-1].active_actions, 3)
+        self.assertEqual(self.learning.configs[-1].initial_std, .2)
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("train", bank_job="qualified", updates=1, movement_action="posture_goals",
+                checkpoint_job="trained", checkpoint=name), self.budget, self.output("resume"), self.supervisor)
+        path = self.root / "resume" / result["final_checkpoint"] / "manifest.json"
+        manifest = json.loads(path.read_text())
+        self.assertEqual(len(manifest["curriculum"]["qualification_history"]), 2)
+        self.assertEqual(manifest["config"]["active_actions"], 3)
+
+    def test_short_stable_window_missing_source_or_motionless_acquisition_cannot_qualify(self):
+        result, bank = self.qualify()
+        spec, controller = result["binding"], result["controller"]
+        for arm, key, value in (("positive", "goal_ready_window_s", .499),
+                                ("positive", "task_success", False), ("zero", "readiness_s", .499),
+                                ("zero", "source_preparation_valid", False), ("zero", "task_success", True)):
+            trials = deepcopy(result["trials"])
+            trials[arm]["metrics"][0][key] = value
+            self.assertFalse(w._qualification(spec, bank, trials, controller)["training_gate"])
+
+    def test_full_initial_hash_includes_reference_not_only_qpos(self):
+        self.author()
+        with patch.object(w, "_device", return_value=self.backend()):
+            first = w.run(config(), self.budget, self.output("first"), self.supervisor)
+            with patch.object(Env, "reference_offset", .01):
+                second = w.run(config(), self.budget, self.output("second"), self.supervisor)
+        first_row, second_row = [result["trials"]["zero"]["metrics"][0] for result in (first, second)]
+        self.assertNotEqual(first_row["start_state_sha256"], second_row["start_state_sha256"])
+
+    def test_unique_world_goals_do_not_claim_unmeasured_source_goal_cross_product(self):
+        self.author()
+        for worlds in (6, 8):
+            incomplete = [goal(foot) for foot in ("LF", "LF", "RF", "RF", "LF", "RF")] if worlds == 6 else [
+                goal(foot) for foot in ("LF", "LF", "LF", "RF", "LF", "RF", "LF", "LF")]
+            cases = ([dict(goal(), id="distinct-"+str(index)) for index in range(worlds)], incomplete)
+            for goals in cases:
+                with self.subTest(nworld=worlds, goal_ids=[item["id"] for item in goals]):
+                    with self.assertRaisesRegex(ValueError, "Cartesian source/goal.*multi-batch"):
+                        w.run(config(nworld=worlds, movement_goals=goals), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(self.envs, [])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.budget.actual, dict(policy_decisions=0, optimizer_updates=0))
+
+    def test_eight_world_coverage_uses_actual_assignments_including_extra_source_pair(self):
+        goals = [goal("LF"), goal("LF"), goal("LF"), goal("RF"), goal("LF"), goal("RF"), goal("RF"), goal("LF")]
+        result, _ = self.qualify(goals, nworld=8)
+        self.assertTrue(result["training_gate"])
+        self.assertEqual(len(result["source_evidence"]), 6)
+        self.assertEqual(self.budget.actual["policy_decisions"], 2*8*500)
+
+    def test_nonfinite_proposal_retains_checkpoint_and_reports_actual_not_retained_work(self):
+        self.qualify()
+        self.learning.finite = False
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config("train", bank_job="qualified", updates=1), self.budget, self.output("failed"), self.supervisor)
+        self.assertEqual(result["status"], "SCIENTIFIC_FAILURE")
+        self.assertEqual(result["completed_updates"], 0)
+        self.assertEqual(result["RL_transitions"], 6*64)
+        self.assertEqual(result["retained_checkpoint_RL_transitions"], 0)
+        self.assertEqual(result["PPO_optimizer_attempts"], 4)
+        manifest = json.loads((self.root / "failed" / result["final_checkpoint"] / "manifest.json").read_text())
+        self.assertEqual(manifest["curriculum"]["trained_geometry_ids"], [])
+
+    def test_cooperative_validation_stop_is_unqualified_not_a_positive_success(self):
+        self.stop = True
+        result, _ = self.qualify()
+        self.assertFalse(result["training_gate"])
+        self.assertEqual(list(result["trials"]), ["zero"])
+
+    def test_different_matched_goal_context_cannot_be_used_as_qualification_evidence(self):
+        result, bank = self.qualify()
+        for field in ("start_state_sha256", "movement_goal_sha256", "layout_geometry_id", "physical_constraints_sha256"):
+            trials = deepcopy(result["trials"])
+            trials["positive"]["metrics"][0]["match_signature"][field] = "different-context"
+            self.assertFalse(w._qualification(result["binding"], bank, trials, result["controller"])["training_gate"])
+
+    def test_source_context_mismatch_in_later_world_rejected_before_backend(self):
+        bank = f.bank_document()
+        for start in bank["starts"]:
+            start["contacts"] = dict(LH="left", RH="right", LF="left-foot", RF="right-foot")
+        self.author(bank)
+        goals = [goal() for _ in range(6)]
+        goals[-1]["context"] = dict(source_contacts_sha256="0"*64)
+        with self.assertRaisesRegex(ValueError, "source contacts.*actual start"):
+            w.run(config(movement_goals=goals), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_training_source_context_checks_all_reset_sources_not_only_first_episode(self):
+        bank = f.bank_document()
+        for start in bank["starts"]:
+            start["contacts"] = dict(source=start["id"])
+        item = goal()
+        item["context"] = dict(source_contacts_sha256=self.legacy._digest(bank["starts"][0]["contacts"]))
+        with self.assertRaisesRegex(ValueError, "source contacts.*actual start"):
+            w._spec(config("train", nworld=1, movement_goals=[item]), bank)
+        self.device.assert_not_called()
+
+    def test_physical_context_mismatch_rejected_before_device_or_constructor_for_every_operation(self):
+        bank = self.author()
+        goals = [goal() for _ in range(6)]
+        goals[-1]["context"] = dict(physical_constraints_sha256="0"*64)
+        with patch.object(self.legacy, "load_bank", return_value=bank), \
+                patch.object(Env, "__init__", side_effect=AssertionError("Constructor performs real preparation")) as constructor, \
+                patch.object(Env, "validate_preparation") as prepare:
+            for operation in w.OPERATIONS:
+                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "constraints.*actual physical limits.*preflight"):
+                    w.run(config(operation, movement_goals=goals), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        constructor.assert_not_called()
+        prepare.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.budget.actual, dict(policy_decisions=0, optimizer_updates=0))
+
+    def test_pure_preflight_derives_default_and_explicit_native_collision_options(self):
+        for index, (xml, tolerance) in enumerate((("<mujoco/>", 1e-6),
+                ('<mujoco><option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" '
+                 'iterations="100" tolerance="1e-10" cone="pyramidal" ccd_tolerance="2e-8"/></mujoco>', 2e-8))):
+            bank = bank_with_xml(xml)
+            _, spec = w._spec(config(), bank)
+            options = dict(collision_mode="native", ccd_tolerance=tolerance, disableflags=0,
+                native_ccd_tolerance=tolerance, native_disableflags=0)
+            self.assertEqual(spec["physical_constraints_sha256"], w._physical_constraints_sha256(
+                bank, options, spec["perturbation"], spec["controller_sources_sha256"]))
+            item = goal()
+            item["context"] = dict(physical_constraints_sha256=spec["physical_constraints_sha256"])
+            with self.subTest(xml=xml), patch.object(self.legacy, "load_bank", return_value=bank), \
+                    patch.object(w, "_device", return_value=self.backend()):
+                result = w.run(config(movement_goals=[item]), self.budget, self.output("native"+str(index)), self.supervisor)
+            self.assertTrue(result["training_gate"])
+            self.assertEqual(self.envs[-1].identity["gpu_option_overrides"], options)
+
+    def test_unsupported_preflight_xml_or_options_refused_before_backend_not_guessed(self):
+        xmls = ("<mujoco>", "<other/>", '<mujoco xmlns="urn:unsupported"/>',
+            "<mujoco><option/><option/></mujoco>", '<mujoco><include file="external.xml"/></mujoco>',
+            '<mujoco><asset><model file="external.xml"/></asset></mujoco>',
+            '<mujoco><worldbody><attach model="external"/></worldbody></mujoco>',
+            '<mujoco><extension><plugin plugin="external"/></extension></mujoco>',
+            '<mujoco><default><option ccd_tolerance="2e-8"/></default></mujoco>',
+            '<mujoco><option><flag contact="disable"/></option></mujoco>',
+            '<mujoco><option><flag contact="enable"/></option></mujoco>',
+            '<mujoco><option future_option="1"/></mujoco>', '<mujoco><option cone="elliptic"/></mujoco>',
+            '<mujoco><option timestep="0.001"/></mujoco>',
+            *(f'<mujoco><option ccd_tolerance="{value}"/></mujoco>' for value in ("nan", "inf", "0", "-1", "invalid")))
+        item = goal()
+        item["context"] = dict(physical_constraints_sha256="0"*64)
+        for xml in xmls:
+            with self.subTest(xml=xml), patch.object(self.legacy, "load_bank", return_value=bank_with_xml(xml)):
+                with self.assertRaisesRegex(ValueError, "Unsupported.*preflight XML/options"):
+                    w.run(config(movement_goals=[item]), self.budget, self.root, self.supervisor)
+        bank = f.bank_document()
+        bank["fixture_metadata"]["mjcf_xml"] = '<mujoco><option ccd_tolerance="2e-8"/></mujoco>'
+        with patch.object(self.legacy, "load_bank", return_value=bank):
+            with self.assertRaisesRegex(ValueError, "preflight XML identity mismatch"):
+                w.run(config(movement_goals=[item]), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        self.assertEqual(self.envs, [])
+        self.assertEqual(self.budget.actual, dict(policy_decisions=0, optimizer_updates=0))
+
+    def test_actual_identity_postcheck_retained_even_without_declared_context(self):
+        self.author()
+        backend = self.backend()
+        for index, field in enumerate(("gpu_option_overrides", "perturbation")):
+            def constructor(*args, **kwargs):
+                env = backend.Env(*args, **kwargs)
+                if field == "gpu_option_overrides":
+                    env.identity[field]["ccd_tolerance"] = 2e-8
+                else:
+                    env.contracts[field]["capacity_fraction"] = .1
+                return env
+            changed = SimpleNamespace(**(vars(backend) | dict(Env=constructor)))
+            with self.subTest(field=field), patch.object(w, "_device", return_value=changed), \
+                    patch.object(Env, "validate_preparation") as prepare:
+                with self.assertRaisesRegex(ValueError, "identity differs from preflight"):
+                    w.run(config(), self.budget, self.output("changed"+str(index)), self.supervisor)
+            prepare.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_match_constraints_bind_perturb_flag_schedule_and_amplitude(self):
+        self.author()
+        results = []
+        with patch.object(w, "_device", return_value=self.backend()):
+            for perturb in (False, True):
+                results.append(w.run(config(perturb=perturb), self.budget, self.output("perturb"+str(perturb)), self.supervisor))
+        rows = [result["trials"]["positive"]["metrics"][0] for result in results]
+        self.assertEqual(rows[0]["start_state_sha256"], rows[1]["start_state_sha256"])
+        self.assertNotEqual(rows[0]["match_signature"]["physical_constraints_sha256"],
+            rows[1]["match_signature"]["physical_constraints_sha256"])
+        with self.assertRaisesRegex(ValueError, "match_signature mismatch"):
+            w._goals().compare_strategies(*(w.strategy_record(row) for row in rows))
+        env = self.envs[-1]
+        original = deepcopy(env.contracts["perturbation"])
+        for field, value in (("start_s", 1.), ("end_s", 3.), ("capacity_fraction", .1), ("recovery_ready_s", 1.)):
+            with self.subTest(field=field):
+                env.contracts["perturbation"] = original | {field: value}
+                constraints = w._constraints_sha256(env)
+                self.assertNotEqual(constraints, rows[1]["match_signature"]["physical_constraints_sha256"])
+                changed = deepcopy(rows[1])
+                changed["match_signature"]["physical_constraints_sha256"] = constraints
+                with self.assertRaisesRegex(ValueError, "match_signature mismatch"):
+                    w._goals().compare_strategies(w.strategy_record(rows[1]), w.strategy_record(changed))
+        env.contracts["perturbation"] = original
+        for value in (1, "true", None):
+            with self.subTest(perturb=value), self.assertRaisesRegex(ValueError, "perturb must be boolean"):
+                w.run(config(perturb=value), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_even_mutually_matched_evidence_requires_current_physical_protocol(self):
+        result, bank = self.qualify()
+        for arm in ("zero", "positive"):
+            result["trials"][arm]["metrics"][0]["match_signature"]["physical_constraints_sha256"] = "f"*64
+        report = w._qualification(result["binding"], bank, result["trials"], result["controller"])
+        self.assertFalse(report["training_gate"])
+        self.assertFalse(report["source_evidence"][0]["matched"])
+
+    def test_matching_context_hashes_are_bound_and_rechecked_before_trials(self):
+        bank = f.bank_document()
+        for start in bank["starts"]:
+            start["contacts"] = dict(LH="left", RH="right", LF="left-foot", RF="right-foot")
+        item = w._goals().validate_goal(goal())
+        env = Env(6, bank, goals=[item], action_interface="motor_rates")
+        constraints = w._constraints_sha256(env)
+        item["context"] = dict(layout_geometry_id=bank["layout"]["geometry_id"],
+            source_contacts_sha256=self.legacy._digest(bank["starts"][0]["contacts"]),
+            physical_constraints_sha256=constraints)
+        self.author(bank)
+        c = config(movement_goals=[item])
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(c, self.budget, self.output(), self.supervisor)
+        self.assertTrue(result["training_gate"])
+        for trial in result["trials"].values():
+            for row in trial["metrics"]:
+                self.assertEqual(row["match_signature"]["physical_constraints_sha256"], constraints)
+        self.calls.clear()
+        env = self.envs[-1]
+        env.starts[-1]["contacts"] = dict(changed=True)
+        with self.assertRaisesRegex(ValueError, "source contacts.*actual start"):
+            w._trials(self.backend(), env, c, self.budget, self.root, {})
+        self.assertEqual(self.calls, [])
+        env.identity["gpu_option_overrides"] = dict(changed=True)
+        with self.assertRaisesRegex(ValueError, "constraints.*actual physical limits"):
+            w._trials(self.backend(), env, c, self.budget, self.root, {})
+        self.assertEqual(self.calls, [])
+
+    def test_legacy_671_715_checkpoints_rejected_before_backend_and_718_host_guard_accepts(self):
+        _, bank = self.qualify()
+        goals, spec = w._spec(config(), bank)
+        contract = w.binding(Env(6, bank, goals=goals, action_interface="motor_rates"), spec)
+        for size in (671, 715, 718):
+            job = self.checkpoint(contract, size=size)
+            c = config("evaluate", phase="validation", bank_job="qualified", checkpoint_job=job, checkpoint="checkpoint-0000000001")
+            if size != 718:
+                with self.assertRaisesRegex(ValueError, "718-feature"):
+                    w.run(c, self.budget, self.root, self.supervisor)
+            else:
+                self.assertEqual(w._checkpoint(c, self.supervisor, spec)[2]["contracts"]["observation"]["size"], 718)
+        self.device.assert_not_called()
+
+    def test_binding_is_goal_family_not_target_coordinates_and_classifier_never_legacy(self):
+        bank = f.bank_document()
+        contracts = []
+        for x in (-.3, .4):
+            goals, spec = w._spec(config(movement_goals=[goal(x=x)]), bank)
+            contracts.append(w.binding(Env(6, bank, goals=goals, action_interface="motor_rates"), spec))
+        self.assertEqual(*contracts)
+        self.assertEqual(w.row_classifier(dict(physical_valid=True, task_success=True, stable_s=0)),
+                         dict(physical_valid=True, task_success=True, success=True, unload_success=False, redistribution_success=False))
+        self.assertFalse(w.row_classifier(dict(physical_valid=False, task_success=True))["task_success"])
+
+    def test_legacy_success_fields_follow_new_per_row_objective_and_physical_predicates(self):
+        for objective in ("redistribution", "unload", "rest", "recovery"):
+            for physical, success in ((True, True), (True, False), (False, True), (False, False)):
+                row = dict(task_goal=objective, physical_valid=physical, task_success=success, stable_s=0,
+                    success=True, unload_success=True, redistribution_success=True, failure=14)
+                row.update(w.row_classifier(row))
+                self.assertEqual(row["success"], physical and success)
+                self.assertEqual(row["task_success"], physical and success)
+                self.assertEqual(row["unload_success"], physical and success and objective == "unload")
+                self.assertEqual(row["redistribution_success"], physical and success and objective == "redistribution")
+                self.assertEqual(row["failure"], 14)
+
+
+if __name__ == "__main__":
+    unittest.main()
