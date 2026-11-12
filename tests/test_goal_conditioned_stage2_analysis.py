@@ -1,0 +1,668 @@
+"""Synthetic accounts only; no application, generator, real ledger, or backend.
+
+Run: PYTHONDONTWRITEBYTECODE=1 python -B tests/test_goal_conditioned_stage2_analysis.py
+"""
+import ast
+import builtins
+import contextlib
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import warnings
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+ORIGINAL_IMPORT = builtins.__import__
+
+
+def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name.split(".")[0] in {"numpy", "jax", "optax", "torch", "mujoco", "warp", "boulder_v1", "matplotlib"}:
+        raise AssertionError("No numerical backend/application imports: " + name)
+    if name.startswith("scripts.") and name != "scripts.summarize_goal_conditioned_stage2":
+        raise AssertionError("No worker/supervisor imports: " + name)
+    if name == "scripts" and set(fromlist) - {"summarize_goal_conditioned_stage2"}:
+        raise AssertionError("No worker/supervisor imports: " + repr(fromlist))
+    return ORIGINAL_IMPORT(name, globals, locals, fromlist, level)
+
+
+with patch.object(builtins, "__import__", side_effect=guarded_import):
+    from scripts import summarize_goal_conditioned_stage2 as a
+
+
+ZERO = dict.fromkeys(a.COUNTERS, 0)
+GOAL, STATE, CONSTRAINT = "a" * 64, "b" * 64, "c" * 64
+CONTRACT = dict(model_abi=dict(family=a.FAMILY), observation=dict(size=718),
+    action=dict(id=a.ABI, size=26, interface="posture_rates", active_actions=3))
+SOURCE = ("raise RuntimeError('archived Python must never execute')\n"
+    "class LearnerState(NamedTuple):\n" + "".join("    " + key + ": int\n" for key in
+    ("params", "opt_state", "key", "stats", *a.LEARNER_TAIL))).encode()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, sort_keys=True, allow_nan=False), encoding="ascii")
+
+
+def npz_bytes(values, *, object_array=False):
+    output, inventory = io.BytesIO(), {}
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for i, (key, value) in enumerate(values.items()):
+            name = f"leaf_{i:04d}"
+            floating = key == "simulated_seconds"
+            descr = "|O8" if object_array and i == 0 else "<f8" if floating else "<i8"
+            header = repr(dict(descr=descr, fortran_order=False, shape=())).encode("ascii")
+            header += b" " * ((-10-len(header)-1) % 64) + b"\n"
+            raw = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header
+            raw += struct.pack("<d" if floating else "<q", value)
+            archive.writestr(name + ".npy", raw)
+            inventory[name] = dict(shape=[], dtype="object" if descr == "|O8" else "float64" if floating else "int64")
+    return output.getvalue(), inventory
+
+
+def actor_bytes():
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, shape in a.ACTOR_SHAPES.items():
+            header = repr(dict(descr="<f4", fortran_order=False, shape=tuple(shape))).encode("ascii")
+            header += b" " * ((-10-len(header)-1) % 64) + b"\n"
+            count = 1
+            for size in shape:
+                count *= size
+            body = struct.pack("<f", 2. if name == "actor_mean_bound" else 0.) * count
+            archive.writestr(name + ".npy", b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header + body)
+    return output.getvalue()
+
+
+def binding(goals=None):
+    goals = goals or [GOAL]
+    return dict(movement_goal_sha256=goals, geometry_id="anchor-geometry", physical_constraints_sha256=CONSTRAINT,
+        observation_size=718, controller_abi=a.ABI,
+        goal_requirements={g: dict(objective="unload", target_foot="LF", stable_window_s=.5) for g in goals})
+
+
+def episode(world=0, start="source0", goal=GOAL, success=False, **changes):
+    return dict(world=world, start_id=start, movement_goal_sha256=goal, target_foot="LEFT_FOOT",
+        task_goal="unload", geometry_id="anchor-geometry", physical_valid=True, task_success=success,
+        completed_horizon=True, failure=0 if success else 14, start_state_sha256=STATE,
+        match_signature=dict(start_state_sha256=STATE, movement_goal_sha256=goal,
+            layout_geometry_id="anchor-geometry", physical_constraints_sha256=CONSTRAINT),
+        phases={a.PHASES[0]: dict(arm_peak_Nm=9., duration_s=2.)},
+        quality_totals=dict(total_work_J=12., arm_peak_Nm=9., duration_s=10., final_stable_quality=None)) | changes
+
+
+class FakeAccount:
+    def __init__(self, root, pins=2):
+        self.account = root / "account space &?#"
+        self.account.mkdir()
+        self.authorization = root / "authorization.json"
+        historical = {}
+        for index in range(pins):
+            path = root / f"historical-{index}.sqlite3"
+            path.write_bytes(b"not SQL, only hash these bytes " + str(index).encode())
+            historical[str(path)] = a.sha256(path)
+        self.rules = dict(authorization_id=a.AUTH_ID, quota_contract=a.QUOTA_CONTRACT,
+            quota_version=2, aggregate_runtime_s=86400, old_account_sha256=historical)
+        write_json(self.authorization, self.rules)
+        self.ledger = self.account / "ledger.sqlite3"
+        with sqlite3.connect(self.ledger) as db:
+            db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.executemany("INSERT INTO metadata VALUES(?,?)", [("authorization_id", a.AUTH_ID),
+                ("authorization_sha256", a.sha256(self.authorization))])
+        self.jobs = {}
+
+    def save(self, job):
+        job["fingerprint"] = hashlib.sha256(json.dumps(dict(config=job["config"], sources=job["sources"]), sort_keys=True).encode()).hexdigest()
+        self.jobs[job["id"]] = job
+        with sqlite3.connect(self.ledger) as db:
+            db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?)", (job["id"], json.dumps(job)))
+
+    def metadata(self, key, value):
+        with sqlite3.connect(self.ledger) as db:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, value))
+
+    def seal(self, job, name, value):
+        path = self.account / job["id"] / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(value, bytes):
+            path.write_bytes(value)
+        else:
+            write_json(path, value)
+        job["details"]["files"][name] = a.sha256(path)
+        self.save(job)
+
+    def archive(self, job, entries=None, sources=None):
+        entries = entries if entries is not None else [("src/boulder_v1/gpu_learning.py", SOURCE)]
+        sources = sources if sources is not None else {name if isinstance(name, str) else name.filename:
+            hashlib.sha256(raw).hexdigest() for name, raw in entries}
+        job["sources"] = sources
+        path = self.account / job["id"] / "source.zip"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for name, raw in entries:
+                    archive.writestr(name, raw)
+        job["details"]["files"]["source.zip"] = a.sha256(path)
+        self.seal(job, "sourcezip.json", dict(schema="long_stage2_sourcezip_v1", sources=sources, sha256=a.sha256(path)))
+
+    def job(self, identity="job", mode="pose_opt", actual=None, state="succeeded", **config):
+        directory = self.account / identity
+        directory.mkdir()
+        actual = ZERO.copy() if actual is None else actual
+        job = dict(id=identity, output=str(directory), state=state, authorization_sha256=a.sha256(self.authorization),
+            config=dict(mode=mode, operation="import", quota_contract=a.QUOTA_CONTRACT, quota_version=2) | config,
+            actual_resources=actual, quota={key: max(100, actual[key]) for key in a.COUNTERS},
+            charged_runtime_s=3., runtime_cap_s=7200., details=dict(files={}, actual_resources=actual))
+        self.archive(job)
+        self.seal(job, "result.json", dict(complete=True, actual_resources=actual))
+        return job
+
+    def checkpoint(self, job, name, values, *, object_array=False):
+        data, inventory = npz_bytes(values, object_array=object_array)
+        self.seal(job, name + "/state.npz", data)
+        self.seal(job, name + "/manifest.json", dict(schema="boulder_gpu_learner_v1", contracts=CONTRACT,
+            arrays=inventory, state_sha256=hashlib.sha256(data).hexdigest(), config=dict(mode="scratch", active_actions=3),
+            dynamics_state_saved=False, curriculum=dict(teacher_free=True, stage=a.FAMILY, jobs=[job["id"]])))
+        return dict(policy_job=job["id"], checkpoint=name, state_sha256=hashlib.sha256(data).hexdigest(),
+            checkpoint_manifest_sha256=job["details"]["files"][name + "/manifest.json"])
+
+    def training(self, identity="train", resume=None, dropped=0):
+        actual = ZERO | dict(optimizer_updates=8+dropped, policy_decisions=128*(2+bool(dropped)))
+        job = self.job(identity, "gpu_train", actual=actual, operation="train", updates=2, horizon=64, nworld=2)
+        values = dict(step=8, accepted=5, rejected=3, rollouts=2, environment_transitions=256,
+            simulated_seconds=51.2, bc_attempts=0, bc_accepted=0, bc_samples=0)
+        if resume:
+            old_job, old_ref, old_values = resume
+            job["config"].update(checkpoint_job=old_job["id"], checkpoint=old_ref["checkpoint"])
+            values = {key: value+old_values[key] for key, value in values.items()}
+        reference = self.checkpoint(job, "checkpoint-0000000002", values)
+        rows = [dict(cycle=i, metrics=dict(optimizer_attempted=4, optimizer_accepted=3-i, optimizer_rejected=1+i,
+            environment_transitions=128, mean_reward=.1*i), goal_phase_rows=[episode(success=False)]) for i in range(2)]
+        self.seal(job, "metrics.jsonl", ("\n".join(json.dumps(r) for r in rows)+"\n").encode())
+        result = dict(complete=True, contracts=CONTRACT, final_checkpoint=reference["checkpoint"], completed_updates=2,
+            PPO_optimizer_attempts=8+dropped, RL_transitions=256+(128 if dropped else 0),
+            retained_checkpoint_RL_transitions=256, BC_attempts=0, actual_resources=actual)
+        self.seal(job, "result.json", result)
+        return job, reference, values
+
+    def qualification(self, *, missing=False):
+        goals = [GOAL, "d"*64]
+        job = self.job("qualification", "gpu_validate", operation="validate")
+        trials = {arm: dict(metrics=[episode(world=i*2+j, start=start, goal=goal, success=arm == "positive",
+            physical_valid=not (start == "source1" and arm == "positive"))
+            for i, start in enumerate(("source0", "source1")) for j, goal in enumerate(goals)], status=dict(horizon_executed=True))
+            for arm in ("zero", "positive")}
+        if missing:
+            trials["positive"]["metrics"].pop()
+        q = dict(binding=binding(goals), trials=trials, training_gate=False, physical_qualified=False,
+            source_evidence=[dict(start_id=start, movement_goal_sha256=goal, qualified=False)
+                for start in ("source0", "source1") for goal in goals])
+        self.seal(job, "qualification.json", q)
+        self.seal(job, "validated-bank.json", dict(starts=[dict(id=s) for s in ("source0", "source1")], goal_qualification=q))
+        return job, q
+
+    def evaluation(self, training):
+        job = self.job("evaluation", "gpu_eval", operation="evaluate")
+        arms = {arm: dict(metrics=[episode(world=i, start="source"+str(i), success=arm != "zero" and i == 0)
+            for i in range(2)], status=dict(horizon_executed=True)) for arm in ("zero", "positive", "ppo")}
+        comparisons = []
+        for i in range(2):
+            eligible = i == 0
+            comparisons.append(dict(arms=["positive", "ppo"], world=i, eligible=eligible,
+                match_signature=arms["ppo"]["metrics"][i]["match_signature"],
+                metric_deltas_b_minus_a={} if eligible else None, pareto_relation="not_requested" if eligible else "ineligible"))
+        self.seal(job, "evaluation.json", dict(arms=arms, contracts=CONTRACT, goal_binding=binding(),
+            frozen_checkpoint=training[1], strategy_comparisons=comparisons, stats_adaptation=False, optimizer_updates=0,
+            physical_policy_qualification=False, legacy_comparators=dict(available=False, fabricated_zero=False)))
+        return job
+
+    def export(self, training):
+        job = self.job("export", operation="export")
+        producer, reference, _ = training
+        manifest = a.read_json(self.account / producer["id"] / reference["checkpoint"] / "manifest.json")
+        self.seal(job, "portable-policy.npz", actor_bytes())
+        metadata = dict(schema="movement_preparation_portable_actor_v1", controller_id=a.ABI,
+            contracts=CONTRACT, config=manifest["config"], curriculum=manifest["curriculum"],
+            frozen_checkpoint=reference, producer_result_sha256=producer["details"]["files"]["result.json"],
+            portable_policy_sha256=job["details"]["files"]["portable-policy.npz"], arrays=a.ACTOR_SHAPES,
+            normalization_abi="movement_preparation_observation_v1", observation_frame="physical_noncanonical_V2_suffix",
+            active_actions=3, actor_mean_bound=2., deterministic=True, stats_adaptation=False,
+            teacher_targets=False, imitation=False, BC_attempts=0, implementation_sources_sha256=job["sources"])
+        self.seal(job, "portable-policy.json", metadata)
+        return job
+
+    def native(self, control, training=None, export=None, evaluation=None, full=False):
+        intervals = 6250 if full else 17
+        config = dict(operation="native", native_control=control)
+        if training:
+            config.update(checkpoint_job=training[0]["id"], checkpoint=training[1]["checkpoint"])
+        job = self.job(control, "native_qual", actual=ZERO | dict(native_intervals=intervals, episodes=1), **config)
+        native = dict(native_control=control, integrated_intervals=intervals, measured_intervals=intervals if full else intervals-1,
+            task_intervals=5000 if full else 0, measured_task_intervals=5000 if full else 0,
+            measurement_complete=full, completed_horizon=full, physical_valid=full, task_success=False,
+            closed_loop_policy_inference=control == "closed_loop", inference_calls=1 if control == "closed_loop" else 0,
+            quality_totals=dict(total_work_J=None))
+        if export:
+            native["policy_proof"] = dict(export_job=export["id"], frozen_checkpoint=training[1], observation_size=718,
+                portable_files={name: export["details"]["files"][name] for name in ("portable-policy.json", "portable-policy.npz")})
+        if evaluation:
+            self.seal(evaluation, "traces.npz", b"opaque_trace_hash_only_not_executed")
+            native["replay_proof"] = dict(source_evaluation=evaluation["id"], frozen_checkpoint=training[1],
+                trace_sha256=evaluation["details"]["files"]["traces.npz"])
+        self.seal(job, "qualification.json", native)
+        return job
+
+
+class AnalysisTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.fake = FakeAccount(self.root)
+        self.enterContext(patch.object(builtins, "__import__", side_effect=guarded_import))
+
+    def analyze(self):
+        return a.analyze(self.fake.account, self.fake.authorization)
+
+    def snapshot(self):
+        return {str(path.relative_to(self.root)): (a.sha256(path), path.stat().st_mtime_ns, path.stat().st_size)
+            for path in self.root.rglob("*") if path.is_file()}
+
+    @contextlib.contextmanager
+    def read_guard(self):
+        original_open, original_io, original_os, connect = builtins.open, io.open, os.open, sqlite3.connect
+        statements = []
+
+        def file_open(original, file, mode="r", *args, **kwargs):
+            if any(flag in mode for flag in "wax+"):
+                raise AssertionError("Analysis attempted file write: " + str(file))
+            return original(file, mode, *args, **kwargs)
+
+        def os_open(file, flags, *args, **kwargs):
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                raise AssertionError("Analysis attempted os.open write")
+            return original_os(file, flags, *args, **kwargs)
+
+        class Connection:
+            def __init__(inner, db):
+                inner.db = db
+
+            def execute(inner, sql, *args):
+                if not sql.startswith("SELECT "):
+                    raise AssertionError("Non-SELECT SQL: " + sql)
+                statements.append(sql)
+                return inner.db.execute(sql, *args)
+
+            def set_authorizer(inner, callback):
+                inner.db.set_authorizer(callback)
+
+            def close(inner):
+                inner.db.close()
+
+        def readonly_connect(database, **kwargs):
+            self.assertEqual(database, self.fake.ledger.as_uri() + "?mode=ro&immutable=1")
+            self.assertEqual(kwargs, dict(uri=True))
+            return Connection(connect(database, **kwargs))
+
+        with patch.object(builtins, "open", side_effect=lambda *args, **kwargs: file_open(original_open, *args, **kwargs)), \
+                patch.object(io, "open", side_effect=lambda *args, **kwargs: file_open(original_io, *args, **kwargs)), \
+                patch.object(os, "open", side_effect=os_open), patch.object(sqlite3, "connect", side_effect=readonly_connect), \
+                patch.object(Path, "mkdir", side_effect=AssertionError("Analysis attempted mkdir")):
+            yield statements
+
+    def test_read_only_api_select_only_and_no_import_execution(self):
+        training = self.fake.training()
+        self.fake.evaluation(training)
+        self.fake.qualification()
+        before = self.snapshot()
+        with self.read_guard() as statements:
+            report = self.analyze()
+        self.assertEqual(len(statements), 2)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(report["total_jobs"], 3)
+        self.assertEqual(report["historical_pins_verified"], 2)
+        self.assertEqual(report["source_archive_verification"]["members_verified"], 3)
+        self.assertFalse(report["readiness"]["training_continue_authorized"])
+
+    def test_stdlib_import_inventory(self):
+        tree = ast.parse((ROOT / "scripts/summarize_goal_conditioned_stage2.py").read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertTrue(all(alias.name.split(".")[0] in sys.stdlib_module_names for alias in node.names))
+            elif isinstance(node, ast.ImportFrom):
+                self.assertIn(node.module.split(".")[0], sys.stdlib_module_names)
+
+    def test_2043_historical_pins_are_all_byte_verified(self):
+        other = self.root / "many"
+        other.mkdir()
+        fixture = FakeAccount(other, pins=2043)
+        report = a.analyze(fixture.account, fixture.authorization)
+        self.assertEqual(report["historical_pins_verified"], 2043)
+        self.assertTrue(report["historical_pin_count_matches_2043"])
+        Path(next(reversed(fixture.rules["old_account_sha256"]))).write_bytes(b"changed")
+        with self.assertRaisesRegex(a.AuditError, "historical hash"):
+            a.analyze(fixture.account, fixture.authorization)
+
+    def test_nested_metrics_numeric_checkpoint_and_resume_not_double_counted(self):
+        first = self.fake.training()
+        self.fake.training("resume", resume=first)
+        report = self.analyze()
+        totals = report["training_totals"]
+        for key, value in (("PPO_optimizer_attempts", 16), ("PPO_accepted", 10), ("PPO_rejected", 6), ("RL_transitions", 512), ("BC_attempts", 0)):
+            self.assertEqual(totals[key]["total"], value)
+        self.assertEqual(report["training"][1]["checkpoint_delta"]["step"], 8)
+        self.assertEqual(len(report["training_curves"]), 4)
+        self.assertEqual(report["evaluation_episodes"], [])
+
+    def test_dropped_proposal_charges_not_fabricated_as_rejected(self):
+        self.fake.training(dropped=4)
+        report = self.analyze()
+        self.assertEqual(report["training"][0]["unretained_optimizer_attempts"], 4)
+        self.assertEqual(report["training_totals"]["PPO_rejected"]["total"], 3)
+        self.assertEqual(report["training_totals"]["PPO_optimizer_attempts"]["total"], 12)
+        self.assertEqual(report["training_totals"]["RL_transitions"]["total"], 384)
+
+    def test_metric_fallback_when_archived_counter_layout_is_unknown(self):
+        job, _, _ = self.fake.training()
+        self.fake.archive(job, [("src/other.py", b"raise RuntimeError('never run')\n")])
+        report = self.analyze()
+        self.assertIsNone(report["checkpoints"][0]["counters"])
+        self.assertEqual(report["training"][0]["PPO_accepted"], 5)
+
+    def test_missing_metrics_and_checkpoint_do_not_become_zero(self):
+        job = self.fake.job("incomplete", "gpu_train", state="failed", operation="train")
+        report = self.analyze()
+        self.assertIsNone(report["training"][0]["PPO_accepted"])
+        self.assertIsNone(report["training_totals"]["PPO_accepted"]["total"])
+        self.assertIsNone(report["training_totals"]["BC_attempts"]["total"])
+        self.assertEqual(report["training_totals"]["BC_attempts"]["unknown_jobs"], [job["id"]])
+
+    def test_qualification_cartesian_counts_positive_zero_and_missing_rows(self):
+        self.fake.qualification(missing=True)
+        report = self.analyze()
+        self.assertEqual(len(report["qualifications"]), 4)
+        self.assertEqual(sum(r["positive_count"] for r in report["qualifications"]), 3)
+        self.assertEqual(sum(r["zero_count"] for r in report["qualifications"]), 4)
+        missing = report["qualifications"][-1]
+        self.assertEqual(missing["positive"]["episodes"], 0)
+        self.assertIsNone(missing["positive"]["task_success_rate"])
+        self.assertFalse(missing["matched_observed"])
+        self.assertEqual(report["qualifications"][2]["positive"]["failed_rows"], 1)
+
+    def test_evaluation_failed_denominators_quality_and_declared_comparisons(self):
+        self.fake.evaluation(self.fake.training())
+        report = self.analyze()
+        ppo = [r for r in report["evaluation_summary"] if r["arm"] == "ppo"]
+        self.assertEqual(sum(r["episodes"] for r in ppo), 2)
+        self.assertEqual(sum(r["task_successes"] for r in ppo), 1)
+        self.assertEqual(sum(r["failed_rows"] for r in ppo), 1)
+        self.assertEqual(len(report["evaluation_episodes"]), 6)
+        self.assertNotIn("stage1", {r["arm"] for r in report["evaluation_episodes"]})
+        self.assertEqual(ppo[1]["quality"]["quality_totals"]["total_work_J"]["episode_mean"], 12.)
+        self.assertIsNone(ppo[1]["quality"]["quality_totals"]["final_stable_quality"]["episode_mean"])
+        comparisons = report["declared_strategy_comparisons"]
+        self.assertEqual([c["eligible_observed"] for c in comparisons], [True, False])
+        self.assertIsNone(comparisons[1]["declared"]["metric_deltas_b_minus_a"])
+
+    def test_corrupt_sealed_result_fails_closed(self):
+        job = self.fake.job()
+        (self.fake.account / job["id"] / "result.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(a.AuditError, "Sealed artifact hash"):
+            self.analyze()
+
+    def test_bad_source_member_hash_even_with_updated_archive_seal(self):
+        job = self.fake.job()
+        self.fake.archive(job, [("src/frozen.py", b"changed")], {"src/frozen.py": "0"*64})
+        with self.assertRaisesRegex(a.AuditError, "Source member hash"):
+            self.analyze()
+
+    def test_source_manifest_duplicate_extra_traversal_and_symlink_fail_closed(self):
+        for index, kind in enumerate(("duplicate", "extra", "traversal", "symlink", "manifest")):
+            with self.subTest(kind=kind):
+                root = self.root / str(index)
+                root.mkdir()
+                fixture = FakeAccount(root)
+                job = fixture.job()
+                if kind == "duplicate":
+                    fixture.archive(job, [("src/a.py", b"a"), ("src/a.py", b"a")])
+                elif kind == "extra":
+                    fixture.archive(job, [("src/a.py", b"a"), ("extra.py", b"b")], {"src/a.py": hashlib.sha256(b"a").hexdigest()})
+                elif kind == "traversal":
+                    fixture.archive(job, [("../escape.py", b"a")])
+                elif kind == "symlink":
+                    entry = zipfile.ZipInfo("src/link.py")
+                    entry.create_system = 3
+                    entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+                    fixture.archive(job, [(entry, b"/tmp/target")])
+                else:
+                    fixture.seal(job, "sourcezip.json", dict(schema="long_stage2_sourcezip_v1", sources=job["sources"], sha256="0"*64))
+                with self.assertRaises(a.AuditError):
+                    a.analyze(fixture.account, fixture.authorization)
+
+    def test_checkpoint_counter_and_state_pin_mismatches_fail_closed(self):
+        job, reference, values = self.fake.training()
+        values["accepted"] += 1
+        self.fake.checkpoint(job, reference["checkpoint"], values)
+        with self.assertRaisesRegex(a.AuditError, "accepted/rejected"):
+            self.analyze()
+        values["accepted"] -= 1
+        self.fake.checkpoint(job, reference["checkpoint"], values)
+        manifest = a.read_json(self.fake.account / job["id"] / reference["checkpoint"] / "manifest.json")
+        manifest["state_sha256"] = "0"*64
+        self.fake.seal(job, reference["checkpoint"] + "/manifest.json", manifest)
+        with self.assertRaisesRegex(a.AuditError, "manifest/state"):
+            self.analyze()
+
+    def test_object_npz_refused_without_unpickling(self):
+        job, reference, values = self.fake.training()
+        self.fake.checkpoint(job, reference["checkpoint"], values, object_array=True)
+        with self.assertRaisesRegex(a.AuditError, "object"):
+            self.analyze()
+
+    def test_actual_bc_nonzero_and_legacy_abi_refused(self):
+        job, reference, values = self.fake.training()
+        values["bc_attempts"] = 1
+        self.fake.checkpoint(job, reference["checkpoint"], values)
+        with self.assertRaisesRegex(a.AuditError, "BC counters"):
+            self.analyze()
+        values["bc_attempts"] = 0
+        self.fake.checkpoint(job, reference["checkpoint"], values)
+        path = self.fake.account / job["id"] / reference["checkpoint"] / "manifest.json"
+        manifest = a.read_json(path)
+        manifest["contracts"]["observation"]["size"] = 671
+        self.fake.seal(job, reference["checkpoint"] + "/manifest.json", manifest)
+        with self.assertRaisesRegex(a.AuditError, "movement718"):
+            self.analyze()
+
+    def test_six_actual_counters_charges_open_halt_and_closed(self):
+        actual = ZERO | dict(policy_decisions=20, optimizer_updates=2)
+        self.fake.job("sealed", actual=actual)
+        self.fake.job("open", state="running")
+        self.fake.job("uncertain", state="uncertain")
+        self.fake.metadata("halt", "resource safety halt")
+        write_json(self.fake.account / "STOP.json", dict(schema="stage1_stop_v1", reason="resource safety halt"))
+        self.fake.metadata("closed", "closed at user request")
+        write_json(self.fake.account / "CLOSED.json", dict(schema="stage1_closed_v1", reason="closed at user request"))
+        report = self.analyze()
+        accounting = report["accounting"]
+        self.assertEqual(set(accounting["counters"]), set(a.COUNTERS))
+        self.assertEqual(accounting["charged_runtime_s"], 9.)
+        self.assertEqual(accounting["open_reserved_runtime_s"], 7200.)
+        self.assertEqual(accounting["counters"]["policy_decisions"]["actual_known"], 20)
+        self.assertEqual(accounting["counters"]["policy_decisions"]["unknown_jobs"], ["open"])
+        self.assertEqual(accounting["halt_reason"], "resource safety halt")
+        self.assertTrue(accounting["closed"])
+
+    def test_hard_limit_result_not_trusted_as_zero_usage(self):
+        job = self.fake.job(state="failed")
+        job["details"]["hard_limit"] = True
+        self.fake.save(job)
+        report = self.analyze()
+        self.assertEqual(report["accounting"]["counters"]["native_intervals"]["unknown_jobs"], [job["id"]])
+        self.assertFalse(report["jobs"][0]["result_trusted"])
+
+    def test_open_job_partial_training_result_is_not_final_evidence(self):
+        job, _, _ = self.fake.training()
+        job["state"] = "running"
+        self.fake.save(job)
+        report = self.analyze()
+        self.assertFalse(report["jobs"][0]["result_trusted"])
+        self.assertEqual(report["training_curves"], [])
+        self.assertIsNone(report["training"][0]["PPO_accepted"])
+        self.assertEqual(report["accounting"]["open_jobs"], [job["id"]])
+
+    def test_counter_conflicts_sidecars_and_aliased_artifacts_refused(self):
+        job = self.fake.job()
+        job["actual_resources"] = ZERO | dict(teacher=1)
+        self.fake.save(job)
+        with self.assertRaisesRegex(a.AuditError, "Conflicting actual"):
+            self.analyze()
+        job["actual_resources"] = ZERO.copy()
+        self.fake.save(job)
+        sidecar = Path(str(self.fake.ledger) + "-wal")
+        sidecar.write_bytes(b"")
+        with self.assertRaisesRegex(a.AuditError, "sidecar"):
+            self.analyze()
+        sidecar.unlink()
+        result = self.fake.account / job["id"] / "result.json"
+        target = self.root / "result-copy.json"
+        result.rename(target)
+        result.symlink_to(target)
+        with self.assertRaisesRegex(a.AuditError, "Aliased"):
+            self.analyze()
+
+    def test_native_positive_zero_replay_not_closed_loop_and_partial_not_full(self):
+        training = self.fake.training()
+        evaluation = self.fake.evaluation(training)
+        export = self.fake.export(training)
+        for control in ("zero", "positive"):
+            self.fake.native(control)
+        self.fake.native("gpu_command_replay", training, evaluation=evaluation)
+        self.fake.native("closed_loop", training, export=export)
+        report = self.analyze()
+        rows = report["native_qualifications"]
+        self.assertEqual(sum(r["integrated_intervals"] for r in rows), 68)
+        self.assertEqual([r["closed_loop_policy_inference"] for r in rows], [False, False, False, True])
+        self.assertFalse(any(r["full_window_observed"] for r in rows))
+        self.assertTrue(all(r["quality_totals"]["total_work_J"] is None for r in rows))
+
+    def test_native_full_window_requires_actual_integration_and_measurements(self):
+        job = self.fake.native("positive", full=True)
+        self.assertTrue(self.analyze()["native_qualifications"][0]["full_window_observed"])
+        q = a.read_json(self.fake.account / job["id"] / "qualification.json")
+        q["measured_task_intervals"] = 4999
+        self.fake.seal(job, "qualification.json", q)
+        self.assertFalse(self.analyze()["native_qualifications"][0]["full_window_observed"])
+
+    def test_actor_metadata_state_pin_and_native_proof_fail_closed(self):
+        training = self.fake.training()
+        export = self.fake.export(training)
+        native = self.fake.native("closed_loop", training, export=export)
+        report = self.analyze()
+        self.assertEqual(report["portable_exports"][0]["metadata"]["contracts"]["observation"]["size"], 718)
+        self.assertTrue(report["native_qualifications"][0]["closed_loop_policy_inference"])
+        q = a.read_json(self.fake.account / native["id"] / "qualification.json")
+        q["policy_proof"]["frozen_checkpoint"]["state_sha256"] = "0"*64
+        self.fake.seal(native, "qualification.json", q)
+        with self.assertRaisesRegex(a.AuditError, "Native actor/export/checkpoint"):
+            self.analyze()
+        q["policy_proof"]["frozen_checkpoint"] = training[1]
+        self.fake.seal(native, "qualification.json", q)
+        metadata = a.read_json(self.fake.account / export["id"] / "portable-policy.json")
+        metadata["frozen_checkpoint"]["state_sha256"] = "0"*64
+        self.fake.seal(export, "portable-policy.json", metadata)
+        with self.assertRaisesRegex(a.AuditError, "manifest/state"):
+            self.analyze()
+
+    def test_unknown_success_fields_and_quality_are_not_zero_fabricated(self):
+        training = self.fake.training()
+        job = self.fake.evaluation(training)
+        evaluation = a.read_json(self.fake.account / job["id"] / "evaluation.json")
+        evaluation["strategy_comparisons"] = []
+        row = evaluation["arms"]["ppo"]["metrics"][0]
+        row.pop("physical_valid")
+        row.pop("task_success")
+        row["quality_totals"]["total_work_J"] = None
+        self.fake.seal(job, "evaluation.json", evaluation)
+        report = self.analyze()
+        own = next(r for r in report["evaluation_summary"] if r["arm"] == "ppo" and r["start_id"] == "source0")
+        self.assertEqual(own["task_unknown"], 1)
+        self.assertEqual(own["physical_unknown"], 1)
+        self.assertIsNone(own["task_success_rate"])
+        self.assertIsNone(own["quality"]["quality_totals"]["total_work_J"]["episode_mean"])
+        self.assertEqual(own["quality"]["quality_totals"]["total_work_J"]["unknown_rows"], 1)
+
+    def test_exclusive_publication_and_cli_without_output_is_read_only(self):
+        self.fake.training()
+        before = self.snapshot()
+        with self.read_guard(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(a.main(["--account", str(self.fake.account), "--authorization", str(self.fake.authorization)]), 0)
+        self.assertEqual(before, self.snapshot())
+        report = self.analyze()
+        for bad in (self.root / "analysis-outside", self.fake.account / "report", self.fake.account / "sub" / "analysis-nested"):
+            with self.assertRaises(a.AuditError):
+                a.write_analysis(report, bad)
+        output = a.write_analysis(report, self.fake.account / "analysis-test")
+        self.assertEqual(a.read_json(output / "report.json")["ledger_sha256"], report["ledger_sha256"])
+        with (output / "training.csv").open(newline="") as stream:
+            self.assertEqual(next(csv.DictReader(stream))["PPO_accepted"], "5")
+        self.assertIn("<svg", (output / "learning-curve.svg").read_text())
+        for name in before:
+            self.assertEqual(self.snapshot()[name], before[name])
+        with self.assertRaises(a.AuditError):
+            a.write_analysis(report, output)
+
+    def test_stale_report_cannot_publish_after_stop_or_seal_changes(self):
+        self.fake.job()
+        report = self.analyze()
+        write_json(self.fake.account / "STOP.json", dict(reason="new hard stop"))
+        output = self.fake.account / "analysis-stale"
+        with self.assertRaisesRegex(a.AuditError, "lifecycle changed"):
+            a.write_analysis(report, output)
+        self.assertFalse(output.exists())
+
+    def test_halt_and_closure_cannot_silently_conflict_or_disappear(self):
+        self.fake.metadata("halt", "hard stop")
+        with self.assertRaisesRegex(a.AuditError, "missing preserved STOP"):
+            self.analyze()
+        write_json(self.fake.account / "STOP.json", dict(schema="stage1_stop_v1", reason="different reason"))
+        with self.assertRaisesRegex(a.AuditError, "halt mismatch"):
+            self.analyze()
+        write_json(self.fake.account / "STOP.json", dict(schema="stage1_stop_v1", reason="hard stop"))
+        self.fake.metadata("closed", "voluntary closure")
+        with self.assertRaisesRegex(a.AuditError, "missing preserved CLOSED"):
+            self.analyze()
+
+    def test_svg_keeps_missing_reward_gaps_and_escapes_job_names(self):
+        svg = a.learning_svg([dict(job='a<"', metrics=dict(mean_reward=value)) for value in (1., None, 2.)])
+        self.assertEqual(svg.count("<polyline"), 2)
+        self.assertIn("a&lt;&quot;", svg)
+
+    def test_bad_report_or_changed_sealed_result_cannot_publish(self):
+        job = self.fake.job()
+        report = self.analyze()
+        report["invalid"] = float("nan")
+        output = self.fake.account / "analysis-invalid"
+        with self.assertRaises(ValueError):
+            a.write_analysis(report, output)
+        self.assertFalse(output.exists())
+        report.pop("invalid")
+        (self.fake.account / job["id"] / "result.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(a.AuditError, "hash mismatch"):
+            a.write_analysis(report, output)
+        self.assertFalse(output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

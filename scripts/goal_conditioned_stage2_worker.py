@@ -17,8 +17,8 @@ def run(c, budget, output, supervisor):
     if (c.get("quota_contract") != QUOTA_CONTRACT or type(c.get("quota_version")) is not int
             or c["quota_version"] != QUOTA_VERSION):
         raise ValueError("Require frozen goal-conditioned quota contract/version 2")
-    if operation in ("select", "video") or c.get("phase") == "test":
-        raise NotImplementedError("Goal-conditioned selection/test/video are not implemented")
+    if operation == "select" or c.get("phase") == "test":
+        raise NotImplementedError("Goal-conditioned selection/test are not implemented")
     output = Path(output)
     if operation == "legacy_probe":
         if (any(key in c for key in ("movement_goals", "movement_action")) or c.get("updates", 0) != 0
@@ -54,4 +54,7 @@ def run(c, budget, output, supervisor):
     if operation == "export":
         from scripts.movement_preparation_policy import export
         return export(c, budget, output, supervisor)
+    if operation == "video":
+        from scripts.movement_preparation_video import video
+        return video(c, budget, output, supervisor)
     raise NotImplementedError("Unsupported goal-conditioned Stage2 operation")

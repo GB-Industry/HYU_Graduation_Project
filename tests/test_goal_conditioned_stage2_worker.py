@@ -63,9 +63,9 @@ class WorkerTests(FakeOnlyTests):
         self.supervisor = object()
         self.adapters = {}
         for name in ("long_stage2_worker", "movement_preparation_worker", "movement_preparation_native",
-                "movement_preparation_policy"):
+                "movement_preparation_policy", "movement_preparation_video"):
             module = ModuleType("scripts." + name)
-            for function in ("run", "validate", "export"):
+            for function in ("run", "validate", "export", "video"):
                 setattr(module, function, Mock(return_value=dict(complete=True, status="FAKE")))
             self.adapters[name] = module
             self.enterContext(patch.dict(sys.modules, {module.__name__: module}))
@@ -105,7 +105,8 @@ class WorkerTests(FakeOnlyTests):
                 ("train", "movement_preparation_worker", "run"),
                 ("evaluate", "movement_preparation_worker", "run"),
                 ("native", "movement_preparation_native", "run"),
-                ("export", "movement_preparation_policy", "export")):
+                ("export", "movement_preparation_policy", "export"),
+                ("video", "movement_preparation_video", "video")):
             c = config(operation)
             before = deepcopy(c)
             hook = getattr(self.adapters[name], function)
@@ -161,8 +162,8 @@ class WorkerTests(FakeOnlyTests):
             module.run.assert_not_called()
             module.export.assert_not_called()
 
-    def test_unsupported_selection_test_video_and_contract_drift_fail_closed(self):
-        for operation in ("select", "video"):
+    def test_unsupported_selection_test_and_contract_drift_fail_closed(self):
+        for operation in ("select",):
             with self.assertRaises(NotImplementedError):
                 self.execute(config(operation))
         for operation in campaign.OPERATIONS:
