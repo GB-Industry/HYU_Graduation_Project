@@ -24,7 +24,7 @@ import stat
 import subprocess
 import sys
 import time
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,6 +152,9 @@ class Supervisor(gpu.Supervisor):
     canonical_directory = RUNS
     worker_script = SCRIPT
     worker_module = "scripts.stage1_worker"
+    default_runtime_cap_s = 180
+    connection_factory = BoundedConnection
+    worker_startup_deadline_s = 3.
     limit_ceilings = dict(aggregate_runtime_s=5400, per_job_runtime_s=1800, native_per_job_runtime_s=180,
         native_episode_starts=3, max_native_intervals=6000, max_workers=1, max_application_processes=2,
         aggregate_cpu_tree_rss_bytes=4 * 1024**3, gpu_vram_bytes=5 * 1024**3,
@@ -226,7 +229,7 @@ class Supervisor(gpu.Supervisor):
             if fresh and not create:
                 raise HardViolation("Missing Stage1 ledger")
             db = sqlite3.connect(str(path) if fresh else path.as_uri() + "?mode=rw",
-                uri=not fresh, timeout=0., factory=BoundedConnection)
+                uri=not fresh, timeout=0., factory=self.connection_factory)
             if not write:
                 db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -263,8 +266,21 @@ class Supervisor(gpu.Supervisor):
         return result
 
     def status(self):
-        with self.db(write=False) as db:
-            return self._status(db)
+        # Keep decoding/config validation outside DELETE-journal read locks.
+        try:
+            with self.db(write=False) as db:
+                rows = db.execute("SELECT payload FROM jobs ORDER BY rowid").fetchall()
+                halt = db.execute("SELECT value FROM metadata WHERE key='halt'").fetchone()
+            def execute(statement):
+                return SimpleNamespace(fetchone=lambda: halt) if "metadata" in statement else rows
+            return self._status(SimpleNamespace(execute=execute))
+        except (HardViolation, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+            if self.directory.exists():
+                try:
+                    persist_stop(self.directory, "Stage1 accounting/integrity failure: " + str(exc))
+                except Exception:
+                    pass
+            raise
 
     def _validate_job(self, job):
         try:
@@ -296,12 +312,19 @@ class Supervisor(gpu.Supervisor):
     def get(self, identity):
         with self.db(write=False) as db:
             row = db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()
-            if row is None:
-                raise ValueError("Unknown Stage1 job")
+        if row is None:
+            raise ValueError("Unknown Stage1 job")
+        try:
             try:
                 return self._validate_job(json.loads(row[0]))
             except (KeyError, TypeError, ValueError) as exc:
                 raise HardViolation("Malformed persisted Stage1 job") from exc
+        except (HardViolation, sqlite3.Error, OSError) as exc:
+            try:
+                persist_stop(self.directory, "Stage1 accounting/integrity failure: " + str(exc))
+            except Exception:
+                pass
+            raise
 
     def verify_old_accounts(self):
         for name, digest in self.rules["old_account_sha256"].items():
@@ -411,6 +434,9 @@ class Supervisor(gpu.Supervisor):
             policy_decisions=0 if mode in ("pose_opt", "video_export") else c["decisions"] if mode == "native_qual"
                 else c["nworld"] * (c["updates"] * c["horizon"] + passes * c["decisions"]))
 
+    def native_episode_limit(self):
+        return self.rules["native_episode_starts"]
+
     def reserve(self, config, runtime_cap_s=180):
         c = self.validate_config(config)
         maximum = min(self.rules["per_job_runtime_s"], self.rules["native_per_job_runtime_s"]
@@ -435,8 +461,9 @@ class Supervisor(gpu.Supervisor):
             if runtime_cap_s > status["remaining_unreserved_runtime_s"]:
                 raise RuntimeError("Aggregate Stage1 runtime exhausted")
             quota = self.quota(c)
-            if status["episode_slots_spent"] + quota["episodes"] > self.rules["native_episode_starts"]:
-                raise RuntimeError(f"{self.rules['native_episode_starts']} nonrefundable Native slots exhausted")
+            episode_limit = self.native_episode_limit()
+            if episode_limit is not None and status["episode_slots_spent"] + quota["episodes"] > episode_limit:
+                raise RuntimeError(f"{episode_limit} nonrefundable Native slots exhausted")
             identity = uuid.uuid4().hex
             job = dict(id=identity, state="reserved", kind="stage1", config=c, quota=quota,
                 runtime_cap_s=float(runtime_cap_s), sources=snapshot, producer_git=None,
@@ -655,6 +682,7 @@ class Supervisor(gpu.Supervisor):
                 launch_intent_clock=base.clock())
             self._put(db, cached)
         worker = guardian = log = None
+        returncode = None
         reason = None
         try:
             path = Path(live["output"]) / "worker.log"
@@ -692,7 +720,9 @@ class Supervisor(gpu.Supervisor):
         finally:
             # No ledger read may precede stopping the already observed processes.
             try:
-                if worker is not None and worker.poll() is not None and self.members(cached, exhaustive=True):
+                # psutil cleanup can reap a child before Popen and lose its code.
+                returncode = None if worker is None else worker.poll()
+                if returncode is not None and self.members(cached, exhaustive=True):
                     reason = reason or "Worker leader exited with live descendants"
                 clean = self.cleanup(cached)
             except BaseException as exc:
@@ -715,9 +745,9 @@ class Supervisor(gpu.Supervisor):
             if reason:
                 self.record_hard_stop(identity, reason)
         try:
-            result = self.close(identity, "succeeded" if worker is not None and worker.returncode == 0 and not reason else "failed",
+            result = self.close(identity, "succeeded" if returncode == 0 and not reason else "failed",
                 verified_end=clean, details=dict(reason=reason, hard_limit=bool(reason),
-                    returncode=None if worker is None else worker.returncode))
+                    returncode=returncode))
             write_json(Path(live["output"]) / "supervisor.json", result)
             return result
         except BaseException as exc:
@@ -804,7 +834,7 @@ class WorkerBudget(base.WorkerBudget):
         self.native_guard_installed = False
         if ctypes.CDLL(None).prctl(1, signal.SIGTERM) != 0:
             raise HardViolation("Parent-death signal unavailable")
-        deadline = time.monotonic() + 3.
+        deadline = time.monotonic() + supervisor.worker_startup_deadline_s
         while True:
             live = supervisor.get(job["id"])
             self.verify_request(job, live)
@@ -971,7 +1001,7 @@ def main(argv=None, *, supervisor_type=Supervisor):
     modes.add_argument("--finish", action="store_true")
     parser.add_argument("--directory", type=Path, default=supervisor_type.canonical_directory)
     parser.add_argument("--authorization", type=Path, default=supervisor_type.canonical_authorization)
-    parser.add_argument("--runtime-cap-s", type=float, default=180)
+    parser.add_argument("--runtime-cap-s", type=float, default=supervisor_type.default_runtime_cap_s)
     parser.add_argument("--owned", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     cached = json.loads(args.owned) if args.watch and args.owned else None

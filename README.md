@@ -4,6 +4,25 @@
 
 ## Macro 2 Status
 
+### Long-Running Stage 2
+
+The [fresh long Stage 2 campaign](docs/verification/macro2-stage2-long-campaign.md)
+completed three resumable long PPO jobs and automatic continuation: 1,048,576
+teacher-free interactions, 2041 accepted/7 rejected optimizer proposals, zero BC.
+An independent GPU controller achieves genuine bilateral release in 6/6 cases,
+with about 5.4 s contact-free support. **This is not learned three-point support.**
+
+The strongest force-only policy scores 5/6 left and 6/6 right, but its left body
+movement is in the wrong direction and arm effort rises. The later stricter model
+remains one-sided; no diverse-layout policy is qualified. The account is **HALTED**
+after an unversioned quota-code change invalidated admission checks against old
+reservations. It charged 6 h 16 min 32.41 s, not the full 24-hour maximum. Historical
+bytes are intact. Offline quota versioning does not authorize resumption.
+
+Complete observation reflection and learned-right-policy initialization are tested
+but unexecuted. Native qualifications, unseen-layout policy tests and new videos
+remain unmet. Macro1 is preserved; Stage3/HL did not start, and no cloud/push/merge ran.
+
 ### Stage 2 Weight Shifting
 
 The [autonomous Stage 2 campaign](docs/verification/macro2-stage2-campaign.md)

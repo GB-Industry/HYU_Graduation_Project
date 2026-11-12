@@ -1,0 +1,53 @@
+{
+  "schema": "bilateral_layout_contract_v1",
+  "candidate_schema": "weight_shift_layout_candidate_v2",
+  "family": "bilateral_layouts_v1",
+  "status": "geometry_requirements_not_execution_authority",
+  "execution_authorized": false,
+  "authorization": "configs/macro2_stage2_long_authorization_v1.json",
+  "runs": "outputs/macro2-stage2-long-v1",
+  "legacy_contract": "configs/macro2_stage2_multilayout_contract_v1.json",
+  "foundation": {
+    "fixture": "symmetric_slope15",
+    "geometry_id": "aa028d8dbf4c332dfb3f8bade4bc789320801c3dee7e68029aacdf64bc6537a5",
+    "source_bank": "outputs/macro2-natural-rest-v1/fdbe6b3ed7284014ad9371d9250c0781/bank.json",
+    "source_bank_sha256": "29e7ffa0271a312c541961a762669f7fd356fa5855286da7e96b204b8fa0dab3",
+    "model_xml_sha256": "dea8aea6a5e42c7c319064d1ca345bbafeb3237f26775b2fd0515ff2cd9f238a",
+    "stage2_left_right_unloading_qualified": false
+  },
+  "layout_parameters": [
+    "hand_span_scale", "foot_span_scale", "hand_height_shift_m",
+    "foot_height_delta_m", "hand_height_delta_m", "tread_pitch_delta_deg",
+    "tread_roll_deg", "hand_normal_yaw_deg", "tread_depth_scale", "tread_width_scale"
+  ],
+  "candidate_regions": [
+    {"id": "anchor15", "partition": "train", "center": [1, 1, 0, 0, 0, 0, 0, 0, 1, 1]},
+    {"id": "wide_stagger15", "partition": "train", "center": [1.03, 1.05, 0.004, 0.008, 0.002, 1, 0.5, 0.5, 1.02, 1.02]},
+    {"id": "validation_offset15", "partition": "validation", "center": [0.99, 0.97, -0.002, -0.008, -0.003, -1, -0.5, -0.5, 0.99, 1.01]},
+    {"id": "test_compact15", "partition": "test", "center": [0.96, 1.02, 0.003, 0.012, 0.004, 2, 0.75, 1, 1.03, 0.98]}
+  ],
+  "randomization_half_width": [0.002, 0.004, 0.0005, 0.001, 0.0005, 0.15, 0.1, 0.1, 0.002, 0.002],
+  "geometry": {
+    "identity": "Reuse weight_shift_curriculum.geometry_id unchanged, including round-to-12 normalization. Labels, profile, friction, posture and seed are not geometry holdouts.",
+    "rotation_order": "Foot outward normal: world Ry(roll) @ Rx(pitch_delta) @ base_normal. Hand outward normal: world Rz(yaw) @ base_normal. Canonical geometry owns all resulting shape/support frames.",
+    "height": "Left sign +1, right sign -1. Preserve the base top-face-center Z plus sign*foot_height_delta_m/2, not the highest box corner. Hand centers use the declared span, common height shift and signed half delta.",
+    "mount": "After orientation and size changes, box center Y is minus sum(abs(canonical_body_R[1,j])*half_size[j]), so its wall-facing support plane is exactly Y=0.",
+    "unchanged": ["physical profile", "friction", "contact mechanics", "body", "ROM", "motor gear", "contact intent", "walls"],
+    "fixture_abi": "symmetric_slope15 is the legacy construction ABI and base_fixture, not a promise that every variant has a 15-degree tread. Actual normals and tread inclinations are recorded."
+  },
+  "authoring": {
+    "candidate": 0,
+    "optimizer_invocation_cap": 64,
+    "headroom_reserve_s": 90,
+    "nominal_train_offsets_m": [0],
+    "offset_train_offsets_m": [0.02, 0.04, 0.05],
+    "heldout_offsets_m": [0.03, 0.04, 0.05],
+    "scope": "Proven worker only. Each whole-body solve and each of the four original admission priors spends one optimizer update, including rejected attempts. Cold END offsets and full shoe rotations map through canonical OLD-to-NEW frames; no force tuning, imitation, integration or applied planned reactions. Changed poses are not new layouts."
+  },
+  "qualification": {
+    "geometric_checks": ["reach", "compiled_ROM", "whole_shoe_clearance", "capture_geometry"],
+    "tasks": ["four_point_hold", "left_unload", "right_unload", "redistribution"],
+    "policy": "All generated parents and children are geometry_only and unqualified. Every exact geometry needs independent admission and sealed integrated evidence from the new account. No parent, old checkpoint, static admission or seed qualifies a child."
+  },
+  "split_policy": "Disjoint physical parameter regions and canonical geometry IDs, including reflected left/right aliases. Validation/test geometry never trains; freeze the policy before test rollouts. The separately owned worker enforces receipts, qualification and selection."
+}

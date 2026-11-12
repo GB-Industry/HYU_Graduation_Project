@@ -1,6 +1,6 @@
 """Synthetic CPU supervision only. Never import a backend or stage1_worker."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import builtins
 import errno
 import json
@@ -13,7 +13,7 @@ import tempfile
 import textwrap
 import time
 from types import ModuleType, SimpleNamespace
-from threading import Event
+from threading import Event, current_thread
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -249,6 +249,62 @@ class Stage1Tests(unittest.TestCase):
         with self.assertRaisesRegex(stage.HardViolation, "runtime"):
             self.s.status()
         self.assertIsNotNone(stage.stop_reason(self.s.directory))
+
+    def test_get_and_status_release_read_lock_before_decode_and_validation(self):
+        job = self.reserve()
+        for reader in (lambda: self.s.get(job["id"]), self.s.status):
+            for target, name in ((stage.json, "loads"), (self.s, "_validate_job")):
+                with self.subTest(reader=reader, delayed=name):
+                    entered, release = Event(), Event()
+                    original = getattr(target, name)
+                    def delayed(*args, **kwargs):
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                        return original(*args, **kwargs)
+                    with ThreadPoolExecutor(max_workers=1) as pool, patch.object(target, name, side_effect=delayed):
+                        pending = pool.submit(reader)
+                        try:
+                            self.assertTrue(entered.wait(3))
+                            with closing(sqlite3.connect(self.s.directory / "ledger.sqlite3", timeout=.2)) as writer:
+                                self.assertEqual(writer.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                                writer.execute("BEGIN IMMEDIATE")
+                                writer.execute("INSERT OR REPLACE INTO metadata VALUES('short_read','committed')")
+                                writer.commit()
+                            self.assertFalse(pending.done())
+                        finally:
+                            release.set()
+                        fetched = pending.result(timeout=3)
+                    self.assertEqual(fetched.get("jobs", [fetched])[0], job)
+        self.assertIsNone(stage.stop_reason(self.s.directory))
+
+    def test_status_uses_one_snapshot_and_read_validation_preserves_first_STOP(self):
+        job = self.reserve()
+        validate = self.s._validate_job
+        def changed_after_snapshot(current):
+            with self.s.db() as writer:
+                self.s._put(writer, job | dict(state="cancelled"))
+                writer.execute("INSERT INTO metadata VALUES('halt','later halt')")
+            return validate(current)
+        with patch.object(self.s, "_validate_job", side_effect=changed_after_snapshot):
+            snapshot = self.s.status()
+        self.assertEqual(snapshot["jobs"], [job])
+        self.assertIsNone(snapshot["halt_reason"])
+        self.assertEqual(self.s.status()["halt_reason"], "later halt")
+        with self.assertRaisesRegex(ValueError, "Unknown Stage1 job"):
+            self.s.get("unknown")
+        self.assertIsNone(stage.stop_reason(self.s.directory))
+        original_stop = None
+        for reader, payload in ((lambda: self.s.get(job["id"]), "{"), (self.s.status, "[]")):
+            with self.s.db() as writer:
+                writer.execute("UPDATE jobs SET payload=? WHERE id=?", (payload, job["id"]))
+            with self.assertRaises(stage.HardViolation):
+                reader()
+            first = (self.s.directory / "STOP.json").read_bytes()
+            if original_stop is None:
+                self.assertIn("Malformed persisted Stage1 job", stage.stop_reason(self.s.directory))
+                original_stop = first
+            else:
+                self.assertEqual(first, original_stop)
 
     def test_PID_reuse_is_not_an_owned_cleanup_target(self):
         with patch.object(stage.base, "process_start", return_value=2.):

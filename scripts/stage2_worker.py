@@ -392,7 +392,7 @@ def _quota_room(budget, amount):
         raise ValueError("Insufficient reserved policy decisions for the next bounded chunk")
 
 
-def evaluate(env, initial, policy, budget, output, label, *, backend=None, record=True):
+def evaluate(env, initial, policy, budget, output, label, *, backend=None, record=True, minimum_headroom_s=180.):
     """No resets: terminal worlds freeze; only actual batched env.step calls charge."""
     from scripts.rest_worker import headroom
     b = _device() if backend is None else backend
@@ -423,7 +423,7 @@ def evaluate(env, initial, policy, budget, output, label, *, backend=None, recor
         while completed < STEPS:
             if not bool(jp.any(~state.done)):
                 break
-            if not headroom(budget, max(180., 2.5 * (last or 0.) + 45.)):
+            if not headroom(budget, max(minimum_headroom_s, 2.5 * (last or 0.) + 45.)):
                 stopped = True
                 break
             count = min(32, STEPS - completed)
@@ -794,11 +794,12 @@ def _initial_state_sha256(common):
             source_preparation_valid=np.asarray(common["source_preparation_valid"]).tolist()))
 
 
-def _matched_stage1_initial(b, env, common, seed):
+def _matched_stage1_initial(b, env, common, seed, *, expected_size=459):
     """One task-start reset, never an in-run state projection or reference adoption."""
     jp = b.jp
     n = env.nworld
-    if env.observation_size != 459 or env.active_actions != 2:
+    if (expected_size not in (459, 635) or env.observation_size != expected_size
+            or env.active_actions not in ((2,) if expected_size == 459 else (2, 3))):
         raise ValueError("Matched initialization requires Stage1's own 459/posture2 ABI")
     indices = np.asarray(common["start_index"])
     if (indices.shape != (n,) or indices.dtype.kind not in "iu" or np.any(indices < 0)
@@ -859,7 +860,12 @@ def _matched_stage1_initial(b, env, common, seed):
     for name in ("desired_height_m", "selected_height_m", "desired_elbow_rad", "selected_elbow_rad",
             "virtual_root_position_m"):
         key = "posture_mapper_" + name
-        metrics[key] = own.stance.metrics[key]
+        if expected_size == 459 or key in own.stance.metrics:
+            metrics[key] = own.stance.metrics[key]
+    if expected_size == 635:
+        for key in ("target_foot_index", "mapper_target_reference", "mapper_virtual_root_position",
+                "controller_cached_low_Nm", "controller_cached_high_Nm"):
+            metrics[key] = own.stance.metrics[key]
     feet = endpoint.geom_xmat[:, env.effector_geoms[2:]]
     yaw = jp.arctan2(feet[..., 0, 1], feet[..., 1, 1])
     local = own.stance._replace(origin_qpos=data.qpos, origin_pelvis=endpoint.xpos[:, env.root_body],

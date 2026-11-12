@@ -518,6 +518,12 @@ def run(c, budget, output, supervisor, bank) -> dict:
         raise ValueError("Require Stage2/GPU parity: tau=1.5, action=.25, allocation=50, feet prior=.8")
     pose = starts[candidate]
     policy = _load_frozen_policy(c, supervisor, bank) if learned else None
+    observation_size = getattr(policy, "observation_size", 635)
+    policy_task_goal = getattr(policy, "task_goal", "redistribution")
+    active_actions = 2 if policy_task_goal == "redistribution" else 3
+    if (observation_size not in (635, 671) or policy_task_goal not in ("redistribution", "unload")
+            or (observation_size == 671 and policy.proof.get("observation_size") != 671)):
+        raise ValueError("Unsupported or unproven Native policy ABI")
     budget.charge("episodes")
     b = _backend()
     model, data, scene, profile, _, metadata = b.make_fixture(bank, profile=None)
@@ -542,7 +548,7 @@ def run(c, budget, output, supervisor, bank) -> dict:
     intent = {b.Limb(n): scene.start_configuration[b.Limb(n)] for n in LIMBS}
     target = b.Limb(c["target_foot"])
     four_point = bool(not learned and goal[0] == 0. and goal[1] == 1. and goal[2] == 0.)
-    redistribution = bool(learned or (goal[2] == 0. and goal[1] < 1.))
+    redistribution = bool(policy_task_goal == "redistribution" if learned else (goal[2] == 0. and goal[1] < 1.))
     task_goal = "redistribution" if redistribution else "four_point_hold" if four_point else "unload"
     q0 = np.array(pose["qpos"], float)
     preload, fixed = (np.asarray(pose[k], float) for k in ("preload", "stance_feedforward"))
@@ -551,6 +557,8 @@ def run(c, budget, output, supervisor, bank) -> dict:
     rows, trace = [], []
     status, reason, decisions_count = "RUNNING", "", 0
     ready_ticks = unload_ticks = prep_ticks = 0
+    redistribution_ticks = 0
+    task_force_baseline, last_epoch_forces, last_task_ready = None, [0., 0.], False
     max_unload_ticks = 0
     action, command = np.zeros(3), np.array([0., 1., 0.])
     caches = {"low": fixed.copy(), "high": fixed.copy()}
@@ -647,31 +655,39 @@ def run(c, budget, output, supervisor, bank) -> dict:
                             allocation_last_tick=allocation_last_tick, cached_feedforward_Nm=cached_feedforward.copy(),
                             separated=separated.copy(), support_ticks=support_ticks.copy(), forbidden=forbidden.copy(),
                             release_ticks=release_ticks.copy(), admitted=True, skill_complete=False,
-                            perturb=False, bank_index=candidate, nworld=1)
+                            perturb=False, bank_index=candidate, nworld=1, task_goal=policy_task_goal,
+                            cold_foot_positions=feet.copy(), intervals=task_tick,
+                            target_force_initial_N=task_force_baseline if task_tick else 0.,
+                            target_force_applied_N=last_epoch_forces[0], target_force_endpoint_N=last_epoch_forces[1],
+                            three_support_ready=last_task_ready, redistribution_ticks=redistribution_ticks,
+                            unload_ticks=unload_ticks)
                         observation = actor = None
                         try:
                             observation = np.asarray(policy.observation(model, pre, scene, profile, bank, pose, pre_measurement, state), np.float32)
-                            if observation.shape != (635,) or not np.isfinite(observation).all():
-                                raise ValueError("Native policy requires a finite current (635,) observation")
+                            if observation.shape != (observation_size,) or not np.isfinite(observation).all():
+                                raise ValueError(f"Native policy requires a finite current ({observation_size},) observation")
                             inference_calls += 1
                             actor = np.asarray(policy.infer(observation), np.float32)
                             if actor.shape != (26,) or not np.isfinite(actor).all():
                                 raise ValueError("Frozen actor must return a finite (26,) carrier")
                             policy_records.append(dict(task_ticks=task_tick, native_time_s=before,
                                 observations=observation.copy(), actor_actions=actor.copy()))
-                            action = np.r_[np.clip(actor[:2], -1., 1.), 0.]
+                            action = (policy.action_rates(actor, target.value) if hasattr(policy, "action_rates")
+                                else np.r_[np.clip(actor[:2], -1., 1.), 0.])
                         except (ValueError, KeyError, TypeError, AttributeError, FloatingPointError, OverflowError) as exc:
                             status, reason = "PHYSICAL_FAILURE", "Native observation/frozen inference failed: "+str(exc)
                             policy_error = _json(dict(task_tick=task_tick, reason=reason, positive_control_fallback=False,
                                 observation_shape=list(observation.shape) if observation is not None else None,
                                 actor_shape=list(actor.shape) if actor is not None else None,
-                                observation=observation if observation is not None and observation.shape == (635,) else None))
+                                observation=observation if observation is not None and observation.shape == (observation_size,) else None))
                             break
                     else:
                         action = positive_control_rates(command, goal,
                             pre_measurement["feet"][target]["source_normal_N"], pre.qvel,
                             root_x=float(pre.qpos[0]), cold_root_x=float(q0[0]), reference_velocity=vref[vi],
                             target_contacts=pre_measurement["feet"][target]["contacts"])
+                if learned and hasattr(policy, "decode_rates"):
+                    action = policy.decode_rates(actor, target.value, command.copy())
                 command = integrate_rates(command, action)
                 mapper = b.weight_shift_requests(q0, qref[qi], command[0], command[2],
                     int(target.value == "RIGHT_FOOT"), hands, normals, feet, shoes,
@@ -772,6 +788,15 @@ def run(c, budget, output, supervisor, bank) -> dict:
                 _support_valid(applied, target.value) and _support_valid(end, target.value))
             stable = _stable(data.qvel) and _stable(endpoint.qvel)
             ready = valid and stable and clock_valid
+            if task:
+                last_epoch_forces = [sample["feet"][target]["source_normal_N"] for sample in (applied, end)]
+                if task_tick == 0:
+                    task_force_baseline = last_epoch_forces[0]
+                reduced = (ready and task_force_baseline is not None and math.isfinite(task_force_baseline)
+                    and task_force_baseline > 0. and all(f is not None and math.isfinite(f)
+                        and 0. <= f <= .5*task_force_baseline for f in last_epoch_forces))
+                redistribution_ticks = redistribution_ticks+1 if reduced else 0
+                last_task_ready = ready
             if task:
                 ready_ticks = ready_ticks+1 if ready else 0
             else:
@@ -985,12 +1010,12 @@ def run(c, budget, output, supervisor, bank) -> dict:
             np.savez_compressed(stream,
                 task_ticks=np.array([r["task_ticks"] for r in policy_records], np.int64),
                 native_time_s=np.array([r["native_time_s"] for r in policy_records], float),
-                observations=np.array([r["observations"] for r in policy_records], np.float32).reshape(-1, 635),
+                observations=np.array([r["observations"] for r in policy_records], np.float32).reshape(-1, observation_size),
                 actor_actions=np.array([r["actor_actions"] for r in policy_records], np.float32).reshape(-1, 26))
         report.update(scope="frozen_policy_native_closed_loop", closed_loop_policy_inference=bool(policy_records),
             positive_control_goal_ignored=True, policy_inference_error=policy_error,
             native_policy=dict(policy.proof, file=name, sha256=_sha(output/name), count=len(policy_records),
-                charged_policy_decisions=decisions_count, observation_size=635, actor_size=26, active_actions=2,
+                charged_policy_decisions=decisions_count, observation_size=observation_size, actor_size=26, active_actions=active_actions,
                 inference_calls=inference_calls,
                 deterministic=True, stats_adaptation=False, optimizer_updates=0, BC_attempts=0,
                 policy_period_s=.2, source="current_native_physics_observations_not_command_replay"))

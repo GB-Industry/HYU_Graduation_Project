@@ -45,11 +45,19 @@ def _sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _arrays(values):
-    if set(values) != set(ARRAY_SHAPES):
+def array_shapes(observation_size=635):
+    if observation_size not in (635, 671):
+        raise ValueError("Unsupported portable observation size")
+    return dict(ARRAY_SHAPES, hidden0_w=(observation_size, 128),
+        stats_mean=(observation_size,), stats_m2=(observation_size,))
+
+
+def _arrays(values, observation_size=635):
+    shapes = array_shapes(observation_size)
+    if set(values) != set(shapes):
         raise ValueError("Portable actor array inventory mismatch")
     arrays = {}
-    for name, shape in ARRAY_SHAPES.items():
+    for name, shape in shapes.items():
         value = np.asarray(values[name])
         if value.shape != shape or value.dtype != np.float32 or not np.isfinite(value).all():
             raise ValueError("Invalid float32 portable actor array: " + name)
@@ -204,13 +212,17 @@ def export(c, budget, output, supervisor):
         physical_valid=False)
 
 
-def load_portable(path, metadata_hashes):
+def load_portable(path, metadata_hashes, *, observation_size=635, controller=CONTROLLER,
+                  schema=SCHEMA, active_actions=2):
     """Return infer(obs)->float32[...,26], deterministic and stateless.
 
     path is portable-policy.npz. metadata_hashes must externally pin BOTH sibling
     filenames ('portable-policy.npz', 'portable-policy.json') to SHA256, e.g. the
     sealed export producer's details.files. No original checkpoint/JAX is needed.
     """
+    shapes = array_shapes(observation_size)
+    if active_actions not in (2, 3):
+        raise ValueError("Unsupported portable active actions")
     path = Path(path)
     metadata_path = path.with_suffix(".json")
     for file in (path, metadata_path):
@@ -218,29 +230,29 @@ def load_portable(path, metadata_hashes):
                 or metadata_hashes.get(file.name) != _sha(file)):
             raise ValueError("Portable policy file/hash mismatch: " + file.name)
     metadata = json.loads(metadata_path.read_text())
-    if (metadata.get("schema") != SCHEMA or metadata.get("controller_id") != CONTROLLER
-            or metadata.get("active_actions") != 2 or metadata.get("actor_mean_bound") != 2.
+    if (metadata.get("schema") != schema or metadata.get("controller_id") != controller
+            or metadata.get("active_actions") != active_actions or metadata.get("actor_mean_bound") != 2.
             or metadata.get("deterministic") is not True or metadata.get("stats_adaptation") is not False
             or metadata.get("portable_policy_sha256") != _sha(path)
-            or metadata.get("arrays") != {k: list(v) for k, v in ARRAY_SHAPES.items()}):
+            or metadata.get("arrays") != {k: list(v) for k, v in shapes.items()}):
         raise ValueError("Portable policy metadata mismatch")
     with np.load(path, allow_pickle=False) as archive:
-        a = _arrays(archive)
+        a = _arrays(archive, observation_size)
     variance = (a["stats_m2"]/np.maximum(a["stats_count"], np.float32(1.))
         if a["stats_count"] > 1 else np.ones_like(a["stats_mean"]))
     scale = np.sqrt(np.maximum(variance, np.float32(1e-4)))
 
     def infer(observations):
         hidden = np.asarray(observations, np.float32)
-        if hidden.ndim < 1 or hidden.shape[-1] != 635 or not np.isfinite(hidden).all():
-            raise ValueError("Require finite [...,635] observations")
+        if hidden.ndim < 1 or hidden.shape[-1] != observation_size or not np.isfinite(hidden).all():
+            raise ValueError(f"Require finite [...,{observation_size}] observations")
         hidden = np.clip((hidden-a["stats_mean"])/scale, -10., 10.)
         for i in range(2):
             hidden = np.tanh(hidden@a[f"hidden{i}_w"]+a[f"hidden{i}_b"])
         mean = hidden@a["actor_w"]+a["actor_b"]
         bound = a["actor_mean_bound"]
         action = np.tanh(bound*np.tanh(mean/bound)).astype(np.float32)
-        action[..., 2:] = 0.
+        action[..., active_actions:] = 0.
         if not np.isfinite(action).all():
             raise ValueError("Nonfinite portable actor result")
         return action
@@ -265,14 +277,15 @@ def native_observation(model, data, scene, profile, bank, pose, measurement, con
       ready_ticks (GPU clock: first ready endpoint=0, increment only while both
       current and previous endpoints are ready), source[4] (scene hold indices),
       target_foot ('LEFT_FOOT' or 'RIGHT_FOOT'),
-      commands[3] (world lateral metres, support fraction, clearance=0),
+      commands[3] (world lateral metres, support fraction, clearance=0 by default),
       raw_action[3], mapper_target_reference[25], mapper_virtual_root_position[3],
       mapper_valid, mapper_valid_fraction, cached_low_Nm[25], cached_high_Nm[25],
       low_valid, high_valid, allocation_last_tick (same task clock),
       cached_feedforward_Nm[25] (committed unperturbed blend, not recomputed intent).
     Optional base-owner fields: separated[4]=False, support_ticks[4]=0,
       forbidden[4,4]=False, release_ticks[2]=0, admitted=True,
-      skill_complete=False, perturb=False, bank_index=0, nworld=1. Explicit
+      skill_complete=False, perturb=False, bank_index=0, nworld=1,
+      task_goal='redistribution' (or explicit 'unload', clearance in [0,.01]). Explicit
       values are preserved; partial force relief never implies separation/time.
       ready_previous is caller-owned bookkeeping and is not an observation.
     Cold hand/foot FK frames are NOT required: this ABI observes actual sites,
@@ -318,8 +331,11 @@ def native_observation(model, data, scene, profile, bank, pose, measurement, con
         raise ValueError("Require an explicit target foot")
     moving = LIMBS.index(s["target_foot"])
     commands = state("commands", (3,))
-    if not (-.1 <= commands[0] <= .1 and 0 <= commands[1] <= 1 and commands[2] == 0):
-        raise ValueError("Require bounded redistribution commands with zero clearance")
+    task_goal = s.get("task_goal", "redistribution")
+    if (task_goal not in ("redistribution", "unload")
+            or not (-.1 <= commands[0] <= .1 and 0 <= commands[1] <= 1)
+            or not (0 <= commands[2] <= .01 if task_goal == "unload" else commands[2] == 0)):
+        raise ValueError("Require bounded task commands; redistribution has zero clearance")
     for name in ("ticks", "ready_ticks", "allocation_last_tick"):
         if not isinstance(s[name], (int, np.integer)) or isinstance(s[name], (bool, np.bool_)):
             raise ValueError("Require integer task-clock " + name)
@@ -475,7 +491,8 @@ def native_observation(model, data, scene, profile, bank, pose, measurement, con
     present = np.r_[np.asarray(hand_active) > 0, assembled[2:] > 0]
     measured = np.column_stack((present, valid, external@rotation, np.r_[0., 0., slip.max(axis=1)]))
     values += [geometry_features, measured, np.eye(2, dtype=np.float32)[moving-2],
-        [.5, 0., .5, commands[0]], commands, state("raw_action", (3,)),
+        [.5, 0., .5, commands[0]] if task_goal == "redistribution" else [0., .0002, .5, commands[0]],
+        commands, state("raw_action", (3,)),
         state("mapper_target_reference", (25,)), state("mapper_virtual_root_position", (3,)),
         [s["mapper_valid"], s["mapper_valid_fraction"]], state("cached_low_Nm", (25,))/gear,
         state("cached_high_Nm", (25,))/gear, [s["low_valid"], s["high_valid"],
