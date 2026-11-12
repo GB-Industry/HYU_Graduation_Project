@@ -204,9 +204,8 @@ def positive_action(b, model, pre, q0, state, cold, goal, names):
 
 
 def _tracking(b, model, pre, scene, cold, target, clearance):
+    """Bounded cold-foot motor impedance; the caller owns the live primitive gate."""
     motor = np.zeros(25)
-    if clearance <= 0:
-        return motor
     for foot, name in enumerate(LIMBS[2:]):
         site = pre.site(name.lower()+"_site")
         body = int(model.site_bodyid[site.id])

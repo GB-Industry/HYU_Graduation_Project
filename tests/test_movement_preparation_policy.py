@@ -189,27 +189,17 @@ class PortableTests(unittest.TestCase):
             p.physical.array_shapes(718)
 
     def test_descriptor_is_exact_actual_constructor_not_V5(self):
-        owner = S(active_actions=3, target_foot="alternating", target_ratio=0., task_goal="unload",
-            reference_tau_s=1.5, weight_shift_action_scale=.25, weight_shift_stiffness_scale=3.,
-            contracts={}, action_interface="motor_rates")
-        def statements(filename, start, stop):
-            tree = ast.parse((ROOT/"src/boulder_v1"/filename).read_text())
-            return [node for node in ast.walk(tree) if isinstance(node, ast.stmt)
-                and node.lineno >= start and node.end_lineno <= stop and node.col_offset == 8]
-        ns = dict(self=owner, math=__import__("math"), ALLOCATION_PERIOD=50,
-            CONTROLLER_VERSION="unused", ABI=p.ABI, task_goal="unload", target_foot="alternating")
-        exec(compile(ast.Module(body=statements("gpu_weight_shift_env.py", 106, 134), type_ignores=[]), "descriptor", "exec"), ns)
-        owner.contracts["controller"] = ns["descriptor"]
-        exec(compile(ast.Module(body=statements("gpu_bilateral_shift_env_v2.py", 53, 71), type_ignores=[]), "descriptor", "exec"), ns)
-        base = deepcopy(ns["descriptor"])
         for interface in ("motor_rates", "posture_goals"):
-            owner.active_actions, owner.action_interface = (26 if interface == "motor_rates" else 3), interface
-            owner.contracts["controller"] = deepcopy(base)
-            ns["action_interface"] = interface
-            exec(compile(ast.Module(body=statements("gpu_movement_preparation_env.py", 72, 98), type_ignores=[]), "descriptor", "exec"), ns)
-            self.assertEqual(ns["descriptor"], p.controller_descriptor(interface))
-            self.assertNotIn("observation_reflection", ns["descriptor"])
-            self.assertNotIn("positive_lateral_intent", ns["descriptor"])
+            with tempfile.TemporaryDirectory(dir=self.temp) as directory:
+                account = Account(directory, self, interface=interface)
+                env = metadata_environment(account.bank, account.goals, interface)
+                descriptor = env.contracts["controller"]
+                self.assertEqual(descriptor, p.controller_descriptor(interface))
+                self.assertEqual(descriptor["revision"], 1)
+                self.assertEqual(descriptor["foot_tracking"]["gate"], "live_posture_primitive")
+                self.assertEqual(descriptor["foot_tracking"]["enabled"], interface == "posture_goals")
+                self.assertNotIn("observation_reflection", descriptor)
+                self.assertNotIn("positive_lateral_intent", descriptor)
 
     def test_expected_contracts_match_actual_environment_constructor_metadata(self):
         for interface in ("motor_rates", "posture_goals"):

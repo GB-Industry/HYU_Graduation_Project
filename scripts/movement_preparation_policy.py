@@ -49,7 +49,7 @@ def controller_descriptor(interface):
         raise ValueError("Declare motor_rates or posture_goals")
     motor, active = interface == "motor_rates", 26 if interface == "motor_rates" else 3
     tracking = dict(enabled=not motor, kp_N_m=3500., kd_N_s_m=35., normal_force_bounds_N=[-30., 80.],
-        gate="positive_clearance_and_live_unload_only", tangent_kp_N_m=500., tangent_kd_N_s_m=40.,
+        gate="live_posture_primitive", tangent_kp_N_m=500., tangent_kd_N_s_m=40.,
         tangent_force_max_N=20., translation_scope="selected_foot_normal_and_tangent",
         orientation_kp_Nm_rad=80., orientation_kd_Nm_s_rad=2., moment_max_Nm=5., orientation_scope="both_feet",
         desired_orientation="per_start_cold_shoe_geom_rotations_world",

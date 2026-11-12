@@ -1,4 +1,5 @@
 """Guarded CPU-JAX/fake integration only; no engines or physical qualification."""
+import copy
 import os
 from types import SimpleNamespace as S
 import unittest
@@ -14,6 +15,7 @@ import numpy as np
 from boulder_v1.gpu_env import GpuClimbingEnv
 from boulder_v1.gpu_movement_preparation_env import (GpuMovementPreparationEnv, OBSERVATION_SIZE,
     ABI, OBSERVATION_VERSION, REWARD_VERSION, PhysicalController)
+from boulder_v1.gpu_weight_shift_env import GpuWeightShiftEnv
 from boulder_v1.movement_preparation import goal_arrays, goal_id, validate_goal
 from scripts.stage2_policy import OBSERVATION_BLOCKS
 from tests import test_gpu_bilateral_shift_env as frozen
@@ -116,6 +118,10 @@ class MovementEnvironmentTests(unittest.TestCase):
                     self.assertEqual(controller["geometric_reference"], "none_actor_integrates_all_hinge_references")
                 self.assertEqual(controller["likelihood_channels"], list(range(active)))
                 self.assertEqual(controller["foot_tracking"]["enabled"], interface == "posture_goals")
+                self.assertEqual(controller["foot_tracking"]["gate"], "live_posture_primitive")
+                self.assertEqual(controller["foot_pose_servo_enabled"], interface == "posture_goals")
+                self.assertEqual(controller["technique"], "not_prescribed")
+                self.assertEqual(env.identity["weight_shift_controller"], controller)
                 self.assertEqual(env.observation_layout["movement_preparation_goal"], [0, 47])
                 self.assertEqual(max(hi for lo, hi in env.observation_layout.values()), 718)
         with patch.object(PhysicalController, "__init__", side_effect=AssertionError("No backend")):
@@ -184,6 +190,136 @@ class MovementEnvironmentTests(unittest.TestCase):
             right = env._native(state, jp.zeros((2, 26)).at[:, 0].set(.5))
         self.assertTrue(np.all(np.asarray(left.stance.metrics["lateral_command_m"]) < 0))
         self.assertTrue(np.all(np.asarray(right.stance.metrics["lateral_command_m"]) > 0))
+
+    def test_posture_tracking_keeps_v2_bounds_and_cold_references_at_zero_clearance(self):
+        helper = frozen.BilateralTests()
+        for clearance in (0., .005):
+            env, state, _ = self.fixture(interface="posture_goals")
+            state = helper.tracking_state(env, state, clearance=clearance)
+            cold = env.weight_shift_foot_rotations[state.stance.start_index]
+            rotation = jp.asarray(helper.rotation("x", .2), jp.float32)@cold
+            state = state._replace(data=state.data.replace(
+                geom_xmat=state.data.geom_xmat.at[:, env.effector_geoms[2:]].set(rotation),
+                site_xpos=state.data.site_xpos.at[:, env.effectors[2:]].add(jp.array([-.1, 0., -.1]))))
+            before = copy.deepcopy(state)
+            result = jax.jit(env._foot_tracking)(state, state.data)
+            lifted = state._replace(stance=state.stance._replace(metrics=dict(state.stance.metrics,
+                clearance_command_m=jp.full(2, clearance or 1e-12))))
+            expected = PhysicalController._foot_tracking(env, lifted, state.data)
+            for actual, original in zip(result, expected):
+                np.testing.assert_array_equal(actual, original)
+            motor, force, error, moment, angle, tangent = result
+            world, foot = jp.arange(2), state.moving-2
+            self.assertTrue(np.all(np.asarray(motor) != 0.))
+            np.testing.assert_array_equal(force[world, foot], 80.)
+            np.testing.assert_array_equal(force[world, 1-foot], 0.)
+            np.testing.assert_allclose(error[world, foot], .1+clearance, atol=1e-8)
+            np.testing.assert_allclose(jp.linalg.norm(moment, axis=-1), 5., atol=1e-6)
+            self.assertTrue(np.all(np.asarray(angle) > 0.))
+            np.testing.assert_allclose(tangent[world, foot], [[20., 0., 0.]]*2, atol=1e-6)
+            np.testing.assert_array_equal(tangent[world, 1-foot], 0.)
+            raised = state.data.replace(site_xpos=state.data.site_xpos.at[:, env.effectors[2:], 2].add(.2))
+            np.testing.assert_array_equal(env._foot_tracking(state, raised)[1][world, foot], -30.)
+            no_motor = state.data.replace(cdof=state.data.cdof.at[:, 6:31].set(0.).at[:, :6].multiply(1000.))
+            np.testing.assert_array_equal(env._foot_tracking(state, no_motor)[0], 0.)
+            for original, after in zip(jax.tree.leaves(before), jax.tree.leaves(state)):
+                np.testing.assert_array_equal(after, original)
+
+    def test_live_posture_control_and_decomposition_include_tracking_before_motor_clamp(self):
+        helper = frozen.BilateralTests()
+        for clearance, lateral, fraction in ((0., 0., 1.), (0., .03, .6), (.005, -.03, .4)):
+            env, state, sample = self.fixture(interface="posture_goals")
+            state = helper.tracking_state(env, state, clearance=clearance)
+            rotation = jp.asarray(helper.rotation("x", .02), jp.float32)@env.weight_shift_foot_rotations[state.stance.start_index]
+            state = state._replace(support_fraction=jp.full(2, fraction),
+                stance=state.stance._replace(metrics=dict(state.stance.metrics, lateral_command_m=jp.full(2, lateral))),
+                data=state.data.replace(cdof=state.data.cdof.at[:, 6:, 5].set(.5).at[:, 6, 0].set(1.),
+                    geom_xmat=state.data.geom_xmat.at[:, env.effector_geoms[2:]].set(rotation),
+                    site_xpos=state.data.site_xpos.at[:, env.effectors[2:]].add(jp.array([-.006, 0., -.005]))))
+            ref, rate, action = state.reference-.8, state.rate+.01, jp.zeros((2, 26))
+            args = (state, state.data, sample, ref, rate, action, state.admitted)
+            control, support, valid = jax.jit(env.motor_control)(*args)
+            parent = GpuWeightShiftEnv.motor_control(env, *args)
+            tracking = env._foot_tracking(state, state.data)
+            motor = tracking[0]
+            self.assertTrue(np.all(np.linalg.norm(motor, axis=1) > 0.))
+            expected = (env.kp*(ref-state.data.qpos[:, 7:])
+                +env.kd*(env.controller_spec["reference_velocity_scale"]*rate-state.data.qvel[:, 6:])
+                +env._feedforward(state))+motor
+            np.testing.assert_allclose(control, jp.clip(expected/env.gear, -1., 1.), atol=1e-7)
+            np.testing.assert_array_equal(support, parent[1])
+            np.testing.assert_array_equal(valid, parent[2])
+            self.assertFalse(np.allclose(control, parent[0]))
+            self.assertFalse(np.allclose(control, jp.clip(parent[0]+motor/env.gear, -1., 1.)))
+            current = state._replace(reference=ref, rate=rate, ticks=state.ticks+1,
+                data=state.data.replace(ctrl=control, qfrc_actuator=state.data.qfrc_actuator.at[:, 6:].set(control*env.gear)))
+            after = jax.jit(env._native_transition)(state, current, state.data, sample, current.data, sample)
+            m = after.stance.metrics
+            for name, value in zip(("foot_tracking_motor_Nm", "tracking_force_N", "foot_tracking_error_m",
+                    "orientation_moment_Nm", "angular_error_rad", "tangent_force_N"), tracking):
+                np.testing.assert_allclose(m[name], value, atol=1e-6)
+            np.testing.assert_allclose(m["motor_fixed_feedforward_Nm"], env._feedforward(state)+motor, atol=1e-6)
+            np.testing.assert_allclose(m["motor_requested_torque_Nm"], expected, atol=1e-6)
+            np.testing.assert_allclose(m["motor_PD_position_Nm"]+m["motor_PD_reference_velocity_Nm"]
+                +m["motor_PD_damping_Nm"]+m["motor_fixed_feedforward_Nm"], expected, atol=1e-6)
+            np.testing.assert_array_equal(m["motor_saturation_duration_s"], env.dt*(jp.abs(expected) > env.gear))
+            np.testing.assert_array_equal(m["motor_applied_torque_Nm"], current.data.qfrc_actuator[:, 6:])
+            np.testing.assert_array_equal(m["clearance_command_m"], state.stance.metrics["clearance_command_m"])
+            np.testing.assert_array_equal(after.data.qfrc_actuator[:, :6], 0.)
+            np.testing.assert_array_equal(after.data.qfrc_applied, 0.)
+            np.testing.assert_array_equal(after.data.xfrc_applied, 0.)
+            np.testing.assert_array_equal(after.data.eq_active, state.data.eq_active)
+            # Exercise the real interval owner with fake physics, not just diagnostics.
+            hold = action.at[:, :3].set(jp.array([lateral/.1, 1.-fraction, clearance/.01]))
+            with self.fake_mapper(), patch.object(env, "_refresh_feedforward", side_effect=lambda s: s):
+                stepped = jax.jit(env._native)(state, hold)
+            actual = stepped.stance.metrics
+            np.testing.assert_allclose(stepped.data.ctrl,
+                jp.clip(actual["motor_requested_torque_Nm"]/env.gear, -1., 1.), atol=1e-7)
+            np.testing.assert_allclose(actual["foot_tracking_motor_Nm"], motor, atol=1e-6)
+            np.testing.assert_allclose(stepped.data.qfrc_actuator[:, 6:], stepped.data.ctrl*env.gear)
+            if clearance == 0.:
+                np.testing.assert_array_equal(actual["clearance_command_m"], 0.)
+
+    def test_terminal_posture_worlds_get_no_tracking_and_keep_parent_control(self):
+        helper = frozen.BilateralTests()
+        for clearance in (0., .005):
+            env, state, sample = self.fixture(interface="posture_goals")
+            state = helper.tracking_state(env, state, clearance=clearance)
+            state = state._replace(done=jp.array([True, False]), operational_abort=jp.array([False, True]),
+                data=state.data.replace(site_xpos=state.data.site_xpos.at[:, env.effectors[2:], 2].add(-.1)))
+            for value in jax.jit(env._foot_tracking)(state, state.data):
+                np.testing.assert_array_equal(value, 0.)
+            args = (state, state.data, sample, state.reference-.4, state.rate, jp.zeros((2, 26)), state.admitted)
+            parent = jax.jit(lambda *values: GpuWeightShiftEnv.motor_control(env, *values))(*args)
+            for actual, expected in zip(jax.jit(env.motor_control)(*args), parent):
+                np.testing.assert_array_equal(actual, expected)
+            after = self.advance(env, state, sample, torque=.8)
+            for name, value in state.stance.metrics.items():
+                np.testing.assert_array_equal(after.stance.metrics[name], value, err_msg=name)
+
+    def test_full_motor_control_and_preparation_delegation_are_unchanged(self):
+        for clearance in (0., .005):
+            env, state, sample = self.fixture()
+            state = frozen.BilateralTests().tracking_state(env, state, clearance=clearance)
+            state = state._replace(data=state.data.replace(
+                site_xpos=state.data.site_xpos.at[:, env.effectors[2:], 2].add(-.1)))
+            for value in jax.jit(env._foot_tracking)(state, state.data):
+                np.testing.assert_array_equal(value, 0.)
+            args = (state, state.data, sample, state.reference+.02, state.rate+.01, jp.zeros((2, 26)), state.admitted)
+            parent = jax.jit(lambda *values: GpuWeightShiftEnv.motor_control(env, *values))(*args)
+            for actual, expected in zip(jax.jit(env.motor_control)(*args), parent):
+                np.testing.assert_array_equal(actual, expected)
+        env.action_interface = "posture_goals"
+        for ready, preparing in ((False, False), (False, True), (True, True)):
+            env._preparation_ready, env._preparing = ready, preparing
+            parent_control, parent_tracking = object(), object()
+            with patch.object(PhysicalController, "motor_control", return_value=parent_control) as control, \
+                    patch.object(PhysicalController, "_foot_tracking", return_value=parent_tracking) as tracking:
+                self.assertIs(env.motor_control(*args), parent_control)
+                self.assertIs(env._foot_tracking(state, state.data), parent_tracking)
+                control.assert_called_once_with(*args)
+                tracking.assert_called_once_with(state, state.data)
 
     def test_nonfinite_active_commands_reach_the_original_failure_gate(self):
         for interface, columns in (("motor_rates", range(26)), ("posture_goals", range(3))):

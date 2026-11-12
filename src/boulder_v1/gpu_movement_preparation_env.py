@@ -30,6 +30,7 @@ class GpuMovementPreparationEnv(PhysicalController):
     Neither interface constrains pelvis direction relative to the remaining foot.
     The full motor interface disables the optional cold-shoe pose servo, allowing
     independently discovered hip/leg coordination under unchanged physical gates.
+    The posture primitive keeps bounded foot impedance live even at zero clearance.
     """
 
     def __init__(self, nworld=32, bank=None, split="train", fixture="symmetric_slope15",
@@ -79,7 +80,8 @@ class GpuMovementPreparationEnv(PhysicalController):
             target_foot="per_goal_explicit_target_foot",
             technique="not_prescribed", target_landing_required=False,
             foot_pose_servo_enabled=action_interface == "posture_goals")
-        descriptor["foot_tracking"] = dict(descriptor["foot_tracking"], enabled=action_interface == "posture_goals")
+        descriptor["foot_tracking"] = dict(descriptor["foot_tracking"], enabled=action_interface == "posture_goals",
+            gate="live_posture_primitive")
         descriptor.pop("positive_lateral_intent", None)
         descriptor.pop("rate_scales", None)
         descriptor.update(actor_to_world="identity_hinge_rates_or_signed_world_primitive_no_foot_side_transform",
@@ -155,10 +157,26 @@ class GpuMovementPreparationEnv(PhysicalController):
 
     def _foot_tracking(self, s, pre):
         if self.action_interface == "posture_goals":
+            if self._preparation_ready and not self._preparing:
+                # Lift only V2's clearance gate in a local view, never the command.
+                clearance = s.stance.metrics["clearance_command_m"]
+                m = dict(s.stance.metrics, clearance_command_m=jp.where(clearance == 0., 1e-12, clearance))
+                s = s._replace(stance=s.stance._replace(metrics=m))
             return super()._foot_tracking(s, pre)
         scalar = jp.zeros((self.nworld, 2))
         vector = jp.zeros((self.nworld, 2, 3))
         return jp.zeros((self.nworld, 25)), scalar, scalar, vector, scalar, vector
+
+    def motor_control(self, s, pre, measurement, ref, rate, action, admitted):
+        if not self._preparation_ready or self._preparing or self.action_interface != "posture_goals":
+            return super().motor_control(s, pre, measurement, ref, rate, action, admitted)
+        control, fraction, valid = GpuWeightShiftEnv.motor_control(self, s, pre, measurement, ref, rate, action, admitted)
+        tracking = self._foot_tracking(s, pre)[0]
+        velocity = self.controller_spec["reference_velocity_scale"]
+        requested = (self.kp*(ref-s.data.qpos[:, 7:])
+            + self.kd*(velocity*rate-s.data.qvel[:, 6:])+self._feedforward(s))+tracking
+        live = ~s.done & ~s.operational_abort
+        return jp.where(live[:, None], jp.clip(requested/self.gear, -1., 1.), control), fraction, valid
 
     def _native(self, s, action):
         if not self._preparation_ready or self._preparing:

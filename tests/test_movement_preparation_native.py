@@ -200,6 +200,27 @@ class NativeTests(unittest.TestCase):
         np.testing.assert_allclose(rows[0]["command"], rows[99]["command"], atol=1e-12)
         np.testing.assert_allclose(states[1]["raw_action"], 0., atol=1e-12)
 
+    def test_zero_clearance_primitive_tracks_only_during_task(self):
+        tracking = n._tracking
+        intervals = []
+        def observe(b, model, pre, scene, cold, target, clearance):
+            self.assertTrue(b.budget.inside)
+            self.assertGreaterEqual(b.steps, n.PREPARATION_INTERVALS)
+            self.assertEqual(clearance, 0.)
+            intervals.append(b.steps)
+            return tracking(b, model, pre, scene, cold, target, clearance)
+        with patch.object(n, "_tracking", side_effect=observe):
+            report, _, _, _, _, _ = self.execute(interface="posture_goals", unload=False, release_at=1251)
+        self.assertEqual(intervals, [n.PREPARATION_INTERVALS])
+        self.assertEqual(report["task_intervals"], 1)
+        self.assertEqual(report["controller"]["foot_tracking"]["gate"], "live_posture_primitive")
+
+    def test_full_motor_and_preparation_never_call_primitive_tracking(self):
+        with patch.object(n, "_tracking", side_effect=AssertionError("Primitive tracking is not full-motor authority")):
+            report, _, _, _, _, _ = self.execute(unload=False, release_at=1251)
+        self.assertEqual(report["task_intervals"], 1)
+        self.assertFalse(report["controller"]["foot_tracking"]["enabled"])
+
     def test_inference_bad_observation_is_scientific_failure_no_fallback(self):
         report, budget, backend, _, output, _ = self.execute(source="closed_loop", observation=lambda *a: np.zeros(671), unload=False)
         self.assertEqual(report["status"], "PHYSICAL_FAILURE")
@@ -432,7 +453,37 @@ class ReadinessTests(unittest.TestCase):
         np.testing.assert_array_equal(torque[2:], 0.)
         for key in ("qpos", "qvel", "qfrc_applied", "xfrc_applied", "qfrc_actuator"):
             np.testing.assert_array_equal(getattr(pre, key), getattr(before, key))
-        np.testing.assert_array_equal(n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, 0.), 0.)
+        zero_clearance = n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, 0.)
+        np.testing.assert_allclose(zero_clearance[:2], [0., -5.], atol=1e-12)
+        np.testing.assert_array_equal(zero_clearance[2:], 0.)
+
+    def test_zero_clearance_keeps_bounded_normal_tangent_and_both_foot_orientation_torques(self):
+        backend = Backend(Budget({}))
+        model, pre = backend.model, backend.data
+        for foot, theta in enumerate((.1, -.1), 2):
+            pre.geom_xmat[foot] = np.array([[np.cos(theta), -np.sin(theta), 0.],
+                [np.sin(theta), np.cos(theta), 0.], [0., 0., 1.]]).ravel()
+        def jacobian(model, data, linear, angular, point, body):
+            self.assertIs(data, pre)
+            if linear is not None:
+                linear[:] = 0.
+                linear[2, 6], linear[0, 8], linear[1, 10] = 1., 1., 1.
+            if angular is not None:
+                angular[:] = 0.
+                angular[2, 7 if body == 4 else 9] = 1.
+        backend.mujoco.mj_jac = jacobian
+        cold = S(feet=np.array([pre.site(name.lower()+"_site").xpos for name in n.LIMBS[2:]]),
+            shoes=np.tile(np.eye(3), (2, 1, 1)))
+        cold.feet[0] += [.1, .1, .1]
+        before = deepcopy(pre)
+        torque = n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, 0.)
+        np.testing.assert_allclose(torque[:5], [80., -5., 20./np.sqrt(2.), 5., 20./np.sqrt(2.)], atol=1e-12)
+        np.testing.assert_array_equal(torque[5:], 0.)
+        cold.feet[0, 2] -= .2
+        torque = n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, 0.)
+        self.assertEqual(torque[0], -30.)
+        for key in ("qpos", "qvel", "qfrc_applied", "xfrc_applied", "qfrc_actuator"):
+            np.testing.assert_array_equal(getattr(pre, key), getattr(before, key))
 
 
 class PositiveFeedbackTests(unittest.TestCase):
