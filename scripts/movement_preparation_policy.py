@@ -225,6 +225,7 @@ def export(c, budget, output, supervisor):
     metadata = dict(schema=SCHEMA, controller_id=CONTROLLER, normalization_abi=OBSERVATION,
         observation_frame="physical_noncanonical_V2_suffix", frozen_checkpoint=frozen, contracts=contracts,
         config=manifest["config"], curriculum=manifest["curriculum"], goal_binding=spec, movement_goals=goals,
+        movement_goal_catalog=worker._catalog(c) or goals,
         implementation_sources_sha256=sources, geometry_id=bank["layout"]["geometry_id"],
         model_sha256=bank["model_xml_sha256"], profile_sha256=bank["layout"]["profile_sha256"],
         active_actions=cfg.active_actions, actor_mean_bound=2., deterministic=True, stats_adaptation=False,
@@ -249,6 +250,13 @@ def load_np(path, pins):
     descriptor = controller_descriptor(interface)
     active = descriptor["active_actions"]
     spec, cfg, history = metadata["goal_binding"], metadata["config"], metadata["curriculum"]
+    api = _pure("movement_preparation")
+    catalog = metadata.get("movement_goal_catalog")
+    goals = metadata.get("movement_goals")
+    if not isinstance(catalog, list) or not catalog or not isinstance(goals, list) or not goals:
+        raise ValueError("Movement718 metadata requires explicit catalog coverage and execution goals")
+    catalog_ids = {api.goal_id(goal) for goal in catalog}
+    execution_ids = {api.goal_id(goal) for goal in goals}
     if (metadata.get("schema") != SCHEMA or metadata.get("controller_id") != CONTROLLER
             or metadata.get("normalization_abi") != OBSERVATION or metadata.get("observation_frame") != "physical_noncanonical_V2_suffix"
             or metadata.get("active_actions") != active or metadata.get("actor_mean_bound") != 2.
@@ -267,7 +275,7 @@ def load_np(path, pins):
             or spec.get("controller_abi") != ABI or spec.get("observation_size") != 718 or spec.get("action_interface") != interface
             or spec.get("goal_schema") != _pure("movement_preparation").SCHEMA
             or spec.get("scenario_config_sha256") != _sha(ROOT/"configs/macro2_movement_scenarios_v1.json")
-            or spec.get("movement_goal_sha256") != sorted({_pure("movement_preparation").goal_id(g) for g in metadata["movement_goals"]})):
+            or spec.get("movement_goal_sha256") != sorted(catalog_ids) or not execution_ids <= catalog_ids):
         raise ValueError("Movement718 portable ABI/source/teacher-free metadata mismatch")
     with np.load(path, allow_pickle=False) as archive:
         if len(archive.files) != len(set(archive.files)):

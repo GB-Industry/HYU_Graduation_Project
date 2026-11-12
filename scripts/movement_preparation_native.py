@@ -65,8 +65,9 @@ def _load_frozen_policy(c, supervisor, bank):
     producer = legacy._producer(supervisor, c["trace_job"], ("pose_opt",),
         ("portable-policy.npz", "portable-policy.json", "result.json"))
     ec = producer["config"]
-    if (ec.get("operation") != "export" or any(ec.get(k) != c.get(k) for k in
-            ("checkpoint_job", "checkpoint", "bank_job", "fixture", "layout_id", "layout_seed", "seed", "movement_action", "movement_goals"))):
+    export_goals, export_spec = worker._spec(ec, bank)
+    if (ec.get("operation") != "export" or export_spec != spec or any(ec.get(k) != c.get(k) for k in
+            ("checkpoint_job", "checkpoint", "bank_job", "fixture", "layout_id", "layout_seed", "seed", "movement_action"))):
         raise ValueError("Native export/checkpoint/exact-goal/source mismatch")
     pins = {name: producer["details"]["files"][name] for name in ("portable-policy.npz", "portable-policy.json")}
     receipt = legacy._read(Path(producer["output"])/"result.json")
@@ -77,7 +78,8 @@ def _load_frozen_policy(c, supervisor, bank):
         raise ValueError("Movement718 export receipt differs from sealed frozen actor")
     infer = portable.load_np(Path(producer["output"])/"portable-policy.npz", pins)
     expected = dict(frozen_checkpoint=frozen, contracts=contracts, config=manifest["config"], curriculum=manifest["curriculum"],
-        goal_binding=spec, movement_goals=goals, geometry_id=bank["layout"]["geometry_id"], model_sha256=bank["model_xml_sha256"],
+        goal_binding=spec, movement_goals=export_goals, movement_goal_catalog=worker._catalog(ec) or export_goals,
+        geometry_id=bank["layout"]["geometry_id"], model_sha256=bank["model_xml_sha256"],
         profile_sha256=bank["layout"]["profile_sha256"], producer_result_sha256=training["details"]["files"]["result.json"])
     if any(infer.metadata.get(k) != v for k, v in expected.items()):
         raise ValueError("Movement718 actor metadata differs from exact checkpoint/goal/source")
@@ -92,16 +94,25 @@ def _load_replay(c, supervisor, bank, candidate, goal):
     legacy = worker._legacy()
     producer = legacy._producer(supervisor, c["trace_job"], ("gpu_eval",), ("evaluation.json", "traces.npz", "model.xml"))
     ec = producer["config"]
+    _, replay_spec = worker._spec(ec, bank)
     if (c.get("phase") != "validation" or ec.get("operation") != "evaluate" or ec.get("phase") != "validation"
+            or replay_spec != spec
             or any(ec.get(k) != c.get(k) for k in
-                ("checkpoint_job", "checkpoint", "bank_job", "fixture", "layout_id", "layout_seed", "seed", "movement_action", "movement_goals"))):
+                ("checkpoint_job", "checkpoint", "bank_job", "fixture", "layout_id", "layout_seed", "seed", "movement_action"))):
         raise ValueError("GPU command replay requires exact sealed same-account validation source")
     report = legacy._read(Path(producer["output"])/"evaluation.json")
     world = c.get("trace_world", 2*candidate)
-    if type(world) is not int or not 0 <= world < ec["nworld"] or world//2 % len(bank["starts"]) != candidate:
-        raise ValueError("Replay world differs from requested actual cold source")
     trial = report["arms"]["ppo"]
-    row = trial["metrics"][world]
+    matches = [row for row in trial["metrics"] if row.get("world") == world]
+    if type(world) is not int or world < 0 or len(matches) != 1:
+        raise ValueError("Replay requires one exact recorded world")
+    row = matches[0]
+    batch, local_world = row.get("batch"), row.get("batch_world", world)
+    if (type(local_world) is not int or not 0 <= local_world < ec["nworld"]
+            or local_world//2 % len(bank["starts"]) != candidate
+            or (batch is None and local_world != world)
+            or (batch is not None and (type(batch) is not int or batch < 0 or world != batch*ec["nworld"]+local_world))):
+        raise ValueError("Replay world differs from requested actual cold source/batch")
     if (report.get("complete") is not True or report.get("cooperative_headroom_stop") is not False
             or report.get("frozen_checkpoint") != frozen or report.get("goal_binding") != spec
             or report.get("contracts") != contracts or report.get("stats_adaptation") is not False or report.get("optimizer_updates") != 0
@@ -114,10 +125,11 @@ def _load_replay(c, supervisor, bank, candidate, goal):
     with np.load(Path(producer["output"])/"traces.npz", allow_pickle=False) as archive:
         if len(archive.files) != len(set(archive.files)):
             raise ValueError("Duplicate replay arrays")
-        actions = archive["ppo_policy_actions"]
+        label = "ppo" if batch is None else f"batch-{batch:02d}-ppo"
+        actions = archive[label+"_policy_actions"]
         if actions.shape != (501, ec["nworld"], 26) or not np.isfinite(actions).all():
             raise ValueError("Replay needs all 500 finite .02s GPU command intervals")
-        actions = actions[1:, world].copy()
+        actions = actions[1:, local_world].copy()
     return SimpleNamespace(actions=actions, proof=dict(source_evaluation=producer["id"], world=world,
         frozen_checkpoint=frozen, trace_sha256=producer["details"]["files"]["traces.npz"],
         command_period_s=.02, source_start_state_sha256=row["start_state_sha256"],
@@ -158,16 +170,28 @@ def update_readiness(goal, state, applied, endpoint, *, stable, geometry_applied
 
 
 def positive_action(b, model, pre, q0, state, cold, goal, names):
-    """Independent GPU-comparator-equivalent geometry proposal; not a teacher."""
+    """Signed geometry proposal gated by actual committed GPU-equivalent feedback."""
+    from scripts import movement_preparation_worker as worker
+    descriptor = worker.POSITIVE_CONTROLLER
+    feedback = descriptor["feedback"]
     api = portable._pure("movement_preparation")
     a = api.goal_arrays([goal])
     side = int(a["next_limb_codes"][0]) % 2
     # The cold kinematic pelvis rotation, not the settled/actual task pose.
     hip = q0[:3]+cold.rotation@np.array([-.1275 if side == 0 else .1275, 0., -.049])
     origin_x = q0[0] if a["kind_codes"][0] == 1 else hip[0]
-    lateral = np.clip(float(a["target_positions_m"][0, 0])-origin_x, -.08, .08)
-    fraction = 1. if goal["objective"] in ("rest", "recovery") else goal["desired_force_ratio"]
-    clearance = .01 if goal["objective"] == "unload" else 0.
+    lateral = np.clip(float(a["target_positions_m"][0, 0])-origin_x, -descriptor["lateral_clip_m"], descriptor["lateral_clip_m"])
+    fraction = 1. if goal["objective"] in ("rest", "recovery") else float(a["desired_force_ratios"][0])
+    clearance = descriptor["unload_clearance_m"] if goal["objective"] == "unload" else 0.
+    rate = np.asarray(state["rate"])
+    settled = bool(np.isfinite(rate).all() and np.max(np.abs(rate), initial=0.) <= feedback["reference_rate_max_abs_rad_s"])
+    ready = bool(state["three_support_ready"])
+    shifted = bool(np.isfinite(pre.qpos[0]) and abs(pre.qpos[0]-(q0[0]+lateral)) <= feedback["root_x_error_max_m"])
+    if not (shifted and ready and settled):
+        fraction = state["commands"][1]
+    forces = np.asarray([state[name] for name in feedback["target_force_epochs"]], float)
+    if not (ready and settled and np.isfinite(forces).all() and np.all(forces <= feedback["target_force_max_N"])):
+        clearance = state["commands"][2]
     if state["action_interface"] == "posture_goals":
         return np.r_[lateral/.1, 1.-fraction, clearance/.01, np.zeros(23)]
     mapped = b.weight_shift_requests(q0, state["reference"], lateral, clearance,

@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -34,13 +35,63 @@ def arrays():
     return a
 
 
+def metadata_environment(bank, goals, interface):
+    """Run the real three constructor bodies over a backend-free source owner."""
+    class Stance:
+        dt = .002
+
+        def __init__(self, nworld, bank, **options):
+            self.bank, self.starts, self.nworld = bank, bank["starts"], nworld
+            self.root_body, self._preparing, self._weight_shift_frames = 1, False, {}
+            self.reward_spec, self.contracts = {}, {}
+            self.observation_layout, offset = {}, 0
+            for name, size in p.physical.OBSERVATION_BLOCKS:
+                if name == "weight_shift_geometry_goal":
+                    break
+                self.observation_layout[name] = [offset, offset+size]
+                offset += size
+            self.observation_size = offset
+            self.observation_layout["stance_fixed_feedforward"] = self.observation_layout.pop("stance_cached_feedforward")
+            self.native = S(actuator_trnid=np.c_[np.arange(25), np.zeros(25, int)], body_mass=np.ones(2),
+                body_rootid=np.zeros(2, int), body_subtreemass=np.ones(2), joint=lambda index: S(id=0, name=str(index)))
+            self.identity = dict(model_xml_sha256=bank["model_xml_sha256"], gpu_option_overrides=dict(
+                collision_mode="native", ccd_tolerance=1e-6, disableflags=0, native_ccd_tolerance=1e-6, native_disableflags=0))
+
+        def _reset(self):
+            raise AssertionError("Metadata construction must not reset/integrate")
+
+    api = p._pure("movement_preparation")
+    bilateral = p._pure("bilateral_features")
+    base = Stance
+    for filename, name in (("gpu_weight_shift_env.py", "GpuWeightShiftEnv"),
+            ("gpu_bilateral_shift_env_v2.py", "GpuBilateralShiftEnv"),
+            ("gpu_movement_preparation_env.py", "GpuMovementPreparationEnv")):
+        namespace = dict(np=np, jp=np, math=math, jax=S(jit=lambda value: value), REWARD_SPEC={},
+            REST_FIXTURES=("symmetric_slope15",), TASK_FEATURE_SIZE=36, OBSERVATION_SIZE=718, LIMBS=p.physical.LIMBS,
+            TASK_FEATURE_VERSION=bilateral.TASK_FEATURE_VERSION, TASK_FEATURE_NAMES=bilateral.TASK_FEATURE_NAMES,
+            **{key: getattr(api, key) for key in ("FEATURE_NAMES", "FEATURE_SIZE", "QUALITY_MEASUREMENTS", "PERTURBATION",
+                "validate_goal", "goal_id", "goal_arrays")})
+        for node in ast.parse((ROOT/"src/boulder_v1"/filename).read_text()).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                try:
+                    namespace[node.targets[0].id] = ast.literal_eval(node.value)
+                except (ValueError, TypeError):
+                    pass
+        namespace[base.__name__] = base
+        base = old.source_class(filename, name, {"__init__"}, namespace, bases=(base,))
+    return base(nworld=len(goals), bank=bank, goals=goals, action_interface=interface)
+
+
 class Account:
     """In-memory supervisor with temporary, externally pinned synthetic producers."""
-    def __init__(self, directory, test, *, interface="motor_rates", objective="redistribution", foot="LF"):
+    def __init__(self, directory, test, *, interface="motor_rates", objective="redistribution", foot="LF", catalog=None):
         self.directory, self.jobs = Path(directory), {}
         test.enterContext(patch.object(w._legacy(), "_curriculum", return_value=host.Layouts()))
         self.c = host.config("native", mode="native_qual", movement_goals=[goal(foot, objective)],
             movement_action=interface, phase="validation", target_foot="LEFT_FOOT" if foot == "LF" else "RIGHT_FOOT")
+        if catalog is not None:
+            self.c.update(movement_goal_catalog=catalog, movement_goals=[catalog[0]],
+                target_foot="LEFT_FOOT" if catalog[0]["target_foot"] == "LF" else "RIGHT_FOOT")
         self.bank = host.bank_document()
         self.bank["physical_parameters"] = deepcopy(p.physical.BASELINE)
         self.bank["fixture_metadata"]["profile"] = deepcopy(p.physical.BASELINE)
@@ -52,16 +103,19 @@ class Account:
             reference_tau_s=1.5, allocation_period_intervals=50, nominal_feet_fraction=.8)
         self.goals, self.spec = w._spec(self.c, self.bank)
         self.contracts = p.expected_contracts(self.bank, self.spec)
-        signature = dict(start_state_sha256="1"*64, movement_goal_sha256=w._goals().goal_id(self.goals[0]),
-            layout_geometry_id=self.bank["layout"]["geometry_id"], physical_constraints_sha256=self.spec["physical_constraints_sha256"])
-        row = dict(start_id="synthetic-source", target_foot=self.c["target_foot"], movement_goal_sha256=signature["movement_goal_sha256"],
-            source_preparation_valid=True, physical_valid=True, task_success=False, bad_contact_s=0., readiness_s=.6,
-            torque_measurement_valid=True, foot_load_applied_min_N=[30., 30.], foot_load_endpoint_min_N=[30., 30.],
-            world=0, seed=0, geometry_id=self.bank["layout"]["geometry_id"], start_state_sha256="1"*64,
-            match_signature=signature, task_goal=objective, goal_ready_window_s=.6, required_support_fraction=1.)
+        rows = []
+        for index, item in enumerate(w._catalog(self.c) or self.goals):
+            signature = dict(start_state_sha256="1"*64, movement_goal_sha256=w._goals().goal_id(item),
+                layout_geometry_id=self.bank["layout"]["geometry_id"], physical_constraints_sha256=self.spec["physical_constraints_sha256"])
+            rows.append(dict(start_id="synthetic-source", target_foot="LEFT_FOOT" if item["target_foot"] == "LF" else "RIGHT_FOOT",
+                movement_goal_sha256=signature["movement_goal_sha256"], source_preparation_valid=True,
+                physical_valid=True, task_success=False, bad_contact_s=0., readiness_s=.6,
+                torque_measurement_valid=True, foot_load_applied_min_N=[30., 30.], foot_load_endpoint_min_N=[30., 30.],
+                world=index, seed=0, geometry_id=self.bank["layout"]["geometry_id"], start_state_sha256="1"*64,
+                match_signature=signature, task_goal=item["objective"], goal_ready_window_s=item["stable_window_s"], required_support_fraction=1.))
         status = dict(horizon_executed=True, cooperative_headroom_stop=False)
-        trials = dict(zero=dict(metrics=[row], status=status),
-            positive=dict(metrics=[row | dict(task_success=True)], status=status))
+        trials = dict(zero=dict(metrics=rows, status=status),
+            positive=dict(metrics=[row | dict(task_success=True) for row in rows], status=status))
         qualification = w._qualification(self.spec, self.bank, trials, self.contracts["environment"]["controller"], require_gate=True)
         self.bank["goal_qualification"] = qualification
         validation = dict(self.c, operation="validate", mode="gpu_validate", phase="anchor")
@@ -102,8 +156,8 @@ class Account:
         self.jobs[identity] = job
         return directory, job
 
-    def export(self, test):
-        c = dict(self.c, operation="export", mode="pose_opt")
+    def export(self, test, **changes):
+        c = dict(self.c, operation="export", mode="pose_opt") | changes
         output, job = self.output("export", c)
         budget = S(job=job, check=lambda: None)
         learner = old.learner(self.a)
@@ -156,6 +210,60 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(ns["descriptor"], p.controller_descriptor(interface))
             self.assertNotIn("observation_reflection", ns["descriptor"])
             self.assertNotIn("positive_lateral_intent", ns["descriptor"])
+
+    def test_expected_contracts_match_actual_environment_constructor_metadata(self):
+        for interface in ("motor_rates", "posture_goals"):
+            with tempfile.TemporaryDirectory(dir=self.temp) as directory:
+                account = Account(directory, self, interface=interface)
+                for nworld in (6, 32):
+                    env = metadata_environment(account.bank, account.goals*nworld, interface)
+                    self.assertEqual(p.expected_contracts(account.bank, account.spec), w.binding(env, account.spec))
+
+    def test_full_catalog_admits_single_goal_and_exports_different_world_assignments(self):
+        from scripts import movement_preparation_native as native
+        self.enterContext(patch("builtins.__import__", side_effect=lambda name, *a, **kw:
+            old.IMPORT(name, *a, **kw) if name == "jax" else old.no_engines(name, *a, **kw)))
+        catalog = [goal("LF" if i % 2 == 0 else "RF") | dict(id=f"catalog-{i}") for i in range(6)]
+        account = Account(self.temp, self, catalog=catalog)
+        training = account.jobs["train"]["config"]
+        training.update(nworld=32, movement_goals=[catalog[i % len(catalog)] for i in range(32)])
+        account.c.update(movement_goals=[catalog[-1]], target_foot="RIGHT_FOOT")
+        goals, spec = w._spec(account.c, account.bank)
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(len(spec["movement_goal_sha256"]), 6)
+        self.assertEqual(spec, account.spec)
+        self.assertEqual(p._prove(account.c, account)[4], account.contracts)
+        result = account.export(self, nworld=6, movement_goals=[catalog[0]]*6)
+        infer = p.load_np(self.temp/"export/portable-policy.npz", result["files"])
+        self.assertEqual(len(infer.metadata["movement_goals"]), 6)
+        self.assertEqual(len(infer.metadata["movement_goal_catalog"]), 6)
+        loaded = native._load_frozen_policy(account.c, account, account.bank)
+        self.assertEqual(loaded.proof["goal_binding"], spec)
+        np.testing.assert_array_equal(loaded.infer(np.zeros(718)), infer(np.zeros(718)))
+        for changes in (dict(movement_goal_catalog=catalog[:-1]),
+                dict(movement_goals=[catalog[0] | dict(id="not-in-catalog")])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                native._load_frozen_policy(account.c | changes, account, account.bank)
+
+    def test_portable_catalog_must_match_all_admitted_goals_and_cover_execution(self):
+        self.enterContext(patch("builtins.__import__", side_effect=lambda name, *a, **kw:
+            old.IMPORT(name, *a, **kw) if name == "jax" else old.no_engines(name, *a, **kw)))
+        catalog = [goal(), goal("RF")]
+        account = Account(self.temp, self, catalog=catalog)
+        result = account.export(self)
+        path = self.temp/"export/portable-policy.npz"
+        metadata_path = path.with_suffix(".json")
+        metadata = json.loads(metadata_path.read_text())
+        self.assertEqual(len(metadata["movement_goals"]), 1)
+        self.assertEqual(len(metadata["goal_binding"]["movement_goal_sha256"]), 2)
+        p.load_np(path, result["files"])
+        for changes in (dict(movement_goal_catalog=catalog[:1]), dict(movement_goal_catalog=[]),
+                dict(movement_goals=[goal() | dict(id="unadmitted")])):
+            metadata_path.chmod(0o600)
+            metadata_path.write_text(json.dumps(metadata | changes))
+            pins = result["files"] | {metadata_path.name: p._sha(metadata_path)}
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                p.load_np(path, pins)
 
     def test_export_and_numpy_inference_both_interfaces_exact_arithmetic(self):
         # Fake JAX restore boundary, all inference arithmetic is real NumPy.

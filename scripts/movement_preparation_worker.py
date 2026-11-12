@@ -23,9 +23,22 @@ SCENARIOS = ROOT / "configs/macro2_movement_scenarios_v1.json"
 ABI, FAMILY = "movement_preparation_motor_v1", "movement_preparation_policy_v1"
 QUALIFICATION_SCHEMA = "movement_preparation_qualification_v1"
 OPERATIONS = dict(validate="gpu_validate", train="gpu_train", evaluate="gpu_eval")
-POSITIVE_CONTROLLER = dict(id="movement_preparation_constant_geometry_v1", revision=1,
-    scope="independent_constant_geometry_comparator_unqualified_until_integrated",
+POSITIVE_CONTROLLER = dict(id="movement_preparation_measured_geometry_v2", revision=2,
+    scope="independent_measured_feedback_geometry_comparator_unqualified_until_integrated",
     source="cold_source_FK", lateral_clip_m=.08, unload_clearance_m=.01,
+    lateral_target="signed_goal_geometry_minus_cold_pelvis_or_next_limb_hip_world_X",
+    support_target="per_goal_desired_force_ratio_or_one_for_rest_recovery",
+    clearance_target="unload_clearance_m_for_unload_else_zero",
+    feedback=dict(scope="independent_comparator_only_not_policy_gate",
+        root_x_target="cold_source_pelvis_x_plus_signed_lateral", root_x_error_max_m=.01,
+        reference_rate_max_abs_rad_s=.03,
+        support_fraction_gate="three_support_ready_and_reference_settled_and_measured_root_x_aligned",
+        clearance_gate="three_support_ready_and_reference_settled_and_both_force_epochs_finite_bounded",
+        target_force_epochs=["target_force_applied_N", "target_force_endpoint_N"], target_force_max_N=150.,
+        when_unready="hold_current_support_fraction_and_clearance_command_m"),
+    motor_interface=dict(mapper="cold_source_geometry_with_gated_clearance",
+        support_intent="clip((current_fraction-gated_fraction)/(.5*.2),-.5,.5)"),
+    primitive_interface="absolute_signed_lateral_over_.1_relief_one_minus_gated_fraction_clearance_over_.01",
     direction_gate=False, trajectory_labels=False, teacher_targets=False)
 PERTURBATION = dict(kind="motor_only_waist_pulse", start_s=2., end_s=2.1,
     capacity_fraction=.05, recovery_ready_s=.5)
@@ -184,8 +197,9 @@ def binding(env, spec):
 
 
 def _positive(b, env, initial):
-    """Constant geometric proposal, never a physical feasibility certificate."""
+    """Independent geometry/feedback proposal, never a teacher or feasibility certificate."""
     xp, a = b.jp, env.goal_arrays
+    feedback = POSITIVE_CONTROLLER["feedback"]
     indices = initial.stance.start_index
     cold = env._bank_qpos[indices]
     rotation = b.rotation(cold[:, 3:7], xp)
@@ -194,21 +208,31 @@ def _positive(b, env, initial):
                            xp.zeros(env.nworld), xp.full((env.nworld,), -.049)), axis=1)
     hip = cold[:, :3] + (rotation @ hip_offset[..., None])[..., 0]
     lateral = xp.clip(a["target_positions_m"][:, 0] - xp.where(a["kind_codes"] == 1,
-        cold[:, 0], hip[:, 0]), -.08, .08)
+        cold[:, 0], hip[:, 0]), -POSITIVE_CONTROLLER["lateral_clip_m"], POSITIVE_CONTROLLER["lateral_clip_m"])
     unload = a["objective_codes"] == _goals().OBJECTIVES.index("unload")
     fraction = xp.where(a["objective_codes"] >= 2, 1., a["desired_force_ratios"])
-    clearance = xp.where(unload, .01, 0.)
-    if env.action_interface == "posture_goals":
-        action = xp.concatenate((xp.stack((lateral/.1, 1.-fraction, clearance/.01), axis=1),
-                                 xp.zeros((env.nworld, 23))), axis=1)
-        return lambda state: action
+    clearance = xp.where(unload, POSITIVE_CONTROLLER["unload_clearance_m"], 0.)
+    target_x = cold[:, 0] + lateral
     def policy(state):
-        mapped = b.mapper(cold, state.reference, lateral, clearance, initial.moving-2,
+        m = state.stance.metrics
+        rate = xp.max(xp.abs(state.rate), axis=1)
+        ready = m["three_support_ready"] & xp.isfinite(rate) & (rate <= feedback["reference_rate_max_abs_rad_s"])
+        error_x = xp.abs(state.data.qpos[:, 0]-target_x)
+        shifted = xp.isfinite(error_x) & (error_x <= feedback["root_x_error_max_m"])
+        gated_fraction = xp.where(ready & shifted, fraction, state.support_fraction)
+        applied, endpoint = (m[name] for name in feedback["target_force_epochs"])
+        clear = (ready & xp.isfinite(applied) & xp.isfinite(endpoint)
+            & (xp.maximum(applied, endpoint) <= feedback["target_force_max_N"]))
+        gated_clearance = xp.where(clear, clearance, m["clearance_command_m"])
+        if env.action_interface == "posture_goals":
+            return xp.concatenate((xp.stack((lateral/.1, 1.-gated_fraction, gated_clearance/.01), axis=1),
+                xp.zeros((env.nworld, 23))), axis=1)
+        mapped = b.mapper(cold, state.reference, lateral, gated_clearance, initial.moving-2,
             env.weight_shift_hand_points[indices], env.weight_shift_hand_normals[indices],
             env.weight_shift_foot_points[indices], env.weight_shift_foot_rotations[indices],
             env.ranges, env.motor_names, reference_tau_s=env.reference_tau_s,
             action_scale=env.weight_shift_action_scale, xp=xp)
-        intent = xp.clip((state.support_fraction-fraction)/(.5*.2), -.5, .5)
+        intent = xp.clip((state.support_fraction-gated_fraction)/(.5*.2), -.5, .5)
         return xp.concatenate((mapped.motor_requests, intent[:, None]), axis=1)
     return policy
 

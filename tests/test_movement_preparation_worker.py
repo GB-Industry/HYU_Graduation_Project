@@ -593,6 +593,11 @@ class MovementWorkerTests(unittest.TestCase):
             env = Env(6, bank, goals=goals, action_interface=interface)
             b = self.backend()
             state = self.legacy._initial(b, env, 0)
+            state.data.qpos[:, 0] = env._bank_qpos[state.stance.start_index, 0] - .08
+            state.stance.metrics["three_support_ready"][:] = True
+            state.rate[:, 0] = .03
+            for epoch in ("applied", "endpoint"):
+                state.stance.metrics["target_force_"+epoch+"_N"][:] = 150.
             action = w._positive(b, env, state)(state)
             if interface == "motor_rates":
                 np.testing.assert_array_equal(action[:, :25], .125)
@@ -607,7 +612,94 @@ class MovementWorkerTests(unittest.TestCase):
         region = goal(kind="preparation_region", objective="unload", x=.03)
         env = Env(6, bank, goals=[w._goals().validate_goal(region)], action_interface="posture_goals")
         state = self.legacy._initial(b, env, 0)
+        state.data.qpos[:, 0] = env._bank_qpos[state.stance.start_index, 0] + .03
         np.testing.assert_allclose(w._positive(b, env, state)(state)[:, :3], [[.3, 1., 1.]]*6)
+
+    def test_positive_feedback_holds_relief_or_clearance_until_measured_gates_allow_them(self):
+        bank = f.bank_document()
+        item = w._goals().validate_goal(goal(objective="unload", kind="preparation_region", x=.04))
+        for interface in ("motor_rates", "posture_goals"):
+            env = Env(6, bank, goals=[item], action_interface=interface)
+            b = self.backend()
+            state = self.legacy._initial(b, env, 0)._replace(support_fraction=np.full(6, .6))
+            m = state.stance.metrics
+            state.data.qpos[:, 0] = env._bank_qpos[state.stance.start_index, 0] + .04
+            m["clearance_command_m"][:] = .002
+            state.data.qpos[0, 0] -= .02  # Not at the measured pelvis target, even if the command has arrived.
+            m["lateral_command_m"][:] = .04
+            m["three_support_ready"][1] = False
+            state.rate[2, -1] = -.030001
+            m["target_force_applied_N"][:] = [151., 80., 80., 150.0001, 80., 150.]
+            m["target_force_endpoint_N"][:] = [80., 80., 80., 80., 150.0001, 150.]
+            policy = w._positive(b, env, state)
+            action = policy(state)
+            with self.subTest(interface=interface):
+                if interface == "motor_rates":
+                    np.testing.assert_array_equal(action[:, :25], .125)
+                    np.testing.assert_allclose(action[:, 25], [0., 0., 0., .5, .5, .5])
+                    args, _ = self.mapper_calls[-1]
+                    np.testing.assert_array_equal(args[0], env._bank_qpos[state.stance.start_index])
+                    np.testing.assert_allclose(args[2], .04)
+                    np.testing.assert_allclose(args[3], [.002]*5+[.01])
+                else:
+                    np.testing.assert_allclose(action[:, 0], .4)
+                    np.testing.assert_allclose(action[:, 1], [.4, .4, .4, 1., 1., 1.])
+                    np.testing.assert_allclose(action[:, 2], [.2]*5+[1.])
+                    np.testing.assert_array_equal(action[:, 3:], 0.)
+                np.testing.assert_array_equal(state.support_fraction, .6)
+                np.testing.assert_array_equal(m["clearance_command_m"], .002)
+            # The same policy must consume new measurements, not cache its initial primitive action.
+            state.data.qpos[:, 0] = env._bank_qpos[state.stance.start_index, 0] + .04
+            m["three_support_ready"][:] = True
+            state.rate[:] = 0.
+            m["target_force_applied_N"][:] = m["target_force_endpoint_N"][:] = 150.
+            action = policy(state)
+            if interface == "motor_rates":
+                np.testing.assert_array_equal(action[:, 25], .5)
+                np.testing.assert_allclose(self.mapper_calls[-1][0][3], .01)
+            else:
+                np.testing.assert_allclose(action[:, :3], [[.4, 1., 1.]]*6)
+
+    def test_positive_clearance_requires_both_force_epochs_finite(self):
+        bank = f.bank_document()
+        item = w._goals().validate_goal(goal(objective="unload", kind="preparation_region", x=.04))
+        for interface in ("motor_rates", "posture_goals"):
+            env = Env(6, bank, goals=[item], action_interface=interface)
+            b = self.backend()
+            state = self.legacy._initial(b, env, 0)
+            state.data.qpos[:, 0] = env._bank_qpos[state.stance.start_index, 0] + .04
+            m = state.stance.metrics
+            m["clearance_command_m"][:] = .002
+            m["target_force_applied_N"][:] = [np.nan, np.inf, -np.inf, 80., 80., 80.]
+            m["target_force_endpoint_N"][:] = [80., 80., 80., np.nan, np.inf, -np.inf]
+            action = w._positive(b, env, state)(state)
+            with self.subTest(interface=interface):
+                self.assertTrue(np.isfinite(action).all())
+                if interface == "motor_rates":
+                    np.testing.assert_array_equal(action[:, 25], .5)
+                    np.testing.assert_allclose(self.mapper_calls[-1][0][3], .002)
+                else:
+                    np.testing.assert_allclose(action[:, :3], [[.4, 1., .2]]*6)
+
+    def test_positive_feedback_descriptor_is_sealed_and_never_added_to_policy_authority(self):
+        result, bank = self.qualify()
+        descriptor = result["binding"]["positive_controller"]
+        self.assertEqual(descriptor, w.POSITIVE_CONTROLLER)
+        self.assertEqual(descriptor["id"], "movement_preparation_measured_geometry_v2")
+        self.assertEqual(descriptor["revision"], 2)
+        self.assertFalse(descriptor["direction_gate"])
+        self.assertFalse(descriptor["teacher_targets"])
+        self.assertFalse(descriptor["trajectory_labels"])
+        self.assertEqual(descriptor["feedback"]["scope"], "independent_comparator_only_not_policy_gate")
+        self.assertEqual(result["controller"], self.envs[0].contracts["controller"])
+        self.assertNotIn("feedback", result["controller"])
+        for field, value in (("root_x_error_max_m", .02), ("reference_rate_max_abs_rad_s", .04), ("target_force_max_N", 151.)):
+            changed = deepcopy(w.POSITIVE_CONTROLLER)
+            changed["feedback"][field] = value
+            with self.subTest(field=field), patch.object(w, "POSITIVE_CONTROLLER", changed):
+                with self.assertRaisesRegex(ValueError, "CURRENT"):
+                    w.run(config("train", bank_job="qualified", updates=1), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
 
     def test_nontrivial_acquisition_vs_rest_maintenance_and_failed_physical(self):
         result, _ = self.qualify()

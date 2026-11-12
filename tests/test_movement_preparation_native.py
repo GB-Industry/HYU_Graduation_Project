@@ -281,6 +281,37 @@ class NativeTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 n._load_replay(c, account, account.bank, 0, account.goals[0])
 
+    def test_catalog_replay_selects_exact_batch_world_and_goal_not_execution_list(self):
+        catalog = [policy.goal("LF" if i % 2 == 0 else "RF") | dict(id=f"catalog-{i}") for i in range(4)]
+        account = policy.Account(self.temp, self, catalog=catalog)
+        config = dict(account.c, operation="evaluate", mode="gpu_eval", movement_goals=catalog[:2]*3)
+        rows = [dict(world=batch*6+world, batch=batch, batch_world=world,
+            start_id=account.bank["starts"][0]["id"], target_foot="LEFT_FOOT" if world % 2 == 0 else "RIGHT_FOOT",
+            movement_goal_sha256=policy.w._goals().goal_id(catalog[batch*2+world % 2]), start_state_sha256="3"*64)
+            for batch in range(2) for world in range(6)]
+        report = dict(complete=True, cooperative_headroom_stop=False,
+            frozen_checkpoint=policy.w._legacy()._checkpoint(account.c, account), goal_binding=account.spec,
+            contracts=account.contracts, stats_adaptation=False, optimizer_updates=0,
+            arms=dict(ppo=dict(metrics=rows, status=dict(horizon_executed=True, cooperative_headroom_stop=False))))
+        account.seal("evaluation", config, {"evaluation.json": report,
+            "model.xml": account.bank["fixture_metadata"]["mjcf_xml"].encode()})
+        path = self.temp/"evaluation/traces.npz"
+        with path.open("xb") as stream:
+            np.savez(stream, **{f"batch-{batch:02d}-ppo_policy_actions": np.full((501, 6, 26), .1+.5*batch, np.float32)
+                for batch in range(2)})
+        account.jobs["evaluation"]["details"]["files"]["traces.npz"] = n.physical._sha(path)
+        c = dict(account.c, trace_job="evaluation", trace_world=7, movement_goals=[catalog[3]], target_foot="RIGHT_FOOT")
+        replay = n._load_replay(c, account, account.bank, 0, catalog[3])
+        self.assertEqual(replay.actions.shape, (500, 26))
+        np.testing.assert_array_equal(replay.actions, np.full((500, 26), .6, np.float32))
+        self.assertEqual(replay.proof["world"], 7)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            n._load_replay(c | dict(movement_goals=[catalog[2]]), account, account.bank, 0, catalog[2])
+        report["arms"]["ppo"]["metrics"][7]["batch_world"] = 2
+        account.seal("evaluation", config, {"evaluation.json": report})
+        with self.assertRaisesRegex(ValueError, "batch"):
+            n._load_replay(c, account, account.bank, 0, catalog[3])
+
     def test_unsupported_or_unsealed_modes_fail_before_backend_and_episode(self):
         account = policy.Account(self.temp, self)
         for changes in (dict(perturb=True), dict(native_control="unknown"), dict(movement_goals=[policy.goal(), policy.goal()]*3),
@@ -402,6 +433,93 @@ class ReadinessTests(unittest.TestCase):
         for key in ("qpos", "qvel", "qfrc_applied", "xfrc_applied", "qfrc_actuator"):
             np.testing.assert_array_equal(getattr(pre, key), getattr(before, key))
         np.testing.assert_array_equal(n._tracking(backend, model, pre, backend.scene, cold, fake.Limb.LEFT_FOOT, 0.), 0.)
+
+
+class PositiveFeedbackTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("builtins.__import__", side_effect=policy.old.no_engines))
+
+    def fixture(self, interface="motor_rates", foot="LF", kind="preparation_region"):
+        q0 = np.r_[.2, 0., 1., 1., 0., 0., 0., np.zeros(25)]
+        goal = policy.goal(foot, "unload")
+        goal["preparation_region"]["center_m3"][0] = .16
+        if kind == "next_contact":
+            goal.pop("preparation_region")
+            goal["next_contact"] = dict(limb="LH", position_m3=[.02, 0., 1.], normal3=[0., -1., 0.], half_size_m3=[.1]*3)
+        arrays = policy.w._goals().goal_arrays([goal])
+        origin = q0[0] if kind == "preparation_region" else q0[0]-.1275
+        lateral = np.clip(float(arrays["target_positions_m"][0, 0])-origin, -.08, .08)
+        cold = S(rotation=np.eye(3), hands=np.zeros((2, 3)), normals=np.zeros((2, 3)),
+            feet=np.zeros((2, 3)), shoes=np.tile(np.eye(3), (2, 1, 1)))
+        pre = S(qpos=q0.copy())
+        pre.qpos[0] += lateral
+        state = dict(reference=np.zeros(25), rate=np.full(25, .03), three_support_ready=True,
+            commands=np.array([0., .8, .003]), target_force_applied_N=150., target_force_endpoint_N=150., action_interface=interface)
+        calls = []
+        def mapper(q0, reference, lateral, clearance, target, *args, **kwargs):
+            requests = np.zeros(np.shape(lateral)+(25,))
+            requests[..., 0], requests[..., 1] = lateral, clearance
+            calls.append((np.array(lateral), np.array(clearance), np.array(target)))
+            return S(motor_requests=requests, valid=True)
+        model = S(actuator_trnid=np.c_[np.arange(25), np.zeros(25, int)], jnt_range=np.tile([-3., 3.], (25, 1)))
+        backend = S(weight_shift_requests=mapper)
+        env = S(nworld=1, goal_arrays=arrays, _bank_qpos=q0[None], action_interface=interface,
+            weight_shift_hand_points=cold.hands[None], weight_shift_hand_normals=cold.normals[None],
+            weight_shift_foot_points=cold.feet[None], weight_shift_foot_rotations=cold.shoes[None],
+            ranges=model.jnt_range, motor_names=fake.NAMES, reference_tau_s=1.5, weight_shift_action_scale=.25)
+        initial = S(stance=S(start_index=np.array([0])), moving=np.array([2+int(foot == "RF")]))
+        device = S(jp=np, mapper=mapper, rotation=lambda q, xp: cold.rotation[None])
+        return backend, model, pre, q0, state, cold, goal, env, initial, device, calls, lateral
+
+    def check(self, fixture, *, expected_fraction, expected_clearance):
+        backend, model, pre, q0, state, cold, goal, env, initial, device, calls, lateral = fixture
+        before, metadata = deepcopy(state), deepcopy(policy.w.POSITIVE_CONTROLLER)
+        actual = n.positive_action(backend, model, pre, q0, state, cold, goal, fake.NAMES)
+        gpu_state = S(reference=state["reference"][None], rate=state["rate"][None], data=S(qpos=pre.qpos[None]),
+            support_fraction=np.array([state["commands"][1]]), stance=S(metrics={
+                **{key: np.array([state[key]]) for key in ("three_support_ready", "target_force_applied_N", "target_force_endpoint_N")},
+                "clearance_command_m": np.array([state["commands"][2]])}))
+        expected = policy.w._positive(device, env, initial)(gpu_state)[0]
+        np.testing.assert_allclose(actual, expected, rtol=0., atol=1e-14)
+        if state["action_interface"] == "motor_rates":
+            self.assertAlmostEqual(actual[25], np.clip((state["commands"][1]-expected_fraction)/.1, -.5, .5))
+            self.assertAlmostEqual(calls[0][0], lateral)
+            self.assertAlmostEqual(calls[0][1], expected_clearance)
+        else:
+            np.testing.assert_allclose(actual[:3], [lateral/.1, 1.-expected_fraction, expected_clearance/.01], atol=1e-14)
+        np.testing.assert_array_equal(state["commands"], before["commands"])
+        np.testing.assert_array_equal(state["reference"], before["reference"])
+        self.assertEqual(policy.w.POSITIVE_CONTROLLER, metadata)
+
+    def test_actual_shift_ready_reference_and_both_force_epochs_match_GPU(self):
+        for interface in ("motor_rates", "posture_goals"):
+            for foot in ("LF", "RF"):
+                for kind in ("preparation_region", "next_contact"):
+                    for case in ("ready", "root_unshifted", "root_nonfinite", "unready", "rate", "nonfinite_rate",
+                            "applied_force", "endpoint_force", "applied_nonfinite", "endpoint_nonfinite"):
+                        f = self.fixture(interface, foot, kind)
+                        pre, state = f[2], f[4]
+                        fraction, clearance = 0., .01
+                        if case == "root_unshifted":
+                            pre.qpos[0] = f[3][0]
+                            fraction = .8
+                        elif case == "root_nonfinite":
+                            pre.qpos[0] = np.nan
+                            fraction = .8
+                        elif case == "unready":
+                            state["three_support_ready"] = False
+                            fraction, clearance = .8, .003
+                        elif case in ("rate", "nonfinite_rate"):
+                            state["rate"][7] = .030001 if case == "rate" else np.nan
+                            fraction, clearance = .8, .003
+                        elif case in ("applied_force", "applied_nonfinite"):
+                            state["target_force_applied_N"] = 150.00001 if case == "applied_force" else np.nan
+                            clearance = .003
+                        elif case in ("endpoint_force", "endpoint_nonfinite"):
+                            state["target_force_endpoint_N"] = 150.00001 if case == "endpoint_force" else np.inf
+                            clearance = .003
+                        with self.subTest(interface=interface, foot=foot, kind=kind, case=case):
+                            self.check(f, expected_fraction=fraction, expected_clearance=clearance)
 
 
 if __name__ == "__main__":
