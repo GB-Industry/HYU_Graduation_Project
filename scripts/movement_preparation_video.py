@@ -6,6 +6,7 @@ Movement _trials saves ``ppo_*`` or ``batch-00-ppo_*`` arrays, not clocks/IDs.
 Sample times below are ordinal * the sealed .02s ABI, NOT measured Native time.
 Only qpos/qvel/ctrl/eq_active enter display scratch data. No display forces or
 contacts are measured, and no source bank, model, account or policy is modified.
+Canonical LF policy recordings also retain physical display states, unreflected.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from scripts import stage1_video as v
 
 ARMS = ("zero", "positive", "ppo")
 HORIZON, INNER_DT, FRAME_COUNT = 10., .02, 300
+NATIVE_DT = .002
 CONTACTS = ("target_contacts_applied", "target_contacts_endpoint")
 
 
@@ -52,20 +54,29 @@ def _panels(c, ec, evaluation, bank, path, neq, budget):
     contract, spec = evaluation.get("contracts", {}), evaluation.get("goal_binding", {})
     environment = contract.get("environment", {})
     interface = ec.get("movement_action", "motor_rates")
+    # Bind the declared policy frame/ABI without loading an actor or transforming
+    # its commands: both recorded state formats are already physical world states.
+    if any("movement_frame" in metadata for metadata in (c, ec, spec)):
+        if any(metadata.get("movement_frame") != worker.CANONICAL_FRAME for metadata in (c, ec, spec)):
+            raise ValueError("Require matching explicit canonical movement frame declarations")
+        abi, observation = worker.CANONICAL_ABI, worker.CANONICAL_OBSERVATION
+    else:
+        abi, observation = worker.ABI, worker.OBSERVATION
     constraints = spec.get("physical_constraints_sha256")
     source = {key: bank[key] for key in ("layout", "fixture_metadata", "model_xml_sha256",
         "physical_parameters", "controller", "starts")}
     if (ec.get("operation") != "evaluate" or evaluation.get("complete") is not True
             or evaluation.get("stats_adaptation") is not False or evaluation.get("optimizer_updates") != 0
             or contract.get("observation", {}).get("size") != 718
+            or contract.get("observation", {}).get("id") != observation
             or contract.get("observation", {}).get("goal_schema") != api.SCHEMA
             or contract.get("model_abi", {}).get("family") != worker.FAMILY
             or any(contract["model_abi"].get(key) != width for key, width in (("nq", 32), ("nv", 31), ("nu", 25)))
-            or contract.get("action", {}).get("id") != worker.ABI
+            or contract.get("action", {}).get("id") != abi
             or contract["action"].get("interface") != interface
             or environment.get("horizon_s") != HORIZON or environment.get("inner_period_s") != INNER_DT
             or spec.get("schema") != worker.QUALIFICATION_SCHEMA or spec.get("observation_size") != 718
-            or spec.get("goal_schema") != api.SCHEMA or spec.get("controller_abi") != worker.ABI
+            or spec.get("goal_schema") != api.SCHEMA or spec.get("controller_abi") != abi
             or spec.get("action_interface") != interface or spec.get("seed") != ec.get("seed")
             or spec.get("geometry_id") != bank["layout"]["geometry_id"]
             or spec.get("source_geometry_sha256") != _digest(source)
@@ -133,7 +144,8 @@ def _panels(c, ec, evaluation, bank, path, neq, budget):
             if any(prefix + key not in archive.files for key in keys):
                 raise ValueError("Missing required recorded trace arrays: " + prefix)
             arrays = {}
-            for key in (*keys, *("metric_" + name for name in CONTACTS if prefix + "metric_" + name in archive.files)):
+            for key in (*keys, *("metric_" + name for name in (*CONTACTS, "duration_s")
+                    if prefix + "metric_" + name in archive.files)):
                 v._check(budget)
                 arrays[key] = archive[prefix + key]
             count = steps + 1
@@ -191,13 +203,38 @@ def _panels(c, ec, evaluation, bank, path, neq, budget):
                         not np.all(arrays[field][last:, index] == arrays[field][last, index]) for field in v.FIELDS)):
                     raise ValueError("Recorded post-terminal states must already be frozen")
                 duration = row.get("actual_duration_s")
-                if (type(duration) not in (int, float) or not math.isfinite(duration)
-                        or not math.isclose(duration, last * INNER_DT, abs_tol=1e-5, rel_tol=0)
-                        or row.get("failure") != int(failure[last, index])
-                        or any(type(row.get(key)) is not bool for key in ("completed_horizon", "physical_valid", "task_success", "operational_abort"))
-                        or row["completed_horizon"] is not (last == 500)
+                finite_duration = (type(duration) in (int, float) and math.isfinite(duration)
+                    and 0 <= duration <= HORIZON + 1e-6)
+                ticks = round(duration / NATIVE_DT) if finite_duration else -1
+                sample_ticks = round(INNER_DT / NATIVE_DT)
+                # A terminal Native tick can precede the .02s snapshot that first
+                # records it. Quantize only validation, never the display clock/state.
+                clock_matches = ((last - 1) * sample_ticks < ticks <= last * sample_ticks
+                    if len(terminal) and last else ticks == last * sample_ticks)
+                if (not finite_duration or not clock_matches
+                        or not math.isclose(duration, ticks * NATIVE_DT, abs_tol=1e-6, rel_tol=0)
+                        or type(row.get("failure")) is not int or row["failure"] != int(failure[last, index])
+                        or any(type(row.get(key)) is not bool for key in ("done", "completed_horizon", "physical_valid", "task_success", "operational_abort"))
+                        or row["done"] != bool(done[last, index])
+                        or row["completed_horizon"] is not (ticks == round(HORIZON / NATIVE_DT))
                         or last == 500 and not done[last, index]):
                     raise ValueError("Recorded row status/duration differs from terminal trace")
+                # duration_s is a float32 interval sum, not the exact tick clock.
+                # This 1ms display-binding allowance changes no physical/quality gate.
+                accumulated = row.get("duration_s")
+                if "duration_s" in row and (type(accumulated) not in (int, float)
+                        or not math.isfinite(accumulated) or accumulated < 0
+                        or not math.isclose(accumulated, duration, abs_tol=.001, rel_tol=0)):
+                    raise ValueError("Recorded accumulated duration differs from exact tick duration")
+                metric_duration = arrays.get("metric_duration_s")
+                if metric_duration is not None:
+                    if (metric_duration.shape != done.shape or metric_duration.dtype.kind not in "fiu"
+                            or not np.isfinite(metric_duration).all() or np.any(metric_duration < 0)
+                            or not np.allclose(metric_duration[:, index],
+                                np.minimum(np.arange(count) * INNER_DT, ticks * NATIVE_DT), atol=.001, rtol=0)
+                            or "duration_s" in row and not math.isclose(
+                                accumulated, float(metric_duration[last, index]), abs_tol=1e-6, rel_tol=0)):
+                        raise ValueError("Recorded metric duration differs from row/sample clock")
                 if index != local:
                     continue
                 recorded = {key: value[:, local] for key, value in arrays.items()}
@@ -221,6 +258,7 @@ def _headers(panel, cursor, index):
     failure = int(arrays["failure"][index])
     if index == panel["last"] and cursor > source:
         clock += " FROZEN " + (f"FAILURE {failure}" if failure else "END/TERMINAL")
+        clock += f" end={panel['metrics']['actual_duration_s']:.3f}s"
     elif failure:
         clock += f" FAILURE {failure}"
     counts = ["unmeasured" if "metric_" + name not in arrays else str(int(arrays["metric_" + name][index])) for name in CONTACTS]
@@ -278,7 +316,8 @@ def video(c, budget, output, supervisor):
         scope="GPU recorded states and row predicates only; not Native conformance or new physical qualification",
         clock_source="sample ordinal * sealed inner_period_s (.02s), not a recorded Native clock",
         contact_labels="Recorded metric_target_contacts_applied/endpoint only; missing means unmeasured",
-        timing_note="300 frames at 30fps; cursors [0,10), literal past sample hold, terminal/end freeze labeled")
+        timing_note="300 frames at 30fps; cursors [0,10), literal past sample hold, terminal/end freeze labeled",
+        duration_binding="Exact .002s ticks; terminal in preceding .02s sample interval. Float32 duration_s drift <=1ms is display validation only; sample times/states unchanged.")
     renderers = []
     try:
         v._check(budget)
@@ -309,6 +348,9 @@ def video(c, budget, output, supervisor):
         report.update(source_job=producer["id"], model_sha256=model_hash, candidate=c["candidate"], batch=batch,
             local_world=local, start_id=panels[0]["metrics"]["start_id"], movement_goal=goal,
             match_signature=panels[0]["metrics"]["match_signature"], goal_binding=evaluation["goal_binding"],
+            recorded_policy_frame=evaluation["goal_binding"].get("movement_frame", "physical_world"),
+            display_state_frame="physical_world", controller_abi=evaluation["goal_binding"]["controller_abi"],
+            observation_id=evaluation["contracts"]["observation"]["id"],
             frozen_checkpoint=evaluation.get("frozen_checkpoint"), frame_cursor_s=cursors.tolist(),
             panels=[dict(name=p["name"], trace_prefix=p["trace_prefix"], metrics=p["metrics"],
                 status=p["status"], recorded_task_success=p["qualified"], execution_status=p["execution_status"],

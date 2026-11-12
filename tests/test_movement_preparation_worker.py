@@ -1,6 +1,7 @@
 """Fake workers plus isolated CPU-JAX initialization math; no physics or accounts."""
 from collections import namedtuple
 from copy import deepcopy
+import ast
 import importlib.util
 import json
 import os
@@ -9,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 import weakref
@@ -54,6 +55,15 @@ def bank_with_xml(xml):
     return bank
 
 
+def pure_symmetry():
+    name = "movement_worker_pure"
+    if name not in sys.modules:
+        package = ModuleType(name)
+        package.__path__ = [str(ROOT / "src/boulder_v1")]
+        sys.modules[name] = package
+    return importlib.import_module(name+".movement_symmetry")
+
+
 State = namedtuple("MovementState", (*f.State._fields, "reference", "support_request", "source"))
 
 
@@ -79,7 +89,7 @@ class Env(f.Env):
         self.active_actions = 26 if self.action_interface == "motor_rates" else 3
         self.contracts.update(abi=w.ABI, observation_version="movement_preparation_observation_v1",
             observation_layout=dict(movement_preparation_goal=[0, 47], legacy=[47, 718]),
-            controller=dict(id=w.ABI, action_interface=self.action_interface,
+            controller=dict(w.PHYSICAL_CONTROLLER_FIELDS, action_interface=self.action_interface,
                 active_actions=self.active_actions, direction_gate=False))
         self.reward_spec = dict(id="movement_preparation_task_reward_v1", quality_costs="report_only_no_universal_penalties")
         self.weight_shift_hand_points = np.zeros((3, 2, 3))
@@ -102,6 +112,14 @@ class Env(f.Env):
             physical_valid=[False]*self.nworld, task_success=[False]*self.nworld,
             unload_success=[True]*self.nworld, redistribution_success=[True]*self.nworld)
         return columns
+
+
+class CanonicalEnv(Env):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.contracts.update(abi=w.CANONICAL_ABI, observation_version=w.CANONICAL_OBSERVATION)
+        self.contracts["controller"].update(w._canonical_controller_fields(self.action_interface))
+        self.motor_names = self._canonical_motor_names = pure_symmetry().MOTOR_NAMES
 
 
 class Learning(f.Learning):
@@ -173,10 +191,15 @@ class MovementWorkerTests(unittest.TestCase):
             env = Env(*args, **kwargs)
             self.envs.append(env)
             return env
+        def canonical_constructor(*args, **kwargs):
+            env = CanonicalEnv(*args, **kwargs)
+            self.envs.append(env)
+            return env
         def mapper(*args, **kwargs):
             self.mapper_calls.append((args, kwargs))
             return SimpleNamespace(motor_requests=np.full((len(args[0]), 25), .125))
-        return SimpleNamespace(jax=f.Jax, jp=np, g=self.learning, Env=constructor,
+        return SimpleNamespace(jax=f.Jax, jp=np, g=self.learning, Env=constructor, CanonicalEnv=canonical_constructor,
+            reflect_action=pure_symmetry().reflect_action,
             fixture=lambda bank, *args: None, mapper=mapper,
             rotation=lambda q, xp: np.broadcast_to(np.eye(3), (len(q), 3, 3)))
 
@@ -210,10 +233,12 @@ class MovementWorkerTests(unittest.TestCase):
         self.supervisor.producer("bank", "author", {"bank.json": bank})
         return bank
 
-    def qualify(self, goals=None, interface="motor_rates", nworld=6, catalog=None):
+    def qualify(self, goals=None, interface="motor_rates", nworld=6, catalog=None, frame=None):
         self.author()
         c = config(movement_goals=goals or [goal()], movement_action=interface, nworld=nworld)
         extra = {} if catalog is None else dict(movement_goal_catalog=catalog)
+        if frame is not None:
+            extra["movement_frame"] = frame
         c.update(extra)
         output = self.output("validation")
         with patch.object(w, "_device", return_value=self.backend()):
@@ -242,6 +267,212 @@ class MovementWorkerTests(unittest.TestCase):
         _, broadcast = w._spec(config(), bank)
         _, single_catalog = w._spec(config(movement_goal_catalog=[goal()]), bank)
         self.assertEqual(broadcast, single_catalog)
+
+    def test_canonical_frame_is_explicit_gpu_only_and_absent_frame_keeps_old_spec_keys(self):
+        bank = f.bank_document()
+        _, physical = w._spec(config(), bank)
+        _, canonical = w._spec(config(movement_frame=w.CANONICAL_FRAME), bank)
+        self.assertNotIn("movement_frame", physical)
+        self.assertNotIn("action_reflection", physical["positive_controller"])
+        self.assertEqual(set(canonical), set(physical) | {"movement_frame"})
+        self.assertEqual(canonical["controller_abi"], w.CANONICAL_ABI)
+        self.assertEqual(physical["controller_abi"], w.ABI)
+        self.assertEqual(canonical["positive_controller"]["action_reflection"]["applications"], 1)
+        self.assertTrue({"src/boulder_v1/gpu_canonical_movement_env.py", "src/boulder_v1/movement_symmetry.py"}
+            <= set(canonical["controller_sources_sha256"]))
+        for frame in (None, "", "physical", "canonical_RF", True):
+            with self.subTest(frame=frame), self.assertRaisesRegex(ValueError, "explicit movement_frame"):
+                w._spec(config(movement_frame=frame), bank)
+        for operation in ("native", "export", "select", "video"):
+            c = config() | dict(operation=operation, movement_frame=w.CANONICAL_FRAME)
+            with self.subTest(operation=operation), patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
+                with self.assertRaisesRegex(NotImplementedError, "Canonical.*GPU.*unsupported"):
+                    w._spec(c, bank)
+                with self.assertRaisesRegex(NotImplementedError, "Canonical.*GPU.*unsupported"):
+                    w.run(c, self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+
+    def test_canonical_metadata_pure_expectation_matches_actual_class_source_without_engine_imports(self):
+        path = ROOT / "src/boulder_v1/gpu_canonical_movement_env.py"
+        tree = ast.parse(path.read_text())
+        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GpuCanonicalMovementEnv")
+        constructor = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+        expressions = {node.targets[0].id: node.value for node in constructor.body if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("reflection", "mapping")}
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
+            fields = w._canonical_controller_fields(interface)
+            scope = dict(SOURCE_OBSERVATION_VERSION=w.OBSERVATION, action_interface=interface)
+            self.assertEqual(fields["observation_reflection"], eval(compile(ast.Expression(expressions["reflection"]), str(path), "eval"), scope))
+            self.assertEqual(fields["actor_to_world"], eval(compile(ast.Expression(expressions["mapping"]), str(path), "eval"), scope))
+        self.device.assert_not_called()
+
+    def test_canonical_binding_and_environment_selection_check_actual_abi_observation_and_controller(self):
+        bank = self.author()
+        with patch.object(w, "_device", return_value=self.backend()):
+            result = w.run(config(movement_frame=w.CANONICAL_FRAME, movement_action="posture_rates"),
+                self.budget, self.output(), self.supervisor)
+        self.assertTrue(result["training_gate"])
+        env = self.envs[0]
+        self.assertIsInstance(env, CanonicalEnv)
+        contract = w.binding(env, result["binding"])
+        self.assertEqual(contract["action"]["id"], w.CANONICAL_ABI)
+        self.assertEqual(contract["observation"]["id"], w.CANONICAL_OBSERVATION)
+        np.testing.assert_array_equal(self.calls[0][1], 0.)
+        for field, value in (("abi", w.ABI), ("observation_version", w.OBSERVATION)):
+            changed = deepcopy(env)
+            changed.contracts[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "ABI mismatch"):
+                w.binding(changed, result["binding"])
+        for field in w._canonical_controller_fields("posture_rates"):
+            changed = deepcopy(env)
+            changed.contracts["controller"][field] = "wrong"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                w.binding(changed, result["binding"])
+
+    def test_canonical_positive_inverts_rf_actions_once_and_keeps_physical_feedback_for_all_interfaces(self):
+        bank, b = f.bank_document(), self.backend()
+        b.mapper = lambda *args, **kwargs: SimpleNamespace(motor_requests=np.tile(np.linspace(-.3, .3, 25), (6, 1)))
+        goals = [w._goals().validate_goal(goal(foot, "unload", "preparation_region", x))
+            for foot, x in zip(("RF", "LF", "LF", "RF", "RF", "LF"), (.04, -.04, .03, -.03, .02, -.02))]
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
+            physical = Env(6, bank, goals=goals, action_interface=interface)
+            canonical = CanonicalEnv(6, bank, goals=goals, action_interface=interface)
+            state = self.legacy._initial(b, physical, 0)
+            state.data.qpos[:, 0] = physical.goal_arrays["target_positions_m"][:, 0]
+            state.stance.metrics["three_support_ready"][2] = False
+            before = deepcopy(state)
+            expected = w._positive(b, physical, state)(state)
+            with patch.object(b, "reflect_action", wraps=b.reflect_action) as reflect:
+                actor = w._positive(b, canonical, state)(state)
+            rf = state.moving == 3
+            if interface == "motor_rates":
+                self.assertEqual(reflect.call_count, 1)
+                decoded = np.where(rf[:, None], pure_symmetry().reflect_action(actor, canonical.motor_names), actor)
+            else:
+                reflect.assert_not_called()
+                decoded = actor.copy()
+                decoded[rf, 0] *= -1
+                np.testing.assert_array_equal(actor[:, 1:], expected[:, 1:])
+            np.testing.assert_array_equal(decoded, expected)
+            np.testing.assert_array_equal(actor[~rf].view(np.uint64), expected[~rf].view(np.uint64))
+            self.assertFalse(np.array_equal(actor[rf], expected[rf]))
+            for original, after in zip(f.Jax.tree.leaves(before), f.Jax.tree.leaves(state), strict=True):
+                np.testing.assert_array_equal(original, after)
+        self.device.assert_not_called()
+
+    def test_variant_two_contract_allowlist_rejects_all_other_mutations_and_nonfinite_fields(self):
+        bank = f.bank_document()
+        goals, physical_spec = w._spec(config(movement_action="posture_rates"), bank)
+        _, spec = w._spec(config(movement_action="posture_rates", movement_frame=w.CANONICAL_FRAME), bank)
+        source = w.binding(Env(6, bank, goals=goals, action_interface="posture_rates"), physical_spec)
+        target = w.binding(CanonicalEnv(6, bank, goals=goals, action_interface="posture_rates"), spec)
+        original = deepcopy((target, source))
+        self.assertEqual(w._canonical_source_contract(target, source), source)
+        self.assertEqual((target, source), original)
+        paths = [("observation", key) for key in target["observation"]]
+        paths += [("action", key) for key in target["action"]]
+        paths += [("model_abi", key) for key in target["model_abi"]]
+        paths += [("environment", key) for key in target["environment"] if key != "controller"]
+        paths += [("environment", "controller", key) for key in target["environment"]["controller"]]
+        paths += [("environment", "controller", "observation_reflection", key)
+            for key in target["environment"]["controller"]["observation_reflection"]]
+        paths += [("environment", "controller", "canonical_unknown"), ("canonical_unknown",), ("profile",),
+            ("environment", "controller"), ("environment",), ("observation",), ("action",), ("model_abi",)]
+        for path in paths:
+            changed = deepcopy(target)
+            node = changed
+            for key in path[:-1]:
+                node = node[key]
+            value = node.get(path[-1])
+            node[path[-1]] = not value if isinstance(value, bool) else "mutated"
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                w._canonical_source_contract(changed, source)
+        for path in (("observation", "id"), ("observation", "size"), ("action", "interface"),
+                ("environment", "controller", "id"), ("environment", "controller", "revision"),
+                ("environment", "controller", "canonical_input")):
+            changed = deepcopy(source)
+            node = changed
+            for key in path[:-1]:
+                node = node[key]
+            node[path[-1]] = "unknown"
+            with self.subTest(source_path=path), self.assertRaises(ValueError):
+                w._canonical_source_contract(target, changed)
+        for source_size in (671, 715):
+            changed = deepcopy(source)
+            changed["observation"]["size"] = source_size
+            with self.assertRaises(ValueError):
+                w._canonical_source_contract(target, changed)
+        for pair in ((target, target), (source, target), (source, source)):
+            with self.assertRaises(ValueError):
+                w._canonical_source_contract(*pair)
+        for value in (np.nan, np.inf, -np.inf):
+            a, z = deepcopy(target), deepcopy(source)
+            a["environment"]["bad"] = z["environment"]["bad"] = value
+            with self.assertRaises(ValueError):
+                w._canonical_source_contract(a, z)
+        for key, value in (("physical_state_unchanged", 1), ("physical_action_history", 1)):
+            changed = deepcopy(target)
+            changed["environment"]["controller"]["observation_reflection"][key] = value
+            with self.assertRaises(ValueError):
+                w._canonical_source_contract(changed, source)
+        changed = deepcopy(target)
+        changed["observation"]["size"] = 718.
+        with self.assertRaises(ValueError):
+            w._canonical_source_contract(changed, source)
+
+    def test_variant_two_requires_canonical_target_qualification_then_initializes_and_resumes(self):
+        qualification, bank = self.qualify(interface="posture_rates", frame=w.CANONICAL_FRAME)
+        goals, physical_spec = w._spec(config(movement_action="posture_rates"), bank)
+        source = w.binding(Env(6, bank, goals=goals, action_interface="posture_rates"), physical_spec)
+        manifest = dict(config=w._ppo_profile(3), contracts=source, fake_rollouts=142,
+            curriculum=dict(teacher_free=True, stage=w.FAMILY, jobs=["past"], qualification_history=[], trained_geometry_ids=["past-geometry"]))
+        self.supervisor.producer("physical-source", "train", {"checkpoint/manifest.json": manifest, "checkpoint/state.npz": b"fake-source"})
+        c = config("train", bank_job="qualified", checkpoint_job="physical-source", checkpoint="checkpoint",
+            movement_action="posture_rates", movement_frame=w.CANONICAL_FRAME, variant=2, updates=1, nworld=32)
+        for variant in (0, 1):
+            with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, "718-feature"):
+                w.run(c | dict(variant=variant), self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
+        with patch.object(w, "_device", return_value=self.backend()):
+            trained = w.run(c, self.budget, self.output("canonical-train"), self.supervisor)
+        name = trained["final_checkpoint"]
+        saved = json.loads((self.root / "canonical-train" / name / "manifest.json").read_text())
+        self.assertEqual(saved["fake_rollouts"], 1)
+        self.assertEqual(saved["config"], w._ppo_profile(3, exploration=True))
+        self.assertEqual(saved["contracts"]["action"]["id"], w.CANONICAL_ABI)
+        record = saved["curriculum"]["parameter_initialization"]
+        self.assertEqual(record["status"], "PARAMETER_INITIALIZATION_NOT_RESUME")
+        self.assertEqual((record["frame_from"], record["frame_to"]), ("physical_world", w.CANONICAL_FRAME))
+        self.assertFalse(record["qualified_resume"])
+        self.assertEqual(record["inherited_interactions"], 0)
+        self.assertEqual(record["deterministic_action_probe"]["frame"], "LF_raw_full_718")
+        self.assertEqual(saved["curriculum"]["qualification_history"][-1]["binding"], qualification["binding"])
+        self.supervisor.producer("canonical-trained", "train", {name+"/manifest.json": saved, name+"/state.npz": b"fake-canonical"})
+        with self.assertRaisesRegex(ValueError, "718-feature"):
+            w.run(c | dict(checkpoint_job="canonical-trained", checkpoint=name), self.budget, self.root, self.supervisor)
+        with patch.object(w, "_device", return_value=self.backend()):
+            resumed = w.run(c | dict(variant=0, checkpoint_job="canonical-trained", checkpoint=name),
+                self.budget, self.output("canonical-resume"), self.supervisor)
+        continued = json.loads((self.root / "canonical-resume" / resumed["final_checkpoint"] / "manifest.json").read_text())
+        self.assertEqual(continued["config"], saved["config"])
+        self.assertEqual(continued["fake_rollouts"], 2)
+
+    def test_variant_two_has_no_source_or_target_qualification_exemptions(self):
+        result, bank = self.qualify(interface="posture_rates")
+        source = w.binding(self.envs[0], result["binding"])
+        job = self.checkpoint(source)
+        c = config("train", bank_job="qualified", checkpoint_job=job, checkpoint="checkpoint-0000000001",
+            movement_action="posture_rates", movement_frame=w.CANONICAL_FRAME, variant=2, updates=1)
+        with self.assertRaisesRegex(ValueError, "CURRENT"):
+            w.run(c, self.budget, self.root, self.supervisor)
+        for changes in (dict(movement_frame=None), dict(movement_action="motor_rates"), dict(movement_action="posture_goals"), dict(checkpoint_job=None)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                w.run(c | changes, self.budget, self.root, self.supervisor)
+        no_frame = dict(c)
+        del no_frame["movement_frame"]
+        with self.assertRaisesRegex(ValueError, "Variant=2"):
+            w.run(no_frame, self.budget, self.root, self.supervisor)
+        self.device.assert_not_called()
 
     def test_catalog_bounds_membership_and_invalid_goals_fail_before_backend(self):
         self.author()
@@ -1100,9 +1331,9 @@ class MovementWorkerTests(unittest.TestCase):
         self.assertEqual(len(manifest["curriculum"]["qualification_history"]), 2)
         self.assertEqual(manifest["config"]["active_actions"], 3)
 
-    def test_only_training_variant_one_is_allowed_and_non_anchor_gate_stays_closed(self):
+    def test_only_explicit_training_variants_are_allowed_and_non_anchor_gate_stays_closed(self):
         for operation in w.OPERATIONS:
-            for variant in (-1, 2, True, 1., "1", None, *(() if operation == "train" else (1,))):
+            for variant in (-1, 3, True, 1., "1", None, *(() if operation == "train" else (1, 2))):
                 with self.subTest(operation=operation, variant=variant), \
                         patch.object(w, "_legacy", side_effect=AssertionError("No producer access")):
                     with self.assertRaisesRegex(ValueError, "forbidden parameter transfer"):
@@ -1526,9 +1757,9 @@ class MovementInitializationCpuTests(unittest.TestCase):
         if importlib.util.find_spec("jax") is None or importlib.util.find_spec("optax") is None:
             self.skipTest("CPU initialization math requires JAX and Optax")
         code = r'''
-            import builtins, importlib.util, os, sys
+            import builtins, copy, importlib.util, os, sys
             from pathlib import Path
-            from types import SimpleNamespace
+            from types import ModuleType, SimpleNamespace
             from unittest.mock import patch
             os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
             original_import = builtins.__import__
@@ -1561,9 +1792,11 @@ class MovementInitializationCpuTests(unittest.TestCase):
                     state_sha256=g._sha(path/'state.npz'), checkpoint_manifest_sha256=g._sha(path/'manifest.json')), manifest)
             for active in (3, 26):
                 contract = dict(model_abi=dict(family=w.FAMILY, nq=32, nv=31, nu=25),
-                    observation=dict(id='synthetic_movement718', size=718),
+                    observation=dict(id=w.OBSERVATION, size=718),
                     action=dict(id=w.ABI, interface='posture_rates' if active == 3 else 'motor_rates', size=26, active_actions=active),
-                    profile='baseline', environment=dict(physical_fixture='synthetic_only_no_engine'))
+                    profile='baseline', environment=dict(physical_fixture='synthetic_only_no_engine',
+                        controller=dict(w.PHYSICAL_CONTROLLER_FIELDS, action_interface='posture_rates' if active == 3 else 'motor_rates',
+                            active_actions=active)))
                 cfg = g.PPOConfig(**w._ppo_profile(active))
                 old = g.init_learner(718, seed=0, config=cfg)
                 params = dict(old.params, actor=dict(old.params['actor'], b=jp.linspace(-.1, .1, 26)),
@@ -1580,6 +1813,59 @@ class MovementInitializationCpuTests(unittest.TestCase):
                 resumed, resume_cfg, resume_history = w._learner(b, dict(seed=7, variant=0), contract, checkpoint)
                 same(resumed, old)
                 assert resume_cfg == cfg and resume_history == history
+                if active == 3:
+                    target = copy.deepcopy(contract)
+                    target['observation']['id'], target['action']['id'] = w.CANONICAL_OBSERVATION, w.CANONICAL_ABI
+                    target['environment']['controller'].update(w._canonical_controller_fields('posture_rates'))
+                    canonical, canonical_cfg, canonical_history = w._learner(b,
+                        dict(operation='train', seed=7, variant=2, movement_frame=w.CANONICAL_FRAME), target, checkpoint)
+                    assert canonical_cfg == g.PPOConfig(**w._ppo_profile(3, exploration=True))
+                    same(canonical.params['hidden'], old.params['hidden'])
+                    same(canonical.params['actor'], old.params['actor'])
+                    same(canonical.stats, old.stats)
+                    fresh_canonical = g.init_learner(718, seed=7, config=canonical_cfg)
+                    same(canonical.params['critic'], fresh_canonical.params['critic'])
+                    same(canonical.params['log_std'], fresh_canonical.params['log_std'])
+                    same(canonical.opt_state, g.optimizer(canonical_cfg).init(canonical.params))
+                    same(canonical.key, fresh_canonical.key)
+                    for name in ('step', 'accepted', 'rejected', 'rollouts', 'environment_transitions',
+                            'simulated_seconds', 'bc_attempts', 'bc_accepted', 'bc_samples'):
+                        assert float(getattr(canonical, name)) == 0., name
+                    pure_name = 'movement_cpu_pure'
+                    package = ModuleType(pure_name)
+                    package.__path__ = [str(Path.cwd()/'src/boulder_v1')]
+                    sys.modules[pure_name] = package
+                    symmetry = importlib.import_module(pure_name+'.movement_symmetry')
+                    sizes = importlib.import_module(pure_name+'.bilateral_symmetry')._BLOCK_SIZES
+                    layout, offset = dict(movement_preparation_goal=[0, 47]), 47
+                    for name, size in sizes.items():
+                        layout[name] = [offset, offset+size]
+                        offset += size
+                    assert offset == 718
+                    lf = np.asarray(probe).copy()
+                    lf[:, 17:19], lf[:, 25:28] = [1., 0.], [0., -1., 0.]
+                    lf[:, 28:37] = [1., 0., 0., 0., 0., -1., 0., 1., 0.]
+                    lo, _ = layout['qpos']
+                    lf[:, lo+3:lo+7] = [1., 0., 0., 0.]
+                    canonical_lf = symmetry.canonicalize_observation(jp.asarray(lf), layout, symmetry.MOTOR_NAMES, xp=jp)
+                    np.testing.assert_array_equal(np.asarray(canonical_lf).view(np.uint32), lf.view(np.uint32))
+                    rf = symmetry.reflect_observation(jp.asarray(lf), layout, symmetry.MOTOR_NAMES, xp=jp)
+                    canonical_rf = symmetry.canonicalize_observation(rf, layout, symmetry.MOTOR_NAMES, xp=jp)
+                    same(canonical_rf, canonical_lf)
+                    old_mean = g.actor_critic(old.params, g.normalize(old.stats, jp.asarray(lf)), cfg.actor_mean_bound)[0]
+                    canonical_mean = g.actor_critic(canonical.params, g.normalize(canonical.stats, canonical_lf), canonical_cfg.actor_mean_bound)[0]
+                    same(old_mean, canonical_mean)
+                    same(g.infer(old, jp.asarray(lf), config=cfg), g.infer(canonical, canonical_lf, config=canonical_cfg))
+                    same(g.infer(canonical, canonical_lf, config=canonical_cfg), g.infer(canonical, canonical_rf, config=canonical_cfg))
+                    record = canonical_history['parameter_initialization']
+                    assert record['frame_from'] == 'physical_world' and record['frame_to'] == w.CANONICAL_FRAME
+                    assert not record['qualified_resume'] and record['inherited_interactions'] == 0
+                    path = root/'canonical-initialized'
+                    canonical_manifest = g.save_checkpoint(path, canonical, config=canonical_cfg, contracts=target, curriculum=canonical_history)
+                    continued, continued_cfg, _ = w._learner(b, dict(operation='train', seed=7, variant=0,
+                        movement_frame=w.CANONICAL_FRAME), target, frozen(path, canonical_manifest))
+                    same(continued, canonical)
+                    assert continued_cfg == canonical_cfg
                 learner, new_cfg, current = w._learner(b, dict(seed=7, variant=1), contract, checkpoint)
                 fresh = g.init_learner(718, seed=7, config=new_cfg)
                 assert new_cfg == g.PPOConfig(**w._ppo_profile(active, exploration=True))
@@ -1621,9 +1907,24 @@ class MovementInitializationCpuTests(unittest.TestCase):
                     assert 'BC is forbidden' in str(error)
                 else:
                     raise AssertionError('Nonzero BC counters must reject initialization')
+                if active == 3:
+                    try:
+                        w._learner(b, dict(operation='train', seed=7, variant=2, movement_frame=w.CANONICAL_FRAME),
+                            target, frozen(path, manifest))
+                    except ValueError as error:
+                        assert 'BC is forbidden' in str(error)
+                    else:
+                        raise AssertionError('Canonical initialization must reject nonzero BC counters')
                 assert int(old.environment_transitions) == 290816 and int(old.step) == 568
-            assert not any(name.split('.')[0] in ('boulder_v1', 'mujoco', 'warp', 'torch', 'nvidia', 'cuda')
-                or name.startswith('jax_plugins.') for name in sys.modules)
+            # JAX locates the installed NVCC namespace even for CPU-only execution.
+            namespaces = {'nvidia', 'nvidia.cuda_nvcc'}
+            for name in namespaces & set(sys.modules):
+                origin = sys.modules[name].__spec__.origin
+                assert origin is None or origin.endswith('/__init__.py'), (name, origin)
+            unexpected = [name for name in sys.modules if (name.split('.')[0] in
+                ('boulder_v1', 'mujoco', 'warp', 'torch', 'nvidia', 'cuda') and name not in namespaces)
+                or name.startswith('jax_plugins.')]
+            assert not unexpected, unexpected
             print('Real CPU-JAX initialization and exact resumes passed')
         '''
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:

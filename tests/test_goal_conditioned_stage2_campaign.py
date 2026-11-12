@@ -139,6 +139,12 @@ class GoalConditionedTests(unittest.TestCase):
         rate = self.s.validate_config(c | dict(movement_action="posture_rates"))
         self.assertEqual(rate["movement_action"], "posture_rates")
         self.assertEqual(self.s.validate_config(rate), rate)
+        framed = self.s.validate_config(rate | dict(movement_frame="canonical_LF_v2"))
+        self.assertEqual(self.s.validate_config(framed), framed)
+        self.assertNotIn("movement_frame", rate)
+        for frame in (None, "canonical_RF", "physical", True):
+            with self.assertRaises(ValueError):
+                self.s.validate_config(rate | dict(movement_frame=frame))
         native = self.s.validate_config(dict(operation="native", mode="native_qual", movement_goals=[GOAL],
             native_control="positive", trace_world=0))
         self.assertEqual(self.s.validate_config(native), native)

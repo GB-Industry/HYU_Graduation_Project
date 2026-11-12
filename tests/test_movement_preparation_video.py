@@ -57,7 +57,8 @@ class MovementVideoTests(unittest.TestCase):
         self.evaluation = dict(complete=True, stats_adaptation=False, optimizer_updates=0,
             frozen_checkpoint=dict(state_sha256="e" * 64), goal_binding=self.spec,
             contracts=dict(model_abi=dict(family=worker.FAMILY, nq=32, nv=31, nu=25),
-                observation=dict(size=718, goal_schema=self.api.SCHEMA), action=dict(id=worker.ABI, interface="motor_rates"),
+                observation=dict(id=worker.OBSERVATION, size=718, goal_schema=self.api.SCHEMA),
+                action=dict(id=worker.ABI, interface="motor_rates"),
                 environment=dict(horizon_s=10., inner_period_s=.02)), arms={})
         self.arrays = {}
         for arm in video.ARMS:
@@ -86,7 +87,7 @@ class MovementVideoTests(unittest.TestCase):
                         movement_goal_sha256=sha, start_state_sha256=initial, source_preparation_valid=True,
                         match_signature=dict(start_state_sha256=initial, movement_goal_sha256=sha,
                             layout_geometry_id="geometry", physical_constraints_sha256="f" * 64),
-                        completed_horizon=True, actual_duration_s=10., physical_valid=True,
+                        done=True, completed_horizon=True, actual_duration_s=10., physical_valid=True,
                         task_success=arm != "zero", failure=0, operational_abort=False))
             self.evaluation["arms"][arm] = dict(metrics=rows, status=dict(complete=True), batch_statuses=statuses)
         self.write_inputs()
@@ -139,6 +140,17 @@ class MovementVideoTests(unittest.TestCase):
     def status(**changes):
         return dict(complete=True, status="HORIZON", actual_inner_steps=500, horizon_executed=True,
             cooperative_headroom_stop=False) | changes
+
+    def terminate(self, last, actual_duration, *, arm="ppo", local=1):
+        prefix = f"batch-01-{arm}_"
+        for field in v.FIELDS:
+            self.arrays[prefix + field][last:, local] = self.arrays[prefix + field][last, local]
+        self.arrays[prefix + "done"][last:, local] = True
+        self.arrays[prefix + "failure"][last:, local] = 13
+        row = self.evaluation["arms"][arm]["metrics"][2 + local]
+        row.update(done=True, actual_duration_s=actual_duration, failure=13,
+            completed_horizon=False, physical_valid=False, task_success=False)
+        return row
 
     def seal(self, identity, config):
         directory = self.account / identity
@@ -214,6 +226,94 @@ class MovementVideoTests(unittest.TestCase):
         for name in ("mj_step", "mj_step1", "mj_step2", "mj_forward", "mj_inverse", "mj_collision", "mj_contactForce"):
             getattr(self.mj, name).assert_not_called()
 
+    def test_canonical_policy_recording_displays_literal_physical_rf_states(self):
+        self.c["movement_frame"] = self.ec["movement_frame"] = self.spec["movement_frame"] = worker.CANONICAL_FRAME
+        self.spec["controller_abi"] = self.evaluation["contracts"]["action"]["id"] = worker.CANONICAL_ABI
+        self.evaluation["contracts"]["observation"]["id"] = worker.CANONICAL_OBSERVATION
+        for arm in video.ARMS:
+            prefix = f"batch-01-{arm}_"
+            self.arrays[prefix + "qpos"][:, 1, 7:] = np.arange(25) * .01
+            self.arrays[prefix + "qvel"][:, 1] = np.arange(31) * .02
+            self.arrays[prefix + "ctrl"][:, 1] = np.arange(25) * .03
+        self.write_inputs()
+        for name in ("_canonical", "_canonical_controller_fields", "_spec", "_control_sources", "_device", "_legacy"):
+            self.enterContext(patch.object(worker, name, side_effect=AssertionError("No reflection/inference/requalification: " + name)))
+        for interface in ("motor_rates", "posture_goals", "posture_rates"):
+            with self.subTest(interface=interface):
+                self.c["movement_action"] = self.ec["movement_action"] = interface
+                self.spec["action_interface"] = self.evaluation["contracts"]["action"]["interface"] = interface
+                panels, _, local, _ = video._panels(self.c, self.ec, self.evaluation, self.bank,
+                    self.account / self.trace_id / "traces.npz", 2, self.budget)
+                self.assertEqual(local, 1)
+                for panel in panels:
+                    self.assertEqual(panel["metrics"]["target_foot"], "RIGHT_FOOT")
+                    for field in v.FIELDS:
+                        np.testing.assert_array_equal(panel["arrays"][field],
+                            self.arrays[panel["trace_prefix"] + field][:, local])
+        self.write_inputs()
+        report = self.run_video()
+        self.assertEqual(report["recorded_policy_frame"], worker.CANONICAL_FRAME)
+        self.assertEqual(report["observation_id"], worker.CANONICAL_OBSERVATION)
+        self.assertEqual(report["controller_abi"], worker.CANONICAL_ABI)
+        self.assertEqual(report["display_state_frame"], "physical_world")
+        self.assertFalse(report["native_conformance_claimed"])
+        self.assertFalse(report["native_closed_loop_claimed"])
+        self.budget.charge.assert_not_called()
+        for panel, data in zip(report["panels"], self.data):
+            for field in v.FIELDS:
+                np.testing.assert_array_equal(getattr(data, field),
+                    self.arrays[panel["trace_prefix"] + field][panel["recorded_indices"][-1], 1])
+
+    def test_unknown_or_mixed_frame_abi_observation_declarations_fail_before_backend(self):
+        absent = (Ellipsis,) * 3
+        canonical = (worker.CANONICAL_FRAME,) * 3
+        old, new = worker.ABI, worker.CANONICAL_ABI
+        old_obs, new_obs = worker.OBSERVATION, worker.CANONICAL_OBSERVATION
+        cases = [
+            ("implicit canonical", absent, new, new, new_obs),
+            ("canonical old action", canonical, new, old, new_obs),
+            ("canonical old spec", canonical, old, new, new_obs),
+            ("canonical old pair", canonical, old, old, old_obs),
+            ("canonical old observation", canonical, new, new, old_obs),
+            ("canonical missing observation", canonical, new, new, None),
+            ("canonical unknown observation", canonical, new, new, "unknown_718"),
+            ("physical canonical observation", absent, old, old, new_obs),
+            ("physical missing observation", absent, old, old, None),
+            ("physical unknown pair", absent, "unknown_718", "unknown_718", old_obs),
+            ("canonical unknown pair", canonical, "unknown_718", "unknown_718", new_obs),
+            ("unknown frame", ("canonical_RF_v2",) * 3, new, new, new_obs),
+            ("explicit null frame", (None,) * 3, old, old, old_obs),
+            ("explicit physical frame", ("physical_world",) * 3, old, old, old_obs),
+            ("missing request frame", (Ellipsis, *canonical[1:]), new, new, new_obs),
+            ("missing producer frame", (canonical[0], Ellipsis, canonical[2]), new, new, new_obs),
+            ("missing spec frame", (*canonical[:2], Ellipsis), new, new, new_obs),
+        ]
+        for label, frames, spec_abi, action_abi, observation in cases:
+            with self.subTest(label=label):
+                c, ec, evaluation = deepcopy((self.c, self.ec, self.evaluation))
+                for metadata, frame in zip((c, ec, evaluation["goal_binding"]), frames):
+                    if frame is not Ellipsis:
+                        metadata["movement_frame"] = frame
+                evaluation["goal_binding"]["controller_abi"] = spec_abi
+                evaluation["contracts"]["action"]["id"] = action_abi
+                evaluation["contracts"]["observation"]["id"] = observation
+                with self.assertRaisesRegex(ValueError, "frame|ABI"):
+                    video._panels(c, ec, evaluation, self.bank,
+                        self.account / self.trace_id / "traces.npz", 2, self.budget)
+        self.mj.MjModel.from_xml_string.assert_not_called()
+        self.mj.Renderer.assert_not_called()
+        self.tools.assert_not_called()
+
+    def test_sealed_physical_recording_does_not_requalify_current_control_sources(self):
+        self.spec["controller_sources_sha256"] = {"historical-controller.py": "1" * 64}
+        self.write_inputs()
+        for name in ("_spec", "_control_sources", "_admission", "_constraints_sha256", "_device", "_legacy"):
+            self.enterContext(patch.object(worker, name, side_effect=AssertionError("No current-source qualification: " + name)))
+        panels, _, _, _ = video._panels(self.c, self.ec, self.evaluation, self.bank,
+            self.account / self.trace_id / "traces.npz", 2, self.budget)
+        self.assertEqual([panel["qualified"] for panel in panels], [False, True, True])
+        self.mj.MjModel.from_xml_string.assert_not_called()
+
     def test_non_catalog_uses_plain_arm_prefix(self):
         self.ec.pop("movement_goal_catalog")
         self.c.pop("movement_goal_catalog")
@@ -234,12 +334,7 @@ class MovementVideoTests(unittest.TestCase):
 
     def test_early_failed_world_honest_freeze_and_recorded_labels(self):
         first = 4
-        for field in v.FIELDS:
-            self.arrays["batch-01-ppo_" + field][first:, 1] = self.arrays["batch-01-ppo_" + field][first, 1]
-        self.arrays["batch-01-ppo_done"][first:, 1] = True
-        self.arrays["batch-01-ppo_failure"][first:, 1] = 13
-        self.evaluation["arms"]["ppo"]["metrics"][3].update(actual_duration_s=.08, failure=13,
-            completed_horizon=False, physical_valid=False, task_success=False)
+        self.terminate(first, .08)
         self.write_inputs()
         captured = []
         original = self.fake_frames
@@ -258,6 +353,141 @@ class MovementVideoTests(unittest.TestCase):
         self.assertIn("FROZEN FAILURE 13", headers[1])
         self.assertIn("A/E=1/1", headers[2])
 
+    def test_full_horizon_float32_duration_accumulation_is_not_the_tick_clock(self):
+        native = np.r_[np.float32(0), np.cumsum(np.full(5000, .002, np.float32))]
+        metric = np.repeat(native[::10, None], 2, axis=1)
+        self.assertAlmostEqual(float(metric[-1, 0]), 9.999640464782715)
+        for arm in video.ARMS:
+            for batch in range(2):
+                self.arrays[f"batch-{batch:02d}-{arm}_metric_duration_s"] = metric.copy()
+            for row in self.evaluation["arms"][arm]["metrics"]:
+                row["duration_s"] = float(metric[-1, 0])
+        self.write_inputs()
+        report = self.run_video()
+        self.assertEqual([p["recorded_task_success"] for p in report["panels"]], [False, True, True])
+        for panel in report["panels"]:
+            self.assertEqual(panel["metrics"]["actual_duration_s"], 10.)
+            self.assertEqual(panel["metrics"]["duration_s"], float(metric[-1, 0]))
+            self.assertEqual(panel["terminal_index"], 500)
+            self.assertEqual(panel["sample_time_s"][-1], 9.96)
+
+    def test_accumulated_duration_drift_without_metric_trace_is_display_only(self):
+        for trial in self.evaluation["arms"].values():
+            for row in trial["metrics"]:
+                row["duration_s"] = 9.999640464782715
+        self.write_inputs()
+        report = self.run_video()
+        self.assertEqual([p["recorded_task_success"] for p in report["panels"]], [False, True, True])
+
+    def test_subsample_terminal_tick_keeps_literal_sample_time_state_and_freeze(self):
+        row = self.terminate(15, float(np.float32(.286)))
+        metric = np.minimum(np.arange(501)[:, None] * .02, [10., row["actual_duration_s"]]).astype(np.float32)
+        self.arrays["batch-01-ppo_metric_duration_s"] = metric
+        row["duration_s"] = float(metric[-1, 1])
+        literal = {field: self.arrays["batch-01-ppo_" + field][:, 1].copy() for field in v.FIELDS}
+        self.write_inputs()
+        captured = []
+        def capture(mj, panels, camera, cursors, budget):
+            captured.extend(panels)
+            return self.fake_frames(mj, panels, camera, cursors, budget)
+        self.frames.side_effect = capture
+        report = self.run_video()
+        panel = report["panels"][2]
+        self.assertFalse(panel["recorded_task_success"])
+        self.assertEqual(panel["terminal_index"], 15)
+        self.assertEqual(panel["sample_time_s"][-1], .3)
+        self.assertEqual(panel["recorded_indices"][-1], 15)
+        headers = video._headers(captured[2], 9., 15)
+        self.assertIn("sample=0.300s", headers[1])
+        self.assertIn("FROZEN FAILURE 13 end=0.286s", headers[1])
+        np.testing.assert_array_equal(v._past_indices(captured[2]["arrays"]["time_s"],
+            [row["actual_duration_s"], np.nextafter(.3, 0.), .3]), [14, 14, 15])
+        for field, value in literal.items():
+            np.testing.assert_array_equal(captured[2]["arrays"][field], value)
+
+    def test_subsample_failure_in_unselected_world_is_validated_without_promoting_it(self):
+        self.terminate(15, .2840000092983246, arm="zero", local=0)
+        self.write_inputs()
+        report = self.run_video()
+        self.assertEqual(report["panels"][0]["terminal_index"], 500)
+        failed = self.evaluation["arms"]["zero"]["metrics"][2]
+        self.assertFalse(failed["physical_valid"])
+        self.assertFalse(failed["task_success"])
+        self.assertEqual(failed["actual_duration_s"], .2840000092983246)
+
+    def test_terminal_duration_must_be_a_native_tick_in_its_own_sample_interval(self):
+        row = self.terminate(15, .286)
+        for duration in (.28, float(np.float32(.28)), .278, .302, .285, 9., -1., float("nan"), float("inf"), True, None):
+            with self.subTest(duration=duration):
+                row["actual_duration_s"] = duration
+                self.write_inputs()
+                self.invalid_before_backend("status/duration")
+        for duration in (.282, .284, .286, .298, .3):
+            with self.subTest(valid=duration):
+                row["actual_duration_s"] = duration
+                self.write_inputs()
+                panels, _, _, _ = video._panels(self.c, self.ec, self.evaluation, self.bank,
+                    self.account / self.trace_id / "traces.npz", 2, self.budget)
+                self.assertFalse(panels[2]["qualified"])
+                self.assertEqual(panels[2]["arrays"]["time_s"][15], .3)
+        self.mj.MjModel.from_xml_string.assert_not_called()
+
+    def test_subsample_terminal_row_done_failure_and_completed_flags_must_match(self):
+        row = self.terminate(15, .286)
+        for key, value in (("done", False), ("done", 1), ("failure", 0), ("failure", True),
+                ("completed_horizon", True), ("completed_horizon", 0)):
+            original = row[key]
+            with self.subTest(key=key, value=value):
+                row[key] = value
+                self.write_inputs()
+                self.invalid_before_backend("status/duration")
+            row[key] = original
+
+    def test_failure_inside_final_sample_is_not_a_completed_horizon(self):
+        self.terminate(500, 9.986)
+        self.write_inputs()
+        report = self.run_video()
+        panel = report["panels"][2]
+        self.assertEqual(panel["terminal_index"], 500)
+        self.assertFalse(panel["metrics"]["completed_horizon"])
+        self.assertFalse(panel["recorded_task_success"])
+
+    def test_nonterminal_cooperative_end_cannot_claim_a_subsample_clock(self):
+        prefix = "batch-01-ppo_"
+        for key in tuple(self.arrays):
+            if key.startswith(prefix):
+                self.arrays[key] = self.arrays[key][:16]
+        trial = self.evaluation["arms"]["ppo"]
+        trial["batch_statuses"][1] = self.status(batch=1, actual_inner_steps=15,
+            horizon_executed=False, cooperative_headroom_stop=True, status="COOPERATIVE_STOP")
+        for row in trial["metrics"][2:]:
+            row.update(done=False, actual_duration_s=.3, completed_horizon=False, physical_valid=False, task_success=False)
+        trial["metrics"][3]["actual_duration_s"] = .286
+        self.write_inputs()
+        self.invalid_before_backend("status/duration")
+
+    def test_accumulated_and_recorded_metric_durations_reject_gross_mismatches(self):
+        row = self.evaluation["arms"]["ppo"]["metrics"][3]
+        for duration in (9., 9.998, None, float("nan"), -1., True):
+            with self.subTest(row_duration=duration):
+                row["duration_s"] = duration
+                self.write_inputs()
+                self.invalid_before_backend("accumulated duration")
+        row["duration_s"] = 10.
+        for metric in (np.zeros((501, 2)), np.zeros((501, 1)), np.full((501, 2), np.nan),
+                np.full((501, 2), -1.), np.ones((501, 2), bool),
+                np.minimum(np.arange(501)[:, None] * .02, [10., 9.998])):
+            with self.subTest(metric_shape=metric.shape, metric_dtype=metric.dtype):
+                self.arrays["batch-01-ppo_metric_duration_s"] = metric
+                self.write_inputs()
+                self.invalid_before_backend("metric duration")
+
+    def test_metric_duration_must_match_row_even_within_accumulator_allowance(self):
+        self.evaluation["arms"]["ppo"]["metrics"][3]["duration_s"] = 9.999640464782715
+        self.arrays["batch-01-ppo_metric_duration_s"] = np.repeat(np.arange(501)[:, None] * .02, 2, axis=1)
+        self.write_inputs()
+        self.invalid_before_backend("metric duration")
+
     def test_short_cooperative_trace_and_missing_contacts_stay_unmeasured(self):
         for arm in video.ARMS:
             prefix = f"batch-01-{arm}_"
@@ -270,7 +500,7 @@ class MovementVideoTests(unittest.TestCase):
             trial["batch_statuses"][1] = self.status(batch=1, actual_inner_steps=0,
                 horizon_executed=False, cooperative_headroom_stop=True, status="COOPERATIVE_STOP")
             for row in trial["metrics"][2:]:
-                row.update(actual_duration_s=0., completed_horizon=False, physical_valid=False, task_success=False)
+                row.update(done=False, actual_duration_s=0., completed_horizon=False, physical_valid=False, task_success=False)
         self.write_inputs()
         captured = []
         self.frames.side_effect = lambda mj, panels, camera, cursors, budget: (captured.extend(panels) or iter([None] * 300))

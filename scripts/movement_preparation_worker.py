@@ -21,6 +21,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = ROOT / "configs/macro2_movement_scenarios_v1.json"
 ABI, FAMILY = "movement_preparation_motor_v1", "movement_preparation_policy_v1"
+OBSERVATION = "movement_preparation_observation_v1"
+CANONICAL_FRAME = "canonical_LF_v2"
+CANONICAL_ABI = "movement_preparation_canonical_lf_motor_v2"
+CANONICAL_OBSERVATION = "movement_preparation_canonical_lf_observation_v2"
+PHYSICAL_CONTROLLER_FIELDS = dict(id=ABI, revision=1,
+    actor_to_world="identity_hinge_rates_or_signed_world_primitive_no_foot_side_transform",
+    command_frame="physical_world_no_supportward_requirement")
 QUALIFICATION_SCHEMA = "movement_preparation_qualification_v1"
 OPERATIONS = dict(validate="gpu_validate", train="gpu_train", evaluate="gpu_eval")
 POSITIVE_CONTROLLER = dict(id="movement_preparation_measured_geometry_v2", revision=2,
@@ -44,6 +51,7 @@ PERTURBATION = dict(kind="motor_only_waist_pulse", start_s=2., end_s=2.1,
     capacity_fraction=.05, recovery_ready_s=.5)
 CONTROL_SOURCES = ("scripts/movement_preparation_worker.py", "scripts/long_stage2_worker.py", "scripts/stage2_worker.py",
     "src/boulder_v1/gpu_movement_preparation_env.py", "src/boulder_v1/movement_preparation.py",
+    "src/boulder_v1/gpu_canonical_movement_env.py", "src/boulder_v1/movement_symmetry.py",
     "src/boulder_v1/gpu_bilateral_shift_env_v2.py", "src/boulder_v1/gpu_weight_shift_env.py",
     "src/boulder_v1/gpu_stance_env.py", "src/boulder_v1/gpu_env.py", "src/boulder_v1/gpu_support.py",
     "src/boulder_v1/weight_shift_posture.py", "src/boulder_v1/runtime.py",
@@ -72,10 +80,73 @@ def _device():
     import jax.numpy as jp
     from boulder_v1 import gpu_learning as g
     from boulder_v1.gpu_movement_preparation_env import GpuMovementPreparationEnv
+    from boulder_v1.gpu_canonical_movement_env import GpuCanonicalMovementEnv, reflect_action
     from boulder_v1.bilateral_layout import make_fixture
     from boulder_v1.weight_shift_posture import weight_shift_requests, _root_rotation
     return SimpleNamespace(jax=jax, jp=jp, g=g, Env=GpuMovementPreparationEnv,
+        CanonicalEnv=GpuCanonicalMovementEnv, reflect_action=reflect_action,
         fixture=make_fixture, mapper=weight_shift_requests, rotation=_root_rotation)
+
+
+def _canonical(c):
+    if "movement_frame" not in c:
+        return False
+    if c["movement_frame"] != CANONICAL_FRAME:
+        raise ValueError("Only explicit movement_frame='canonical_LF_v2' is supported")
+    if c.get("operation") not in OPERATIONS:
+        raise NotImplementedError("Canonical movement frame supports GPU validate/train/evaluate only; Native/export are unsupported")
+    return True
+
+
+def _canonical_controller_fields(interface):
+    return dict(id=CANONICAL_ABI, revision=2, canonical_input="LF",
+        actor_to_world=("LF_identity_RF_left_right_motor_permutation_roll_yaw_negated_support_scalar_unchanged"
+            if interface == "motor_rates" else
+            "LF_identity_RF_negate_channel_0_signed_world_X_channels_1_2_unchanged_3_26_ignored"),
+        command_frame="canonical_LF_actor_to_physical_world_once", source_observation_version=OBSERVATION,
+        observation_reflection=dict(canonical_target="LF", apply_when="physical_goal_target_foot_RF",
+            target_foot_source="goal_prefix_17_19_for_observations_State.moving_eq_3_for_actions",
+            source_observation_version=OBSERVATION, reflected_goal=[0, 47], prefix_unchanged=[47, 83], reflected_suffix=[83, 718],
+            polar_Mxyz=[-1, 1, 1], axial_minus_Mxyz=[1, -1, -1], root_quaternion="raw_qpos_wxyz_to_w_x_minus_y_minus_z",
+            goal_frame="M_F_body_D_using_actual_qpos_root_rotation_and_world_least_aligned_axis",
+            goal_frame_D_world_axis_X=[-1, 1, 1], goal_frame_D_other_world_axes=[1, -1, 1],
+            normalization="reflect_raw_observation_before_policy_normalization",
+            physical_state_unchanged=True, physical_action_history=True))
+
+
+def _canonical_source_contract(target, source):
+    """Allow only the audited physical-718/posture_rates -> canonical-LF ABI delta."""
+    expected = _canonical_controller_fields("posture_rates")
+    try:
+        _legacy()._digest(target)
+        _legacy()._digest(source)
+        for contract, obs_id, action_id, fields in ((target, CANONICAL_OBSERVATION, CANONICAL_ABI, expected),
+                (source, OBSERVATION, ABI, PHYSICAL_CONTROLLER_FIELDS)):
+            controller = contract["environment"]["controller"]
+            identity = dict(family=contract["model_abi"]["family"], observation_id=contract["observation"]["id"],
+                observation_size=contract["observation"]["size"], action_id=contract["action"]["id"],
+                interface=contract["action"]["interface"], action_size=contract["action"]["size"], active=contract["action"]["active_actions"])
+            required = dict(family=FAMILY, observation_id=obs_id, observation_size=718,
+                action_id=action_id, interface="posture_rates", action_size=26, active=3)
+            controller_fields = dict(fields, action_interface="posture_rates", active_actions=3)
+            if (_legacy()._digest(identity) != _legacy()._digest(required)
+                    or _legacy()._digest({key: controller.get(key) for key in controller_fields}) != _legacy()._digest(controller_fields)):
+                raise ValueError("Variant=2 requires known physical 718 posture_rates -> canonical LF contracts")
+        added = ("canonical_input", "source_observation_version", "observation_reflection")
+        if (any(key in source["environment"]["controller"] for key in added)
+                or any(key.startswith("canonical") for key in source["environment"]["controller"])):
+            raise ValueError("Variant=2 source must be noncanonical")
+        comparable = deepcopy(target)
+        comparable["observation"]["id"], comparable["action"]["id"] = OBSERVATION, ABI
+        controller = comparable["environment"]["controller"]
+        controller.update(PHYSICAL_CONTROLLER_FIELDS)
+        for key in added:
+            del controller[key]
+        if _legacy()._digest(comparable) != _legacy()._digest(source):
+            raise ValueError("Variant=2 permits only the exact canonical ABI field allowlist; physical contracts differ")
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Malformed canonical initialization contracts") from error
+    return deepcopy(source)
 
 
 def _catalog(c):
@@ -90,6 +161,7 @@ def _catalog(c):
 
 
 def _spec(c, bank):
+    canonical = _canonical(c)
     legacy, api = _legacy(), _goals()
     if PERTURBATION != api.PERTURBATION:
         raise ValueError("Movement perturbation source protocol drift")
@@ -115,6 +187,9 @@ def _spec(c, bank):
             goal_rate_scales_per_s=[.025, -.5, .01], rate_horizon_s=.2,
             feedback=deepcopy(legacy.POSITIVE_CONTROL_POLICY),
             direction_gate=False, trajectory_labels=False, teacher_targets=False)
+    if canonical:
+        positive["action_reflection"] = dict(frame=CANONICAL_FRAME, apply_when="physical_State.moving_eq_3",
+            physical_to_actor=_canonical_controller_fields(interface)["actor_to_world"], applications=1)
     if type(c.get("perturb", False)) is not bool:
         raise ValueError("Movement perturb must be boolean")
     perturbation = dict(PERTURBATION, enabled=c.get("perturb", False))
@@ -141,17 +216,20 @@ def _spec(c, bank):
     source = {key: bank[key] for key in ("layout", "fixture_metadata", "model_xml_sha256",
                                         "physical_parameters", "controller", "starts")}
     # Qualification binds coverage; returned goals retain exact execution order.
-    return goals, dict(schema=QUALIFICATION_SCHEMA, goal_schema=api.SCHEMA,
+    spec = dict(schema=QUALIFICATION_SCHEMA, goal_schema=api.SCHEMA,
         movement_goal_sha256=sorted({api.goal_id(goal) for goal in coverage}), seed=c["seed"],
         perturb=c.get("perturb", False),
         perturbation=perturbation, physical_constraints_sha256=constraints_sha,
         controller_sources_sha256=control_sources,
-        action_interface=interface, observation_size=718, controller_abi=ABI,
+        action_interface=interface, observation_size=718, controller_abi=CANONICAL_ABI if canonical else ABI,
         source_geometry_sha256=legacy._digest(source), geometry_id=bank["layout"]["geometry_id"],
         goal_requirements={api.goal_id(goal): dict(objective=goal["objective"], target_foot=goal["target_foot"],
             stable_window_s=goal["stable_window_s"]) for goal in coverage},
         source_controller=deepcopy(bank["controller"]), positive_controller=positive,
         scenario_config_sha256=legacy._sha(SCENARIOS))
+    if canonical:
+        spec["movement_frame"] = CANONICAL_FRAME
+    return goals, spec
 
 
 def _admission(c, bank, supervisor, spec):
@@ -169,6 +247,9 @@ def _admission(c, bank, supervisor, spec):
 
 
 def _checkpoint(c, supervisor, spec):
+    canonical = _canonical(c)
+    if spec["controller_abi"] != (CANONICAL_ABI if canonical else ABI):
+        raise ValueError("Checkpoint frame must match the explicit movement frame")
     legacy = _legacy()
     frozen = legacy._checkpoint(c, supervisor)
     job = supervisor.get(c["checkpoint_job"])
@@ -176,7 +257,13 @@ def _checkpoint(c, supervisor, spec):
     manifest = legacy._read(path / "manifest.json")
     contract, cfg = manifest.get("contracts", {}), manifest.get("config", {})
     obs, action = contract.get("observation", {}), contract.get("action", {})
+    initialization = c.get("variant", 0) == 2
+    if initialization and (c.get("operation") != "train" or not _canonical(c) or spec["action_interface"] != "posture_rates"):
+        raise ValueError("Variant=2 requires explicit canonical LF posture_rates training initialization")
+    expected_abi = ABI if initialization else spec["controller_abi"]
+    expected_obs = CANONICAL_OBSERVATION if expected_abi == CANONICAL_ABI else OBSERVATION
     if (contract.get("model_abi", {}).get("family") != FAMILY or obs.get("size") != 718
+            or obs.get("id") != expected_obs or action.get("id") != expected_abi
             or obs.get("goal_schema") != spec["goal_schema"]
             or obs.get("scenario_config_sha256") != spec["scenario_config_sha256"]
             or action.get("interface") != spec["action_interface"] or action.get("size") != 26
@@ -184,22 +271,43 @@ def _checkpoint(c, supervisor, spec):
             or cfg.get("mode") != "scratch" or cfg.get("active_actions") != action["active_actions"]
             or manifest.get("curriculum", {}).get("teacher_free") is not True):
         raise ValueError("Require an exact new 718-feature teacher-free checkpoint; no 671/715 reinterpretation")
+    if initialization:
+        projected = deepcopy(contract)
+        projected["observation"]["id"], projected["action"]["id"] = CANONICAL_OBSERVATION, CANONICAL_ABI
+        projected["environment"]["controller"].update(_canonical_controller_fields("posture_rates"))
+        _canonical_source_contract(projected, contract)
+    elif expected_abi == CANONICAL_ABI:
+        controller = contract.get("environment", {}).get("controller", {})
+        fields = _canonical_controller_fields(spec["action_interface"])
+        if legacy._digest({key: controller.get(key) for key in fields}) != legacy._digest(fields):
+            raise ValueError("Canonical checkpoint controller/reflection contract mismatch")
+    elif contract.get("environment", {}).get("controller", {}).get("canonical_input") is not None:
+        raise ValueError("Physical checkpoint cannot declare canonical input")
     if cfg not in (_ppo_profile(action["active_actions"]), _ppo_profile(action["active_actions"], exploration=True)):
         raise ValueError("Require an exact known movement PPO baseline/exploration profile")
     return path, frozen, manifest
 
 
 def binding(env, spec):
-    if (env.observation_size != 718 or env.contracts["abi"] != ABI
+    canonical = spec.get("movement_frame") == CANONICAL_FRAME
+    controller = env.contracts["controller"]
+    if (env.observation_size != 718 or env.contracts["abi"] != spec["controller_abi"]
+            or env.contracts["observation_version"] != (CANONICAL_OBSERVATION if canonical else OBSERVATION)
+            or controller.get("id") != spec["controller_abi"]
+            or (not canonical and controller.get("canonical_input") is not None)
             or env.active_actions != (26 if spec["action_interface"] == "motor_rates" else 3)
             or env.identity["model_xml_sha256"] != env.bank["model_xml_sha256"]):
         raise ValueError("Movement environment/controller/718 ABI mismatch")
+    if canonical:
+        fields = _canonical_controller_fields(spec["action_interface"])
+        if _legacy()._digest({key: controller.get(key) for key in fields}) != _legacy()._digest(fields):
+            raise ValueError("Canonical environment controller/reflection contract mismatch")
     return dict(model_abi=dict(family=FAMILY, nq=32, nv=31, nu=25,
             physical_parameters=env.bank["physical_parameters"]),
         observation=dict(id=env.contracts["observation_version"], size=718,
             layout=env.contracts["observation_layout"], goal_schema=spec["goal_schema"],
             scenario_config_sha256=spec["scenario_config_sha256"]),
-        action=dict(id=ABI, interface=spec["action_interface"], size=26, active_actions=env.active_actions), profile="baseline",
+        action=dict(id=env.contracts["abi"], interface=spec["action_interface"], size=26, active_actions=env.active_actions), profile="baseline",
         environment=dict(controller=deepcopy(env.contracts["controller"]),
             layout_family_contract_sha256=_legacy()._digest(_legacy()._curriculum().contract()),
               bank_controller=deepcopy(env.bank["controller"]), reward_spec=deepcopy(env.contracts.get("reward_spec", env.reward_spec)),
@@ -209,7 +317,7 @@ def binding(env, spec):
             episode_geometry_binding="strict_V2_factory_plus_goal_qualification_history"))
 
 
-def _positive(b, env, initial):
+def _physical_positive(b, env, initial):
     """Independent geometry/feedback proposal, never a teacher or feasibility certificate."""
     xp, a = b.jp, env.goal_arrays
     feedback = POSITIVE_CONTROLLER["feedback"]
@@ -249,6 +357,18 @@ def _positive(b, env, initial):
             action_scale=env.weight_shift_action_scale, xp=xp)
         intent = xp.clip((state.support_fraction-gated_fraction)/(.5*.2), -.5, .5)
         return xp.concatenate((mapped.motor_requests, intent[:, None]), axis=1)
+    return policy
+
+
+def _positive(b, env, initial):
+    physical = _physical_positive(b, env, initial)
+    if env.contracts["abi"] != CANONICAL_ABI:
+        return physical
+    def policy(state):
+        action = physical(state)
+        mirrored = (b.reflect_action(action, env._canonical_motor_names, xp=b.jp)
+            if env.action_interface == "motor_rates" else b.jp.concatenate((-action[:, :1], action[:, 1:]), axis=1))
+        return b.jp.where((state.moving == 3)[:, None], mirrored, action)
     return policy
 
 
@@ -390,7 +510,8 @@ def _trials(b, env, c, budget, output, policies, *, batch=None):
 
 
 def _environment(b, c, bank, goals, spec, qualification):
-    env = b.Env(c["nworld"], bank, goals=goals, action_interface=spec["action_interface"], split="all",
+    owner = b.CanonicalEnv if spec.get("movement_frame") == CANONICAL_FRAME else b.Env
+    env = owner(c["nworld"], bank, goals=goals, action_interface=spec["action_interface"], split="all",
         fixture=c["fixture"], horizon_s=10., seed=c["seed"], perturb=c.get("perturb", False),
         decimation=10, factory=partial(b.fixture, bank), reward_scale=.02, train_only=c["operation"] == "train")
     if _constraints_sha256(env) != spec["physical_constraints_sha256"]:
@@ -503,7 +624,7 @@ def _qualification(spec, bank, trials, controller, require_gate=False):
     gate = bool(evidence) and all(row["qualified"] for row in evidence) and all(
         arm in trials and trials[arm]["status"].get("horizon_executed") is True
         and not trials[arm]["status"].get("cooperative_headroom_stop", True) for arm in ("zero", "positive"))
-    if (controller.get("id") != ABI or controller.get("action_interface") != spec["action_interface"]
+    if (controller.get("id") != spec["controller_abi"] or controller.get("action_interface") != spec["action_interface"]
             or require_gate and not gate):
         raise ValueError("Movement qualification lacks actual matched source/goal/controller evidence")
     return dict(binding=deepcopy(spec), controller=deepcopy(controller), trials=trials,
@@ -529,20 +650,26 @@ def _exposed_geometry(manifest, bank):
 
 def _learner(b, c, contract, checkpoint):
     """Exact resume or explicit same-contract parameter initialization, never BC."""
+    if (contract["action"]["id"] == CANONICAL_ABI) != _canonical(c):
+        raise ValueError("Learner contract must match the explicit canonical movement frame")
     variant = c.get("variant", 0)
-    if type(variant) is not int or variant not in (0, 1):
-        raise ValueError("Movement learner supports only exact resume or variant=1 initialization")
+    if type(variant) is not int or variant not in (0, 1, 2):
+        raise ValueError("Movement learner supports only exact resume or explicit parameter initialization")
+    if variant == 2 and (c.get("operation") != "train" or not _canonical(c)
+            or contract["action"]["interface"] != "posture_rates" or checkpoint is None):
+        raise ValueError("Variant=2 requires a physical posture_rates checkpoint and explicit canonical LF target")
     active = contract["action"]["active_actions"]
     if (contract["observation"]["size"] != 718 or contract["model_abi"]["family"] != FAMILY
             or contract["action"]["size"] != 26):
         raise ValueError("Parameter initialization/resume requires the exact 718-feature movement ABI")
-    cfg = b.g.PPOConfig(**_ppo_profile(active, exploration=variant == 1))
+    cfg = b.g.PPOConfig(**_ppo_profile(active, exploration=variant in (1, 2)))
     history = dict(teacher_free=True, stage=FAMILY, qualification_history=[], trained_geometry_ids=[], jobs=[])
     if checkpoint is None:
         return b.g.init_learner(718, seed=c["seed"], config=cfg), cfg, history
-    old, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
+    expected_contract = (_canonical_source_contract(contract, checkpoint[2]["contracts"]) if variant == 2 else contract)
+    old, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=expected_contract)
     declared = manifest.get("config", {})
-    if (manifest != checkpoint[2] or manifest.get("contracts") != contract
+    if (manifest != checkpoint[2] or manifest.get("contracts") != expected_contract
             or declared not in (_ppo_profile(active), _ppo_profile(active, exploration=True))
             or restored != b.g.PPOConfig(**declared)
             or any(int(getattr(old, name)) for name in old._fields if name.startswith("bc_"))
@@ -563,6 +690,8 @@ def _learner(b, c, contract, checkpoint):
                 for value in b.jax.tree.leaves(learner))):
         raise ValueError("Nonfinite or changed parameter-initialization statistics/state")
     observations = np.linspace(-1., 1., 8*718, dtype=np.float32).reshape(8, 718)
+    if variant == 2:
+        observations[:, 17:19] = [1., 0.]
     before = np.asarray(b.g.infer(old, b.jp.asarray(observations), config=restored))
     after = np.asarray(b.g.infer(learner, b.jp.asarray(observations), config=cfg))
     if (before.shape != (8, 26) or after.shape != before.shape or not np.isfinite(before).all()
@@ -580,6 +709,10 @@ def _learner(b, c, contract, checkpoint):
         actor_parameters_and_stats_exact=True, deterministic_actor_mean_preserved=True,
         deterministic_action_probe=dict(shape=[8, 718], bounds=[-1., 1.],
             observations_sha256=_legacy()._digest(observations.tolist()), exact_equal=True))
+    if variant == 2:
+        history["parameter_initialization"].update(frame_from="physical_world", frame_to=CANONICAL_FRAME,
+            preservation_scope="LF_raw_full_718_observations_and_LF_actions_only_RF_uses_canonical_reflection")
+        history["parameter_initialization"]["deterministic_action_probe"]["frame"] = "LF_raw_full_718"
     return learner, cfg, history
 
 
@@ -643,12 +776,13 @@ def _train(b, env, c, budget, output, contract, qualification, checkpoint):
 
 def run(c, budget, output, supervisor):
     """Supervised validate/train/evaluate only; no authority or halt mutation."""
+    canonical = _canonical(c)
     operation = c.get("operation")
     if operation not in OPERATIONS:
         raise NotImplementedError("New 718 movement ABI requires dedicated Native/export/select/video adapters; never reinterpret 671")
     variant = c.get("variant", 0)
     if (c.get("mode") != OPERATIONS[operation] or type(variant) is not int
-            or variant not in ((0, 1) if operation == "train" else (0,))
+            or variant not in ((0, 1, 2) if operation == "train" else (0,))
             or c.get("action_scale", 1.) != 1. or c.get("reward_variant", "rest") != "rest"):
         raise ValueError("Movement operation/mode mismatch or forbidden parameter transfer")
     budget.check()
@@ -658,6 +792,8 @@ def run(c, budget, output, supervisor):
         raise ValueError("Movement supports only model_variant='goal_relative'; select the new interface with movement_action")
     if operation == "train" and c.get("phase") != "anchor":
         raise NotImplementedError("Movement training expansion is not implemented; only anchor phase is supported")
+    if variant == 2 and (not canonical or c.get("movement_action") != "posture_rates" or c.get("checkpoint_job") is None):
+        raise ValueError("Variant=2 requires a physical posture_rates checkpoint and explicit canonical LF target")
     legacy, output = _legacy(), Path(output)
     bank = legacy.load_bank(c, supervisor, validated=operation != "validate")
     goals, spec = _spec(c, bank)
