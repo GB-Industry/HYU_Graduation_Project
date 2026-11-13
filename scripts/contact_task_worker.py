@@ -99,22 +99,63 @@ def _device():
 
 
 def _producer(supervisor, identity, modes, names=()):
+    from scripts.stage1_campaign import HardViolation, checked, read_json
+
     if not isinstance(identity, str) or not identity:
         raise ValueError("An explicit same-account producer is required")
     job = supervisor.get(identity)
     directory = Path(job["output"])
-    if (job["id"] != identity or job["state"] != "succeeded" or job["config"]["mode"] not in modes
-            or directory != Path(supervisor.directory)/identity or directory != directory.resolve()):
+    if job["id"] != identity or job["state"] != "succeeded" or job["config"]["mode"] not in modes:
         raise ValueError("Require a succeeded sealed same-account producer")
-    supervisor.integrity(job)
-    for name in names:
+    if directory != Path(supervisor.directory)/identity or directory != directory.resolve():
+        raise HardViolation("Aliased or cross-account producer output")
+    checked(directory, directory=True)
+    details = job.get("details", {})
+    if any(owner.get(key) for owner in (job, details) for key in ("hard_limit", "watchdog_stop", "resource_violation", "hard_stop")):
+        raise HardViolation("A hard-stopped producer cannot supply sealed inputs")
+    sources = job.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        raise HardViolation("Producer captured source inventory is missing")
+    fingerprint = hashlib.sha256(json.dumps(dict(config=job["config"], sources=sources), sort_keys=True).encode()).hexdigest()
+    if job.get("fingerprint") != fingerprint:
+        raise HardViolation("Producer source/config fingerprint mismatch")
+    # integrity(job) is a LIVE output guard, not a sealed-parent validator. In
+    # particular, the launcher legitimately adds supervisor.json after sealing.
+    required = tuple(dict.fromkeys((*names, "source.zip", "sourcezip.json", "result.json")))
+    for name in required:
         path = directory/name
-        if Path(name).is_absolute() or ".." in Path(name).parts or path != path.resolve():
-            raise ValueError("Noncanonical producer artifact")
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or job.get("details", {}).get("files", {}).get(name) != _sha(path)):
-            raise ValueError("Missing, changed or unsealed producer artifact: "+name)
+        if (Path(name).is_absolute() or str(Path(name)) != name or ".." in Path(name).parts
+                or path != path.resolve() or not path.is_relative_to(directory)):
+            raise HardViolation("Noncanonical producer artifact: "+name)
+        digest = details.get("files", {}).get(name)
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            raise HardViolation("Missing or unsealed producer artifact: "+name)
+        try:
+            info = checked(path)
+            actual = _sha(path)
+            after = checked(path)
+        except OSError as exc:
+            raise HardViolation("Producer artifact unavailable: "+name) from exc
+        fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if actual != digest or any(getattr(info, field) != getattr(after, field) for field in fields):
+            raise HardViolation("Changed producer artifact or file identity: "+name)
+    try:
+        archive = read_json(directory/"sourcezip.json")
+        result = read_json(directory/"result.json")
+    except (OSError, ValueError, TypeError) as exc:
+        raise HardViolation("Invalid sealed producer source/result JSON receipt") from exc
+    if (not isinstance(archive, dict) or archive.get("schema") != "long_stage2_sourcezip_v1" or archive.get("sources") != sources
+            or archive.get("sha256") != details["files"]["source.zip"]):
+        raise HardViolation("Producer captured source archive/manifest binding mismatch")
+    if (not isinstance(result, dict) or result.get("schema") != "stage1_result_v1" or result.get("complete") is not True
+            or "actual_resources" not in result
+            or "actual_resources" in details and result["actual_resources"] != details["actual_resources"]):
+        raise HardViolation("Producer success result is not the sealed complete receipt")
+    actual = result["actual_resources"]
+    counters = {"episodes", "evaluation", "teacher", "policy_decisions", "native_intervals", "optimizer_updates"}
+    if (not isinstance(actual, dict) or set(actual) != counters or any(type(value) is not int or value < 0 for value in actual.values())
+            or "quota" in job and any(actual[key] > job["quota"][key] for key in counters)):
+        raise HardViolation("Producer result resource receipt is invalid")
     return job
 
 

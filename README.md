@@ -4,6 +4,22 @@
 
 ## Macro 2 Status
 
+### Task-Driven Support Redesign
+
+The [task-driven support result](docs/verification/macro2-task-driven-support-results.md)
+replaces universal foot release with explicit rest, hand-movement and foot-movement
+contact requirements and real destinations. A more extended, narrower-foot support
+candidate is separate from the preserved compact resting benchmark.
+
+Two eight-hold candidate banks passed static admission with three starts each,
+using 35 geometric/static optimizer calls. **No new PPO or GPU physics ran.** The
+first Native qualification attempt triggered an integrity stop because the adapter
+incorrectly applied a live-output guard to a sealed parent's legitimate supervisor
+receipt. The adapter is fixed offline, but the account remains halted after 87.78
+charged seconds. Camera export is implemented but was not rendered/pixel-verified.
+Dynamic support/edging, learning, generalization and conformance remain unverified;
+historical evidence, sticky stops and frozen Macro 1 are unchanged.
+
 ### Goal-Conditioned Stage 2 Campaign
 
 The [goal-conditioned campaign report](docs/verification/macro2-goal-conditioned-campaign.md)

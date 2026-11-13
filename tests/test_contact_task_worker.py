@@ -1,4 +1,6 @@
-"""Fake-source/NumPy owners only. No engine, device, account, SQL or subprocess.
+"""Fake-source/NumPy owners plus fenced /tmp/opencode receipt-lifecycle tests.
+
+No real campaign/account, worker, engine, device, optimizer or subprocess.
 
 Run: .venv/bin/python -B tests/test_contact_task_worker.py
 """
@@ -7,6 +9,7 @@ from collections import namedtuple
 from copy import deepcopy
 import json
 import io
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,6 +17,7 @@ import tempfile
 from types import SimpleNamespace as S, ModuleType
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 import numpy as np
 
@@ -21,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import contact_task_worker as w
 from scripts import run_contact_task_campaign as runner
+from scripts.stage1_campaign import HardViolation
 
 IMPORT = builtins.__import__
 
@@ -60,6 +65,23 @@ def numeric_checkpoint(path, contract, history=None, *, bc_attempts=0, weight=0.
         arrays={name: dict(shape=list(value.shape), dtype=str(value.dtype)) for name, value in arrays.items()})
     w._write(path/"manifest.json", manifest)
     return manifest
+
+
+def sealed_receipts(job):
+    """Synthetic closeout receipts; source text is archived, never imported."""
+    directory = Path(job["output"])
+    sources = job.setdefault("sources", {"synthetic.py": w.hashlib.sha256(b"# inert synthetic source\n").hexdigest()})
+    with zipfile.ZipFile(directory/"source.zip", "x") as archive:
+        for name, expected in sources.items():
+            data = (ROOT/name).read_bytes() if (ROOT/name).is_file() else b"# inert synthetic source\n"
+            assert w.hashlib.sha256(data).hexdigest() == expected
+            archive.writestr(name, data)
+    w._write(directory/"sourcezip.json", dict(schema="long_stage2_sourcezip_v1", sources=sources, sha256=w._sha(directory/"source.zip")))
+    w._write(directory/"result.json", dict(schema="stage1_result_v1", complete=True,
+        actual_resources=dict.fromkeys(("episodes", "evaluation", "teacher", "policy_decisions", "native_intervals", "optimizer_updates"), 0)))
+    job["fingerprint"] = w.hashlib.sha256(json.dumps(dict(config=job["config"], sources=sources), sort_keys=True).encode()).hexdigest()
+    job["details"]["files"].update({name: w._sha(directory/name) for name in ("source.zip", "sourcezip.json", "result.json")})
+    return job
 
 
 Data = namedtuple("Data", "qpos qvel ctrl eq_active")
@@ -262,6 +284,7 @@ class WorkerTests(unittest.TestCase):
             w._write(output/name, value)
         job = dict(id=identity, state="succeeded", output=str(output), config=dict(mode=mode, operation=operation),
             details=dict(files={p.name: w._sha(p) for p in output.iterdir()}))
+        sealed_receipts(job)
         supervisor = S(directory=self.root, get=lambda identity: job, integrity=Mock())
         return job, supervisor
 
@@ -276,7 +299,7 @@ class WorkerTests(unittest.TestCase):
         job = dict(id=identity, state="succeeded", output=str(output),
             config=dict(mode="gpu_train", operation="train", controller="task_space"), details=dict(files={
                 "checkpoint/"+name: w._sha(output/"checkpoint"/name) for name in ("state.npz", "manifest.json")}))
-        return job, manifest
+        return sealed_receipts(job), manifest
 
     def sealed_packet(self, identity, source_job, manifest, spec):
         output = self.root/identity
@@ -288,8 +311,8 @@ class WorkerTests(unittest.TestCase):
             w._prior_packet(config, self.budget, output, (Path(source_job["output"])/"checkpoint", manifest), spec)
         finally:
             self.budget.job = original
-        return dict(id=identity, state="succeeded", output=str(output), config=config, details=dict(files={
-            name: w._sha(output/name) for name in ("frozen-prior.json", "frozen-prior.npz")}))
+        return sealed_receipts(dict(id=identity, state="succeeded", output=str(output), config=config, details=dict(files={
+            name: w._sha(output/name) for name in ("frozen-prior.json", "frozen-prior.npz")})))
 
     def edge_bank(self):
         bank = deepcopy(self.bank)
@@ -339,6 +362,7 @@ class WorkerTests(unittest.TestCase):
         job = dict(id=identity, state="succeeded", config=config, output=str(directory),
             sources=w._physical_sources() | {"configs/macro2_contact_task_layouts_v1.json": w._sha(self.api.layout.CONTRACT)},
             details=dict(files={name: w._sha(directory/name) for name in artifacts}))
+        sealed_receipts(job)
         self.jobs[identity] = job
         return job
 
@@ -408,8 +432,8 @@ class WorkerTests(unittest.TestCase):
                 patch.object(w, "_positive", return_value=lambda state: np.broadcast_to(np.r_[np.full(9, .1), np.zeros(17)], (6, 26))):
             w._gpu(config, self.budget, directory, self.supervisor)
         names = ("evaluation.json", "traces.npz", "model.xml", "preparation.json")
-        self.jobs[identity] = dict(id=identity, state="succeeded", config=config, output=str(directory),
-            details=dict(files={name: w._sha(directory/name) for name in names}))
+        self.jobs[identity] = sealed_receipts(dict(id=identity, state="succeeded", config=config, output=str(directory),
+            details=dict(files={name: w._sha(directory/name) for name in names})))
         self.budget.actual["policy_decisions"] = 0
         return self.jobs[identity]
 
@@ -663,8 +687,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["status"], "SCOPED_POLICY_SELECTED")
         self.assertFalse(result["policy_selected"]["stage2_complete"])
         self.assertFalse(result["policy_selected"]["stage3_qualified"])
-        self.jobs["selection"] = dict(id="selection", state="succeeded", config=select_config, output=str(output),
-            details=dict(files={"selection.json": w._sha(output/"selection.json")}))
+        self.jobs["selection"] = sealed_receipts(dict(id="selection", state="succeeded", config=select_config, output=str(output),
+            details=dict(files={"selection.json": w._sha(output/"selection.json")})))
         selected = w._selected(self.supervisor)
         self.assertEqual(selected["frozen_checkpoint"]["sha256"], checkpoint[1]["state_sha256"])
         with self.assertRaisesRegex(ValueError, "write-once"):
@@ -717,11 +741,11 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.load_bank(c, supervisor, validated=True)
         job["config"]["operation"] = "import"
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(HardViolation, "fingerprint"):
             w.load_bank(c, supervisor)
         job["config"]["operation"] = "author"
         job["details"]["files"]["bank.json"] = "0"*64
-        with self.assertRaises(ValueError):
+        with self.assertRaises(HardViolation):
             w.load_bank(c, supervisor)
 
     def test_all_four_limbs_masks_actual_targets_and_rest_without_placeholder(self):
@@ -1370,7 +1394,7 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differ"):
                 w.edge_gpu(c, self.budget, self.root, supervisor)
         job["config"]["operation"] = "author"
-        with self.assertRaisesRegex(ValueError, "scope"):
+        with self.assertRaisesRegex(HardViolation, "fingerprint"):
             w.load_bank(c, supervisor)
 
     def test_prior_bc_cross_abi_and_physical_binding_are_checked_before_device(self):
@@ -1456,7 +1480,7 @@ class WorkerTests(unittest.TestCase):
         valid = self.sealed_packet("tampered-packet", source, manifest, spec)
         jobs[valid["id"]] = valid
         (Path(valid["output"])/"frozen-prior.npz").write_bytes(b"tampered raw state after seal")
-        with self.assertRaisesRegex(ValueError, "unsealed"):
+        with self.assertRaisesRegex(HardViolation, "Changed producer artifact"):
             w._prior_checkpoint(self.c | dict(prior_job=valid["id"]), supervisor, self.bank, spec)
 
     def test_real_numeric_prior_export_four_frozen_arms_and_video_packet_verification(self):
@@ -1481,8 +1505,8 @@ class WorkerTests(unittest.TestCase):
             exported = w.export_prior(export, self.budget, packet_output, supervisor)
         self.assertEqual(self.budget.actual["optimizer_updates"], 0)
         self.assertEqual(w._sha(packet_output/"frozen-prior.npz"), prior_manifest["state_sha256"])
-        jobs["packet"] = dict(id="packet", state="succeeded", config=export, output=str(packet_output), details=dict(files={
-            name: w._sha(packet_output/name) for name in ("frozen-prior.json", "frozen-prior.npz")}))
+        jobs["packet"] = sealed_receipts(dict(id="packet", state="succeeded", config=export, output=str(packet_output), details=dict(files={
+            name: w._sha(packet_output/name) for name in ("frozen-prior.json", "frozen-prior.npz")})))
         c = c | dict(prior_job="packet", prior_checkpoint=None)
         b = backend()
         b.Env = FakeEnv
@@ -1597,6 +1621,187 @@ class WorkerTests(unittest.TestCase):
         trials["positive"]["metrics"][2]["applied_root_region_inside"] = False
         self.assertFalse(w._qualification(spec, self.bank, trials)["training_gate"])
         self.assertEqual(len(trials["positive"]["metrics"]), 6)
+
+
+class SealedProducerIntegrationTests(unittest.TestCase):
+    """Real lifecycle/SQL only inside a synthetic temp authority; never dispatch."""
+
+    def setUp(self):
+        from scripts import contact_task_campaign as campaign
+        self.campaign, self.stage, self.long = campaign, campaign.stage, campaign.long
+        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        connect = sqlite3.connect
+        def temporary_connect(database, *args, **kwargs):
+            name = os.fspath(database)
+            if not name.startswith((str(self.root)+"/", self.root.as_uri()+"/")):
+                raise AssertionError("No non-temporary account SQL: "+name)
+            return connect(database, *args, **kwargs)
+        self.enterContext(patch.object(sqlite3, "connect", side_effect=temporary_connect))
+        self.enterContext(patch.object(builtins, "__import__", side_effect=guarded_import))
+        self.enterContext(patch.object(self.stage.subprocess, "Popen", side_effect=AssertionError("No process/worker/engine launch")))
+        self.enterContext(patch.object(self.long.shutil, "which", side_effect=AssertionError("No GPU/helper query")))
+        account = self.stage.Supervisor._account
+        def temporary_account(owner, *args, **kwargs):
+            if not Path(owner.directory).is_relative_to(self.root):
+                raise AssertionError("No real or stopped account access")
+            return account(owner, *args, **kwargs)
+        self.enterContext(patch.object(self.stage.Supervisor, "_account", temporary_account))
+        self.source = self.root/"synthetic.py"
+        self.source.write_bytes(b"# Synthetic source, never executed.\n")
+        self.inventory = {self.source.name: w._sha(self.source)}
+        self.enterContext(patch.object(self.stage, "source_inventory", side_effect=lambda: dict(self.inventory)))
+        self.enterContext(patch.object(self.long, "ROOT", self.root))
+        memory = dict(total_bytes=64*campaign.GIB, effective_limit_bytes=64*campaign.GIB,
+            available_bytes=38*campaign.GIB, cgroups=[])
+        self.enterContext(patch.object(self.long, "memory_snapshot", return_value=memory))
+        sentinel = self.root/"historical-sentinel"
+        sentinel.write_bytes(b"Synthetic history pin, not a real campaign.\n")
+        rules = campaign.RESOURCE_AUTHORITY | dict(authorization_id=campaign.AUTH_ID,
+            worker_module=campaign.Supervisor.worker_module, quota_contract=campaign.QUOTA_CONTRACT,
+            quota_version=campaign.QUOTA_VERSION, quota_formula=campaign.QUOTA_FORMULA,
+            config_defaults=campaign.CONFIG_DEFAULTS, observation_contract=campaign.OBSERVATION_CONTRACT,
+            unit_test_only=True, approval=dict(by="user", approved=True, evidence="Temporary offline test only"),
+            native_authorized=True, gpu_physics_authorized=True, training_authorized=True,
+            bc_authorized=False, cloud_authorized=False, push_authorized=False, merge_authorized=False, cost_usd=0,
+            old_account_sha256={str(sentinel): w._sha(sentinel)})
+        authorization = self.root/"synthetic-authorization.json"
+        self.stage.write_json(authorization, rules)
+        self.s = campaign.Supervisor(self.root/"synthetic-runs", authorization)
+        self.parent = self.s.reserve(dict(operation="author", mode="pose_opt", updates=0), 8)
+        self.output = Path(self.parent["output"])
+        # Opaque synthetic bank/model payloads: receipt tests claim no pose or physics qualification.
+        self.stage.write_json(self.output/"bank.json", dict(schema="contact_task_bank_v1", starts=[], physical_qualified=False))
+        with (self.output/"model.xml").open("x") as stream:
+            stream.write("<mujoco><worldbody/></mujoco>\n")
+        self.stage.write_json(self.output/"result.json", dict(schema="stage1_result_v1", complete=True,
+            status="SYNTHETIC_ADMISSION_ONLY", actual_resources=dict(self.stage.ZERO)))
+        self.parent = self.s.close(self.parent["id"], "succeeded", verified_end=True)
+        self.assertEqual(self.parent["state"], "succeeded")
+        self.assertFalse(self.parent["details"].get("hard_limit"))
+        # This is the launcher's post-closeout receipt, intentionally outside its own seal.
+        self.stage.write_json(self.output/"supervisor.json", self.parent)
+        self.assertNotIn("supervisor.json", self.parent["details"]["files"])
+
+    def test_sealed_parent_with_launcher_receipt_and_historical_sources_is_readable_without_stop(self):
+        self.assertFalse((self.s.directory/"STOP.json").exists())
+        with patch.object(self.s, "integrity", side_effect=AssertionError("Never run a live-output guard on a sealed parent")):
+            actual = w._producer(self.s, self.parent["id"], ("pose_opt",), ("bank.json", "model.xml"))
+        self.assertEqual(actual, self.parent)
+        self.source.write_bytes(b"# Later source bytes; parent archive stays historical.\n")
+        self.inventory = {self.source.name: w._sha(self.source)}
+        with patch.object(self.s, "integrity", side_effect=AssertionError("No current-inventory comparison for historical producer")):
+            self.assertEqual(w._producer(self.s, self.parent["id"], ("pose_opt",), ("bank.json",))["id"], self.parent["id"])
+        self.assertFalse((self.s.directory/"STOP.json").exists())
+        self.assertIsNone(self.stage.stop_reason(self.s.directory))
+
+    def test_live_child_precreated_launcher_receipt_still_hard_stops_before_any_native_route(self):
+        with self.assertRaisesRegex(self.stage.HardViolation, "must not precreate supervisor.json"):
+            self.s.integrity(self.parent)
+        contacts = {limb: limb.lower() for limb in ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT")}
+        task = dict(schema="contact_task_v1", id="synthetic-rest", operation="rest", moving_limb=None,
+            target_hold=None, source_contacts=contacts, required_during=list(contacts), desired_after=contacts,
+            desired_force_ratio=1., stable_window_s=.5, target_tolerance_m=.01, target_landing_required=False)
+        child = self.s.reserve(dict(operation="native", mode="native_qual", bank_job=self.parent["id"],
+            task_list=[task], decisions=60), 8)
+        self.s.integrity(child)
+        child_output = Path(child["output"])
+        self.stage.write_json(child_output/"supervisor.json", dict(forbidden="worker-created"))
+        with self.assertRaisesRegex(self.stage.HardViolation, "must not precreate supervisor.json"):
+            self.s.integrity(child)
+        budget = S(job=child, actual=dict(self.stage.ZERO), check=Mock(), charge=Mock())
+        with patch.object(w.importlib, "import_module", side_effect=AssertionError("No Native/legacy module import")) as imports, \
+                patch.object(w, "_device", side_effect=AssertionError("No backend")) as device:
+            try:
+                w.run(child["config"], budget, child_output, self.s)
+            except self.stage.HardViolation as exc:
+                self.assertIn("must not precreate supervisor.json", str(exc))
+                # Emulate only the dispatch exception handler, never dispatch/prove/launch a worker.
+                self.s.record_hard_stop(child["id"], "Stage1 worker: "+str(exc))
+            else:
+                self.fail("Live child output guard was weakened")
+            imports.assert_not_called()
+            device.assert_not_called()
+        budget.charge.assert_not_called()
+        self.assertEqual(budget.actual, self.stage.ZERO)
+        stopped = (self.s.directory/"STOP.json").read_bytes()
+        self.assertIn(b"must not precreate supervisor.json", stopped)
+        self.assertTrue(self.s.get(child["id"])["hard_limit"])
+        self.assertEqual((self.s.directory/"STOP.json").read_bytes(), stopped)
+
+    def test_requested_artifact_tamper_and_unsealed_launcher_metadata_are_hard_violations(self):
+        with self.assertRaisesRegex(self.stage.HardViolation, "unsealed"):
+            w._producer(self.s, self.parent["id"], ("pose_opt",), ("supervisor.json",))
+        (self.output/"bank.json").write_bytes(b"changed input bank\n")
+        with self.assertRaisesRegex(self.stage.HardViolation, "Changed producer artifact"):
+            w._producer(self.s, self.parent["id"], ("pose_opt",), ("bank.json",))
+
+    def test_sealed_archive_manifest_and_result_cannot_be_omitted_or_rebound(self):
+        original = deepcopy(self.parent)
+        for name in ("source.zip", "sourcezip.json", "result.json"):
+            changed = deepcopy(original)
+            changed["details"]["files"].pop(name)
+            with self.s.db() as db:
+                self.s._put(db, changed)
+            with self.subTest(name=name), self.assertRaisesRegex(self.stage.HardViolation, "unsealed"):
+                w._producer(self.s, changed["id"], ("pose_opt",), ("bank.json",))
+        path = self.output/"sourcezip.json"
+        path.chmod(0o600)
+        value = self.stage.read_json(path)
+        value["sources"] = {"different.py": "0"*64}
+        path.unlink()
+        self.stage.write_json(path, value)
+        changed = deepcopy(original)
+        changed["details"]["files"]["sourcezip.json"] = w._sha(path)
+        with self.s.db() as db:
+            self.s._put(db, changed)
+        with self.assertRaisesRegex(self.stage.HardViolation, "archive/manifest binding"):
+            w._producer(self.s, changed["id"], ("pose_opt",), ("bank.json",))
+
+    def test_wrong_account_parent_and_nested_hard_flags_are_not_accepted(self):
+        wrong_account = S(directory=self.root/"not-this-account", get=self.s.get)
+        with self.assertRaisesRegex(self.stage.HardViolation, "cross-account"):
+            w._producer(wrong_account, self.parent["id"], ("pose_opt",), ("bank.json",))
+        changed = deepcopy(self.parent)
+        changed["details"]["hard_limit"] = True
+        with self.s.db() as db:
+            self.s._put(db, changed)
+        with self.assertRaisesRegex(self.stage.HardViolation, "hard-stopped"):
+            w._producer(self.s, changed["id"], ("pose_opt",), ("bank.json",))
+
+    def test_capture_manifest_missing_result_and_aliased_artifacts_remain_rejected(self):
+        result = self.output/"result.json"
+        original = result.read_bytes()
+        result.unlink()
+        with self.assertRaises(self.stage.HardViolation):
+            w._producer(self.s, self.parent["id"], ("pose_opt",))
+        result.write_bytes(original)
+        alias = self.output/"bank-alias.json"
+        alias.symlink_to(self.output/"bank.json")
+        with self.assertRaisesRegex(self.stage.HardViolation, "Noncanonical"):
+            w._producer(self.s, self.parent["id"], ("pose_opt",), (alias.name,))
+        os.link(self.output/"bank.json", self.output/"bank-hardlink.json")
+        with self.assertRaises(self.stage.HardViolation):
+            w._producer(self.s, self.parent["id"], ("pose_opt",), ("bank.json",))
+
+    def test_normalized_get_fingerprint_hard_flags_and_wrong_parent_modes_remain_rejected(self):
+        with self.assertRaises(ValueError):
+            w._producer(self.s, self.parent["id"], ("gpu_validate",), ("bank.json",))
+        original = deepcopy(self.parent)
+        for update, message in ((dict(fingerprint="0"*64), "fingerprint"), (dict(hard_limit=True), "hard-stopped")):
+            changed = original | update
+            with self.s.db() as db:
+                self.s._put(db, changed)
+            with self.assertRaisesRegex(self.stage.HardViolation, message):
+                w._producer(self.s, changed["id"], ("pose_opt",), ("bank.json",))
+        changed = deepcopy(original)
+        changed["config"].pop("controller")
+        with self.s.db() as db:
+            self.s._put(db, changed)
+        with self.assertRaises(self.stage.HardViolation):
+            w._producer(self.s, changed["id"], ("pose_opt",), ("bank.json",))
+        self.assertTrue((self.s.directory/"STOP.json").exists())
 
 
 class RunnerTests(unittest.TestCase):

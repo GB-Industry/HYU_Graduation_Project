@@ -1,10 +1,20 @@
 # Contact-Task Campaign Protocol
 
+**Execution status: HALTED.** The [result report](macro2-task-driven-support-results.md)
+records static admission, the sealed-parent/live-output guard error, and the
+unperformed physical/learning/camera objectives. This protocol does not authorize
+reopening the account after its terminal STOP.
+
+The sealed-parent validation adapter is corrected offline. Live-worker receipt
+guards remain unchanged; terminal producer seals are checked in their proper
+context. No real execution after that correction is claimed or authorized.
+
 ## Status And Authority
 
-This is prospective infrastructure, not an executed physics experiment or a
-qualification result. This change creates no real authorization/account and runs
-no worker, engine, physics or GPU query. The prior goal-conditioned account and
+The initial implementation was prospective infrastructure, not a qualification
+result. It was committed before authorization and execution. The later campaign
+admitted a monitor, two static authors and a failed Native attempt; no new dynamic
+qualification, GPU physics, PPO or rendering occurred. The prior goal-conditioned account and
 all earlier accounts remain permanently stopped; none of their unused budget is
 transferable. The fresh explicit user grant is for ONE new 24-hour account based
 on `1d586e7`, not permission to resume the old campaign.
@@ -160,7 +170,7 @@ The new observation family is `contact_task_observation_v1`, width **636**, not
 72-feature tail. The tail includes commands/references, separation windows,
 actual root-goal delta/half extents, endpoint feasibility and the explicit
 root-region-required flag. Actual root/endpoint measurements, not a prescribed
-foot-loading strategy, determine task evidence. Old 459/628/718 actors are not
+foot-loading strategy, determine task evidence. Old 459/635/671/718 actors are not
 reinterpreted as this family.
 
 Static rest acquisition (`A_rest`) uses the declared region around the exact
@@ -173,7 +183,9 @@ pinned cold foundation `fixture_metadata.seed_qpos[:3]`, in world XYZ metres:
 }
 ```
 
-The center stays fixed across starts: a raised start must acquire the region,
+This is the anchor region. Other layouts add their declared nominal-root height
+shift, including +0.10 m for the asymmetric support candidate. Within each layout
+the center stays fixed across starts: a raised start must acquire the region,
 not move its goal with its own initial root. Hand tasks bind the actual authored
 `left_reach_target` / `reach_target` regions for `LEFT_HAND` / `RIGHT_HAND`;
 source contacts name the actual four support holds. No separately authored END
