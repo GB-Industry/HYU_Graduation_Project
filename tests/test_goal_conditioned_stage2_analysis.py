@@ -187,7 +187,7 @@ class FakeAccount:
             old_job, old_ref, old_values = resume
             job["config"].update(checkpoint_job=old_job["id"], checkpoint=old_ref["checkpoint"])
             values = {key: value+old_values[key] for key, value in values.items()}
-        reference = self.checkpoint(job, "checkpoint-0000000002", values)
+        reference = self.checkpoint(job, f"checkpoint-{values['rollouts']:010d}", values)
         rows = [dict(cycle=i, metrics=dict(optimizer_attempted=4, optimizer_accepted=3-i, optimizer_rejected=1+i,
             environment_transitions=128, mean_reward=.1*i), goal_phase_rows=[episode(success=False)]) for i in range(2)]
         self.seal(job, "metrics.jsonl", ("\n".join(json.dumps(r) for r in rows)+"\n").encode())
@@ -196,6 +196,28 @@ class FakeAccount:
             retained_checkpoint_RL_transitions=256, BC_attempts=0, actual_resources=actual)
         self.seal(job, "result.json", result)
         return job, reference, values
+
+    def hardstopped_training(self, *, ledger_hashes=False):
+        source = self.training("source")
+        job, reference, values = self.training("interrupted", resume=source)
+        increment = dict(step=4, accepted=3, rejected=1, rollouts=1, environment_transitions=128,
+            simulated_seconds=25.6, bc_attempts=0, bc_accepted=0, bc_samples=0)
+        self.checkpoint(job, "checkpoint-0000000003", {key: source[2][key] + increment[key] for key in increment})
+        self.seal(job, "preparation.json", dict(diagnostic_only=True))
+        self.seal(job, "model.xml", b"<model>hash only, never load</model>")
+        (self.account / job["id"] / "result.json").unlink()
+        job["state"], job["hard_limit"] = "failed", True
+        reason = "Stage1 watchdog: Stage1 stopped or launcher died"
+        job["details"].update(hard_limit=True, reason=reason)
+        job["details"]["files"].pop("result.json")
+        if not ledger_hashes:
+            job["details"]["files"] = {}
+        job.pop("actual_resources")
+        job["details"].pop("actual_resources")
+        self.save(job)
+        self.metadata("halt", reason)
+        write_json(self.account / "STOP.json", dict(schema="stage1_stop_v1", job=job["id"], reason=reason))
+        return source, (job, reference, values)
 
     def initialized_training(self, variant=2):
         source_contract = deepcopy(CONTRACT)
@@ -704,6 +726,203 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["accounting"]["counters"]["native_intervals"]["unknown_jobs"], [job["id"]])
         self.assertFalse(report["jobs"][0]["result_trusted"])
 
+    def test_hardstop_observations_are_read_only_lower_bounds_not_official_totals(self):
+        source, (job, reference, values) = self.fake.hardstopped_training()
+        before = self.snapshot()
+        with self.read_guard() as statements:
+            report = self.analyze()
+            a.verify_preservation(report)
+        self.assertEqual(statements, ["SELECT key,value FROM metadata", "SELECT id,payload FROM jobs ORDER BY rowid"])
+        self.assertEqual(before, self.snapshot())
+        own = report["unsealed_training_observations"][0]
+        self.assertEqual((own["job"], own["job_state"], own["source_job_state"]), (job["id"], "failed", "succeeded"))
+        self.assertIn("NOT_finalized", own["scope"])
+        self.assertIn("not_resumable", own["authority"])
+        self.assertFalse(own["producer_qualified"] or own["qualified_resume"] or own["final_receipt_trusted"])
+        self.assertEqual(report["unsealed_training_missing_final_receipt_count"], 1)
+        self.assertEqual(own["source_checkpoint"]["reference"], source[1])
+        self.assertEqual(own["source_checkpoint"]["counters"], source[2])
+        self.assertEqual(len(own["snapshots"]), 2)
+        latest = own["snapshots"][-1]
+        self.assertEqual(latest["counters"], values)
+        self.assertEqual(latest["checkpoint"], reference["checkpoint"])
+        self.assertEqual(latest["source_prefix_delta"]["step"], 8)
+        self.assertEqual(latest["source_prefix_delta"]["environment_transitions"], 256)
+        self.assertTrue(all(latest["log_prefix_counter_matches"].values()))
+        self.assertEqual(own["metrics"]["complete_cycles"], 2)
+        for name in ("metrics.jsonl", "preparation.json", "model.xml", reference["checkpoint"] + "/manifest.json",
+                reference["checkpoint"] + "/state.npz"):
+            path = str(self.fake.account / job["id"] / name)
+            self.assertEqual(own["files"][path]["sha256"], report["preservation_sha256"][path])
+        for key in report["training_totals"]:
+            self.assertEqual(report["training_totals"][key]["unknown_jobs"], [job["id"]])
+            self.assertIsNone(report["training_totals"][key]["total"])
+        self.assertEqual(report["training_totals"]["PPO_optimizer_attempts"]["actual_known"], 8)
+        self.assertEqual(report["training_totals"]["PPO_accepted"]["actual_known"], 5)
+        self.assertEqual(report["training_totals"]["PPO_rejected"]["actual_known"], 3)
+        self.assertEqual(report["training_totals"]["RL_transitions"]["actual_known"], 256)
+        self.assertEqual(len(report["training"]), 2)
+        self.assertIsNone(report["training"][-1]["checkpoint_delta"])
+        self.assertIsNone(report["jobs"][-1]["actual_resources_verified"])
+        self.assertEqual({row["job"] for row in report["training_curves"]}, {source[0]["id"]})
+        self.assertEqual({row["job"] for row in report["checkpoints"]}, {source[0]["id"]})
+        self.assertEqual(report["accounting"]["open_jobs"], [])
+        self.assertFalse(report["source_archive_verification"]["archives"][-1]["final_sealed"])
+        for key in a.COUNTERS:
+            self.assertEqual(report["accounting"]["counters"][key]["unknown_jobs"], [job["id"]])
+
+    def test_hardstop_partial_jsonl_tail_is_hashed_unknown_not_counted(self):
+        _, (job, _, _) = self.fake.hardstopped_training()
+        path = self.fake.account / job["id"] / "metrics.jsonl"
+        prefix = path.read_bytes()
+        tail = b'{"cycle":2,"metrics":\xff'
+        path.write_bytes(prefix + tail)
+        before = self.snapshot()
+        with self.read_guard():
+            report = self.analyze()
+        self.assertEqual(before, self.snapshot())
+        metric = report["unsealed_training_observations"][0]["metrics"]
+        self.assertEqual((metric["line_count"], metric["complete_lines"], metric["complete_cycles"]), (3, 2, 2))
+        self.assertEqual(metric["complete_valid_prefix_bytes"], len(prefix))
+        self.assertEqual(metric["complete_valid_prefix_sha256"], hashlib.sha256(prefix).hexdigest())
+        self.assertEqual(metric["sha256"], hashlib.sha256(prefix + tail).hexdigest())
+        self.assertEqual(metric["truncated_tail_bytes"], len(tail))
+        self.assertEqual(metric["truncated_tail_sha256"], hashlib.sha256(tail).hexdigest())
+        self.assertEqual(metric["counter_totals"]["optimizer_attempted"], 8)
+        self.assertTrue(metric["finalized_work_unknown"])
+        self.assertEqual(report["training_totals"]["completed_updates"]["unknown_jobs"], [job["id"]])
+        path.write_bytes(prefix.rstrip(b"\n"))
+        metric = self.analyze()["unsealed_training_observations"][0]["metrics"]
+        self.assertEqual(metric["complete_cycles"], 1)
+        self.assertGreater(metric["truncated_tail_bytes"], 0)
+        path.write_bytes(tail)
+        metric = self.analyze()["unsealed_training_observations"][0]["metrics"]
+        self.assertEqual(metric["complete_cycles"], 0)
+        self.assertTrue(all(value is None for value in metric["counter_totals"].values()))
+
+    def test_hardstop_malformed_complete_jsonl_and_counter_prefix_fail_closed(self):
+        _, (job, _, _) = self.fake.hardstopped_training()
+        path = self.fake.account / job["id"] / "metrics.jsonl"
+        original = path.read_bytes()
+        for data in (original + b'{"cycle":2\n', original.replace(b'"cycle": 1', b'"cycle": 7'),
+                original.replace(b'"optimizer_attempted": 4', b'"optimizer_attempted": true'),
+                original.replace(b'"environment_transitions": 128', b'"environment_transitions": 129')):
+            with self.subTest(data=data[:80]):
+                path.write_bytes(data)
+                with self.assertRaises((a.AuditError, ValueError)):
+                    self.analyze()
+
+    def test_hardstop_same_byte_mtime_tamper_and_added_file_block_publication(self):
+        _, (job, _, _) = self.fake.hardstopped_training()
+        report = self.analyze()
+        path = self.fake.account / job["id"] / "preparation.json"
+        old = path.stat()
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns + 1000000))
+        self.assertEqual(a.sha256(path), report["preservation_sha256"][str(path)])
+        output = self.fake.account / "analysis-stale-unsealed"
+        with self.assertRaisesRegex(a.AuditError, "snapshot changed"):
+            a.write_analysis(report, output)
+        self.assertFalse(output.exists())
+        report = self.analyze()
+        (self.fake.account / job["id"] / "checkpoint-0000000004" / "extra.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(a.AuditError, "inventory changed"):
+            a.verify_preservation(report)
+
+    def test_hardstop_mtime_change_during_numeric_header_read_fails_closed(self):
+        _, (job, _, _) = self.fake.hardstopped_training()
+        original = a.numeric_npz
+
+        def tamper(path, inventory):
+            values = original(path, inventory)
+            if path.parent.parent.name == job["id"]:
+                old = path.stat()
+                os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns + 1000000))
+            return values
+
+        with patch.object(a, "numeric_npz", side_effect=tamper), self.assertRaisesRegex(a.AuditError, "snapshot changed"):
+            self.analyze()
+
+    def test_hardstop_unsealed_npz_objects_hash_contract_bc_and_dtype_fail_closed(self):
+        _, (job, ref, values) = self.fake.hardstopped_training()
+        path = self.fake.account / job["id"] / ref["checkpoint"] / "manifest.json"
+        for kind in ("object", "hash", "contracts", "config", "BC", "dtype", "negative_delta"):
+            with self.subTest(kind=kind):
+                counters = values | ({"bc_attempts": 1} if kind == "BC" else {})
+                if kind == "negative_delta":
+                    counters.update(step=8, accepted=8, rejected=0)
+                self.fake.checkpoint(job, ref["checkpoint"], counters, object_array=kind == "object")
+                manifest = a.read_json(path)
+                if kind == "hash":
+                    manifest["state_sha256"] = "0" * 64
+                elif kind == "contracts":
+                    manifest["contracts"]["observation"]["size"] = 671
+                elif kind == "config":
+                    manifest["config"]["mode"] = "bc_initialized"
+                elif kind == "dtype":
+                    manifest["arrays"]["leaf_0000"]["dtype"] = "float64"
+                write_json(path, manifest)
+                job["details"]["files"] = {}
+                self.fake.save(job)
+                with self.assertRaises(a.AuditError):
+                    self.analyze()
+        self.fake.checkpoint(job, ref["checkpoint"], values)
+        job["details"]["files"] = {}
+        self.fake.save(job)
+        self.assertEqual(len(self.analyze()["unsealed_training_observations"][0]["snapshots"]), 2)
+
+    def test_hardstop_ledger_hash_mismatch_still_fails_before_observation(self):
+        _, (job, _, _) = self.fake.hardstopped_training(ledger_hashes=True)
+        path = self.fake.account / job["id"] / "model.xml"
+        path.write_bytes(b"changed current bytes cannot override the ledger digest")
+        with patch.object(a, "unsealed_training_observation", side_effect=AssertionError("ledger checks must run first")):
+            with self.assertRaisesRegex(a.AuditError, "Sealed artifact hash mismatch"):
+                self.analyze()
+
+    def test_hardstop_symlink_hardlink_missing_state_and_bounded_reads_fail_closed(self):
+        _, (job, _, _) = self.fake.hardstopped_training()
+        directory = self.fake.account / job["id"]
+        path = directory / "model.xml"
+        original = path.read_bytes()
+        target = self.root / "model-copy.xml"
+        target.write_bytes(original)
+        path.unlink()
+        path.symlink_to(target)
+        with self.assertRaisesRegex(a.AuditError, "Aliased"):
+            self.analyze()
+        path.unlink()
+        os.link(target, path)
+        with self.assertRaisesRegex(a.AuditError, "Nonregular/linked"):
+            self.analyze()
+        path.unlink()
+        path.write_bytes(original)
+        with self.read_guard(), self.assertRaisesRegex(a.AuditError, "byte bound"):
+            a.snapshot_file(path, limit=1)
+        (directory / "checkpoint-0000000004" / "state.npz").unlink()
+        with self.assertRaisesRegex(a.AuditError, "Incomplete unsealed"):
+            self.analyze()
+
+    def test_hardstop_unknown_archived_learner_fields_never_infer_counter_positions(self):
+        _, (job, _, _) = self.fake.hardstopped_training()
+        self.fake.archive(job, [("src/boulder_v1/gpu_learning.py", SOURCE.replace(b"step: int", b"unknown_step: int"))])
+        report = self.analyze()
+        for snapshot in report["unsealed_training_observations"][0]["snapshots"]:
+            self.assertIsNone(snapshot["counters"])
+            self.assertIsNone(snapshot["source_prefix_delta"])
+        self.assertIsNone(report["training_totals"]["PPO_accepted"]["total"])
+
+    def test_hardstop_result_bytes_and_source_cannot_be_promoted_to_authority(self):
+        source, (job, _, _) = self.fake.hardstopped_training()
+        self.fake.seal(job, "result.json", dict(completed_updates=999, PPO_optimizer_attempts=999, RL_transitions=999))
+        report = self.analyze()
+        own = report["unsealed_training_observations"][0]
+        self.assertEqual(own["final_receipt_status"], "untrusted_current_bytes_only")
+        self.assertFalse(own["final_receipt_trusted"])
+        self.assertIsNone(report["training"][-1]["PPO_optimizer_attempts"])
+        source[0].update(state="failed", hard_limit=True)
+        self.fake.save(source[0])
+        with self.assertRaisesRegex(a.AuditError, "sealed succeeded training producer"):
+            self.analyze()
+
     def test_open_job_partial_training_result_is_not_final_evidence(self):
         job, _, _ = self.fake.training()
         job["state"] = "running"
@@ -711,6 +930,7 @@ class AnalysisTests(unittest.TestCase):
         report = self.analyze()
         self.assertFalse(report["jobs"][0]["result_trusted"])
         self.assertEqual(report["training_curves"], [])
+        self.assertEqual(report["unsealed_training_observations"], [])
         self.assertIsNone(report["training"][0]["PPO_accepted"])
         self.assertEqual(report["accounting"]["open_jobs"], [job["id"]])
 

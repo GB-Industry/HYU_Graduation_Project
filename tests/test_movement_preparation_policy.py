@@ -70,7 +70,7 @@ def metadata_environment(bank, goals, interface):
             REST_FIXTURES=("symmetric_slope15",), TASK_FEATURE_SIZE=36, OBSERVATION_SIZE=718, LIMBS=p.physical.LIMBS,
             TASK_FEATURE_VERSION=bilateral.TASK_FEATURE_VERSION, TASK_FEATURE_NAMES=bilateral.TASK_FEATURE_NAMES,
             **{key: getattr(api, key) for key in ("FEATURE_NAMES", "FEATURE_SIZE", "QUALITY_MEASUREMENTS", "PERTURBATION",
-                "validate_goal", "goal_id", "goal_arrays")})
+                "validate_goal", "goal_id", "goal_arrays", "movement_reward_spec")})
         for node in ast.parse((ROOT/"src/boulder_v1"/filename).read_text()).body:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 try:
@@ -128,7 +128,7 @@ class Account:
         training = dict(self.c, operation="train", mode="gpu_train", phase="anchor")
         self.manifest = dict(schema="boulder_gpu_learner_v1", dynamics_state_saved=False,
             state_sha256=hashlib.sha256(b"synthetic-not-a-learner").hexdigest(),
-            config=dict(mode="scratch", active_actions=26 if interface == "motor_rates" else 3, actor_mean_bound=2.),
+            config=w._ppo_profile(26 if interface == "motor_rates" else 3),
             contracts=self.contracts, curriculum=dict(teacher_free=True, stage=p.FAMILY, jobs=["train"],
                 trained_geometry_ids=[self.bank["layout"]["geometry_id"]], qualification_history=[dict(bank_job="bank",
                     binding=self.spec, qualification_sha256=w._legacy()._digest(qualification))]))
@@ -302,6 +302,14 @@ class PortableTests(unittest.TestCase):
                     p._prove(account.c, account)
         account.jobs["train"]["details"]["files"][account.checkpoint+"/state.npz"] = "0"*64
         with self.assertRaises(ValueError):
+            p._prove(account.c, account)
+
+    def test_checkpoint_proof_still_rejects_unknown_complete_PPO_profile(self):
+        account = Account(self.temp, self)
+        manifest = deepcopy(account.manifest)
+        manifest["config"]["learning_rate"] = .0001
+        account.seal("train", account.jobs["train"]["config"], {account.checkpoint+"/manifest.json": manifest})
+        with self.assertRaisesRegex(ValueError, "exact known movement PPO"):
             p._prove(account.c, account)
 
     def test_posture_rates_cannot_be_reinterpreted_as_absolute_goals(self):

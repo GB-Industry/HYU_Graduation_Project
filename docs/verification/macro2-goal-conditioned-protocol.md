@@ -1,5 +1,9 @@
 # Goal-Conditioned Stage2 Protocol
 
+**Execution status: HALTED.** The [campaign report](macro2-goal-conditioned-campaign.md)
+records the launcher/watchdog STOP, finalized and interrupted-work evidence, and
+unmet objectives. This protocol is not permission to reopen the stopped account.
+
 ## Independent Authority
 
 The reviewed goal-conditioned baseline is commit
@@ -14,7 +18,7 @@ campaign adapters retain exact new-ABI checkpoint and source bindings.
 `configs/macro2_stage2_goal_conditioned_authorization_v1.json`, its single account
 is `outputs/macro2-stage2-goal-conditioned-v1`, and its fixed dispatch module is
 `scripts.goal_conditioned_stage2_worker`. No backend or worker is imported by
-the supervisor. Worker implementation and qualification are separate work.
+the supervisor. Worker implementation and qualification are distinct from authority.
 
 The fresh user grant is 86400 aggregate active expensive seconds, not calendar
 time and not a per-operation budget. Engineering, failed work, debugging,
@@ -72,7 +76,9 @@ All six counters are computed locally without calling any parent quota formula.
 | video_export | 0 | 0 | 0 | 0 | 0 | 0 |
 
 Pose optimization retains its inherited 64-call maximum. Train validation room
-includes the initial frozen snapshot and the periodic/final 500-decision passes.
+reserves capacity for initial and periodic/final 500-decision passes; reserved
+capacity is not a claim that those passes executed. The movement worker's actual
+frozen evaluations were separate counted jobs between training segments.
 For `N=32, U=8192, H=64`, policy decisions are 18857216 and optimizer attempts
 32768. At `H=128`, policy decisions are 35634432. Old unversioned long-account
 configs retain their old `+1` formula, including 18841216 at horizon 64; no
@@ -107,9 +113,19 @@ hashes bind both qualification and matched comparisons.
 The dispatch now implements goal-conditioned GPU validation/train/evaluation and
 new 718-feature Native/portable adapters. Native diagnostics, GPU command replay
 and closed-loop inference have distinct labels. `native_control` and `trace_world`
-are explicit Native-only fields. Selection, final test, video and non-anchor
+are explicit Native-only fields. Selection, final test and non-anchor
 training remain fail-closed until their dedicated adapters/gates exist; no old
 671 policy is silently migrated. Offline adapter tests are not physical evidence.
+Recorded-state front/side video export is implemented and was executed before
+STOP; canonical actions are never interpreted as physical display states.
+
+Optional `movement_frame="canonical_LF_v2"` selects goal-safe LF observation/action
+coordinates without changing physical state. Canonical Native/export is explicitly
+unsupported. Optional `movement_reward="progress_v2"` binds a separate canonical
+posture-rate GPU reward ablation. Absent keys retain old normalization; no default
+keys are inserted into persisted requests. Variants 1/2/3 authenticate actor-only
+initialization with fresh critic/std/optimizer/RNG/counters; variant 0 remains exact
+resume. None alters the frozen quota formulas.
 
 `posture_rates` is an additional explicit three-action signed-world rate interface
 for migration comparisons. It uses the original bounded reference integrator and
@@ -148,6 +164,11 @@ bootstrap, not an activation command. Its API is
 grant quoted verbatim). The working tree must be clean and both the target JSON
 and new account path must be absent. There is no overwrite or alternative-output
 CLI. No authorization JSON or real account was created during implementation.
+
+The bootstrap subsequently ran once at committed base `0719edb`, producing the
+authorization with SHA256
+`004d967ff0e064d4a26f369f5313c1131b7f56d2b60bb51e9cfd6876fd304df5`
+and 2043 historical pins. It must not be rerun to replace the grant or bypass STOP.
 
 The bootstrap reads the previous long authorization, requires all 99 flattened
 pins, verifies their bytes, calls read-only `summarize_long_stage2.analyze`, and

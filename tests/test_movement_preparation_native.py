@@ -649,6 +649,7 @@ class PositiveFeedbackTests(unittest.TestCase):
         model = S(actuator_trnid=np.c_[np.arange(25), np.zeros(25, int)], jnt_range=np.tile([-3., 3.], (25, 1)))
         backend = S(weight_shift_requests=mapper)
         env = S(nworld=1, goal_arrays=arrays, _bank_qpos=q0[None], action_interface=interface, task_goal="unload",
+            contracts=dict(abi=n.portable.ABI),
             weight_shift_hand_points=cold.hands[None], weight_shift_hand_normals=cold.normals[None],
             weight_shift_foot_points=cold.feet[None], weight_shift_foot_rotations=cold.shoes[None],
             ranges=model.jnt_range, motor_names=fake.NAMES, reference_tau_s=1.5, weight_shift_action_scale=.25)

@@ -4,16 +4,38 @@
 
 ## Macro 2 Status
 
+### Goal-Conditioned Stage 2 Campaign
+
+The [goal-conditioned campaign report](docs/verification/macro2-goal-conditioned-campaign.md)
+records 2,199,552 finalized teacher-free PPO interactions, 4290 accepted/6 rejected
+optimizer attempts, and zero BC. A canonical-LF 718-feature policy achieves
+approximately 71-86% actual force relief on both feet, but **never qualifies learned
+foot release or three-point support**. Later checkpoints and a progress-reward
+ablation regress. Broader controls fail physical admission; no learned unseen-layout
+generalization is claimed.
+
+Independent GPU controls qualify bilateral release and supported rest. Actual
+Native closed-loop inference executes 27 policy calls but fails hinge-speed safety.
+Matched LF/RF front/side videos are linked in the report; these recorded GPU states
+are not Native conformance or a naturalness win.
+
+The account is **HALTED after launcher interruption triggered its watchdog** at
+16 h 26 min 56.28 s charged. The interrupted mixed-goal run has retained checkpoints
+and logs but no finalized resource/result receipt. Those observations are not added
+to finalized totals or promoted to a qualified policy. No further expensive work
+followed the stop. Historical accounts and frozen Macro 1 remain preserved;
+Stage 3, paid cloud execution, push and merge did not start.
+
 ### Task-Conditioned Movement Amendment
 
 The [movement-preparation amendment](docs/verification/macro2-task-conditioned-movement.md)
 replaces universal supportward-pelvis and fixed arm-effort preferences for new
 tasks with intended-contact/preparation geometry and phase-aware success/quality.
-The new offline task exposes unrestricted bounded motor coordination or an
-explicit signed primitive, without prescribing named techniques. Historical
-direction scores are not universal naturalness judgments. New scenarios and the
-718-feature policy interface are not physically qualified; the existing campaign
-remains halted, with no new execution authority or sealed-evidence changes.
+The task exposes bounded full-motor coordination or explicit signed primitives,
+without prescribing named techniques. Historical direction scores are not universal
+naturalness judgments. The amendment began offline; the separate campaign above
+subsequently qualified specific 718-feature controls, not every scenario or a
+learned release policy. Neither historical stopped account reopened.
 
 ### Long-Running Stage 2
 

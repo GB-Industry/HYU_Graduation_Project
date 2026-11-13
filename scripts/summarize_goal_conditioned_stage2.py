@@ -5,6 +5,8 @@ analyze(account, authorization) returns data and never publishes. The CLI writes
 only with an explicit --output naming a new direct ACCOUNT/analysis-* directory.
 Archived Python is parsed as data, never imported. Numeric NPY scalar counters
 are read directly from NPZ; no learner, engine, supervisor, or pickle is loaded.
+Hard-failed training observations preserve current bytes only, never finalized
+resource counters, producer qualification, or permission to resume.
 """
 import argparse
 import ast
@@ -16,6 +18,7 @@ from html import escape
 import io
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import sqlite3
 import stat
@@ -41,6 +44,8 @@ LEARNER_TAIL = ("step", "accepted", "rejected", "rollouts", "environment_transit
 METRIC_COUNTERS = ("optimizer_attempted", "optimizer_accepted", "optimizer_rejected", "environment_transitions")
 ACTOR_SHAPES = dict(hidden0_w=[718, 128], hidden0_b=[128], hidden1_w=[128, 128], hidden1_b=[128],
     actor_w=[128, 26], actor_b=[26], stats_count=[], stats_mean=[718], stats_m2=[718], actor_mean_bound=[])
+SNAPSHOT_STAT = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+OBSERVATION_FILE_LIMIT = 256 * 1024 * 1024
 
 
 class AuditError(ValueError):
@@ -137,6 +142,63 @@ def verify_preservation(report):
         path = account / name
         if (path.exists() or path.is_symlink()) != present:
             raise AuditError("Account lifecycle changed: " + name)
+    for observation in report["unsealed_training_observations"]:
+        directory = account / observation["job"]
+        if observation_inventory(directory) != observation["inventory"]:
+            raise AuditError("Unsealed training inventory changed: " + str(directory))
+        for name, expected in observation["files"].items():
+            actual, _ = snapshot_file(Path(name))
+            if actual != expected:
+                raise AuditError("Unsealed training snapshot changed: " + name)
+
+
+def snapshot_file(path, *, retain=False, limit=OBSERVATION_FILE_LIMIT):
+    """Bounded current-byte observation, not a producer seal or receipt."""
+    path = checked(path)
+    before = path.lstat()
+    expected = {key: getattr(before, key) for key in SNAPSHOT_STAT}
+    if before.st_size > limit:
+        raise AuditError("Unsealed observation file exceeds byte bound: " + str(path))
+    digest, data, size = hashlib.sha256(), io.BytesIO() if retain else None, 0
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if {key: getattr(opened, key) for key in SNAPSHOT_STAT} != expected:
+            raise AuditError("Unstable unsealed observation: " + str(path))
+        while chunk := stream.read(min(1024 * 1024, limit + 1 - size)):
+            size += len(chunk)
+            if size > limit:
+                raise AuditError("Unsealed observation file exceeds byte bound: " + str(path))
+            digest.update(chunk)
+            if data is not None:
+                data.write(chunk)
+        after = os.fstat(stream.fileno())
+    current = checked(path).lstat()
+    if (size != before.st_size or {key: getattr(after, key) for key in SNAPSHOT_STAT} != expected
+            or {key: getattr(current, key) for key in SNAPSHOT_STAT} != expected):
+        raise AuditError("Unstable unsealed observation: " + str(path))
+    return dict(sha256=digest.hexdigest(), bytes=size, stat=expected), data.getvalue() if data is not None else None
+
+
+def observation_inventory(directory):
+    """Only the ledger-identified job's diagnostic files; never walk runtime caches."""
+    files, checkpoints = [], []
+    selected = {"metrics.jsonl", "preparation.json", "model.xml", "request.json", "source.zip",
+        "sourcezip.json", "worker.log", "result.json", "failure.json"}
+    for index, path in enumerate(checked(directory, directory=True).iterdir()):
+        if index >= 4096:
+            raise AuditError("Unsealed training inventory exceeds entry bound")
+        if path.name.startswith("checkpoint-"):
+            suffix = path.name[len("checkpoint-"):]
+            if len(suffix) != 10 or not suffix.isascii() or not suffix.isdigit():
+                raise AuditError("Invalid unsealed checkpoint name")
+            checkpoints.append(path.name)
+            for child in checked(path, directory=True).iterdir():
+                files.append(str(checked(child)))
+                if len(files) > 4096:
+                    raise AuditError("Unsealed training inventory exceeds entry bound")
+        elif path.name in selected:
+            files.append(str(checked(path)))
+    return dict(files=sorted(files), checkpoints=sorted(checkpoints))
 
 
 class Evidence:
@@ -200,7 +262,8 @@ def source_archive(evidence, job):
                         if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)]
     return dict(job=job["id"], archive_sha256=manifest["sha256"],
         manifest_sha256=sha256(manifest_path), members=members, member_count=len(members),
-        final_sealed=bool(job.get("details", {}).get("files")) and job["state"] in FINAL), learner_fields
+        final_sealed=bool(job.get("details", {}).get("files")) and job["state"] in FINAL
+            and not (job.get("hard_limit") or job.get("details", {}).get("hard_limit"))), learner_fields
 
 
 def abi718(contracts):
@@ -228,7 +291,7 @@ def numeric_npz(path, inventory):
     positions from tensor shapes. The caller binds scalar names to archived ABI.
     """
     scalars = {}
-    if not isinstance(inventory, dict) or not inventory:
+    if not isinstance(inventory, dict) or not inventory or len(inventory) > 4096:
         raise AuditError("Missing checkpoint array inventory")
     with zipfile.ZipFile(checked(path)) as archive:
         names = [entry.filename for entry in archive.infolist()]
@@ -236,6 +299,8 @@ def numeric_npz(path, inventory):
             raise AuditError("Numeric NPZ array inventory mismatch")
         for key, spec in inventory.items():
             safe_name(key)
+            if not isinstance(spec, dict):
+                raise AuditError("Invalid checkpoint array specification")
             entry = archive.getinfo(key + ".npy")
             if entry.flag_bits & 1 or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG):
                 raise AuditError("Unsafe numeric NPZ member")
@@ -250,6 +315,8 @@ def numeric_npz(path, inventory):
                 if not 0 < header_length <= 65536:
                     raise AuditError("Invalid numeric NPY header length")
                 header = ast.literal_eval(stream.read(header_length).decode("utf-8" if version == b"\x03\x00" else "latin1"))
+                if not isinstance(header, dict) or set(header) != {"descr", "shape", "fortran_order"}:
+                    raise AuditError("Malformed numeric NPY header")
                 descr, shape = header.get("descr"), header.get("shape")
                 if (not isinstance(descr, str) or len(descr) < 3 or descr[0] not in "<>=|"
                         or descr[1] not in "biufc" or not descr[2:].isdigit()
@@ -280,19 +347,7 @@ def numeric_npz(path, inventory):
     return scalars
 
 
-def checkpoint(evidence, jobs, fields, identity, name, expected=None):
-    job = jobs.get(identity)
-    if not job or job["state"] != "succeeded" or job["config"]["mode"] != "gpu_train":
-        raise AuditError("Checkpoint lacks a sealed succeeded training producer")
-    if "/" in safe_name(name):
-        raise AuditError("Invalid checkpoint name")
-    manifest = evidence.json(job, name + "/manifest.json", required=True)
-    state = evidence.path(job, name + "/state.npz")
-    state_sha = job["details"]["files"][name + "/state.npz"]
-    reference = dict(policy_job=identity, checkpoint=name, state_sha256=state_sha,
-        checkpoint_manifest_sha256=job["details"]["files"][name + "/manifest.json"])
-    if manifest.get("state_sha256") != state_sha or expected is not None and reference != expected:
-        raise AuditError("Frozen checkpoint manifest/state binding mismatch")
+def checkpoint_counters(manifest, state, learner_fields):
     abi718(manifest.get("contracts", {}))
     cfg, history = manifest.get("config", {}), manifest.get("curriculum", {})
     if (manifest.get("schema") != "boulder_gpu_learner_v1" or manifest.get("dynamics_state_saved") is not False
@@ -301,7 +356,7 @@ def checkpoint(evidence, jobs, fields, identity, name, expected=None):
         raise AuditError("Checkpoint is not exact teacher-free movement718 state")
     scalars = numeric_npz(state, manifest.get("arrays"))
     counters = None
-    if fields[identity] == ["params", "opt_state", "key", "stats", *LEARNER_TAIL]:
+    if learner_fields == ["params", "opt_state", "key", "stats", *LEARNER_TAIL]:
         keys = list(manifest["arrays"])
         if set(keys) != {f"leaf_{i:04d}" for i in range(len(keys))} or len(keys) < len(LEARNER_TAIL):
             raise AuditError("Archived learner leaf inventory mismatch")
@@ -315,6 +370,23 @@ def checkpoint(evidence, jobs, fields, identity, name, expected=None):
             raise AuditError("Checkpoint accepted/rejected counters mismatch")
         if any(counters[key] != 0 for key in ("bc_attempts", "bc_accepted", "bc_samples")):
             raise AuditError("Forbidden actual BC counters")
+    return counters
+
+
+def checkpoint(evidence, jobs, fields, identity, name, expected=None):
+    job = jobs.get(identity)
+    if not job or job["state"] != "succeeded" or job["config"]["mode"] != "gpu_train":
+        raise AuditError("Checkpoint lacks a sealed succeeded training producer")
+    if "/" in safe_name(name):
+        raise AuditError("Invalid checkpoint name")
+    manifest = evidence.json(job, name + "/manifest.json", required=True)
+    state = evidence.path(job, name + "/state.npz")
+    state_sha = job["details"]["files"][name + "/state.npz"]
+    reference = dict(policy_job=identity, checkpoint=name, state_sha256=state_sha,
+        checkpoint_manifest_sha256=job["details"]["files"][name + "/manifest.json"])
+    if manifest.get("state_sha256") != state_sha or expected is not None and reference != expected:
+        raise AuditError("Frozen checkpoint manifest/state binding mismatch")
+    counters = checkpoint_counters(manifest, state, fields[identity])
     return dict(reference=reference, manifest=manifest, counters=counters,
         counter_scope="archived_LearnerState_numeric_tail" if counters is not None else "unknown_archived_state_ABI")
 
@@ -424,6 +496,112 @@ def parameter_initialization(account, job, initial, final):
                 or old_reward == new_reward or comparable != source_physics):
             raise AuditError("Reward parameter initialization requires exact canonical source and reward-only change")
     return record
+
+
+def unsealed_training_observation(evidence, jobs, fields, job, initial):
+    """Inspect a hard-failed producer without making it a checkpoint authority."""
+    directory = evidence.account / job["id"]
+    inventory = observation_inventory(directory)
+    files, contents = {}, {}
+    for name in inventory["files"]:
+        path = Path(name)
+        record, data = snapshot_file(path, retain=path.name == "manifest.json" or path == directory / "metrics.jsonl")
+        if evidence.preservation.setdefault(name, record["sha256"]) != record["sha256"]:
+            raise AuditError("Unsealed observation preservation hash mismatch: " + name)
+        files[name] = record
+        if data is not None:
+            contents[name] = data
+
+    metrics_path = str(directory / "metrics.jsonl")
+    metrics, rows = None, []
+    if metrics_path in contents:
+        data = contents[metrics_path]
+        prefix_bytes = data.rfind(b"\n") + 1
+        prefix, tail = data[:prefix_bytes], data[prefix_bytes:]
+        for line in io.BytesIO(prefix):
+            if len(line) > 16 * 1024 * 1024:
+                raise AuditError("Unsealed metric line exceeds byte bound")
+            row = loads(line.decode("utf-8"))
+            metric = row.get("metrics") if isinstance(row, dict) else None
+            if (not isinstance(metric, dict) or type(row.get("cycle")) is not int or row["cycle"] != len(rows)):
+                raise AuditError("Invalid unsealed training metric/cycle prefix")
+            for key in METRIC_COUNTERS:
+                if key in metric:
+                    number(metric[key], "unsealed " + key, integer=True)
+            if (all(key in metric for key in METRIC_COUNTERS[:3])
+                    and metric["optimizer_attempted"] != metric["optimizer_accepted"] + metric["optimizer_rejected"]):
+                raise AuditError("Unsealed training metric accepted/rejected mismatch")
+            if metric.get("mode", "scratch") != "scratch" or metric.get("bc") is not None:
+                raise AuditError("Unsealed metrics are not teacher-free scratch training")
+            rows.append(metric)
+        metrics = dict(path=metrics_path, sha256=files[metrics_path]["sha256"], bytes=len(data),
+            line_count=len(rows) + bool(tail), complete_lines=len(rows), complete_cycles=len(rows),
+            complete_valid_prefix_bytes=prefix_bytes, complete_valid_prefix_sha256=hashlib.sha256(prefix).hexdigest(),
+            truncated_tail_bytes=len(tail), truncated_tail_sha256=hashlib.sha256(tail).hexdigest() if tail else None,
+            tail_status="unterminated_unknown_not_counted" if tail else "no_unterminated_tail",
+            finalized_work_unknown=True,
+            counter_totals={key: sum(row[key] for row in rows) if rows and all(key in row for row in rows)
+                else None for key in METRIC_COUNTERS})
+
+    snapshots, previous = [], None
+    for name in inventory["checkpoints"]:
+        manifest_path, state_path = str(directory / name / "manifest.json"), str(directory / name / "state.npz")
+        if manifest_path not in contents or state_path not in files:
+            raise AuditError("Incomplete unsealed checkpoint manifest/state pair")
+        manifest = loads(contents[manifest_path].decode("utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("state_sha256") != files[state_path]["sha256"]:
+            raise AuditError("Unsealed checkpoint manifest/state hash mismatch")
+        counters = checkpoint_counters(manifest, Path(state_path), fields[job["id"]])
+        if (manifest["curriculum"].get("stage") != FAMILY
+                or job["id"] not in manifest["curriculum"].get("jobs", [])
+                or any(manifest.get(key, False) is not False for key in ("teacher_targets", "imitation"))):
+            raise AuditError("Unsealed checkpoint lacks teacher-free job provenance")
+        initialization = parameter_initialization(evidence.account, job, initial, dict(manifest=manifest))
+        delta, prefix_match = None, None
+        if counters is not None:
+            if counters["rollouts"] != int(name[len("checkpoint-"):]):
+                raise AuditError("Unsealed checkpoint name/rollout mismatch")
+            if previous is not None and any(counters[key] < previous[key] for key in LEARNER_TAIL):
+                raise AuditError("Unsealed checkpoint counters are not monotonic")
+            previous = counters
+            if initial is not None and (initialization is not None or initial["counters"] is not None):
+                base = initial["counters"] if initialization is None else dict.fromkeys(LEARNER_TAIL, 0)
+                delta = {key: counters[key] - base[key] for key in LEARNER_TAIL}
+                for key, value in delta.items():
+                    number(value, "unsealed source counter delta " + key, integer=key != "simulated_seconds")
+                cycles = delta["rollouts"]
+                if metrics is not None and cycles <= len(rows):
+                    prefix_match = {}
+                    for metric, state_key in zip(METRIC_COUNTERS, ("step", "accepted", "rejected", "environment_transitions")):
+                        prefix_match[metric] = (sum(row[metric] for row in rows[:cycles]) == delta[state_key]
+                            if all(metric in row for row in rows[:cycles]) else None)
+                        if prefix_match[metric] is False:
+                            raise AuditError("Unsealed checkpoint/log source prefix mismatch")
+        snapshots.append(dict(checkpoint=name, manifest_path=manifest_path, state_path=state_path,
+            manifest_sha256=files[manifest_path]["sha256"], state_sha256=files[state_path]["sha256"],
+            counters=counters, source_prefix_delta=delta, log_prefix_counter_matches=prefix_match,
+            counter_baseline="verified_parameter_initialization_zero" if initialization else
+                "sealed_source_delta" if initial else "unknown_no_sealed_source",
+            counter_scope="archived_LearnerState_numeric_tail" if counters is not None else "unknown_archived_state_ABI",
+            contracts=manifest["contracts"], config=manifest["config"], teacher_free=True))
+
+    result_present = str(directory / "result.json") in files
+    return dict(job=job["id"], job_state=job["state"], reason=job.get("details", {}).get("reason", job.get("watchdog_stop")),
+        scope="lower_bound_currently_observed_NOT_finalized_work",
+        authority="current_bytehash_not_producer_qualification_not_account_receipt_not_resumable",
+        producer_qualified=False, qualified_resume=False, official_counters_unknown=True,
+        missing_final_receipt=not result_present, final_receipt_trusted=False,
+        final_receipt_status="untrusted_current_bytes_only" if result_present else "missing",
+        source_job_state=jobs[initial["reference"]["policy_job"]]["state"] if initial else None,
+        source_checkpoint=dict(reference=initial["reference"], counters=initial["counters"]) if initial else None,
+        learner_fields=fields[job["id"]],
+        source_archive_sha256=evidence.preservation[str(directory / "source.zip")],
+        source_manifest_sha256=evidence.preservation[str(directory / "sourcezip.json")],
+        inventory=inventory, files=files, snapshots=snapshots, metrics=metrics,
+        uncertainty=["Current hashes and stable metadata preserve observed bytes, not producer qualification or a final receipt.",
+            "Checkpoint deltas and complete log prefixes overlap; do not add them or include them in official totals.",
+            "Work after the last retained checkpoint/complete log line, discarded proposals and any partial tail remain unknown.",
+            "No checkpoint is loaded, inferred with, qualified for resume, or promoted to an account resource receipt."])
 
 
 def measured_rows(trials, job, *, binding=None):
@@ -659,7 +837,7 @@ def analyze(account=RUNS, authorization=AUTH):
             result_trusted=bool(result), failure=evidence.json(job, "failure.json")))
 
     training, curves, evaluations, episodes, qualifications, qualification_episodes = [], [], [], [], [], []
-    comparisons, natives, exports, checkpoints = [], [], [], []
+    comparisons, natives, exports, checkpoints, unsealed = [], [], [], [], []
     for identity, job in jobs.items():
         config, result = job["config"], results[identity]
         mode = config.get("mode")
@@ -732,6 +910,8 @@ def analyze(account=RUNS, authorization=AUTH):
                 parameter_initialization=initialization,
                 counter_baseline="verified_parameter_initialization_zero" if initialization else "sealed_source_delta" if initial else "fresh_zero",
                 accepted_rejected_scope="retained_numeric_checkpoint_delta_or_sealed_training_metrics_not_discarded_proposals"))
+            if job["state"] == "failed" and (job.get("hard_limit") or job.get("details", {}).get("hard_limit")):
+                unsealed.append(unsealed_training_observation(evidence, jobs, fields, job, initial))
         q = evidence.json(job, "qualification.json")
         if mode == "gpu_validate" and q and "trials" in q:
             rows = measured_rows(q["trials"], job, binding=q.get("binding"))
@@ -870,6 +1050,8 @@ def analyze(account=RUNS, authorization=AUTH):
             closed=bool(metadata.get("closed") or presence["CLOSED.json"]),
             scope="persisted_charges_and_known_actuals_not_refunds_or_permission_to_resume"),
         training=training, training_curves=curves, training_totals=training_totals, checkpoints=checkpoints,
+        unsealed_training_observations=unsealed,
+        unsealed_training_missing_final_receipt_count=sum(item["missing_final_receipt"] for item in unsealed),
         evaluations=evaluations, evaluation_episodes=episodes, evaluation_summary=grouped_rows(episodes),
         qualifications=qualifications, qualification_episodes=qualification_episodes,
         qualification_summary=grouped_rows(qualification_episodes), declared_strategy_comparisons=comparisons,
