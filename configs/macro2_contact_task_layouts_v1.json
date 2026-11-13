@@ -1,0 +1,40 @@
+{
+  "schema": "contact_task_layout_contract_v1",
+  "bank_schema": "contact_task_bank_v1",
+  "status": "new_campaign_user_granted_main_activation_pending",
+  "execution_authorized": false,
+  "activation_owner": "main",
+  "fixture": "symmetric_slope15",
+  "fixture_scope": "Construction ABI only; no inherited physical or task qualification",
+  "hold_count": 8,
+  "source_hold_order": ["left_hand", "left_foot", "right_hand", "right_foot"],
+  "target_hold_order": ["left_reach_target", "reach_target", "foot_target", "right_foot_target"],
+  "foundation": {
+    "source_bank": "outputs/macro2-natural-rest-v1/fdbe6b3ed7284014ad9371d9250c0781/bank.json",
+    "source_bank_sha256": "29e7ffa0271a312c541961a762669f7fd356fa5855286da7e96b204b8fa0dab3",
+    "model_xml_sha256": "dea8aea6a5e42c7c319064d1ca345bbafeb3237f26775b2fd0515ff2cd9f238a",
+    "geometry_id": "aa028d8dbf4c332dfb3f8bade4bc789320801c3dee7e68029aacdf64bc6537a5",
+    "scope": "Pinned cold nominal source only. Actor459 rest training bank is not the same starts; any independent baseline remains separate."
+  },
+  "layouts": [
+    {"id": "movement_anchor", "partition": "train", "hand_span_scale": 1.0, "hand_height_shift_m": 0.0, "hand_height_delta_m": 0.0, "foot_span_scale": 1.0, "foot_height_delta_m": 0.0, "root_height_shift_m": 0.0, "hand_target_outward_m": 0.06, "hand_target_up_m": 0.04, "task_groups": ["A_rest", "B_hand"]},
+    {"id": "hand_lateral", "partition": "train", "hand_span_scale": 1.0, "hand_height_shift_m": 0.0, "hand_height_delta_m": 0.02, "foot_span_scale": 1.0, "foot_height_delta_m": 0.0, "root_height_shift_m": 0.0, "hand_target_outward_m": 0.08, "hand_target_up_m": 0.03, "task_groups": ["A_rest", "B_hand"]},
+    {"id": "asymmetric", "partition": "train", "hand_span_scale": 1.01, "hand_height_shift_m": 0.10, "hand_height_delta_m": -0.012, "foot_span_scale": 0.90, "foot_height_delta_m": 0.016, "root_height_shift_m": 0.10, "hand_target_outward_m": 0.06, "hand_target_up_m": 0.04, "task_groups": ["A_rest", "C_foot", "D_asym"]},
+    {"id": "validation_support", "partition": "validation", "hand_span_scale": 0.98, "hand_height_shift_m": 0.08, "hand_height_delta_m": -0.008, "foot_span_scale": 0.92, "foot_height_delta_m": 0.012, "root_height_shift_m": 0.08, "hand_target_outward_m": 0.065, "hand_target_up_m": 0.035, "task_groups": ["A_rest", "B_hand", "C_foot", "D_asym"]},
+    {"id": "test_support", "partition": "test", "hand_span_scale": 1.02, "hand_height_shift_m": 0.12, "hand_height_delta_m": 0.012, "foot_span_scale": 0.88, "foot_height_delta_m": -0.016, "root_height_shift_m": 0.12, "hand_target_outward_m": 0.07, "hand_target_up_m": 0.045, "task_groups": ["A_rest", "B_hand", "C_foot", "D_asym"]}
+  ],
+  "targets": {"hand_radius_m": 0.02, "foot_outward_m": 0.13, "foot_up_m": 0.06, "foot_half_size_m": [0.06, 0.075, 0.03], "foot_tread_deg": 15},
+  "authored_bounds": {"shoe_half_width_m": 0.04, "minimum_initial_shoe_lateral_separation_m": 0.025, "scope": "Authored source envelope inequality only, not compiled pose or collision certification"},
+  "tasks": [
+    {"id": "A_rest", "operation": "rest", "root_region": {"center_m3": [0.0, -0.597647056214388, 0.8039330653885804], "half_size_m3": [0.05, 0.06, 0.012]}},
+    {"id": "B_hand", "operation": "transfer", "moving_limbs": ["LEFT_HAND", "RIGHT_HAND"], "root_region": null},
+    {"id": "C_foot", "operation": "transfer", "moving_limbs": ["LEFT_FOOT", "RIGHT_FOOT"], "root_region": null},
+    {"id": "D_asym", "operation": "transfer", "moving_limbs": ["LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"], "root_region": null}
+  ],
+  "root_goal_scope": "A_rest base center_m3 is the exact XYZ of the pinned fdbe foundation fixture_metadata.seed_qpos[:3], in world metres, in X/Y/Z order. Each layout adds [0,0,root_height_shift_m] to this center, matching its nominal whole-body root target. Half extents remain [0.05, 0.06, 0.012] m. The goal is fixed across that layout's starts: +20 mm offset starts must acquire the supported region. No joint pose or orientation is prescribed. Hand/foot movement tasks leave root_region null. Rest without an explicit region means support maintenance only, not task acquisition.",
+  "movement_source_rationale": "Asymmetric is a movement-appropriate FOOT/SUPPORT candidate, not a release requirement on the compact rest benchmark. Common hand/root height +0.10 m is intended to reduce crouch/knee demand and increase the hand-foot vertical moment arm by 100 mm; foot span 0.90 narrows each symmetric remaining-foot lateral lever from 127.5 to 114.75 mm. Validation/test use matched hand/root shifts +0.08/+0.12 m and foot spans 0.92/0.88 on distinct frozen geometry. These are mechanical design hypotheses, not evidence of equilibrium, reach, admission or integrated success. All six floating-root balance equations in the actual admission QP and subsequent physical integration must qualify each candidate. No foot-center-between-hands or horizontal support-ordering veto is used. Global profile, friction, solref and rig stay unchanged.",
+  "controller": {"action_scale": 0.25, "reference_velocity_scale": 0, "allocation_period_intervals": 50, "nominal_feet_fraction": 0.8},
+  "authoring": {"optimizer_invocation_cap": 64, "headroom_reserve_s": 90, "nominal_offsets_m": [0], "offset_train_offsets_m": [0.02, 0.04, 0.05], "heldout_offsets_m": [0.03, 0.04, 0.05]},
+  "split_policy": "Fixed exact geometries; no layout randomization. Validation/test never train; test geometry is frozen before policy selection. Pose holdouts do not establish layout generalization.",
+  "qualification": "All starts unqualified. Static admission and QP estimates are not physical success. No named technique labels, objective force prescription, universal foot requirement, integration, or authority to reopen old accounts."
+}
