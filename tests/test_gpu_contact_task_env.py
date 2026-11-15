@@ -22,7 +22,7 @@ import mujoco
 from mujoco import mjx
 import numpy as np
 
-from boulder_v1.contact_task import LIMBS, OPERATIONS, task_arrays
+from boulder_v1.contact_task import LIMBS, OPERATIONS, task_arrays, task_satisfied
 from boulder_v1.contact_task_layout import HOLD_ORDER, TARGETS, layout_candidate, _foundation, _scene
 from boulder_v1.contact_task_posture import ContactTaskReference
 from boulder_v1.contact_task_edge import probe_spec
@@ -188,6 +188,20 @@ class ContactTaskTests(unittest.TestCase):
             return (jp.ones(25, jp.float32)*.2, jp.asarray(valid), jp.zeros(12, jp.float32),
                 jp.asarray(0., jp.float32), jp.asarray(1, jp.int32))
         return patch("boulder_v1.gpu_contact_task_env.allocate", side_effect=solve)
+
+    def geometry_fixture(self, shape):
+        e, s, sample = self.fixture("rest")
+        del e.__dict__["_gap"]
+        e.hold_geoms = jp.arange(4, 12)
+        e.sizes = jp.full((12, 3), .02)
+        e.geom_types = jp.full(12, 6).at[e.hold_geoms[e.source_holds[:2]]].set(shape)
+        e.visible_actor = jp.arange(12) < 4
+        rotation = jp.asarray(rest_math.RestGpuTests.rotation("z", .3))
+        centers = jp.zeros((2, 12, 3)).at[:, :, 1].set(-.6)
+        centers = centers.at[:, :4, 0].set(jp.arange(4)*.2)
+        centers = centers.at[:, e.hold_geoms[e.source_holds]].set(centers[:, :4]+rotation[:, 0]*.041)
+        data = s.data.replace(geom_xpos=centers, geom_xmat=jp.tile(rotation, (2, 12, 1, 1)))
+        return e, s._replace(data=data), sample
 
     def detached(self, s, sample):
         selected = jp.arange(4)[None] == s.moving[:, None]
@@ -498,6 +512,34 @@ class ContactTaskTests(unittest.TestCase):
         self.assertFalse(np.any(after.success))
         np.testing.assert_array_equal(after.metrics["feedforward_Nm"], 0.)
 
+    def test_bank_velocity_scale_controls_actual_pd_and_saturation_without_changing_gains(self):
+        e, s, sample = self.fixture("rest")
+        gains = [np.asarray(v).copy() for v in (e.kp, e.kd, e.gear)]
+        feedforward = jp.broadcast_to(e.gear-.1, (2, 25))
+        rate = jp.full((2, 25), .125)
+        data = s.data.replace(qvel=jp.zeros_like(s.data.qvel).at[:, 6:].set(.02))
+        s = s._replace(data=data, reference=data.qpos[:, 7:], rate=rate,
+            metrics=dict(s.metrics, low_feedforward_Nm=feedforward, high_feedforward_Nm=feedforward,
+                feedforward_Nm=feedforward, low_valid=jp.ones(2, bool), high_valid=jp.ones(2, bool)))
+        for scale in (0, 1):
+            e.bank["controller"]["reference_velocity_scale"] = scale
+            control, _, valid = jax.jit(e.motor_control)(s, data, sample, s.reference, rate, None, s.admitted)
+            expected = feedforward+e.kd*(scale*rate-.02)
+            np.testing.assert_allclose(control*e.gear, jp.clip(expected, -e.gear, e.gear), atol=2e-6)
+            self.assertTrue(np.all(valid))
+            if scale == 0:
+                np.testing.assert_allclose(control*e.gear, feedforward-e.kd*.02, atol=2e-6)
+                self.assertFalse(np.any(np.isclose(control, 1.)))
+            current = s._replace(ticks=s.ticks+1, data=data.replace(ctrl=control,
+                qfrc_actuator=data.qfrc_actuator.at[:, 6:].set(control*e.gear)))
+            result = jax.jit(e._native_transition)(s, current, data, sample, data, sample)
+            np.testing.assert_allclose(result.metrics["motor_saturation_s"], e.dt*scale)
+            np.testing.assert_allclose(result.metrics["phase_saturation_s"].sum(axis=1), e.dt*scale)
+            np.testing.assert_allclose(result.metrics["motor_torque_squared_Nm2_s"],
+                e.dt*jp.square(control*e.gear))
+        for actual, original in zip((e.kp, e.kd, e.gear), gains):
+            np.testing.assert_array_equal(actual, original)
+
     def test_preparation_uses_all4_zero_rates_original_gains_and_real_gate(self):
         e, s, sample = self.fixture()
         e._preparing = True
@@ -553,6 +595,7 @@ class ContactTaskTests(unittest.TestCase):
 
     def test_required_support_checks_both_epochs_hold_rows_capacity_slip_and_velocity(self):
         e, s, sample = self.fixture("release", moving=(2, 3))
+        s = self.advance(e, s, sample)
         absent = self.detached(s, sample)
         cases = (absent._replace(hand_active=absent.hand_active.at[:, 0].set(2)),
             absent._replace(hand_rows=absent.hand_rows.at[:, 0].set(2)),
@@ -568,8 +611,8 @@ class ContactTaskTests(unittest.TestCase):
                 np.testing.assert_array_equal(result.ready_ticks, 0)
         first = self.advance(e, s, absent)
         second = self.advance(e, first, absent)
-        np.testing.assert_array_equal(first.ready_ticks, 0)
-        np.testing.assert_array_equal(second.ready_ticks, 1)
+        np.testing.assert_array_equal(first.ready_ticks, 1)
+        np.testing.assert_array_equal(second.ready_ticks, 2)
         np.testing.assert_allclose(second.metrics["task_window_s"], .002)
         for axis, speed in ((0, .02001), (3, .05001), (6, .10001)):
             unstable = s._replace(data=s.data.replace(qvel=jp.zeros_like(s.data.qvel).at[:, axis].set(speed)))
@@ -581,16 +624,75 @@ class ContactTaskTests(unittest.TestCase):
         invalid_stamina = s._replace(stamina=s.stamina.at[:, 0].set(jp.nan))
         np.testing.assert_array_equal(self.advance(e, invalid_stamina, insufficient).failure, 13)
 
+    def test_required_hand_actual_shape_gaps_at_both_epochs_reset_support_and_task_window(self):
+        for shape in (2, 6):
+            e, s, sample = self.geometry_fixture(shape)
+            np.testing.assert_allclose(e._gap(s.data, s.source), .001, atol=1e-7)
+            ready = self.run_intervals(e, s, sample, 251)
+            self.assertTrue(np.all(ready.metrics["task_qualified"]))
+            for gap in (-.002, .011, float("nan"), float("inf")):
+                hand = jp.arange(2)
+                holds = e.hold_geoms[s.source[hand, hand]]
+                normal = s.data.geom_xmat[hand, hand, :, 0]
+                centers = s.data.geom_xpos.at[hand, hand].set(
+                    s.data.geom_xpos[hand, holds]-normal*(.04+gap))
+                bad = s.data.replace(geom_xpos=centers)
+                for pre, end, a_valid, e_valid in ((bad, s.data, False, True), (s.data, bad, True, False)):
+                    with self.subTest(shape=shape, gap=gap, applied_valid=a_valid):
+                        current = ready._replace(data=end, ticks=ready.ticks+1)
+                        result = jax.jit(e._native_transition)(ready, current, pre, sample, end, sample)
+                        np.testing.assert_array_equal(result.failure, 13)
+                        np.testing.assert_array_equal(result.metrics["applied_support_valid"], a_valid)
+                        np.testing.assert_array_equal(result.metrics["endpoint_support_valid"], e_valid)
+                        np.testing.assert_array_equal(result.metrics["applied_source_gap_m"], e._gap(pre, s.source))
+                        np.testing.assert_array_equal(result.metrics["endpoint_source_gap_m"], e._gap(end, s.source))
+                        for ticks in (result.ready_ticks, result.metrics["source_ticks"], result.metrics["task_ticks"]):
+                            np.testing.assert_array_equal(ticks, 0)
+                        np.testing.assert_array_equal(result.metrics["task_window_s"], 0.)
+                        self.assertFalse(np.any(result.success | result.metrics["task_qualified"]))
+            for gap, valid in ((-.001, False), (-.000999, True), (.01, True), (.010001, False)):
+                parts = e._support_parts(sample, s.source, s.stamina, jp.full((2, 4), gap))
+                np.testing.assert_array_equal(parts[:, :2], valid)
+
+    def test_allocator_hand_geometry_uses_actual_pre_shapes_and_invalidates_cached_high_mask(self):
+        for shape in (2, 6):
+            e, s, sample = self.geometry_fixture(shape)
+            records = []
+            with self.fake_allocator(records):
+                first = jax.jit(e._refresh_feedforward)(s, jp.zeros(2))
+                jax.block_until_ready(first)
+            np.testing.assert_array_equal(first.metrics["cached_mask"], True)
+            for gap in (-.002, .011, float("nan")):
+                hand = jp.arange(2)
+                normal = s.data.geom_xmat[hand, hand, :, 0]
+                bad = s.data.replace(geom_xpos=s.data.geom_xpos.at[hand, hand].add(normal*(.001-gap)))
+                # The forward PRE owner, not stored qpos/sites or previous geometry, decides admission.
+                e.forward = lambda data: bad
+                records = []
+                with self.fake_allocator(records):
+                    result = jax.jit(e._refresh_feedforward)(first._replace(ticks=jp.ones(2, jp.int32)), jp.zeros(2))
+                    jax.block_until_ready(result)
+                expected = np.ones((2, 4), bool)
+                expected[np.arange(2), np.arange(2)] = False
+                np.testing.assert_array_equal(result.metrics["cached_mask"], expected)
+                self.assertEqual(len(records), 4)
+                for world, row in enumerate(records[2:]):
+                    np.testing.assert_array_equal(row[-2], expected[world, list((2, 3, 0, 1))])
+                    block = 3*(world+2)
+                    np.testing.assert_array_equal(row[0][:, block:block+3], 0.)
+
     def test_release_requires_both_epochs_all_assembled_contacts_gap_and_force(self):
         for moving in ((0, 1), (2, 3)):
             e, s, sample = self.fixture("release", moving)
+            s = self.advance(e, s, sample)
             absent = self.detached(s, sample)
             world = jp.arange(2)
             good = self.run_intervals(e, s, absent, 251)
             np.testing.assert_allclose(good.metrics["task_window_s"], .5)
             self.assertFalse(np.any(good.success))
             for a_gap, e_gap in ((.0002, .001), (.001, .0002)):
-                with patch.object(e, "_gap", side_effect=[jp.full((2, 4), a_gap), jp.full((2, 4), e_gap)]):
+                with patch.object(e, "_gap", side_effect=lambda data, holds: jp.full((2, 4),
+                        a_gap if data is s.data else e_gap)):
                     broken = self.advance(e, s, absent)
                 np.testing.assert_array_equal(broken.metrics["task_ticks"], 0)
                 self.assertFalse(np.any(broken.metrics["source_separated"]))
@@ -611,6 +713,73 @@ class ContactTaskTests(unittest.TestCase):
                     np.testing.assert_array_equal(self.advance(e, s, a, end=b).metrics["task_ticks"], 0)
             e._gap = lambda *args: jp.full((2, 4), .0002)
             np.testing.assert_array_equal(self.advance(e, s, absent).metrics["task_ticks"], 0)
+
+    def test_release_ratio_matches_pure_and_native_with_zero_baseline_and_small_residual_loads(self):
+        from scripts import contact_task_native as native
+
+        with patch.object(native, "_backend", side_effect=AssertionError("No Native owner")), \
+                patch.object(native, "_load_bank", side_effect=AssertionError("No account access")):
+            for baseline_load in (0., 10.):
+                e, s, sample = self.fixture("release")
+                e._target_endpoint_feasible = lambda *args: jp.ones(2, bool)
+                world, limb = jp.arange(2), s.moving
+                attached = sample._replace(hand_load=sample.hand_load.at[world, limb].set(baseline_load),
+                    external_world=sample.external_world.at[world, limb, 2].set(baseline_load))
+                first = self.advance(e, s, attached)
+                np.testing.assert_array_equal(first.failure, 0)
+                np.testing.assert_array_equal(first.metrics["active_contacts"], True)
+                np.testing.assert_array_equal(attached.hand_active, 1)
+                np.testing.assert_array_equal(attached.hand_rows, 3)
+                clear = self.detached(s, attached)
+                residual = clear._replace(hand_load=clear.hand_load.at[world, limb].set(.5),
+                    external_world=clear.external_world.at[world, limb, 2].set(.5))
+
+                def measured(sample, world):
+                    ids = jp.concatenate((sample.hand_hold, jp.argmax(sample.foot_force, axis=2)), axis=1)
+                    support = e._support_parts(sample, ids, s.stamina, e._gap(s.data, ids))
+                    active = [e.holds[int(h)] if valid else None for h, valid in zip(ids[world], support[world])]
+                    return dict(support_valid=np.asarray(support[world]), finite=True, unintended_contacts=[],
+                        slip_valid=True, loaded_contacts_valid=True, active_hold_ids=active,
+                        loads_N=np.r_[np.asarray(sample.hand_load[world]), np.sum(sample.foot_force[world], axis=1)],
+                        resultant_N=np.linalg.norm(sample.external_world[world], axis=1),
+                        source_gap_m=np.asarray(e._gap(s.data, s.source)[world]),
+                        collision_counts=np.asarray(sample.assembled_contacts[world]),
+                        assembled_counts=np.asarray(sample.assembled_contacts[world]),
+                        hand_active_counts=np.asarray(sample.hand_active[world]), hand_rows=np.asarray(sample.hand_rows[world]),
+                        sole_loads_N=np.asarray(sample.sole_normal_load[world]), target_distance_m=0.,
+                        target_reference_feasible=True, root_position=np.asarray(s.data.qpos[world, :3]))
+
+                for applied, endpoint in ((clear, clear), (residual, clear), (clear, residual)):
+                    expected = baseline_load > 0. and applied is clear and endpoint is clear
+                    result = jax.jit(lambda state: jax.lax.scan(lambda state, _: (
+                        self.advance(e, state, applied, end=endpoint), None), state, None, length=251)[0])(first)
+                    final = self.advance(e, result._replace(ticks=jp.full(2, e.horizon_ticks-1)), applied, end=endpoint)
+                    final = e._observe(final, final.data, endpoint)
+                    np.testing.assert_array_equal(final.metrics["source_separated"], True)
+                    np.testing.assert_array_equal(final.metrics["force_baseline_N"][world, limb], baseline_load)
+                    np.testing.assert_array_equal(final.metrics["force_baseline_available"], baseline_load > 0.)
+                    np.testing.assert_array_equal(final.metrics["task_qualified"], expected)
+                    np.testing.assert_array_equal(final.success, expected)
+                    np.testing.assert_array_equal(final.failure, 0 if expected else 14)
+                    self.assertTrue(np.all(np.isfinite(final.obs)))
+                    if baseline_load == 0.:
+                        self.assertTrue(np.all(np.isnan(final.metrics["force_ratios"][world, limb])))
+                        np.testing.assert_array_equal(final.metrics["task_window_s"], 0.)
+                        self.assertTrue(all(row["force_ratios"][i] is None for i, row in enumerate(e.metric_summary(final))))
+                    for w in range(2):
+                        initial = measured(attached, w)
+                        a, b = measured(applied, w), measured(endpoint, w)
+                        evidence = native.update_evidence(e.tasks[w], {}, initial, initial, True)
+                        for _ in range(251):
+                            evidence = native.update_evidence(e.tasks[w], evidence, a, b, True)
+                        self.assertEqual(evidence["task_qualified"], expected)
+                        self.assertEqual(evidence["task_ticks"], int(result.metrics["task_ticks"][w]))
+                        self.assertEqual(evidence["force_ratio"] is None, baseline_load == 0.)
+                        for sample in (a, b):
+                            self.assertEqual(task_satisfied(e.tasks[w],
+                                active_contacts=dict(zip(LIMBS, sample["active_hold_ids"])),
+                                force_ratio=evidence["force_ratio"], stable_window_s=.5,
+                                source_released=True, target_reference_feasible=True), expected)
 
     def test_unload_requires_all4_and_actual_half_force_not_release(self):
         e, s, sample = self.fixture("unload", moving=(2, 3))
@@ -1097,7 +1266,7 @@ class ContactTaskTests(unittest.TestCase):
                 _, history = jax.jit(lambda s: jax.lax.scan(interval, s, jp.arange(1251)))(initial)
                 history = {key: np.asarray(value) for key, value in history.items()}
                 all_ids = jp.concatenate((sample.hand_hold, jp.argmax(sample.foot_force, axis=2)), axis=1)
-                all_supports = np.asarray(e._support_parts(sample, all_ids, initial.stamina))
+                all_supports = np.asarray(e._support_parts(sample, all_ids, initial.stamina, e._gap(initial.data, all_ids)))
                 for world in range(2):
                     ids = np.asarray(all_ids[world])
                     measured = dict(support_valid=all_supports[world], finite=True, unintended_contacts=[], slip_valid=True,
@@ -1265,6 +1434,7 @@ class ContactTaskTests(unittest.TestCase):
         self.assertEqual(env.contracts["preparation_intervals_per_start"], PREPARATION_INTERVALS)
         self.assertIn("ctrl", env.contracts["prepared_state_fields"])
         self.assertEqual(env.contracts["controller"]["gain_scale"], 1.)
+        self.assertEqual(env.contracts["controller"]["reference_velocity_scale"], 0)
         self.assertEqual(env.contracts["controller"]["effective_hinge_authority_rad_s"], .125)
         np.testing.assert_array_equal(env._reach_joints, [MOTOR_NAMES.index(side+"_"+name)
             for name in ("shoulder_pitch", "hip_pitch") for side in ("left", "right")])

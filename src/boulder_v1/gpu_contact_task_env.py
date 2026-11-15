@@ -122,7 +122,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             command_bounds=[[-.1, .1], [-.05, .05], [-.08, .08], [-.2, .2], [0., 1.],
                 [0., .03], [-.04, .04], [0., 1.], [-1., 1.]],
             motor_channel_25="selected_hand_grip_or_selected_foot_support_intent_not_both",
-            gain_scale=1., allocation_period_intervals=ALLOCATION_PERIOD,
+            gain_scale=1., reference_velocity_scale=self.bank["controller"]["reference_velocity_scale"],
+            allocation_period_intervals=ALLOCATION_PERIOD,
             allocator_order=[LIMBS[i] for i in ALLOCATOR_ORDER],
             allocation="actual_valid_contacts_high_selected_any_limb_excluded_low",
             allocation_points="loaded_normal_weighted_sole_centroid_else_declared_admissible_mean",
@@ -332,7 +333,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         load = jp.zeros((self.nworld, 2)).at[world].add(weight)
         return ContactTaskMeasurements(*sample, count, load)
 
-    def _support_parts(self, sample, contacts, stamina):
+    def _support_parts(self, sample, contacts, stamina, gaps):
         world = jp.arange(self.nworld)[:, None]
         holds = jp.maximum(contacts, 0)
         force = sample.foot_force[world, jp.arange(2), holds[:, 2:]]
@@ -341,7 +342,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         hands = ((sample.hand_active == 1) & (sample.hand_rows == 3)
             & (sample.hand_hold == contacts[:, :2]) & jp.isfinite(sample.hand_load)
             & (sample.hand_load >= 0.) & jp.isfinite(capacity) & (capacity > 0.)
-            & (sample.hand_load <= capacity))
+            & (sample.hand_load <= capacity) & jp.isfinite(gaps[:, :2])
+            & (gaps[:, :2] > -.001) & (gaps[:, :2] <= .01))
         feet = (force > 5.) & jp.isfinite(force) & jp.isfinite(slip) & (slip <= .01)
         return jp.concatenate((hands, feet), axis=1) & (contacts >= 0)
 
@@ -492,7 +494,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             jax.block_until_ready(seed)
             endpoint = self.forward(seed.data)
             sample = self.measure(endpoint, seed.source, seed.source, seed.moving)
-            valid = (jp.all(self._support_parts(sample, seed.source, seed.stamina), axis=1)
+            valid = (jp.all(self._support_parts(sample, seed.source, seed.stamina,
+                self._gap(endpoint, seed.source)), axis=1)
                 & self._sample_valid(sample) & self._stable(endpoint) & (seed.ready_ticks >= 250)
                 & (seed.ticks == PREPARATION_INTERVALS) & ~seed.done & ~seed.operational_abort
                 & jp.all(seed.reference == self._bank_qpos[indices, 7:], axis=1))
@@ -547,11 +550,11 @@ class GpuContactTaskEnv(GpuClimbingEnv):
     def action_masks(self, s):
         return jp.zeros((self.nworld, 4, len(self.holds)), bool)
 
-    def _allocation_contacts(self, s, sample, grip):
+    def _allocation_contacts(self, s, pre, sample, grip):
         # Current identities, not the intended source/target configuration.
         feet = jp.argmax(sample.foot_force, axis=2)
         contacts = jp.concatenate((sample.hand_hold, feet), axis=1)
-        active = self._support_parts(sample, contacts, s.stamina)
+        active = self._support_parts(sample, contacts, s.stamina, self._gap(pre, contacts))
         pending = (s.admitted & (s.moving >= 0) & (s.moving < 2) & (grip < -.5))
         selected = jp.arange(4)[None] == s.moving[:, None]
         return contacts, active & ~(pending[:, None] & selected), pending
@@ -559,7 +562,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
     def _refresh_feedforward(self, s, grip):
         pre = self.forward(s.data)
         sample = self.measure(pre, s.assigned, s.goals, s.moving)
-        contacts, high, pending = self._allocation_contacts(s, sample, grip)
+        contacts, high, pending = self._allocation_contacts(s, pre, sample, grip)
         old = s.metrics
         grip_mode = jp.where(grip < -.5, -1, jp.where(grip > .5, 1, 0))
         changed = (jp.any(high != old["cached_mask"], axis=1)
@@ -644,8 +647,9 @@ class GpuContactTaskEnv(GpuClimbingEnv):
     def motor_control(self, s, pre, measurement, ref, rate, action, admitted):
         f, m = s.support_fraction, s.metrics
         valid = ((f >= 1.) | m["low_valid"]) & ((f <= 0.) | m["high_valid"])
+        velocity_scale = self.bank["controller"]["reference_velocity_scale"]
         control = jp.clip((self.kp*(ref-s.data.qpos[:, 7:])
-            + self.kd*(rate-s.data.qvel[:, 6:])+self._feedforward(s))/self.gear, -1., 1.)
+            + self.kd*(velocity_scale*rate-s.data.qvel[:, 6:])+self._feedforward(s))/self.gear, -1., 1.)
         return control, f, valid
 
     def _reference_action(self, action):
@@ -708,15 +712,16 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         index = jp.maximum(moving, 0)
         op = self.task_data["operation_codes"]
         required = jp.ones((n, 4), bool) if self._preparing else self.task_data["required_mask"]
-        av = self._support_parts(applied, previous.source, current.stamina)
-        ev = self._support_parts(end, previous.source, current.stamina)
+        # Applied forces belong to PRE geometry, not the integrated data caches.
+        gaps = (self._gap(pre, previous.source), self._gap(endpoint, previous.source))
+        av = self._support_parts(applied, previous.source, current.stamina, gaps[0])
+        ev = self._support_parts(end, previous.source, current.stamina, gaps[1])
         a_valid = jp.all(av | ~required, axis=1) & self._sample_valid(applied)
         e_valid = jp.all(ev | ~required, axis=1) & self._sample_valid(end)
         valid = a_valid & e_valid
         stable = self._stable(current.data) & self._stable(endpoint)
         ready = valid & stable
         ready_ticks = jp.where(ready, jp.where(previous.ready_previous, previous.ready_ticks+1, 0), 0)
-        gaps = (self._gap(pre, previous.source), self._gap(endpoint, previous.source))
         clear_parts = []
         loads = []
         for sample, gap in zip((applied, end), gaps):
@@ -743,8 +748,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         distance = jp.linalg.norm(endpoint.site_xpos[:, self.effectors]-goal_positions, axis=2)[world, index]
         a_goal_positions = pre.site_xpos[world[:, None], self.hold_sites[limbs, previous.goals]]
         a_distance = jp.linalg.norm(pre.site_xpos[:, self.effectors]-a_goal_positions, axis=2)[world, index]
-        a_target = self._support_parts(applied, previous.goals, current.stamina)
-        e_target = self._support_parts(end, previous.goals, current.stamina)
+        a_target = self._support_parts(applied, previous.goals, current.stamina, self._gap(pre, previous.goals))
+        e_target = self._support_parts(end, previous.goals, current.stamina, self._gap(endpoint, previous.goals))
         landed = ((a_target & e_target)[world, index] & separated & (moving >= 0)
             & (jp.maximum(a_distance, distance) <= self.task_data["target_tolerances"]))
         # Loading tracks actual target/required contacts, independent of stability
@@ -762,10 +767,12 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         root_delta, e_inside = self._root_region(endpoint)
         outside, excess = self._geometry_distances(endpoint, moving)
         relief = baseline_available & (ratios[world, index] <= .5)
+        release_ratio_met = (baseline_available & jp.isfinite(ratios[world, index])
+            & (ratios[world, index] <= self.task_data["desired_force_ratios"]))
         goal = jp.where((op == 0) | (op == 5), source_ready,
             jp.where(op == 1, source_ready & feasible,
             jp.where(op == 2, source_ready & relief & feasible,
-            jp.where(op == 3, released & ready & feasible, landed & ready))))
+            jp.where(op == 3, released & ready & feasible & release_ratio_met, landed & ready))))
         goal &= a_inside & e_inside
         if self._preparing:
             goal = source_ready
@@ -794,11 +801,13 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         peaks = jp.max(jp.where(groups[None], jp.abs(torque[:, None]), 0.), axis=2)
         acceleration = (endpoint.qvel[:, 6:]-previous.data.qvel[:, 6:])/dt
         jerk = jp.where((old["intervals"] > 0)[:, None], (acceleration-old["previous_acceleration"])/dt, 0.)
-        requested = self.kp*(current.reference-previous.data.qpos[:, 7:])+self.kd*(current.rate-previous.data.qvel[:, 6:])+old["feedforward_Nm"]
+        velocity_scale = self.bank["controller"]["reference_velocity_scale"]
+        requested = (self.kp*(current.reference-previous.data.qpos[:, 7:])
+            + self.kd*(velocity_scale*current.rate-previous.data.qvel[:, 6:])+old["feedforward_Nm"])
         saturation = jp.abs(requested) >= self.gear
         work = current.work-previous.work
         ids = jp.concatenate((end.hand_hold, jp.argmax(end.foot_force, axis=2)), axis=1)
-        active = self._support_parts(end, ids, current.stamina)
+        active = self._support_parts(end, ids, current.stamina, self._gap(endpoint, ids))
         m = dict(old, intervals=old["intervals"]+1, duration_s=old["duration_s"]+dt,
             valid_support_s=old["valid_support_s"]+dt*valid, stable_s=old["stable_s"]+dt*stable,
             ready_s=old["ready_s"]+dt*ready, source_ticks=source_ticks, task_ticks=task_ticks,
@@ -895,7 +904,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         base = GpuClimbingEnv._observe(self, s, endpoint, measurement)
         m = s.metrics
         ids = jp.concatenate((measurement.hand_hold, jp.argmax(measurement.foot_force, axis=2)), axis=1)
-        active = self._support_parts(measurement, ids, s.stamina)
+        active = self._support_parts(measurement, ids, s.stamina, self._gap(endpoint, ids))
         prefix = task_features(self.task_data, endpoint.site_xpos[:, self.effectors], active,
             m["force_ratios"], m["task_window_s"], m["phase"], s.commands,
             endpoint.qpos[:, :3], m["force_baseline_available"], xp=jp)

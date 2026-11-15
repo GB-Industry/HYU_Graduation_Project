@@ -22,8 +22,9 @@ DT = .002
 PREPARATION_INTERVALS = 1250
 ALLOCATION_PERIOD = 50
 DECISION_INTERVALS = 100
-# Loaded-contact cutoff matches GPU; admissibility comes from the real sensor.
-FORCE_TOLERANCE = 1e-4
+# Preserve Stage 2 / support.py's stricter Native loaded-foot cutoff and sensor
+# friction tolerance (N). GPU task policy uses 1e-4 separately, not shared epsilons.
+FORCE_TOLERANCE = 1e-6
 ACTION_SCALE = .25
 REFERENCE_TAU_S = 1.5
 LIMBS = ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT")
@@ -62,12 +63,22 @@ def _positive_action(arrays, feedback):
 
 def _load_bank(c, supervisor):
     """Authenticate only a sealed producer in the current contact-task account."""
-    from scripts.contact_task_worker import load_bank
-    if (getattr(supervisor, "authorization_id", None) != "macro2-task-driven-support-v1"
-            or getattr(supervisor, "worker_module", None) != "scripts.contact_task_worker"):
+    authorities = {
+        "macro2-task-driven-support-v1": "scripts.contact_task_worker",
+        "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker",
+    }
+    identity = getattr(supervisor, "authorization_id", None)
+    worker = authorities.get(identity) if isinstance(identity, str) else None
+    rules = getattr(supervisor, "rules", None)
+    if (worker is None or getattr(supervisor, "worker_module", None) != worker
+            or not isinstance(rules, dict) or rules.get("authorization_id") != identity
+            or rules.get("worker_module") != worker):
         raise ValueError("Require the current contact-task supervisor/account")
     # The worker verifies seals and runs its backend-free strict _bank_identity,
     # including the dedicated edge factory, before this owner spends an episode.
+    # Both authorities use this shared API with the unchanged current supervisor;
+    # the autonomous facade exposes run(), not a separate load_bank() API.
+    from scripts.contact_task_worker import load_bank
     return load_bank(c, supervisor)
 
 
@@ -409,6 +420,7 @@ def run(c, budget, output, supervisor):
         raise ValueError("Task source IDs differ from the actual cold candidate")
     if bank["controller"] != layout.contract()["controller"]:
         raise ValueError("Require original gains, .25 action, .8 feet prior and 50-interval allocation")
+    reference_velocity_scale = bank["controller"]["reference_velocity_scale"]
     is_edge = c["operation"] == "edge_native"
     if is_edge != ("edge_probe" in bank) or is_edge and task["operation"] != "rest":
         raise ValueError("Edge Native requires an explicit authored edge bank and all-four rest task")
@@ -604,7 +616,7 @@ def run(c, budget, output, supervisor):
                         blend = blend * blend * (3 - 2 * blend)
                         ff = (1 - blend) * preload + blend * ff
                     control_request = b.compute_pose_control(model, data, dict(zip(names, qref[qi])), kp=kp, kd=kd,
-                        target_velocity=dict(zip(names, vref[vi])), feedforward=dict(zip(names, ff)))
+                        target_velocity=dict(zip(names, reference_velocity_scale * vref[vi])), feedforward=dict(zip(names, ff)))
                     row.update(pre_qpos=pre.qpos.copy(), pre_qvel=pre.qvel.copy(), commands=command.copy(), action=action.copy(),
                         reference=qref[qi].copy(), reference_rate=vref[vi].copy(), motor_feedforward_Nm=ff.copy(),
                         requested_torque_Nm=control_request.desired_Nm, motor_limits_Nm=limits.copy(), pre_goal=pre_goal)
@@ -710,6 +722,13 @@ def run(c, budget, output, supervisor):
         integrated_intervals=integrated, native_intervals=actual_intervals,
         horizon_s=float(horizon), actual_task_duration_s=max(0, integrated - PREPARATION_INTERVALS) * DT,
         backend_conformance="not_claimed; cross_backend_task_comparisons_require_identical_horizons",
+        contact_policy=dict(version="contact_task_native_strict_v2",
+            native=dict(loaded_foot_force_cutoff_N=FORCE_TOLERANCE, friction_tolerance_N=FORCE_TOLERANCE,
+                friction_rule="Ft <= mu*Fn + tolerance_N; real FootSupportSensor admissibility",
+                edge_friction_utilization_tolerance=1e-6, loaded_contact_scope="all_feet_including_selected_unrequired"),
+            gpu=dict(loaded_foot_force_cutoff_N=1e-4, friction_tolerance_N=1e-4),
+            identical_contact_epsilons=False,
+            matched_success_requires="independent_native_and_gpu_success_at_identical_horizons"),
         source_preparation_intervals=min(integrated, PREPARATION_INTERVALS),
         task_intervals=max(0, integrated - PREPARATION_INTERVALS), source_preparation=preparation, evidence=evidence,
         cold_qpos=q0, matched_source_scope="identical_cold_qpos_not_identical_settled_state_dynamics",
@@ -720,6 +739,7 @@ def run(c, budget, output, supervisor):
             denominator="authoritative_native_guard_counter_including_unmeasured_exposure"),
         controller=dict(action_scale=.25, effective_rate_rad_s=.125, rate_limit_rad_s=.5,
             acceleration_limit_rad_s2=2., gain_scale=1., reference_tau_s=1.5, allocation_period_intervals=50,
+            reference_velocity_scale=reference_velocity_scale,
             writes_root_data=False, injects_reactions=False,
             target_reference_scope="full_END_geometry_ROM_at_actual_PRE_and_endpoint_root_SO3_not_path_or_landing"), quality=quality,
         geometry_id=bound["context"]["geometry_id"], model_sha256=bank["model_xml_sha256"],

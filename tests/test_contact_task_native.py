@@ -6,9 +6,11 @@ from contextlib import contextmanager
 from copy import deepcopy
 import builtins
 import hashlib
-import importlib.util
+import importlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace as S
@@ -31,6 +33,12 @@ def fenced_import(name, *args, **kwargs):
 with patch("builtins.__import__", side_effect=fenced_import):
     from scripts import contact_task_native as native
     task_api, layout, posture, edge = native._api()
+    runtime = importlib.import_module(task_api.__package__ + ".runtime")
+# Load the real sensor data classes and implementation with an inert engine
+# placeholder. Neither the public package initializer nor an engine is imported.
+with patch("builtins.__import__", side_effect=lambda name, *a, **kw:
+        S() if name == "mujoco" else fenced_import(name, *a, **kw)):
+    support = importlib.import_module(task_api.__package__ + ".support")
 schema = sys.modules[task_api.__package__ + ".schema"]
 Limb = schema.Limb
 
@@ -137,16 +145,22 @@ class Budget:
 
 
 class Model:
-    nq, nv, nu, nbody = 32, 31, 25, 6
+    nq, nv, nu, nbody, njnt = 32, 31, 25, 6, 25
 
     def __init__(self, bank):
         self.bank = bank
         self.actuator_trnid = np.c_[np.arange(25), np.zeros(25, int)]
         self.jnt_qposadr, self.jnt_dofadr = np.arange(7, 32), np.arange(6, 31)
         self.jnt_range = np.tile([-3., 3.], (25, 1))
+        self.jnt_type, self.jnt_limited = np.ones(25, int), np.ones(25, bool)
         self.actuator_gear = np.c_[np.full(25, 100.), np.zeros((25, 5))]
         self.actuator_ctrlrange = np.tile([-1., 1.], (25, 1))
+        self.actuator_trntype = self.actuator_dyntype = np.zeros(25, int)
+        self.actuator_gaintype = self.actuator_biastype = np.zeros(25, int)
+        self.actuator_gainprm = np.ones((25, 10))
+        self.actuator_ctrllimited, self.actuator_forcelimited = np.ones(25, bool), np.zeros(25, bool)
         self.body_parentid = np.array([0, 0, 1, 1, 1, 1])
+        self.body_rootid = np.array([0, 1, 1, 1, 1, 1])
         self.body_mass = np.array([0., 30.3, 5., 5., 19., 19.])
         self.body_subtreemass = np.array([78.3, 78.3, 5., 5., 19., 19.])
         self.geom_bodyid = np.r_[np.arange(2, 6), np.zeros(8, int)]
@@ -253,7 +267,10 @@ class FakeBackend:
         self.model, self.scene = Model(bank), layout._scene(bank["fixture_metadata"]["scene"])
         self.data, self.manager = Data(self.model), Manager(self.scene)
         self.steps, self.controls, self.masks = 0, [], []
-        self.mujoco = S(MjData=Data, mj_kinematics=lambda m, d: d.refresh(), mj_step=self.step)
+        self.mujoco = S(MjData=Data, mj_kinematics=lambda m, d: d.refresh(), mj_step=self.step,
+            mjtObj=S(mjOBJ_JOINT=0), mjtJoint=S(mjJNT_HINGE=1, mjJNT_FREE=0),
+            mjtTrn=S(mjTRN_JOINT=0), mjtDyn=S(mjDYN_NONE=0), mjtGain=S(mjGAIN_FIXED=0), mjtBias=S(mjBIAS_NONE=0),
+            mj_id2name=lambda m, kind, jid: m.joint(jid).name)
         self.canonical_geometry = layout.canonical_geometry
 
     def make_fixture(self, bank, profile=None):
@@ -284,8 +301,9 @@ class FakeBackend:
         assert dt == .002 and np.max(np.abs(action[:25])) <= .25
         return S(q_ref=qref.copy(), qd_ref=vref.copy())
 
-    def compute_pose_control(self, model, data, target, **options):
+    def compute_pose_control(self, model, data, target_pose=None, kp=None, kd=None, *, target_velocity=None, feedforward=None):
         assert self.budget.inside
+        options = dict(kp=kp, kd=kd, target_velocity=target_velocity, feedforward=feedforward)
         self.controls.append(options)
         data.ctrl[:] = [options["feedforward"][n] / 100. for n in posture.MOTOR_NAMES]
         return S(desired_Nm=tuple(data.ctrl * 100.))
@@ -322,8 +340,59 @@ class NativeTests(unittest.TestCase):
         self.enterContext(patch.object(native, "_backend", side_effect=AssertionError("No physical backend")))
 
     def test_inert_import_and_pure_api_have_no_backend(self):
-        self.assertEqual(native.ACTION_SCALE, .25)
-        self.assertFalse(any(n.split(".")[0] in ("mujoco", "jax", "warp", "torch") for n in sys.modules))
+        # Other suites may legitimately preload sensor bindings or CPU JAX. Test
+        # the import boundary in a fresh interpreter, not the parent's registry.
+        source = """
+import builtins
+import importlib
+import sys
+from unittest.mock import patch
+
+forbidden = {"mujoco", "jax", "jaxlib", "jax_plugins", "warp", "torch", "boulder_v1", "optax", "OpenGL"}
+before = set(sys.modules)
+assert not any(name.split(".")[0] in forbidden for name in before)
+original_import, original_module = builtins.__import__, importlib.import_module
+attempts = []
+
+def check(name):
+    if name.split(".")[0] in forbidden:
+        attempts.append(name)
+        raise AssertionError("Backend/public-package import forbidden in clean child: " + name)
+
+def guarded_import(name, *args, **kwargs):
+    check(name)
+    return original_import(name, *args, **kwargs)
+
+def guarded_module(name, package=None):
+    check(importlib.util.resolve_name(name, package) if name.startswith(".") else name)
+    return original_module(name, package)
+
+with patch.object(builtins, "__import__", side_effect=guarded_import), \\
+        patch.object(importlib, "import_module", side_effect=guarded_module):
+    from scripts import contact_task_native as owner
+    task, layout, posture, edge = owner._api()
+    assert owner.ACTION_SCALE == .25
+    assert all(module.__package__ == "_contact_task_native_pure" for module in (task, layout, posture, edge))
+    assert not attempts, attempts
+    added = set(sys.modules) - before
+    assert not any(name.split(".")[0] in forbidden for name in added), added
+    assert {name for name in added if name.startswith("scripts.")} == {"scripts.contact_task_native"}
+    # Canary attempts prove both fences reject engines without importing them
+    # or exposing any model/data constructors.
+    for load in (builtins.__import__, importlib.import_module):
+        for name in sorted(forbidden):
+            try:
+                load(name)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError("Child import fence did not reject " + name)
+    assert len(attempts) == 2 * len(forbidden), attempts
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", source], cwd=ROOT,
+            env=os.environ | dict(JAX_PLATFORMS="cpu", CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1",
+                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_all_h8_source_target_ids_and_masks_are_actual_not_metadata(self):
         bank = bank_fixture()
@@ -646,29 +715,46 @@ class NativeTests(unittest.TestCase):
                 else:
                     np.testing.assert_allclose(plan["points_world_m"][block], b.data.geom_xpos[i] + [.02, 0., -.018])
 
-    def test_native_measurement_has_four_by_eight_regions_actual_grip_rows_and_targets(self):
-        from scripts import stage2_native as base
+    def measurement_backend(self, task):
         b = FakeBackend(Budget(), bank_fixture())
-        task = task_fixture("transfer", "LEFT_FOOT")
-        feet = {}
         for limb in (Limb.LEFT_FOOT, Limb.RIGHT_FOOT):
-            hold = task["target_hold"] if limb == Limb.LEFT_FOOT else "right_foot"
-            point = b.data.geom_xpos[2 if limb == Limb.LEFT_FOOT else 3] + [0., 0., -.018]
-            feet[limb] = S(primary_region=hold, contacts=[S(point=point, normal_force=200., admissible=True,
-                region_id=hold)], measurement_valid=True, slipping=False, tangential_speed=0.)
-        b.manager.foot_sensor = S(measure=Mock(return_value=feet))
+            hold = task["target_hold"] if limb.value == task["moving_limb"] else limb.value.lower()
+            shoe = b.model.geom(limb.value.lower() + "_geom").id
+            b.data.contact.append(S(geom1=b.model.geom("geom_" + hold).id, geom2=shoe,
+                efc_address=6 + len(b.data.contact), frame=np.array([[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]]),
+                pos=b.data.geom_xpos[shoe] + [0., 0., -.018], dist=-1e-6,
+                friction=np.array([.9, .9]), normal_force=200., tangential_force=0.))
+        b.manager.foot_sensor = support.FootSupportSensor()
         b.manager._constraints = {i: S(limb=limb) for i, limb in enumerate((Limb.LEFT_HAND, Limb.RIGHT_HAND))}
+        b.manager._reaction = lambda limb, data: np.array([0., 0., 30.])
+        b.manager._capture_measurement = lambda limb, region, data=None, *, kinetic=True: dict(
+            penetration_m=0., signed_geom_distance_m=0.)
         b.mujoco.mjtConstraint = S(mjCNSTR_EQUALITY=0)
         b.mujoco.mj_geomDistance = Mock(return_value=.002)
+        b.mujoco.mjtObj.mjOBJ_GEOM = 1
+        b.mujoco.mj_name2id = lambda model, kind, name: model.geom_names.index(name) if name in model.geom_names else -1
+        b.mujoco.mj_jac = lambda model, data, jp, jr, point, body: None
+
+        def contact_force(model, data, index, wrench):
+            contact = data.contact[index]
+            wrench[:3] = [contact.normal_force, contact.tangential_force, 0.]
+
+        b.mujoco.mj_contactForce = contact_force
         b._unexpected_loaded_contacts = Mock(return_value=[])
-        target_geom = b.model.geom("geom_" + task["target_hold"]).id
-        raw = dict(geom_ids=(2, target_geom), assembled=True)
-        core_sample = dict(support_valid=[True] * 4, hands={l: dict(load_N=30.) for l in
-            (Limb.LEFT_HAND, Limb.RIGHT_HAND)}, feet={l: dict(all_normal_N=200., sensor=f) for l, f in feet.items()},
-            native_contacts=[raw], external_world_on_actor_N=np.zeros((4, 3)), finite=True)
+        self.enterContext(patch.object(support, "mujoco", b.mujoco))
         groups = {l: {i} for i, l in enumerate(schema.Limb)}
-        with patch.object(base, "_measure", return_value=core_sample) as measurement:
+        return b, groups
+
+    def test_real_sensor_and_stage2_measurement_use_stricter_native_cutoff_for_all_feet(self):
+        from scripts import stage2_native as base
+        task = task_fixture("transfer", "LEFT_FOOT")
+        b, groups = self.measurement_backend(task)
+        with patch.object(base, "_measure", wraps=base._measure) as measurement:
             sample = native._measure(b, b.model, b.data, b.scene, b.manager, task, groups)
+        measurement.assert_called_once()
+        for foot in sample["feet"].values():
+            self.assertIsInstance(foot["sensor"], support.FootSupportState)
+            self.assertTrue(all(isinstance(p, support.FootContact) for p in foot["sensor"].contacts))
         self.assertEqual(sample["hold_contact_counts"].shape, (4, 8))
         self.assertEqual(sample["hold_gaps_m"].shape, (4, 8))
         self.assertEqual(sample["hold_contact_counts"][2, layout.HOLD_ORDER.index(task["target_hold"])], 1)
@@ -679,27 +765,43 @@ class NativeTests(unittest.TestCase):
         allowed = b._unexpected_loaded_contacts.call_args.args[2]
         self.assertIn(frozenset(("left_foot_geom", "geom_" + task["target_hold"])), allowed)
         # An allowed target pair is not permission for a wrong-facing/friction
-        # contact, even with no slip and only the selected support invalid.
-        core_sample["support_valid"] = [True, True, False, True]
-        self.assertEqual(native.FORCE_TOLERANCE, 1e-4)
-        for force in (0., 1e-4, np.nextafter(1e-4, np.inf), 200.):
-            bad = S(point=feet[Limb.LEFT_FOOT].contacts[0].point, normal_force=force,
-                admissible=False, region_id=task["target_hold"])
-            feet[Limb.LEFT_FOOT].contacts.append(bad)
-            with patch.object(base, "_measure", return_value=deepcopy(core_sample)):
+        # contact, including on the selected, unrequired foot. Do not mock out
+        # Stage 2: it independently rejects these same >1e-6 N contacts.
+        self.assertEqual(native.FORCE_TOLERANCE, support.FORCE_TOLERANCE)
+        self.assertEqual(native.FORCE_TOLERANCE, 1e-6)
+        for index in (0, 1):
+            for force in (0., np.nextafter(1e-6, 0.), 1e-6, np.nextafter(1e-6, np.inf), 5e-5, 1e-4, 200.):
+                bad = deepcopy(b.data.contact[index])
+                bad.normal_force, bad.frame = force, np.eye(3)
+                b.data.contact.append(bad)
                 invalid = native._measure(b, b.model, b.data, b.scene, b.manager, task, groups)
-            self.assertTrue(invalid["slip_valid"])
-            self.assertEqual(invalid["loaded_contacts_valid"], force <= 1e-4)
-            self.assertEqual(native.support_valid(invalid, [True, True, False, True]), force <= 1e-4)
-            feet[Limb.LEFT_FOOT].contacts.pop()
-        core_sample["support_valid"] = [True] * 4
+                self.assertTrue(invalid["slip_valid"])
+                self.assertFalse(invalid["feet"][Limb(native.LIMBS[2 + index])]["sensor"].contacts[-1].admissible)
+                self.assertEqual(invalid["support_valid"][2 + index], force <= 1e-6)
+                self.assertEqual(invalid["loaded_contacts_valid"], force <= 1e-6)
+                self.assertEqual(native.support_valid(invalid, [True, True, False, True]), force <= 1e-6)
+                b.data.contact.pop()
         b.data.eq_active[0] = False
         b.data.efc_type = np.ones(6, int)
-        with patch.object(base, "_measure", return_value=deepcopy(core_sample)):
-            detached = native._measure(b, b.model, b.data, b.scene, b.manager, task, groups)
+        detached = native._measure(b, b.model, b.data, b.scene, b.manager, task, groups)
         self.assertEqual(detached["hand_active_counts"][0], 0)
         self.assertEqual(detached["hand_rows"][0], 0)
         self.assertFalse(detached["support_valid"][0])
+
+    def test_real_sensor_friction_tolerance_is_absolute_native_not_gpu(self):
+        task = task_fixture("transfer", "LEFT_FOOT")
+        b, groups = self.measurement_backend(task)
+        contact = b.data.contact[0]
+        bound = contact.friction[0] * contact.normal_force
+        native_bound = bound + support.FORCE_TOLERANCE
+        for tangent in (bound, native_bound, np.nextafter(native_bound, np.inf), bound + 5e-5):
+            contact.tangential_force = tangent
+            sample = native._measure(b, b.model, b.data, b.scene, b.manager, task, groups)
+            point = sample["feet"][Limb.LEFT_FOOT]["sensor"].contacts[0]
+            self.assertEqual(point.admissible, tangent <= native_bound)
+            self.assertEqual(sample["loaded_contacts_valid"], tangent <= native_bound)
+            self.assertEqual(native.support_valid(sample, [True, True, False, True]), tangent <= native_bound)
+            self.assertLessEqual(tangent, bound + 1e-4)  # Separate GPU policy, not executed here.
 
     def config(self, task=None, **changes):
         result = dict(mode="native_qual", operation="native", native_control="zero", controller="task_space",
@@ -708,15 +810,19 @@ class NativeTests(unittest.TestCase):
         result.update(changes)
         return result
 
-    def execute(self, *, config=None, bank=None, fail_step=None, bad_edge_epoch=None, allocation=None, measure=None):
+    def execute(self, *, config=None, bank=None, fail_step=None, bad_edge_epoch=None, allocation=None, measure=None,
+                backend_setup=None, supervisor=None):
         bank = bank_fixture() if bank is None else bank
         budget = Budget()
         b = FakeBackend(budget, bank, fail_step=fail_step, bad_edge_epoch=bad_edge_epoch)
+        if backend_setup is not None:
+            backend_setup(b)
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as output, \
-                patch.object(native, "_backend", return_value=b), patch.object(native, "_load_bank", return_value=bank), \
+                patch.object(native, "_backend", return_value=b), \
+                patch.object(native, "_load_bank", side_effect=native._load_bank if supervisor is not None else None, return_value=bank), \
                 patch.object(native, "_measure", side_effect=measure or b.measure), \
                 patch.object(native, "_allocation", side_effect=allocation or b.allocation):
-            report = native.run(config or self.config(), budget, output, object())
+            report = native.run(config or self.config(), budget, output, supervisor if supervisor is not None else object())
             saved = json.loads((Path(output) / "qualification.json").read_text())
             with (Path(output) / "native-samples.jsonl").open() as stream:
                 rows = [json.loads(line) for line in stream]
@@ -747,6 +853,52 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(report["actual_counters"], budget.actual)
         self.assertEqual(report["horizon_s"], 10.)
         self.assertEqual(report["actual_task_duration_s"], 10.)
+        self.assertEqual(report["controller"]["reference_velocity_scale"], 0)
+        policy = report["contact_policy"]
+        self.assertEqual(policy["version"], "contact_task_native_strict_v2")
+        self.assertEqual(policy["native"]["loaded_foot_force_cutoff_N"], support.FORCE_TOLERANCE)
+        self.assertEqual(policy["native"]["friction_tolerance_N"], 1e-6)
+        self.assertEqual(policy["native"]["loaded_contact_scope"], "all_feet_including_selected_unrequired")
+        self.assertEqual(policy["gpu"], dict(loaded_foot_force_cutoff_N=1e-4, friction_tolerance_N=1e-4))
+        self.assertFalse(policy["identical_contact_epsilons"])
+        self.assertEqual(policy["matched_success_requires"], "independent_native_and_gpu_success_at_identical_horizons")
+
+    def test_sealed_zero_velocity_scale_controls_real_requested_torque_with_original_gains(self):
+        rate = np.linspace(.001, .003, 25)
+
+        def knot(model, q_ref, qd_ref, action, *, dt):
+            q_ref, qd_ref = q_ref.copy(), qd_ref.copy()
+            q_ref[7:] += rate * dt
+            qd_ref[6:] = rate
+            return S(q_ref=q_ref, qd_ref=qd_ref)
+
+        def setup(b):
+            b.data.qvel[6:] = np.linspace(.01, .03, 25)
+            b.direct_motor_knot = knot
+            b.compute_pose_control = Mock(wraps=runtime.compute_pose_control)
+            self.enterContext(patch.object(runtime, "_import_mujoco", return_value=b.mujoco))
+
+        for control in ("positive", "zero"):
+            bank = bank_fixture()
+            self.assertEqual(bank["controller"]["reference_velocity_scale"], 0)
+            with patch.object(native, "PREPARATION_INTERVALS", 252):
+                result = self.execute(config=self.config(native_control=control), bank=bank, fail_step=254, backend_setup=setup)
+            self.assertEqual(result.report["controller"]["reference_velocity_scale"], 0)
+            self.assertEqual(result.report["native_intervals"], 254)
+            scoring = [row for row in result.rows if row["stage"] == "task"]
+            self.assertEqual(len(scoring), 2)
+            for call in result.backend.compute_pose_control.call_args_list:
+                np.testing.assert_array_equal(list(call.kwargs["target_velocity"].values()), np.zeros(25))
+            kp = np.array([runtime.IMPEDANCE_GAINS[n.removeprefix("left_").removeprefix("right_").split("_")[0]][0]
+                for n in posture.MOTOR_NAMES])
+            kd = np.array([runtime.IMPEDANCE_GAINS[n.removeprefix("left_").removeprefix("right_").split("_")[0]][1]
+                for n in posture.MOTOR_NAMES])
+            for row in scoring:
+                np.testing.assert_array_equal(row["reference_rate"], rate)
+                expected = (kp * (np.array(row["reference"]) - row["pre_qpos"][7:])
+                    - kd * row["pre_qvel"][6:] + row["motor_feedforward_Nm"])
+                np.testing.assert_allclose(row["requested_torque_Nm"], expected, atol=1e-14, rtol=0)
+                self.assertFalse(np.allclose(row["requested_torque_Nm"], expected + kd * rate))
 
     def test_selected_foot_inadmissible_non_slipping_contact_physically_fails_at_every_epoch(self):
         for limb in native.LIMBS[2:]:
@@ -838,24 +990,75 @@ class NativeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "636 adapter"):
             native.run(self.config(native_control="closed_loop"), Budget(), "/tmp/opencode", object())
 
+    def test_both_explicit_authorities_load_current_sealed_bank_without_facade_load_api_or_old_supervisor(self):
+        from scripts import contact_task_worker as worker
+        bank = bank_fixture()
+        job = dict(id="sealed", output="/tmp/opencode/sealed", config=dict(mode="pose_opt", operation="author"))
+        config = self.config(bank_job="sealed")
+        for identity, module in (("macro2-task-driven-support-v1", "scripts.contact_task_worker"),
+                ("macro2-autonomous-task-support-v2", "scripts.autonomous_contact_task_worker")):
+            supervisor = S(authorization_id=identity, worker_module=module,
+                rules=dict(authorization_id=identity, worker_module=module))
+            # Real Native -> shared load_bank dispatch with the current context.
+            # Receipt I/O and pure identity validation are stubbed, not accounts.
+            with patch.object(worker, "_producer", return_value=job) as producer, \
+                    patch.object(worker, "_read", return_value=bank), \
+                    patch.object(worker, "_bank_identity") as identity_check:
+                result = self.execute(config=config, bank=bank, supervisor=supervisor, fail_step=1)
+            self.assertEqual(result.report["native_intervals"], 1)
+            self.assertEqual(result.budget.actual["episodes"], 1)
+            identity_check.assert_called_once_with(bank, config)
+            self.assertEqual(producer.call_count, 2)
+            self.assertTrue(all(call.args[0] is supervisor for call in producer.call_args_list))
+            self.assertEqual(supervisor.authorization_id, identity)
+            self.assertEqual(supervisor.worker_module, module)
+
+    def test_authority_class_and_rules_must_match_explicit_identity_module_pairs_before_load(self):
+        from scripts import contact_task_worker as worker
+        pairs = (("macro2-task-driven-support-v1", "scripts.contact_task_worker"),
+            ("macro2-autonomous-task-support-v2", "scripts.autonomous_contact_task_worker"))
+        invalid = [S(), S(authorization_id=[], worker_module="scripts.contact_task_worker", rules={})]
+        for identity, module in pairs:
+            rules = dict(authorization_id=identity, worker_module=module)
+            for changes in (dict(worker_module="scripts.arbitrary_worker"), dict(rules=None), dict(rules={}),
+                    dict(rules=dict(rules, authorization_id="old-supervisor")),
+                    dict(rules=dict(rules, worker_module="scripts.arbitrary_worker")),
+                    dict(worker_module=next(m for i, m in pairs if i != identity))):
+                invalid.append(S(**(dict(authorization_id=identity, worker_module=module, rules=rules) | changes)))
+
+        class ArbitrarySupervisor:
+            authorization_id = "arbitrary-self-consistent-authority"
+            worker_module = "scripts.arbitrary_worker"
+            rules = dict(authorization_id=authorization_id, worker_module=worker_module)
+
+        invalid.append(ArbitrarySupervisor())
+        with patch.object(worker, "load_bank", side_effect=AssertionError("Invalid authority reached bank loader")) as loader:
+            for supervisor in invalid:
+                with self.subTest(supervisor=supervisor), self.assertRaisesRegex(ValueError, "current contact-task"):
+                    native._load_bank(self.config(bank_job="sealed"), supervisor)
+            loader.assert_not_called()
+
     def test_sealed_bank_pure_identity_failure_is_pre_charge_and_pre_backend(self):
         from scripts import contact_task_worker as worker
         bank, budget = bank_fixture(), Budget()
         job = dict(id="sealed", output="/tmp/opencode/sealed", config=dict(mode="pose_opt", operation="author"))
-        supervisor = S(authorization_id="macro2-task-driven-support-v1", worker_module="scripts.contact_task_worker")
 
         def reject(document, config):
             self.assertEqual(budget.actual["episodes"], 0)
             self.assertEqual(document, bank)
             raise ValueError("Pure strict bank identity rejected")
 
-        with patch.object(worker, "_producer", return_value=job), \
-                patch.object(Path, "read_text", return_value=json.dumps(bank)), \
-                patch.object(worker, "_bank_identity", side_effect=reject) as identity, \
-                self.assertRaisesRegex(ValueError, "Pure strict bank"):
-            native.run(self.config(bank_job="sealed"), budget, "/tmp/opencode", supervisor)
-        identity.assert_called_once()
-        self.assertEqual(budget.actual["episodes"], 0)
+        for authorization, module in (("macro2-task-driven-support-v1", "scripts.contact_task_worker"),
+                ("macro2-autonomous-task-support-v2", "scripts.autonomous_contact_task_worker")):
+            rules = dict(authorization_id=authorization, worker_module=module)
+            supervisor = S(**rules, rules=rules)
+            with patch.object(worker, "_producer", return_value=job), \
+                    patch.object(Path, "read_text", return_value=json.dumps(bank)), \
+                    patch.object(worker, "_bank_identity", side_effect=reject) as identity, \
+                    self.assertRaisesRegex(ValueError, "Pure strict bank"):
+                native.run(self.config(bank_job="sealed"), budget, "/tmp/opencode", supervisor)
+            identity.assert_called_once()
+            self.assertEqual(budget.actual["episodes"], 0)
 
     def test_full_endpoint_query_uses_measured_pre_end_SO3_not_mapper_virtual_root(self):
         bank, budget = bank_fixture(), Budget()

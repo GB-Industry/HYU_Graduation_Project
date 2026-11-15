@@ -7,6 +7,7 @@ from copy import deepcopy
 from functools import cache, partial
 import hashlib
 import importlib
+from importlib import metadata
 import json
 from pathlib import Path
 import stat
@@ -26,6 +27,15 @@ HORIZON, INNER_DT, PHYSICS_DT, POLICY_DT = 12., .02, .002, .2
 STEPS, POLICY_PERIOD = 600, 10
 GEOMETRY = ("actor_bounds_min_world_m", "actor_bounds_max_world_m", "landmarks_world_m")
 FIELDS = ("qpos", "qvel", "ctrl", "eq_active")
+AUTHORITIES = {"macro2-task-driven-support-v1": "scripts.contact_task_worker",
+    "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker"}
+REQUIREMENTS = ("pyproject.toml", "requirements.txt", "requirements-gpu.in", "requirements-gpu.lock",
+    "requirements-ppo.in", "requirements-ppo.lock")
+CONTACT_POLICY = dict(schema="contact_task_contact_policy_v1", native_support_force_tolerance_N=1e-6,
+    native_unexpected_contact_resultant_cutoff_N=1e-6, native_friction_tolerance_N=1e-6,
+    task_native_loaded_contact_cutoff_N=1e-6,
+    gpu_loaded_contact_cutoff_N=1e-4, gpu_friction_tolerance_N=1e-4,
+    native_gpu_cutoffs_identical=False, native_gpu_conformance_claimed=False)
 
 
 def _digest(value):
@@ -196,14 +206,34 @@ def _physical_sources():
         "src/boulder_v1/contact_task_edge.py", "src/boulder_v1/gpu_contact_task_env.py",
         "src/boulder_v1/gpu_env.py", "src/boulder_v1/gpu_support.py", "src/boulder_v1/gpu_model.py",
         "src/boulder_v1/gpu_learning.py", "src/boulder_v1/contact_geometry.py", "src/boulder_v1/static_state.py",
-        "src/boulder_v1/static_control.py", "src/boulder_v1/weight_shift_posture.py")
+        "src/boulder_v1/static_control.py", "src/boulder_v1/weight_shift_posture.py",
+        "scripts/autonomous_contact_task_worker.py", "scripts/stage2_native.py",
+        "src/boulder_v1/grasp.py", "src/boulder_v1/support.py", "src/boulder_v1/runtime.py",
+        "src/boulder_v1/motor_skill.py", "src/boulder_v1/reference_control.py",
+        "src/boulder_v1/support_allocation.py", "src/boulder_v1/fatigue.py",
+        "src/boulder_v1/contact.py", "src/boulder_v1/execution.py") + REQUIREMENTS
     return {name: _sha(ROOT/name) for name in sources}
 
 
+def _backend_contract():
+    # Distribution metadata is portable text; never import an engine to query it.
+    versions = {}
+    for name in ("numpy", "scipy", "mujoco", "mujoco-mjx", "mujoco-warp", "warp-lang",
+            "jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "optax"):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    return dict(schema="contact_task_backend_versions_v1", installed_versions=versions,
+        requirements_sha256={name: _sha(ROOT/name) for name in REQUIREMENTS})
+
+
 def _physical_signature(bank):
+    # Native and GPU use different interpreters. Pin shared source/locks here;
+    # installed package versions belong to the NN execution contract instead.
     return _digest(dict(model_xml_sha256=bank["model_xml_sha256"], profile=bank["physical_parameters"],
         controller=bank["controller"], edge_probe=bank.get("edge_probe"),
-        clocks=[HORIZON, INNER_DT, PHYSICS_DT, POLICY_DT],
+        clocks=[HORIZON, INNER_DT, PHYSICS_DT, POLICY_DT], contact_policy=CONTACT_POLICY,
         sources=_physical_sources()))
 
 
@@ -340,6 +370,7 @@ def binding(env):
             reward_spec=deepcopy(env.contracts["reward_spec"]),
             physical_profile=deepcopy(env.bank["physical_parameters"]),
             network_contract=deepcopy(env.contracts["network_contract"]),
+            backend_contract=_backend_contract(), contact_policy=deepcopy(CONTACT_POLICY),
             layout_registry_sha256=_sha(_pure().layout.CONTRACT),
             horizon_s=HORIZON, inner_period_s=INNER_DT, physics_timestep_s=PHYSICS_DT, policy_period_s=POLICY_DT))
 
@@ -365,6 +396,8 @@ def _checkpoint(c, supervisor, contract=None):
             or contracts.get("observation", {}).get("hold_slots") != 8 or contracts.get("profile") != "baseline"
             or any(model.get(key) != value for key, value in (("nq", 32), ("nv", 31), ("nu", 25), ("neq", 8)))
             or environment.get("layout_registry_sha256") != _sha(_pure().layout.CONTRACT)
+            or environment.get("backend_contract") != _backend_contract()
+            or environment.get("contact_policy") != CONTACT_POLICY
             or any(environment.get(key) != value for key, value in (("horizon_s", HORIZON),
                 ("inner_period_s", INNER_DT), ("physics_timestep_s", PHYSICS_DT), ("policy_period_s", POLICY_DT)))
             or action.get("id") != ABI or action.get("size") != 26
@@ -522,6 +555,7 @@ def _admission(c, bank, supervisor, spec):
 
 def _native_admission(c, bank, spec, supervisor, budget):
     """Every current source/task needs a sealed independent Native positive proof."""
+    from scripts.stage1_campaign import HardViolation
     current_sources = _physical_sources()
     if spec["physical_signature_sha256"] != _physical_signature(bank):
         raise ValueError("Native admission requires fresh GPU qualification for the current physical protocol")
@@ -541,7 +575,12 @@ def _native_admission(c, bank, spec, supervisor, budget):
         if not isinstance(archived_sources, dict) or any(archived_sources.get(name) != digest for name, digest in current_sources.items()):
             continue
         producer = _producer(supervisor, listed["id"], ("native_qual",), ("qualification.json",))
-        report = _read(Path(producer["output"])/"qualification.json")
+        try:
+            report = _read(Path(producer["output"])/"qualification.json")
+        except (OSError, ValueError, TypeError) as exc:
+            raise HardViolation("Invalid current Native qualification JSON receipt") from exc
+        if not isinstance(report, dict):
+            raise HardViolation("Invalid current Native qualification receipt object")
         producer_sources = producer.get("sources")
         if (report.get("physical_signature_sha256") != spec["physical_signature_sha256"]
                 or not isinstance(producer_sources, dict)
@@ -1323,7 +1362,7 @@ def run(c, budget, output, supervisor):
     """Host hook. STOP, deadlines and ownership errors always propagate."""
     budget.check()
     _request_guard(c)
-    from scripts.contact_task_campaign import AUTH_ID, OPERATIONS, QUOTA_CONTRACT, QUOTA_VERSION
+    from scripts.contact_task_campaign import OPERATIONS, QUOTA_CONTRACT, QUOTA_VERSION
     operation = c.get("operation")
     output = Path(output)
     if (c != budget.job["config"] or output != Path(budget.job["output"])
@@ -1332,8 +1371,9 @@ def run(c, budget, output, supervisor):
             or c.get("quota_contract") != QUOTA_CONTRACT or type(c.get("quota_version")) is not int
             or c["quota_version"] != QUOTA_VERSION):
         raise ValueError("Require current proven contact-task job/config/output/frozen quota")
-    if (getattr(supervisor, "authorization_id", AUTH_ID) != AUTH_ID
-            or getattr(supervisor, "worker_module", "scripts.contact_task_worker") != "scripts.contact_task_worker"):
+    authority = getattr(supervisor, "authorization_id", None)
+    if (not isinstance(authority, str) or authority not in AUTHORITIES
+            or getattr(supervisor, "worker_module", None) != AUTHORITIES[authority]):
         raise ValueError("Historical supervisors may never execute contact-task jobs")
     supervisor.integrity(budget.job)
     if operation in ("legacy_probe", "import", "legacy_video"):

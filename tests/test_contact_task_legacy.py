@@ -34,6 +34,7 @@ def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 with patch.object(builtins, "__import__", side_effect=guarded_import):
     from scripts import contact_task_legacy as w
+    from scripts.contact_task_worker import AUTHORITIES
 
 
 def leaves(value):
@@ -137,7 +138,8 @@ class LegacyTests(unittest.TestCase):
             checkpoint_job=w.REST_POLICY, checkpoint=w.REST_CHECKPOINT,
             quota_contract="task_driven_support_quota_v1", quota_version=1)
         self.rules = dict(authorization_id=w.AUTH_ID, worker_module="scripts.contact_task_worker", old_account_sha256={})
-        self.supervisor = S(authorization_id=w.AUTH_ID, rules=self.rules, directory=self.output.parent,
+        self.supervisor = S(authorization_id=w.AUTH_ID, worker_module="scripts.contact_task_worker",
+            rules=self.rules, directory=self.output.parent,
             integrity=Mock(), get=Mock(side_effect=AssertionError("No historical/same-account resolver needed")),
             resolve=Mock(side_effect=AssertionError("Never old Supervisor.resolve")))
         self.budget = S(job=dict(id=self.output.name, config=self.c, output=str(self.output), runtime_cap_s=7200.,
@@ -496,6 +498,48 @@ class LegacyTests(unittest.TestCase):
         self.supervisor.authorization_id = w.AUTH_ID
         with self.assertRaisesRegex(ValueError, "fresh legacy job"):
             w.run(dict(self.c, seed=3), self.budget, self.output, self.supervisor)
+
+    def test_explicit_old_and_new_authority_pairs_accept_without_changing_job_state(self):
+        self.budget.job["authorization_sha256"] = "a"*64
+        for identity, worker in AUTHORITIES.items():
+            self.supervisor.authorization_id, self.supervisor.worker_module = identity, worker
+            self.rules.update(authorization_id=identity, worker_module=worker)
+            for operation, mode in (("legacy_probe", "gpu_validate"), ("import", "pose_opt"),
+                    ("legacy_video", "video_export")):
+                with self.subTest(identity=identity, operation=operation):
+                    self.c.update(operation=operation, mode=mode)
+                    before = deepcopy(self.budget.job)
+                    self.supervisor.integrity.reset_mock()
+                    self.assertEqual(w._entry(self.c, self.budget, self.output, self.supervisor, operation, mode), self.output)
+                    self.supervisor.integrity.assert_called_once_with(self.budget.job)
+                    self.assertEqual(self.budget.job, before)
+                    self.assertEqual(self.supervisor.authorization_id, identity)
+                    self.assertEqual(self.supervisor.worker_module, worker)
+        self.device.assert_not_called()
+        self.supervisor.get.assert_not_called()
+        self.supervisor.resolve.assert_not_called()
+        self.budget.charge.assert_not_called()
+
+    def test_wrong_worker_and_mixed_rules_reject_before_integrity_or_historical_inputs(self):
+        for identity, worker in AUTHORITIES.items():
+            self.supervisor.authorization_id, self.supervisor.worker_module = identity, worker
+            self.rules.update(authorization_id=identity, worker_module=worker)
+            wrong_worker = next(value for value in AUTHORITIES.values() if value != worker)
+            wrong_identity = next(value for value in AUTHORITIES if value != identity)
+            cases = ((dict(worker_module=wrong_worker), {}), ({}, dict(worker_module=wrong_worker)),
+                ({}, dict(authorization_id=wrong_identity)),
+                (dict(worker_module=wrong_worker), dict(worker_module=wrong_worker)),
+                (dict(authorization_id="historical-account"), dict(authorization_id="historical-account")))
+            for owner_update, rules_update in cases:
+                with self.subTest(identity=identity, owner=owner_update, rules=rules_update), \
+                        patch.dict(vars(self.supervisor), owner_update), patch.dict(self.rules, rules_update):
+                    with self.assertRaisesRegex(ValueError, "fresh legacy job"):
+                        w._entry(self.c, self.budget, self.output, self.supervisor, "legacy_probe", "gpu_validate")
+        self.supervisor.integrity.assert_not_called()
+        self.device.assert_not_called()
+        self.supervisor.get.assert_not_called()
+        self.supervisor.resolve.assert_not_called()
+        self.budget.charge.assert_not_called()
 
     def test_legacy_video_explicitly_unavailable_without_render_or_wrong_verifier(self):
         self.c.update(operation="legacy_video", mode="video_export", updates=0, decisions=0, nworld=1)

@@ -1,6 +1,7 @@
 """Fake-source/NumPy owners plus fenced /tmp/opencode receipt-lifecycle tests.
 
-No real campaign/account, worker, engine, device, optimizer or subprocess.
+No real campaign/account, engine, GPU, physics or subprocess. One CPU-only
+learner smoke initializes numeric NN/optimizer state and rolls out fake steps.
 
 Run: .venv/bin/python -B tests/test_contact_task_worker.py
 """
@@ -25,9 +26,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import contact_task_worker as w
 from scripts import run_contact_task_campaign as runner
+from scripts import autonomous_contact_task_worker as autonomous
+from scripts import run_autonomous_contact_task_campaign as autonomous_runner
 from scripts.stage1_campaign import HardViolation
 
 IMPORT = builtins.__import__
+NATIVE_SOURCES = ("scripts/stage2_native.py", "scripts/contact_task_native.py",
+    "scripts/autonomous_contact_task_worker.py", *("src/boulder_v1/"+name+".py" for name in
+    ("grasp", "support", "runtime", "motor_skill", "reference_control", "support_allocation", "fatigue", "contact", "execution")))
 
 
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -250,6 +256,7 @@ class WorkerTests(unittest.TestCase):
         self.enterContext(patch.object(w.time, "clock_gettime", return_value=100.))
         self.jobs = {}
         self.supervisor = S(directory=self.root, get=lambda identity: self.jobs[identity], integrity=Mock(),
+            authorization_id="macro2-task-driven-support-v1", worker_module="scripts.contact_task_worker",
             status=lambda: dict(halt_reason=None, jobs=list(self.jobs.values())))
 
     def task(self, op="rest", moving=0):
@@ -542,16 +549,81 @@ class WorkerTests(unittest.TestCase):
         required = {"scripts/contact_task_worker.py", "scripts/contact_task_native.py",
             "src/boulder_v1/contact_task_control.py", "src/boulder_v1/contact_task_posture.py",
             "src/boulder_v1/gpu_contact_task_env.py", "src/boulder_v1/gpu_env.py", "src/boulder_v1/gpu_support.py"}
-        self.assertTrue(required <= sources.keys())
+        self.assertTrue(required | set(NATIVE_SOURCES) | set(w.REQUIREMENTS) <= sources.keys())
         original = w._physical_signature(self.bank)
         _, spec = w._spec(self.c, self.bank)
         sha = w._sha
-        def changed(path):
-            return "0"*64 if Path(path) == w.ROOT/"scripts/contact_task_native.py" else sha(path)
-        with patch.object(w, "_sha", side_effect=changed):
-            self.assertNotEqual(w._physical_signature(self.bank), original)
-            with self.assertRaisesRegex(ValueError, "fresh GPU qualification"):
-                w._native_admission(self.c, self.bank, spec, self.supervisor, self.budget)
+        for name in (*NATIVE_SOURCES, *w.REQUIREMENTS):
+            def changed(path):
+                return "0"*64 if Path(path) == w.ROOT/name else sha(path)
+            with self.subTest(source=name), patch.object(w, "_sha", side_effect=changed):
+                self.assertNotEqual(w._physical_signature(self.bank), original)
+                with self.assertRaisesRegex(ValueError, "fresh GPU qualification"):
+                    w._native_admission(self.c, self.bank, spec, self.supervisor, self.budget)
+
+    def test_each_native_dependency_epoch_is_skipped_but_never_requalifies_old_proofs(self):
+        tasks = [self.task("transfer", 2)]
+        bank, spec, _ = self.qualify_bank("foot-bank", self.layout_bank("asymmetric"), tasks)
+        old = self.native_witnesses("foot-bank", bank, tasks)
+        current = self.native_witnesses("foot-bank", bank, tasks)
+        c = self.c | dict(operation="train", mode="gpu_train", updates=1, layout_id="asymmetric",
+            bank_job="foot-bank", task_list=tasks)
+        producer = w._producer
+        for name in NATIVE_SOURCES:
+            for job in old:
+                job["sources"][name] = "0"*64
+            def current_only(owner, identity, *args):
+                self.assertNotIn(identity, {job["id"] for job in old})
+                return producer(owner, identity, *args)
+            with self.subTest(source=name), patch.object(w, "_producer", side_effect=current_only):
+                rows = w._native_admission(c, bank, spec, self.supervisor, self.budget)
+                self.assertEqual({row["job"] for row in rows}, {job["id"] for job in current})
+                with patch.object(self.supervisor, "status", return_value=dict(halt_reason=None, jobs=old)):
+                    with self.assertRaisesRegex(ValueError, "missing or failed"):
+                        w._native_admission(c, bank, spec, self.supervisor, self.budget)
+            for job in old:
+                job["sources"][name] = w._physical_sources()[name]
+
+    def test_current_native_malformed_or_tampered_receipt_is_a_hard_violation(self):
+        tasks = [self.task("transfer", 2)]
+        bank, spec, _ = self.qualify_bank("foot-bank", self.layout_bank("asymmetric"), tasks)
+        current = self.native_witnesses("foot-bank", bank, tasks)
+        job = current[0]
+        path = Path(job["output"])/"qualification.json"
+        for raw, reseal in ((b"tampered", False), (b"not JSON", True), (b"[]", True)):
+            with self.subTest(raw=raw, reseal=reseal):
+                path.write_bytes(raw)
+                if reseal:
+                    job["details"]["files"][path.name] = w._sha(path)
+                with self.assertRaises(HardViolation):
+                    w._native_admission(self.c, bank, spec, self.supervisor, self.budget)
+
+    def test_backend_versions_locks_and_distinct_contact_cutoffs_are_pure_nn_contracts(self):
+        before = set(sys.modules)
+        with patch.object(w.metadata, "version", side_effect=lambda name: "test-"+name):
+            contract = w.binding(FakeEnv(6, self.bank, [self.task()]))
+            original = w._physical_signature(self.bank)
+            job, manifest = self.sealed_checkpoint("versions", contract=contract)
+        self.jobs[job["id"]] = job
+        versions = contract["environment"]["backend_contract"]
+        self.assertEqual(versions["installed_versions"]["mujoco"], "test-mujoco")
+        self.assertEqual(versions["requirements_sha256"], {name: w._sha(ROOT/name) for name in w.REQUIREMENTS})
+        policy = contract["environment"]["contact_policy"]
+        self.assertEqual(policy["native_support_force_tolerance_N"], 1e-6)
+        self.assertEqual(policy["native_friction_tolerance_N"], 1e-6)
+        self.assertEqual(policy["gpu_loaded_contact_cutoff_N"], 1e-4)
+        self.assertFalse(policy["native_gpu_conformance_claimed"])
+        with patch.object(w.metadata, "version", return_value="changed"):
+            self.assertEqual(w._physical_signature(self.bank), original)
+            with self.assertRaisesRegex(ValueError, "636 checkpoint"):
+                w._checkpoint(self.c | dict(checkpoint_job=job["id"], checkpoint="checkpoint"), self.supervisor)
+        with patch.object(w.metadata, "version", side_effect=AssertionError("No runtime-dependent cross-backend proof")):
+            self.assertEqual(w._physical_signature(self.bank), original)
+        with patch.object(w.metadata, "version", side_effect=w.metadata.PackageNotFoundError):
+            self.assertTrue(all(value is None for value in w._backend_contract()["installed_versions"].values()))
+        self.assertFalse(any(name.split(".")[0] in ("mujoco", "jax", "warp", "torch", "boulder_v1")
+            for name in set(sys.modules)-before))
+        self.assertEqual(manifest["contracts"], contract)
 
     def test_old_failed_native_protocol_does_not_block_new_qualified_sources(self):
         tasks = [self.task("transfer", 2)]
@@ -1028,7 +1100,7 @@ class WorkerTests(unittest.TestCase):
         output = self.root/"current"
         output.mkdir()
         self.budget.job["output"] = str(output)
-        supervisor = S(directory=self.root, integrity=Mock())
+        supervisor = self.supervisor
         with patch.object(w, "_device", side_effect=AssertionError("No device")), patch.object(w, "load_bank", return_value=self.bank):
             self.budget.check.side_effect = RuntimeError("STOP")
             with self.assertRaisesRegex(RuntimeError, "STOP"):
@@ -1039,6 +1111,123 @@ class WorkerTests(unittest.TestCase):
             self.budget.job["config"] = self.c = self.c | dict(operation="legacy_probe")
             with self.assertRaisesRegex(ValueError, "absent contact tasks"):
                 w.run(self.c, self.budget, output, supervisor)
+
+    def test_shared_dispatch_requires_explicit_matching_authority_and_worker(self):
+        output = self.root/"current"
+        output.mkdir()
+        self.budget.job["output"] = str(output)
+        with patch.object(w, "_gpu", return_value=dict(status="fake")) as gpu:
+            for identity, module in w.AUTHORITIES.items():
+                with self.subTest(identity=identity):
+                    self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
+                    self.assertEqual(w.run(self.c, self.budget, output, self.supervisor), dict(status="fake"))
+                    self.assertIs(gpu.call_args.args[-1], self.supervisor)
+            for identity, module in ((None, None), ("unknown", "scripts.contact_task_worker"),
+                    ("macro2-task-driven-support-v1", autonomous.WORKER_MODULE),
+                    (autonomous.AUTH_ID, "scripts.contact_task_worker"), ([], autonomous.WORKER_MODULE)):
+                with self.subTest(identity=identity, module=module):
+                    self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
+                    with self.assertRaisesRegex(ValueError, "Historical supervisors"):
+                        w.run(self.c, self.budget, output, self.supervisor)
+            self.assertEqual(gpu.call_count, 2)
+        from scripts import contact_task_campaign as campaign
+        authorization = self.root/"new-authority.json"
+        w._write(authorization, dict(authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
+            quota_contract=self.c["quota_contract"], quota_version=1))
+        with patch.object(campaign.long.Supervisor, "__init__", side_effect=AssertionError("No old account inspection")) as init:
+            with self.assertRaisesRegex(ValueError, "exact contact-task identity"):
+                campaign.Supervisor(self.root/"old-runs", authorization)
+            init.assert_not_called()
+        self.assertFalse((self.root/"old-runs").exists())
+        old = object.__new__(campaign.Supervisor)
+        old.directory = self.root
+        with patch.object(old, "integrity", side_effect=HardViolation("STOP: old authority closed")), \
+                patch.object(w, "_gpu", side_effect=AssertionError("No old account/backend execution")):
+            with self.assertRaisesRegex(HardViolation, "STOP"):
+                w.run(self.c, self.budget, output, old)
+
+    def test_autonomous_facade_binds_current_job_auth_config_and_never_spoofs_identity(self):
+        output = self.root/"current"
+        output.mkdir()
+        self.budget.job.update(output=str(output), authorization_sha256="a"*64)
+        owner = S(directory=self.root, authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
+            rules=dict(authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
+                quota_contract=self.c["quota_contract"], quota_version=1), _authorization_sha256="a"*64,
+            get=Mock(side_effect=lambda identity: deepcopy(self.budget.job)),
+            validate_config=Mock(side_effect=lambda config: deepcopy(config)), integrity=Mock())
+        with patch.object(w, "_gpu", return_value=dict(status="fake")) as gpu:
+            result = autonomous.run(self.c, self.budget, output, owner)
+            self.assertEqual(result, dict(status="fake"))
+            gpu.assert_called_once_with(self.c, self.budget, output, owner)
+            self.assertEqual(owner.authorization_id, autonomous.AUTH_ID)
+            self.assertEqual(owner.worker_module, autonomous.WORKER_MODULE)
+            owner.integrity.assert_called_once_with(self.budget.job)
+        for key, value in (("authorization_id", "macro2-task-driven-support-v1"),
+                ("worker_module", "scripts.contact_task_worker"), ("_authorization_sha256", "0"*64)):
+            original = getattr(owner, key)
+            with self.subTest(key=key), patch.object(owner, key, value), \
+                    patch.object(w, "run", side_effect=AssertionError("No shared execution for invalid facade")):
+                with self.assertRaises(ValueError):
+                    autonomous.run(self.c, self.budget, output, owner)
+            self.assertEqual(getattr(owner, key), original)
+        for rules in (owner.rules | dict(authorization_id="old"), owner.rules | dict(worker_module="arbitrary.path"),
+                owner.rules | dict(quota_version=True)):
+            with self.subTest(rules=rules), patch.object(owner, "rules", rules), self.assertRaises(ValueError):
+                autonomous.run(self.c, self.budget, output, owner)
+        with patch.object(owner, "validate_config", return_value=self.c | dict(seed=99)), self.assertRaises(ValueError):
+            autonomous.run(self.c, self.budget, output, owner)
+        with patch.object(owner, "get", return_value=self.budget.job | dict(authorization_sha256="0"*64)), \
+                self.assertRaisesRegex(ValueError, "authenticated reservation"):
+            autonomous.run(self.c, self.budget, output, owner)
+        with self.assertRaisesRegex(ValueError, "current autonomous"):
+            autonomous.run(self.c | dict(seed=99), self.budget, output, owner)
+        with self.assertRaisesRegex(ValueError, "canonical output"):
+            autonomous.run(self.c, self.budget, self.root, owner)
+        owner.integrity.side_effect = HardViolation("live output guard")
+        with patch.object(w, "_gpu", side_effect=AssertionError("No route before live guard")), \
+                self.assertRaisesRegex(HardViolation, "live output guard"):
+            autonomous.run(self.c, self.budget, output, owner)
+        self.budget.check.side_effect = HardViolation("STOP")
+        owner.get.reset_mock()
+        with self.assertRaisesRegex(HardViolation, "STOP"):
+            autonomous.run(self.c, self.budget, output, owner)
+        owner.get.assert_not_called()
+
+    def test_autonomous_fixed_routes_preserve_unsupported_profiles_and_selection_guards(self):
+        output = self.root/"current"
+        output.mkdir()
+        self.budget.job.update(output=str(output), authorization_sha256="a"*64)
+        owner = S(directory=self.root, authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
+            rules=dict(authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
+                quota_contract=self.c["quota_contract"], quota_version=1), _authorization_sha256="a"*64,
+            get=lambda identity: self.budget.job, validate_config=lambda config: config, integrity=Mock())
+        requests = ((dict(variant=1), ValueError), (dict(action_scale=.5), ValueError),
+            (dict(reward_variant="other"), ValueError), (dict(model_variant="legacy"), ValueError),
+            (dict(repeats=2), ValueError), (dict(perturb=True), ValueError),
+            (dict(phase="qualified_randomization"), NotImplementedError),
+            (dict(operation="legacy_probe", task_list=[self.task()]), ValueError))
+        with patch.object(w, "_device", side_effect=AssertionError("No device for unsupported requests")), \
+                patch.object(w, "_gpu", side_effect=AssertionError("No GPU route for unsupported profiles")):
+            for update, error in requests:
+                request = self.c | update
+                self.budget.job["config"] = request
+                with self.subTest(update=update), self.assertRaises(error):
+                    autonomous.run(request, self.budget, output, owner)
+        for operation, mode, hook in (("select", "pose_opt", "select"), ("export", "pose_opt", "export_prior"),
+                ("edge_gpu", "gpu_validate", "edge_gpu")):
+            request = self.c | dict(operation=operation, mode=mode)
+            self.budget.job["config"] = request
+            with self.subTest(operation=operation), patch.object(w, hook, side_effect=ValueError("existing gate")) as gate:
+                with self.assertRaisesRegex(ValueError, "existing gate"):
+                    autonomous.run(request, self.budget, output, owner)
+                gate.assert_called_once_with(request, self.budget, output, owner)
+        # The genuine new authority still cannot bypass the fixed legacy sources.
+        from scripts import contact_task_legacy as legacy
+        request = self.c | dict(operation="legacy_probe", mode="gpu_validate", task_list=None, updates=0)
+        self.budget.job["config"] = request
+        with patch.object(legacy, "_device", side_effect=AssertionError("No historical backend")):
+            with self.assertRaisesRegex(ValueError, "Explicit fixed0fae/checkpoint100 source"):
+                autonomous.run(request, self.budget, output, owner)
 
     def test_fake_gpu_evaluation_matches_exact_video_producer_contract(self):
         from scripts import contact_task_video as video
@@ -1170,7 +1359,7 @@ class WorkerTests(unittest.TestCase):
             return report
         module.run = native
         with patch.dict(sys.modules, {module.__name__: module}):
-            result = w.run(c, self.budget, output, S(directory=self.root, integrity=Mock()))
+            result = w.run(c, self.budget, output, self.supervisor)
         self.assertEqual(result["actual_native_intervals"], 400)
         self.assertEqual(w._read(output/"native.json"), result)
 
@@ -1183,7 +1372,7 @@ class WorkerTests(unittest.TestCase):
         def sleep(duration):
             clock[0] += duration
         with patch.object(w.time, "monotonic", side_effect=lambda: clock[0]), patch.object(w.time, "sleep", side_effect=sleep):
-            result = w.run(c, self.budget, output, S(directory=self.root, integrity=Mock()))
+            result = w.run(c, self.budget, output, self.supervisor)
         self.assertEqual(clock[0], 115.)
         self.assertEqual(result["duration_cap_s"], 15.)
         self.assertGreater(self.budget.check.call_count, 200)
@@ -1564,14 +1753,14 @@ class WorkerTests(unittest.TestCase):
         module.edge_author = Mock(return_value=dict(complete=True, training_gate=False))
         with patch.dict(campaign.OPERATIONS, edge_author="pose_opt"), patch.dict(sys.modules, {module.__name__: module}), \
                 patch.object(w, "_device", side_effect=AssertionError("No GPU handoff for static authoring")):
-            report = w.run(c, self.budget, output, S(directory=self.root, integrity=Mock()))
+            report = w.run(c, self.budget, output, self.supervisor)
         self.assertFalse(report["training_gate"])
         module.edge_author.assert_called_once()
 
     def test_legacy_hooks_are_lazy_preserve_original_schema_and_never_enter_new_abi(self):
         output = self.root/"current"
         output.mkdir()
-        supervisor = S(directory=self.root, integrity=Mock())
+        supervisor = self.supervisor
         module = ModuleType("scripts.contact_task_legacy")
         results = {name: dict(schema="original_legacy_recording", observation_size=459,
             complete=True, original_state=np.arange(4.)) for name in ("run", "import_recording", "legacy_video")}
@@ -1817,6 +2006,7 @@ class RunnerTests(unittest.TestCase):
             validate_config=lambda c: c, reserve=self.reserve, execute=self.execute,
             status=lambda: dict(halt_reason=None, jobs=self.jobs, remaining_unreserved_runtime_s=self.remaining))
         self.c = dict(operation="train", mode="gpu_train", controller="task_space")
+        self.run_campaign = runner.run
         self.bad_abi = self.stop = self.corrupt = self.bc = False
         self.enterContext(patch.object(sqlite3, "connect", side_effect=AssertionError("No accounts")))
         self.enterContext(patch.object(builtins, "__import__", side_effect=guarded_import))
@@ -1846,7 +2036,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_virgin_safe_sealed_closed_jobs_continue_exact_new_checkpoint(self):
         self.assertFalse(self.directory.exists())
-        result = runner.run(self.c, jobs=2, runtime_cap_s=8, supervisor=self.supervisor)
+        result = self.run_campaign(self.c, jobs=2, runtime_cap_s=8, supervisor=self.supervisor)
         self.assertEqual(len(result), 2)
         self.assertEqual(self.requests[1]["checkpoint_job"], "job0")
         self.assertEqual(self.requests[1]["checkpoint"], "checkpoint")
@@ -1861,14 +2051,14 @@ class RunnerTests(unittest.TestCase):
                 self.requests.clear()
                 setattr(self, flag, True)
                 with self.assertRaises(RuntimeError):
-                    runner.run(self.c, jobs=2, runtime_cap_s=8, supervisor=self.supervisor)
+                    self.run_campaign(self.c, jobs=2, runtime_cap_s=8, supervisor=self.supervisor)
                 self.assertEqual(len(self.requests), 1)
                 setattr(self, flag, False)
 
     def test_remaining_budget_does_not_reserve_or_launch(self):
         self.directory.mkdir()
         self.remaining = 7
-        self.assertEqual(runner.run(self.c, jobs=2, runtime_cap_s=8, supervisor=self.supervisor), [])
+        self.assertEqual(self.run_campaign(self.c, jobs=2, runtime_cap_s=8, supervisor=self.supervisor), [])
         self.assertEqual(self.requests, [])
 
     def test_selected_scope_is_blocked_before_runner_reservation(self):
@@ -1878,8 +2068,96 @@ class RunnerTests(unittest.TestCase):
         request = self.c | dict(task_list=[dict(operation="unload", moving_limb="LEFT_HAND")])
         with patch.object(w, "_selected", return_value=selected):
             with self.assertRaisesRegex(RuntimeError, "no reservation"):
-                runner.run(request, runtime_cap_s=8, supervisor=self.supervisor)
+                self.run_campaign(request, runtime_cap_s=8, supervisor=self.supervisor)
         self.assertEqual(self.requests, [])
+
+
+class AutonomousRunnerTests(RunnerTests):
+    def setUp(self):
+        super().setUp()
+        self.run_campaign = autonomous_runner.run
+        self.supervisor.authorization_id = autonomous.AUTH_ID
+        self.supervisor.worker_module = autonomous.WORKER_MODULE
+
+    def test_default_constructs_only_new_supervisor_and_reuses_guarded_runner(self):
+        from scripts import autonomous_contact_task_campaign as campaign
+        from scripts import contact_task_campaign as old
+        with patch.object(campaign, "Supervisor", return_value=self.supervisor) as constructor, \
+                patch.object(old, "Supervisor", side_effect=AssertionError("Never construct the old account")):
+            result = self.run_campaign(self.c, jobs=2, runtime_cap_s=8)
+        constructor.assert_called_once_with()
+        self.assertEqual(len(result), 2)
+        self.assertEqual(self.requests[1]["checkpoint_job"], "job0")
+
+    def test_wrong_authority_and_unsupported_requests_never_reserve(self):
+        from scripts import autonomous_contact_task_campaign as campaign
+        for request, error in ((self.c | dict(perturb=True), ValueError),
+                (self.c | dict(phase="qualified_randomization"), NotImplementedError)):
+            with self.subTest(request=request), \
+                    patch.object(campaign, "Supervisor", side_effect=AssertionError("No account construction")), \
+                    self.assertRaises(error):
+                self.run_campaign(request)
+        with patch.object(self.supervisor, "authorization_id", "macro2-task-driven-support-v1"), \
+                self.assertRaisesRegex(ValueError, "autonomous"):
+            self.run_campaign(self.c, supervisor=self.supervisor)
+        self.assertEqual(self.requests, [])
+
+
+class CpuLearnerSmokeTests(unittest.TestCase):
+    def test_real_cpu_636_learner_collects_only_fake_training_carrier_steps(self):
+        import importlib.util
+        if any(importlib.util.find_spec(name) is None for name in ("jax", "optax")):
+            self.skipTest("Optional CPU learner dependencies are not installed")
+        def cpu_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if (name.split(".")[0] in ("mujoco", "warp", "torch", "boulder_v1", "OpenGL")
+                    or name.startswith("jax_plugins.")):
+                raise AssertionError("No physics/backend package in CPU learner smoke: "+name)
+            return IMPORT(name, globals, locals, fromlist, level)
+        with patch.dict(os.environ, JAX_PLATFORMS="cpu", CUDA_VISIBLE_DEVICES=""), \
+                patch.object(builtins, "__import__", side_effect=cpu_import), \
+                patch.object(sqlite3, "connect", side_effect=AssertionError("No accounts")):
+            import jax
+            import jax.numpy as jp
+            from jax._src import xla_bridge
+            # CPU selection alone still discovers CUDA plugins in JAX 0.8.
+            self.enterContext(patch.object(xla_bridge, "discover_pjrt_plugins", return_value=None))
+            spec = importlib.util.spec_from_file_location("_contact_task_cpu_learner", ROOT/"src/boulder_v1/gpu_learning.py")
+            g = importlib.util.module_from_spec(spec)
+            with patch.dict(sys.modules, {spec.name: g}):
+                spec.loader.exec_module(g)
+                self.assertEqual({device.platform for device in jax.devices()}, {"cpu"})
+                cfg = g.PPOConfig(**w._ppo_profile(9))
+                learner = g.init_learner(636, seed=7, config=cfg)
+                self.assertEqual(learner.params["hidden"][0]["w"].shape, (636, 128))
+                Carry = namedtuple("Carry", "obs reward elapsed done success failure operational_abort")
+                class Env:
+                    nworld, action_size, observation_size = 6, 9, 636
+                    def step(self, state, action):
+                        if action.shape != (self.nworld, self.action_size):
+                            raise AssertionError("Only nine active actions reach fake motor intervals")
+                        return state._replace(obs=state.obs.at[:, :9].add(action*.001),
+                            reward=jp.ones(self.nworld), elapsed=jp.full(self.nworld, .02))
+                    def reset_done(self, state):
+                        return state
+                env = Env()
+                carrier = w._TrainingCarrier(S(jax=jax, jp=jp), env)
+                self.assertIs(carrier.env, env)
+                self.assertEqual(carrier.observation_size, 636)
+                self.assertEqual(carrier.action_size, 26)
+                state = Carry(jp.zeros((6, 636)), jp.zeros(6), jp.zeros(6), jp.zeros(6, bool),
+                    jp.zeros(6, bool), jp.zeros(6, jp.int32), jp.zeros(6, bool))
+                before = [np.asarray(value).copy() for value in jax.tree.leaves(learner)]
+                state, collected, rollout = g.collect_rollout(carrier, state, learner, 64, cfg)
+                jax.block_until_ready(rollout)
+                self.assertEqual(rollout.obs.shape, (64, 6, 636))
+                self.assertEqual(rollout.latent.shape, (64, 6, 26))
+                np.testing.assert_allclose(rollout.duration, .2, rtol=1e-6)
+                np.testing.assert_allclose(rollout.reward, 10.)
+                self.assertTrue(all(np.isfinite(value).all() for value in jax.tree.leaves(rollout)))
+                self.assertTrue(all(int(getattr(collected, key)) == 0 for key in
+                    ("step", "bc_attempts", "bc_accepted", "bc_samples")))
+                for old, current in zip(before, jax.tree.leaves(learner)):
+                    np.testing.assert_array_equal(old, current)
 
 
 if __name__ == "__main__":

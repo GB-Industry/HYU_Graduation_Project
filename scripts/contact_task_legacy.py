@@ -72,13 +72,18 @@ def _write(path, value):
 
 def _entry(c, budget, output, supervisor, operation, mode):
     budget.check()
+    from scripts.contact_task_worker import AUTHORITIES
+
     output = Path(output)
+    identity = getattr(supervisor, "authorization_id", None)
+    worker = AUTHORITIES.get(identity) if isinstance(identity, str) else None
+    rules = getattr(supervisor, "rules", None)
     if (c != budget.job["config"] or c.get("operation") != operation or c.get("mode") != mode
             or output != Path(budget.job["output"]) or output != Path(supervisor.directory)/budget.job["id"]
             or output != output.resolve() or not output.is_dir()
-            or getattr(supervisor, "authorization_id", None) != AUTH_ID
-            or supervisor.rules.get("authorization_id") != AUTH_ID
-            or supervisor.rules.get("worker_module") != "scripts.contact_task_worker"
+            or worker is None or getattr(supervisor, "worker_module", None) != worker
+            or not isinstance(rules, dict) or rules.get("authorization_id") != identity
+            or rules.get("worker_module") != worker
             or c.get("quota_contract") != "task_driven_support_quota_v1"
             or type(c.get("quota_version")) is not int or c["quota_version"] != 1
             or c.get("updates") != 0 or c.get("task_list") is not None
