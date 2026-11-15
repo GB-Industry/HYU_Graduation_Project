@@ -22,6 +22,7 @@ stage = campaign.stage
 GRANT_BASE = "40bd4fb"
 OLD_PIN_COUNT = 8006
 OLD_JOB_COUNT = 4
+OLD_FAILED_NATIVE_JOB = "89c8ab183f9f412884ed8929f8dbe138"
 OLD_TERMINAL_SHA256 = {
     "authorization": "4ec7072dc50ffdf83ce02220bb6c888328e83217b88ecde429d09fd31955ecf5",
     "ledger.sqlite3": "7d297f2d9d9804ddf59ff84160a67c81c900b8f97609c24a7724ccba2c6c4a2b",
@@ -78,13 +79,20 @@ def prepare_authorization(base_commit, grant_evidence, *, verified_capacity):
     if (report["total_jobs"] != OLD_JOB_COUNT or len(jobs) != OLD_JOB_COUNT
             or any(job["state"] not in ("succeeded", "failed", "cancelled") for job in jobs)
             or len(archives) != OLD_JOB_COUNT or {a["job"] for a in archives} != {j["id"] for j in jobs}
-            or any(a["final_sealed"] is not True for a in archives)
             or report["accounting"]["halted"] is not True or not report["metadata"].get("halt")
             or report["lifecycle_files_present"]["STOP.json"] is not True):
         raise ValueError("Require the permanently halted four-job contact-task account and all source archives")
     preservation = report["preservation_sha256"].copy()
     required = list(terminal)
     for job in jobs:
+        archive = next(a for a in archives if a["job"] == job["id"])
+        # The audit verifies bytes/members even when a hard STOP precludes a trusted final seal.
+        if not (job["state"] == "succeeded" and archive["final_sealed"] is True):
+            if (archive["final_sealed"] is not False or job["id"] != OLD_FAILED_NATIVE_JOB
+                    or job["state"] != "failed" or job["hard_limit"] is not True
+                    or job["mode"] != "native_qual" or job["operation"] != "native"
+                    or job["reason"] != report["metadata"]["halt"] or job["reason"] != audit.STOP_REASON):
+                raise ValueError("Require final-sealed success or exact old hard-failed Native archive as data")
         directory = audit.RUNS / job["id"]
         required.extend(str(directory / name) for name in ("request.json", "source.zip", "sourcezip.json"))
         required.extend(str(directory / name) for name in report["job_inventories"][job["id"]]["files"])

@@ -60,7 +60,10 @@ class AuthorizationTests(unittest.TestCase):
             path.write_bytes(b"Inert historical bytes. Never SQL or executable code.\n")
             self.pins[str(path)] = audit.sha256(path)
         stage.write_json(self.old_auth, dict(authorization_id=audit.AUTH_ID, old_account_sha256=self.pins))
-        jobs = [dict(id=f"{i + 1:032x}", state="succeeded" if i < 3 else "failed") for i in range(4)]
+        jobs = [dict(id=f"{i + 1:032x}", state="succeeded") for i in range(3)]
+        jobs.append(dict(id="89c8ab183f9f412884ed8929f8dbe138", state="failed", hard_limit=True,
+            mode="native_qual", operation="native", reason=audit.STOP_REASON, actual_resources=None,
+            worker_final_receipt_trusted=False))
         inventories = {}
         required = [self.old_auth, self.old_runs / "ledger.sqlite3", self.old_runs / "STOP.json"]
         for index, job in enumerate(jobs):
@@ -84,7 +87,7 @@ class AuthorizationTests(unittest.TestCase):
         self.analysis_pins = {str(p): audit.sha256(p) for p in self.analysis.iterdir()}
         self.report = dict(account=str(self.old_runs), historical_pins=self.pins, historical_pin_count=8006,
             preservation_sha256=self.preservation, total_jobs=4, jobs=jobs, job_inventories=inventories,
-            source_archives=[dict(job=j["id"], final_sealed=True) for j in jobs],
+            source_archives=[dict(job=j["id"], final_sealed=j["state"] == "succeeded") for j in jobs],
             accounting=dict(halted=True), metadata=dict(halt=audit.STOP_REASON),
             lifecycle_files_present={"STOP.json": True, "CLOSED.json": False, "POLICY_SELECTED.json": False},
             native=dict(actual_known_intervals=0, actual_total_intervals=None, unknown_jobs=[jobs[-1]["id"]],
@@ -135,6 +138,9 @@ class AuthorizationTests(unittest.TestCase):
         self.analyze.assert_called_once_with(self.old_runs, self.old_auth)
         self.assertEqual(self.verify.call_count, 2)
         self.assertEqual(self.report, before)
+        self.assertEqual([a["final_sealed"] for a in self.report["source_archives"]], [True, True, True, False])
+        self.assertIsNone(self.report["jobs"][-1]["actual_resources"])
+        self.assertIs(self.report["jobs"][-1]["worker_final_receipt_trusted"], False)
         self.assertIsNone(self.report["native"]["actual_total_intervals"])
         self.assertFalse(self.report["native"]["qualification_demonstrated"])
         self.assertEqual(rules["old_account_sha256"], self.pins | self.preservation | self.analysis_pins)
@@ -269,6 +275,48 @@ class AuthorizationTests(unittest.TestCase):
             with patch.dict(self.report, preservation_sha256={p: h for p, h in self.preservation.items() if p != str(path)}):
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Missing old contact-task"):
                     self.prepare()
+        self.assertFalse(self.target.exists())
+
+    def test_success_archive_without_trusted_final_seal_is_rejected(self):
+        with patch.dict(self.report["source_archives"][0], final_sealed=False):
+            with self.assertRaisesRegex(ValueError, "Require final-sealed success"):
+                self.prepare()
+        self.assertFalse(self.target.exists())
+
+    def test_untrusted_archive_exception_requires_exact_hard_failed_Native_pair(self):
+        job, archive = self.report["jobs"][-1], self.report["source_archives"][-1]
+        for key, value in (("state", "succeeded"), ("state", "cancelled"), ("hard_limit", False),
+                ("mode", "gpu_validate"), ("operation", "validate"), ("reason", "another STOP")):
+            with self.subTest(key=key, value=value), patch.dict(job, {key: value}):
+                with self.assertRaisesRegex(ValueError, "exact old hard-failed Native"):
+                    self.prepare()
+        with patch.dict(job, id="f" * 32), patch.dict(archive, job="f" * 32):
+            with self.assertRaisesRegex(ValueError, "exact old hard-failed Native"):
+                self.prepare()
+        with patch.dict(self.report["metadata"], halt="another STOP"):
+            with self.assertRaisesRegex(ValueError, "exact old hard-failed Native"):
+                self.prepare()
+        for value in (True, None, 0):
+            with self.subTest(final_sealed=value), patch.dict(archive, final_sealed=value):
+                with self.assertRaisesRegex(ValueError, "exact old hard-failed Native"):
+                    self.prepare()
+        self.assertFalse(self.target.exists())
+
+    def test_failed_archive_and_manifest_hashes_remain_required_and_tamper_checked(self):
+        directory = self.old_runs / self.report["jobs"][-1]["id"]
+        for name in ("source.zip", "sourcezip.json"):
+            path = directory / name
+            with patch.dict(self.report, preservation_sha256={p: h for p, h in self.preservation.items() if p != str(path)}):
+                with self.subTest(missing_pin=name), self.assertRaisesRegex(ValueError, "Missing old contact-task"):
+                    self.prepare()
+            before = path.read_bytes()
+            path.write_bytes(b"tampered failed archive or manifest")
+            with self.subTest(tampered=name), self.assertRaises(audit.AuditError):
+                self.prepare()
+            path.unlink()
+            with self.subTest(missing_file=name), self.assertRaises(FileNotFoundError):
+                self.prepare()
+            path.write_bytes(before)
         self.assertFalse(self.target.exists())
 
     def test_before_and_after_preservation_detect_artifact_or_published_byte_drift(self):

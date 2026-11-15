@@ -159,6 +159,16 @@ archived Python is data only. All four jobs must be terminal and all four source
 archives verified. Every current job artifact, including every existing
 `result.json`, is preserved, not merely its request/source manifest.
 
+Succeeded jobs require `final_sealed=true`. The exact hard-failed Native job
+`89c8ab183f9f412884ed8929f8dbe138` instead has `final_sealed=false`: its verified
+archive is preserved as **untrusted data**, never promoted to a sealed success.
+This exception requires that exact job/archive pairing, failed Native operation,
+hard-limit flag and matching immutable STOP reason, under the unchanged terminal
+hash checks below. The fresh analyzer must still verify all four archive/manifest
+bindings and every source member hash. Missing or tampered failed-archive bytes
+or preservation pins still reject preparation; no old receipt, source, state or
+counter is rewritten.
+
 | Old Contact-Task Item | Required SHA256 |
 | --- | --- |
 | Authorization | `4ec7072dc50ffdf83ce02220bb6c888328e83217b88ecde429d09fd31955ecf5` |
@@ -196,7 +206,7 @@ bindings, exclusive read-only/fsynced publication, CLI return values and drift,
 tampering, ancestry and existing/racing-path rejection. These tests do not replace
 the separate 17-test real CPU protocol activation gate or physical qualification.
 
-Authoring verification passed **13 bootstrap tests** and the separate **17 real
+Authoring verification passed **16 bootstrap tests** and the separate **17 real
 CPU protocol tests**. A nonpublishing fresh read-only audit verified the current
 8006 historical pins, four source archives, 30 preservation files and five
 published analysis files, confirming the expected 8041 flat pins. These checks
