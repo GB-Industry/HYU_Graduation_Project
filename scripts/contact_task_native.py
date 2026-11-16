@@ -63,12 +63,9 @@ def _positive_action(arrays, feedback):
 
 def _load_bank(c, supervisor):
     """Authenticate only a sealed producer in the current contact-task account."""
-    authorities = {
-        "macro2-task-driven-support-v1": "scripts.contact_task_worker",
-        "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker",
-    }
+    from scripts.contact_task_worker import AUTHORITIES, load_bank
     identity = getattr(supervisor, "authorization_id", None)
-    worker = authorities.get(identity) if isinstance(identity, str) else None
+    worker = AUTHORITIES.get(identity) if isinstance(identity, str) else None
     rules = getattr(supervisor, "rules", None)
     if (worker is None or getattr(supervisor, "worker_module", None) != worker
             or not isinstance(rules, dict) or rules.get("authorization_id") != identity
@@ -76,9 +73,8 @@ def _load_bank(c, supervisor):
         raise ValueError("Require the current contact-task supervisor/account")
     # The worker verifies seals and runs its backend-free strict _bank_identity,
     # including the dedicated edge factory, before this owner spends an episode.
-    # Both authorities use this shared API with the unchanged current supervisor;
+    # Explicit authorities use this API with the unchanged current supervisor;
     # the autonomous facade exposes run(), not a separate load_bank() API.
-    from scripts.contact_task_worker import load_bank
     return load_bank(c, supervisor)
 
 

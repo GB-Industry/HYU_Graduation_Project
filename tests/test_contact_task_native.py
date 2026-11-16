@@ -1149,13 +1149,12 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
                     checkpoint_job="p", checkpoint="c", trace_job="e") | changes)), budget, "/tmp/opencode", object())
             self.assertEqual(budget.actual["episodes"], 0)
 
-    def test_both_explicit_authorities_load_current_sealed_bank_without_facade_load_api_or_old_supervisor(self):
+    def test_explicit_authorities_load_current_sealed_bank_without_facade_load_api_or_old_supervisor(self):
         from scripts import contact_task_worker as worker
         bank = bank_fixture()
         job = dict(id="sealed", output="/tmp/opencode/sealed", config=dict(mode="pose_opt", operation="author"))
         config = self.config(bank_job="sealed")
-        for identity, module in (("macro2-task-driven-support-v1", "scripts.contact_task_worker"),
-                ("macro2-autonomous-task-support-v2", "scripts.autonomous_contact_task_worker")):
+        for identity, module in worker.AUTHORITIES.items():
             supervisor = S(authorization_id=identity, worker_module=module,
                 rules=dict(authorization_id=identity, worker_module=module))
             # Real Native -> shared load_bank dispatch with the current context.
@@ -1174,8 +1173,7 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
 
     def test_authority_class_and_rules_must_match_explicit_identity_module_pairs_before_load(self):
         from scripts import contact_task_worker as worker
-        pairs = (("macro2-task-driven-support-v1", "scripts.contact_task_worker"),
-            ("macro2-autonomous-task-support-v2", "scripts.autonomous_contact_task_worker"))
+        pairs = tuple(worker.AUTHORITIES.items())
         invalid = [S(), S(authorization_id=[], worker_module="scripts.contact_task_worker", rules={})]
         for identity, module in pairs:
             rules = dict(authorization_id=identity, worker_module=module)
@@ -1207,8 +1205,7 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
             self.assertEqual(document, bank)
             raise ValueError("Pure strict bank identity rejected")
 
-        for authorization, module in (("macro2-task-driven-support-v1", "scripts.contact_task_worker"),
-                ("macro2-autonomous-task-support-v2", "scripts.autonomous_contact_task_worker")):
+        for authorization, module in worker.AUTHORITIES.items():
             rules = dict(authorization_id=authorization, worker_module=module)
             supervisor = S(**rules, rules=rules)
             with patch.object(worker, "_producer", return_value=job), \
