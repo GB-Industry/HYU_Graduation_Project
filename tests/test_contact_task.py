@@ -3,14 +3,22 @@
 CPU-only JAX parity additionally requires JAX_PLATFORMS=cpu.
 """
 from copy import deepcopy
+import importlib
 import os
+from pathlib import Path
+import sys
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
-from boulder_v1 import contact_task as task
-from boulder_v1.contact_geometry import canonical_geometry
+# Import only pure contracts, not boulder_v1.__init__ and its engine stack.
+PACKAGE = ModuleType("_contact_task_contract_pure_test")
+PACKAGE.__path__ = [str(Path(__file__).resolve().parents[1] / "src/boulder_v1")]
+with patch.dict(sys.modules, {PACKAGE.__name__: PACKAGE}):
+    task = importlib.import_module(PACKAGE.__name__ + ".contact_task")
+    canonical_geometry = importlib.import_module(PACKAGE.__name__ + ".contact_geometry").canonical_geometry
 
 
 def scene_fixture():
@@ -44,6 +52,101 @@ def task_fixture(operation="unload", limb="LEFT_FOOT"):
 
 
 class ContactTaskTests(unittest.TestCase):
+    def test_positive_control_ablation_context_is_strict_detached_and_digest_pinned(self):
+        self.assertEqual(task.POSITIVE_CONTROL_ABLATIONS, ("none", "body_only", "support_only", "combined"))
+        scene = scene_fixture()
+        for op in ("prepare", "unload"):
+            for limb in task.LIMBS:
+                original = task_fixture(op, limb)
+                default_id = task.task_id(original, scene)
+                self.assertEqual(task.task_id(original | dict(context={}), scene), default_id)
+                self.assertEqual(task.validate_task(original)["context"], {})
+                identities = {default_id}
+                for variant in task.POSITIVE_CONTROL_ABLATIONS:
+                    context = dict(positive_control_ablation=variant, model_sha256="a" * 64, profile_sha256="b" * 64)
+                    candidate = original | dict(context=context)
+                    normalized = task.validate_task(candidate)
+                    self.assertEqual(normalized["context"], context)
+                    self.assertIsNot(normalized["context"], context)
+                    self.assertEqual(task.validate_task(normalized), normalized)
+                    bound = task.bind_task(candidate, scene)
+                    self.assertEqual(bound["context"]["positive_control_ablation"], variant)
+                    self.assertEqual(bound["task_id"], task.task_id(normalized, scene))
+                    identities.add(bound["task_id"])
+                    # The variant alone, without other identity changes, pins a new task.
+                    self.assertNotEqual(task.task_id(original | dict(context=dict(positive_control_ablation=variant)), scene), default_id)
+                    normalized["context"]["positive_control_ablation"] = "none"
+                    self.assertEqual(context["positive_control_ablation"], variant)
+                self.assertEqual(len(identities), 5)
+
+    def test_positive_control_ablation_rejects_types_aliases_empty_and_other_operations(self):
+        invalid = (True, False, None, 0, 1, 3., [], {}, "", "NONE", "Combined", "body", "support",
+            "body-only", "support-only", "off", "zero", "default", "both", "combined ", " none")
+        for op in ("prepare", "unload"):
+            for value in invalid:
+                with self.subTest(operation=op, value=value), self.assertRaisesRegex(ValueError, "positive_control_ablation"):
+                    task.validate_task(task_fixture(op) | dict(context=dict(positive_control_ablation=value)))
+            for key in ("ablation", "positive_control", "positive_control_ablation_code"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Unknown task context"):
+                    task.validate_task(task_fixture(op) | dict(context={key: "combined"}))
+            for key in ("geometry_id", "model_sha256", "profile_sha256"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "SHA256"):
+                    task.validate_task(task_fixture(op) | dict(context={"positive_control_ablation": "none", key: "none"}))
+        for op in ("rest", "release", "transfer", "recovery"):
+            for variant in task.POSITIVE_CONTROL_ABLATIONS:
+                with self.subTest(operation=op, variant=variant), self.assertRaisesRegex(ValueError, "positive_control_ablation"):
+                    task.validate_task(task_fixture(op) | dict(context=dict(positive_control_ablation=variant)))
+        for op in ("prepare", "unload"):
+            with self.assertRaises(ValueError):
+                task.validate_task(task_fixture(op) | dict(moving_limb=None, context=dict(positive_control_ablation="combined")))
+
+    def test_positive_control_ablation_codes_are_not_learned_task_features(self):
+        scene = scene_fixture()
+        tasks = [task_fixture(op, limb) for op in ("prepare", "unload") for limb in task.LIMBS
+            for _ in task.POSITIVE_CONTROL_ABLATIONS]
+        holds = [r["id"] for r in scene["contact_regions"]]
+        baseline = task.task_arrays(tasks, scene, holds)
+        for i, candidate in enumerate(tasks):
+            candidate["context"] = dict(positive_control_ablation=task.POSITIVE_CONTROL_ABLATIONS[i % 4])
+        arrays = task.task_arrays(tasks, scene, holds)
+        codes = arrays["positive_control_ablation_codes"]
+        self.assertEqual(codes.shape, (32,))
+        self.assertEqual(codes.dtype, np.int32)
+        self.assertEqual(codes[0].shape, ())
+        np.testing.assert_array_equal(codes, np.tile(np.arange(4), 8))
+        np.testing.assert_array_equal(baseline["positive_control_ablation_codes"], np.full(32, 3))
+        for key in baseline:
+            if key != "positive_control_ablation_codes":
+                np.testing.assert_array_equal(arrays[key], baseline[key])
+        state = dict(limb_positions=np.zeros((32, 4, 3)), current_active=np.ones((32, 4), bool),
+            force_ratios=np.ones((32, 4)), task_window_s=np.zeros(32), phase=np.zeros(32, np.int32),
+            commands=np.zeros((32, 9)), root_position=np.zeros((32, 3)), force_baseline_available=np.ones(32, bool))
+        expected = task.task_features(baseline, **state)
+        actual = task.task_features(arrays, **state)
+        self.assertEqual(actual.shape, (32, 64))
+        np.testing.assert_array_equal(actual, expected)
+        self.assertFalse(any("ablation" in name for name in task.FEATURE_NAMES))
+        empty = task.task_arrays([], scene, holds)["positive_control_ablation_codes"]
+        self.assertEqual(empty.shape, (0,))
+        self.assertEqual(empty.dtype, np.int32)
+
+    def test_positive_control_ablation_never_changes_measured_task_predicates(self):
+        for op in ("prepare", "unload"):
+            for limb in task.LIMBS:
+                original = task_fixture(op, limb)
+                good = dict(active_contacts=original["source_contacts"], force_ratio=.4, stable_window_s=.5,
+                    target_reference_feasible=True)
+                blocked = ({"target_reference_feasible": False}, {"stable_window_s": .499}, {"source_released": True},
+                    {"active_contacts": {l: h for l, h in original["source_contacts"].items() if l != "RIGHT_FOOT"}},
+                    {"force_ratio": float("nan")}, {"force_ratio": .50001})
+                for variant in task.POSITIVE_CONTROL_ABLATIONS:
+                    candidate = original | dict(context=dict(positive_control_ablation=variant))
+                    self.assertTrue(task.task_satisfied(candidate, **good))
+                    for change in blocked:
+                        with self.subTest(operation=op, limb=limb, variant=variant, change=change):
+                            self.assertEqual(task.task_satisfied(candidate, **(good | change)),
+                                task.task_satisfied(original, **(good | change)))
+
     def test_schema_and_full_mask_semantics_for_every_operation_and_limb(self):
         self.assertEqual(task.LIMBS, ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"))
         for op in task.OPERATIONS:

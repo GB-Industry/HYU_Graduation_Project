@@ -22,6 +22,7 @@ SCHEMA = "contact_task_v1"
 LIMBS = ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT")
 OPERATIONS = ("rest", "prepare", "unload", "release", "transfer", "recovery")
 PHASES = ("prepare", "unloaded", "released", "landed", "stable")
+POSITIVE_CONTROL_ABLATIONS = ("none", "body_only", "support_only", "combined")
 ALLOCATOR_ORDER = (2, 3, 0, 1)
 _FIELDS = frozenset(("schema", "id", "operation", "moving_limb", "target_hold",
     "source_contacts", "required_during", "desired_after", "desired_force_ratio",
@@ -53,6 +54,9 @@ def validate_task(task):
     source contacts; like prepare it grants no permission to drop a support.
     Only unload fixes the ratio to .5 and release to zero; other ratios are
     explicit bounded intent, not universal foot-loading objectives.
+    Context positive_control_ablation is diagnostic-only comparator metadata,
+    allowed only for moving prepare/unload tasks, not a learned task feature.
+    Absence preserves the existing combined comparator and task identity.
     """
     if type(task) is not dict or not _FIELDS <= task.keys() or task.keys() - _FIELDS - {"context", "root_region"}:
         raise ValueError("Require exactly the contact_task_v1 fields (optional context/root_region)")
@@ -86,10 +90,15 @@ def validate_task(task):
     if type(task["target_landing_required"]) is not bool or task["target_landing_required"] != (op == "transfer"):
         raise ValueError("Target landing is required exactly for transfer")
     context = task.get("context", {})
-    if type(context) is not dict or context.keys() - {"geometry_id", "model_sha256", "profile_sha256"}:
+    if type(context) is not dict or context.keys() - {"geometry_id", "model_sha256", "profile_sha256", "positive_control_ablation"}:
         raise ValueError("Unknown task context fields")
+    if "positive_control_ablation" in context:
+        ablation = context["positive_control_ablation"]
+        if (type(ablation) is not str or ablation not in POSITIVE_CONTROL_ABLATIONS
+                or op not in ("prepare", "unload")):
+            raise ValueError("positive_control_ablation requires none/body_only/support_only/combined on moving prepare/unload tasks")
     if any(type(v) is not str or len(v) != 64 or any(c not in "0123456789abcdef" for c in v)
-           for v in context.values()):
+           for k, v in context.items() if k != "positive_control_ablation"):
         raise ValueError("Context identities must be lowercase SHA256 digests")
     region = task.get("root_region")
     if region is not None:
@@ -170,6 +179,9 @@ def task_arrays(tasks, scene, hold_ids, xp=np):
     are (N,3) float32, with sizes being half extents; root_region_required is
     (N,) bool. Absent regions use zero vectors and required=False. These keys
     are separate from the unchanged 64-feature prefix. No strings enter hot paths.
+    positive_control_ablation_codes is (N,) int32 in POSITIVE_CONTROL_ABLATIONS
+    order (absent context -> combined/3). Scalar row selection yields a scalar
+    code. It gates only the diagnostic comparator, never features or actor actions.
     """
     document, regions = _regions(scene)
     ids = tuple(hold_ids)
@@ -190,6 +202,8 @@ def task_arrays(tasks, scene, hold_ids, xp=np):
             values.append([indices[contacts[l]] if l in contacts else -1 for l in LIMBS])
         result[key] = xp.asarray(values, dtype=xp.int32).reshape((n, 4))
     result["operation_codes"] = xp.asarray([OPERATIONS.index(t["operation"]) for t in rows], dtype=xp.int32)
+    result["positive_control_ablation_codes"] = xp.asarray([POSITIVE_CONTROL_ABLATIONS.index(
+        t["context"].get("positive_control_ablation", "combined")) for t in rows], dtype=xp.int32)
     result["moving_codes"] = xp.asarray([LIMBS.index(t["moving_limb"]) if t["moving_limb"] else -1
         for t in rows], dtype=xp.int32)
     result["required_mask"] = xp.asarray([[l in t["required_during"] for l in LIMBS] for t in rows],

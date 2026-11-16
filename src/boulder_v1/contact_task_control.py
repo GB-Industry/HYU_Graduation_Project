@@ -14,6 +14,11 @@ def positive_action(arrays, feedback, *, xp=np):
     separation, not an open-grip command. Rest uses only the task's declared root
     region, never a foot target. Support-center body proposals are this independent
     comparator's candidates, not actor constraints, reward rules or skill proof.
+    Prepare/unload diagnostic codes mask only this reference action: none/0
+    zeros all 26, body_only/1 keeps XYZ, support_only/2 keeps support channel 7,
+    combined/3 (also the context default) is unchanged. Every measurement gate
+    still applies. XYZ is a virtual-body proposal; the real root is unactuated.
+    A zero carrier still leaves downstream impedance/allocation active, not passive.
     """
     moving = xp.asarray(arrays["moving_codes"])
     required_feedback = ("commands", "cold_root_position", "root_position", "reference_rate_max",
@@ -108,4 +113,10 @@ def positive_action(arrays, feedback, *, xp=np):
         & xp.all(xp.isfinite(target) & xp.isfinite(source), axis=-1)
         & (~(rest & region) | region_valid))
     active = xp.where(measured_finite[..., None], xp.clip(xp.nan_to_num(active), -1., 1.), 0.)
+    ablation = xp.asarray(arrays["positive_control_ablation_codes"])[..., None]
+    diagnostic = (~rest & ((op == 1) | (op == 2)))[..., None]
+    channels = xp.arange(9)
+    keep = (~diagnostic | (ablation == 3) | ((ablation == 1) & (channels < 3))
+        | ((ablation == 2) & (channels == 7)))
+    active = xp.where(keep, active, 0.)
     return xp.concatenate((active, xp.zeros(command.shape[:-1]+(17,), dtype=xp.float32)), axis=-1).astype(xp.float32)
