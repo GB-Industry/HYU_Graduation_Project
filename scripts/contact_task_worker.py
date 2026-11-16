@@ -28,7 +28,8 @@ STEPS, POLICY_PERIOD = 600, 10
 GEOMETRY = ("actor_bounds_min_world_m", "actor_bounds_max_world_m", "landmarks_world_m")
 FIELDS = ("qpos", "qvel", "ctrl", "eq_active")
 AUTHORITIES = {"macro2-task-driven-support-v1": "scripts.contact_task_worker",
-    "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker"}
+    "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker",
+    "macro2-stable-contact-support-v3": "scripts.stable_contact_task_worker"}
 REQUIREMENTS = ("pyproject.toml", "requirements.txt", "requirements-gpu.in", "requirements-gpu.lock",
     "requirements-ppo.in", "requirements-ppo.lock")
 CONTACT_POLICY = dict(schema="contact_task_contact_policy_v1", native_support_force_tolerance_N=1e-6,
@@ -54,6 +55,12 @@ def _read(path):
 def _write(path, value):
     with Path(path).open("x") as stream:
         stream.write(json.dumps(value, indent=2, allow_nan=False)+"\n")
+
+
+def _phase(budget, name):
+    hook = getattr(getattr(budget, "supervisor", None), "phase", None)
+    if hook is not None:
+        hook(budget.job, name)
 
 
 def _request_guard(c):
@@ -1074,6 +1081,7 @@ def _load_learner(b, c, contract, checkpoint):
 
 
 def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract, native_witnesses, competence):
+    _phase(budget, "compile")
     learner, cfg, history = _load_learner(b, c, contract, checkpoint)
     history["qualification_history"].append(dict(bank_job=c["bank_job"], binding=spec,
         qualification_sha256=_digest(qualification), native_witnesses=deepcopy(native_witnesses),
@@ -1083,6 +1091,7 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
     kernels = b.g.training_kernels(rollout, 64, cfg)
     state, completed, attempted, last, reason = env.reset(), 0, 0, 0., None
     def save():
+        _phase(budget, "run")
         name = f"checkpoint-{int(learner.rollouts):010d}"
         if not (output/name).exists():
             b.g.save_checkpoint(output/name, learner, config=cfg, contracts=contract,
@@ -1100,6 +1109,8 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
             next_state, proposal, metric = b.g.train(rollout, state, updates=1, horizon=64,
                 budget=budget, learner=learner, config=cfg, kernels=kernels)
             b.jax.block_until_ready(proposal)
+            if cycle == 0:
+                _phase(budget, "run")
             last = time.monotonic()-before
             attempted += 1
             finite = all(np.isfinite(np.asarray(value)).all() for value in b.jax.tree.leaves((proposal, metric))
@@ -1200,6 +1211,7 @@ def edge_gpu(c, budget, output, supervisor):
 
 
 def _gpu(c, budget, output, supervisor):
+    _phase(budget, "compile")
     _request_guard(c)
     if c.get("horizon_s", HORIZON) != HORIZON:
         raise ValueError("GPU task evaluation/training uses the exact 12s environment contract")
@@ -1422,6 +1434,7 @@ def run(c, budget, output, supervisor):
         if c.get("layout_id") == "test_support" and operation != "edge_author":
             raise NotImplementedError("Native test needs a fixed selected-actor adapter; no unselected/positive test exposure")
         budget.check()
+        _phase(budget, "run")
         module = importlib.import_module("scripts.contact_task_native")
         name = "run" if operation == "native" else operation
         hook = getattr(module, name, None)
@@ -1429,6 +1442,7 @@ def run(c, budget, output, supervisor):
             raise NotImplementedError("Contact task Native/edge hook not available: "+name)
         return hook(c, budget, output, supervisor)
     if operation == "video":
+        _phase(budget, "encode")
         from scripts.contact_task_video import video
         return video(c, budget, output, supervisor)
     raise NotImplementedError("Contact-task operation not implemented: "+str(operation))

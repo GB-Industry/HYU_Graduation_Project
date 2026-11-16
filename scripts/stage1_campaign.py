@@ -437,6 +437,21 @@ class Supervisor(gpu.Supervisor):
     def native_episode_limit(self):
         return self.rules["native_episode_starts"]
 
+    def worker_environment(self, job, env):
+        return env
+
+    def prepare_worker(self, job):
+        pass
+
+    def supervision_check(self, job):
+        pass
+
+    def supervision_sample(self, job):
+        return True
+
+    def phase(self, job, name):
+        pass
+
     def reserve(self, config, runtime_cap_s=180):
         c = self.validate_config(config)
         maximum = min(self.rules["per_job_runtime_s"], self.rules["native_per_job_runtime_s"]
@@ -690,6 +705,7 @@ class Supervisor(gpu.Supervisor):
             log = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w")
             env = dict(os.environ, MACRO2_ACTIVE_JOB_TOKEN=identity, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1",
                 OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1")
+            env = self.worker_environment(cached, env)
             worker = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             cached["pid"] = worker.pid
             cached.update(state="running", process_start=base.process_start(worker.pid))
@@ -708,6 +724,7 @@ class Supervisor(gpu.Supervisor):
                 current.update(watchdog_pid=cached["watchdog_pid"], watchdog_start=cached["watchdog_start"])
                 self._put(db, current)
             while worker.poll() is None:
+                self.supervision_check(cached)
                 if base.clock() - cached["started_clock"] >= cached["runtime_cap_s"] - 5:
                     raise HardViolation("Launcher runtime deadline including cleanup reserve")
                 if guardian.poll() is not None or stop_reason(self.directory):
@@ -779,6 +796,8 @@ class Supervisor(gpu.Supervisor):
                     used, total, free, peak = self.graphics(job)
                     rss = max(rss, peak)
                 peak_rss, peak_vram = max(peak_rss, rss), max(peak_vram, used)
+                if self.supervision_sample(job) is False:
+                    return
                 if not job.get("watchdog_ready") or time.monotonic() - last_write >= WATCH_WRITE_S:
                     with self.db() as db:
                         current = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (identity,)).fetchone()[0])
@@ -854,6 +873,13 @@ class WorkerBudget(base.WorkerBudget):
         self.check()
 
     def check(self):
+        check = getattr(self.supervisor, "supervision_check", None)
+        if check is not None:
+            try:
+                check(self.job)
+            except HardViolation as exc:
+                self.supervisor.record_hard_stop(self.job["id"], str(exc))
+                raise
         reason = stop_reason(self.supervisor.directory)
         if reason or base.clock() - self._started_clock >= self.job["runtime_cap_s"] - 5:
             reason = reason or "Worker deadline including cleanup reserve"
@@ -884,6 +910,7 @@ def prove_worker(job, supervisor):
             expected = Path(supervisor.command(job)[0])
             if Path(sys.executable).absolute() != expected:
                 raise HardViolation("Noncanonical Stage1 worker runtime")
+        supervisor.prepare_worker(job)
         budget = WorkerBudget(job, supervisor)
         if supervisor.validate_config(job["config"]) != job["config"] or supervisor.quota(job["config"]) != job["quota"]:
             raise HardViolation("Worker config/quota differs from validated reservation")

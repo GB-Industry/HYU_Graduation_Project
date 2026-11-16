@@ -1129,7 +1129,7 @@ class WorkerTests(unittest.TestCase):
                     self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
                     with self.assertRaisesRegex(ValueError, "Historical supervisors"):
                         w.run(self.c, self.budget, output, self.supervisor)
-            self.assertEqual(gpu.call_count, 2)
+            self.assertEqual(gpu.call_count, len(w.AUTHORITIES))
         from scripts import contact_task_campaign as campaign
         authorization = self.root/"new-authority.json"
         w._write(authorization, dict(authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
