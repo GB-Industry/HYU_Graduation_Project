@@ -280,12 +280,14 @@ def camera_for_view(bounds, wall_surfaces, landmarks, view="behind_climber"):
     """Return a JSON camera plus reconstructed-eye and wall-only LOS evidence.
 
     Behind uses the outward wall normal. Rear-oblique adds exactly 35 degrees
-    along its tangent, remaining on the same accessible side. MuJoCo's forward
-    convention is eye = lookat - distance*(cos(el)cos(az), cos(el)sin(az), sin(el)).
+    along its tangent; side uses 75 degrees, not an edge-on wall plane. All stay
+    on the accessible side. Side can overlap actor parts; LOS is wall-only.
+    MuJoCo's forward convention is
+    eye = lookat - distance*(cos(el)cos(az), cos(el)sin(az), sin(el)).
     Angles are derived from the chosen actual eye, never a sign-based azimuth.
     """
-    if view not in ("behind_climber", "rear_oblique") or not wall_surfaces:
-        raise ValueError("Require behind_climber/rear_oblique and verified walls")
+    if view not in ("behind_climber", "rear_oblique", "side") or not wall_surfaces:
+        raise ValueError("Require behind_climber/rear_oblique/side and verified walls")
     lo = _array(bounds["minimum_world_m"], (3,), "bounds minimum")
     hi = _array(bounds["maximum_world_m"], (3,), "bounds maximum")
     fovy = bounds.get("vertical_fov_deg", 45.)
@@ -297,7 +299,7 @@ def camera_for_view(bounds, wall_surfaces, landmarks, view="behind_climber"):
     if np.linalg.norm(tangent) < 1e-10:
         tangent = surfaces[0][0][:, (wall_surfaces[0]["face_axis"] + 1) % 3]
     tangent = tangent / np.linalg.norm(tangent)
-    theta = math.radians(35. if view == "rear_oblique" else 0.)
+    theta = math.radians({"behind_climber": 0., "rear_oblique": 35., "side": 75.}[view])
     outward = math.cos(theta)*normal + math.sin(theta)*tangent
     lookat = (lo + hi) / 2
     distance = max(.05, float(np.linalg.norm((hi-lo)/2))) * 1.12 / math.sin(math.radians(fovy/2))

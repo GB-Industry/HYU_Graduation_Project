@@ -194,6 +194,7 @@ class Data:
         self.warning = [S(number=0)]
         self.geom_xpos = np.zeros((12, 3))
         self.geom_xmat = np.tile(np.eye(3).ravel(), (12, 1))
+        self.subtree_com = np.tile(self.qpos[:3], (model.nbody, 1))
         self.refresh()
 
     def refresh(self):
@@ -206,6 +207,13 @@ class Data:
             self.geom_xpos[4 + i] = region["position"]
 
     def site(self, name):
+        if name.startswith("site_"):
+            foot = name.startswith("site_step_")
+            hold = name[len("site_step_") if foot else len("site_"):]
+            region = layout._scene(self.model.bank["fixture_metadata"]["scene"]).region(hold)
+            geometry = layout.canonical_geometry(region)
+            frame = geometry.foot_frame if foot else geometry.hand_frame
+            return S(xpos=np.asarray(frame.position))
         i = [l.lower() + "_site" for l in native.LIMBS].index(name)
         position = self.frames[0][i] if i < 2 else self.frames[2][i - 2]
         rotation = np.eye(3) if i < 2 else self.frames[3][i - 2]
@@ -989,6 +997,157 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
     def test_closed_loop_636_message_is_explicitly_pre_backend(self):
         with self.assertRaisesRegex(ValueError, "636 adapter"):
             native.run(self.config(native_control="closed_loop"), Budget(), "/tmp/opencode", object())
+
+    def test_closed_loop_actual_calls_current_snapshots_and_no_preparation_actor_work(self):
+        from scripts import contact_task_policy as policy
+        calls, encodings = [], []
+        metadata = dict(source_checkpoint=dict(job="frozen636", checkpoint="checkpoint-72"),
+            target_qualification=dict(physical_signature_sha256="current_fake_environment"))
+
+        def infer(obs):
+            self.assertEqual(obs.shape, (1, 636))
+            calls.append(obs.copy())
+            action = np.zeros((1, 26), np.float32)
+            action[0, 0] = .0001 * len(calls)
+            return action
+
+        infer.metadata = metadata
+
+        def encode(model, data, scene, profile, manager, bank, pose, task, sample, state):
+            encodings.append(deepcopy(state))
+            # Fake sensor encoding only. Real encoder parity is tested separately.
+            obs = np.zeros(636, np.float32)
+            obs[:32], obs[32:41], obs[41] = data.qpos, state["commands"], state["ticks"]
+            return obs
+
+        with patch.object(policy, "native_policy", return_value=infer), \
+                patch.object(policy, "native_observation", side_effect=encode):
+            result = self.execute(config=self.config(native_control="closed_loop", horizon_s=12., decisions=60,
+                checkpoint_job="frozen636", checkpoint="checkpoint-72", trace_job="sealed_export"))
+        report = result.report
+        self.assertEqual(report["policy_inference_calls"], 60)
+        self.assertEqual(report["policy_preparation_inference_calls"], 0)
+        self.assertEqual(report["policy_decisions"], 60)
+        self.assertTrue(report["learned_inference"])
+        self.assertEqual(report["native_intervals"], 7250)
+        self.assertEqual(report["horizon_s"], 12.)
+        self.assertEqual(report["policy_period_s"], .2)
+        self.assertEqual(report["policy_source"], metadata["source_checkpoint"])
+        self.assertIn("not_claimed", report["backend_conformance"])
+        self.assertEqual([s["ticks"] for s in encodings], list(range(0, 6000, 100)))
+        self.assertTrue(all(r["stage"] == "task" for r in result.rows if "policy_inference" in r))
+        snapshots = report["policy_observations"]
+        self.assertEqual(len(snapshots), len(calls))
+        for snapshot, obs in zip(snapshots, calls):
+            np.testing.assert_array_equal(snapshot["observation"], obs[0])
+            self.assertTrue(snapshot["finite"])
+            self.assertIn("actual_current_physical_PRE", snapshot["label"])
+        self.assertFalse(np.array_equal(calls[0], calls[-1]))
+        np.testing.assert_array_equal(encodings[0]["previous_action"], np.zeros(26))
+        np.testing.assert_array_equal(encodings[0]["plan_valid"], [False, False])
+        self.assertTrue(np.all(encodings[1]["plan_valid"]))
+        self.assertGreater(np.max(np.abs(encodings[1]["previous_action"])), 0.)
+
+    def test_closed_loop_real_encoder_resets_task_clocks_and_encodes_qualified_phase(self):
+        from scripts import contact_task_policy as policy
+        calls = []
+
+        def infer(obs):
+            self.assertEqual(obs.shape, (1, 636))
+            self.assertEqual(obs.dtype, np.float32)
+            calls.append(obs[0].copy())
+            return np.zeros((1, 26), np.float32)
+
+        infer.metadata = dict(source_checkpoint={}, target_qualification={})
+
+        def measure(b, model, data, scene, manager, task, groups):
+            sample = b.measure(b, model, data, scene, manager, task, groups)
+            sample["hands"] = {Limb(l): dict(load_N=sample["loads_N"][i]) for i, l in enumerate(native.LIMBS[:2])}
+            sample["native_contacts"] = []
+            for i, limb in enumerate(native.LIMBS[2:], 2):
+                hold = task["source_contacts"][limb]
+                rotation = data.geom_xmat[i].reshape(3, 3)
+                sample["native_contacts"].append(dict(geom_ids=(model.geom("geom_" + hold).id, i), assembled=True,
+                    wrench_contact_frame_on_geom2=np.array([sample["loads_N"][i], 0., 0., 0., 0., 0.]),
+                    tangential_speed_m_s=0., friction_coefficient=scene.region(hold).friction,
+                    frame_world_from_contact=rotation[:, [2, 0, 1]],
+                    point_world_m=data.geom_xpos[i] - rotation[:, 2] * model.geom(i).size[2]))
+            return sample
+
+        # Only the actor/admission and physical sensors are fake, not the encoder.
+        with patch.object(policy, "native_policy", return_value=infer):
+            result = self.execute(config=self.config(native_control="closed_loop", horizon_s=12., decisions=60,
+                checkpoint_job="p", checkpoint="c", trace_job="e"), measure=measure)
+        report = result.report
+        self.assertTrue(report["success"], report["stop_reason"])
+        self.assertEqual(report["native_intervals"], 7250)
+        self.assertEqual(report["source_preparation_intervals"], 1250)
+        self.assertEqual(report["policy_preparation_inference_calls"], 0)
+        self.assertEqual(report["policy_inference_calls"], 60)
+        self.assertEqual(result.budget.actual["policy_decisions"], 60)
+        self.assertEqual(len(calls), 60)
+        snapshots = report["policy_observations"]
+        self.assertEqual(len(snapshots), 60)
+        slots = {name: slice(*bounds) for name, bounds in policy.observation_layout().items()}
+        phase_slots = [task_api.FEATURE_INDEX["phase_" + name] for name in task_api.PHASES]
+        first = calls[0]
+        self.assertTrue(report["source_preparation"]["task_qualified"])
+        self.assertGreater(report["source_preparation"]["source_window_s"], .5)
+        np.testing.assert_array_equal(first[slots["previous_action"]], np.zeros(26))
+        np.testing.assert_array_equal(first[slots["plan_valid"]], [0., 0.])
+        np.testing.assert_array_equal(first[slots["rate"]], np.zeros(25))
+        np.testing.assert_array_equal(first[slots["commands"]], [0., 0., 0., 0., 0., 0., 0., 1., 0.])
+        np.testing.assert_allclose(first[slots["reference"]], report["cold_qpos"][7:], atol=1e-7)
+        np.testing.assert_allclose(first[slots["hand_load"]], [30. / 850.] * 2, atol=1e-7)
+        foot_force = np.zeros((2, 8))
+        for f, limb in enumerate(native.LIMBS[2:]):
+            foot_force[f, layout.HOLD_ORDER.index(report["task"]["source_contacts"][limb])] = 200. / 800.
+        np.testing.assert_array_equal(first[slots["foot_force"]].reshape(2, 8), foot_force)
+        np.testing.assert_array_equal(first[slots["sole_contact_patch"]].reshape(2, 8)[:, 7], [1., 1.])
+        for decision, (obs, snapshot) in enumerate(zip(calls, snapshots)):
+            with self.subTest(decision=decision):
+                ticks = decision * native.DECISION_INTERVALS
+                window = max(0, ticks - 1) * native.DT
+                phase = "stable" if window >= report["task"]["stable_window_s"] else "prepare"
+                self.assertEqual(snapshot["interval_index"], 1250 + ticks)
+                self.assertEqual(snapshot["task_interval_index"], ticks)
+                np.testing.assert_array_equal(snapshot["observation"], obs)
+                np.testing.assert_allclose(obs[slots["age"]], [ticks * native.DT], rtol=0, atol=1e-6)
+                np.testing.assert_allclose(obs[slots["readiness"]], [window], rtol=0, atol=1e-6)
+                np.testing.assert_allclose(obs[slots["source_task_separation_windows"]], [window, window, 0.],
+                    rtol=0, atol=1e-6)
+                self.assertEqual(obs[task_api.FEATURE_INDEX["measured_task_window_s"]], np.float32(window))
+                np.testing.assert_array_equal(obs[phase_slots], [name == phase for name in task_api.PHASES])
+                np.testing.assert_array_equal(obs[slots["phase"]], [0., 0., 0., 0., 0., 1.])
+                if decision:
+                    np.testing.assert_array_equal(obs[slots["plan_valid"]], [1., 1.])
+
+    def test_closed_loop_invalid_action_is_physical_control_failure_never_zero_fallback(self):
+        from scripts import contact_task_policy as policy
+        for invalid in (np.full((1, 26), np.nan), np.ones((1, 26)), np.zeros((1, 9))):
+            actor = Mock(return_value=invalid)
+            actor.metadata = dict(source_checkpoint={}, target_qualification={})
+            with patch.object(policy, "native_policy", return_value=actor), \
+                    patch.object(policy, "native_observation", return_value=np.ones(636, np.float32)), \
+                    patch.object(native, "PREPARATION_INTERVALS", 252):
+                result = self.execute(config=self.config(native_control="closed_loop", horizon_s=12., decisions=60,
+                    checkpoint_job="p", checkpoint="c", trace_job="e"))
+            self.assertEqual(result.report["status"], "PHYSICAL_FAILURE")
+            self.assertEqual(result.report["policy_inference_calls"], 1)
+            self.assertEqual(result.report["native_intervals"], 252)
+            actor.assert_called_once()
+            self.assertIn("no zero fallback", result.report["stop_reason"])
+
+    def test_learned_unsupported_foot_and_non12s_fail_before_backend_and_charge(self):
+        from scripts import contact_task_policy as policy
+        for changes in (dict(task_list=[task_fixture("transfer", "LEFT_FOOT")]), dict(horizon_s=10.)):
+            budget = Budget()
+            with patch.object(native, "_load_bank", return_value=bank_fixture()), \
+                    patch.object(policy, "_prove", side_effect=AssertionError("No unsupported proof work")), \
+                    self.assertRaises(ValueError):
+                native.run(self.config(**(dict(native_control="closed_loop", horizon_s=12., decisions=60,
+                    checkpoint_job="p", checkpoint="c", trace_job="e") | changes)), budget, "/tmp/opencode", object())
+            self.assertEqual(budget.actual["episodes"], 0)
 
     def test_both_explicit_authorities_load_current_sealed_bank_without_facade_load_api_or_old_supervisor(self):
         from scripts import contact_task_worker as worker

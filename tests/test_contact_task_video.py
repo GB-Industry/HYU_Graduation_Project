@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from PIL import ImageFont
 
 from scripts import contact_task_video as video
 from scripts import stage1_video as v
@@ -144,7 +145,8 @@ class ContactVideoTests(unittest.TestCase):
         for key, value in zip(video.GEOMETRY, ([-.5, -.9, .2], [.5, 0., 2.], points)):
             self.arrays[prefix+key] = np.broadcast_to(value, (count, 2, *np.shape(value))).copy()
         self.arrays[prefix+"metric_active_contacts"] = np.full((count, 2), 4, np.int32)
-        self.arrays[prefix+"metric_contact_forces"] = np.full((count, 2), 80.)
+        self.arrays[prefix+"metric_contact_forces"] = np.broadcast_to(
+            [[3., -4., 0.], [-12., 0., 5.], [0., 0., 0.], [8., -15., 0.]], (count, 2, 4, 3)).copy()
         self.arrays[prefix+"metric_phase"] = np.full((count, 2), "hold", dtype="U8")
         self.arrays[prefix+"metric_phase"][3:] = "reach"
         horizon = self.evaluation["contracts"]["environment"]["horizon_s"]
@@ -242,17 +244,18 @@ class ContactVideoTests(unittest.TestCase):
         self.evaluation["arms"][arm]["metrics"][1].update(actual_duration_s=duration,
             failure=13, completed_horizon=False, physical_valid=False, task_success=False)
 
-    def test_fixed_camera_two_exports_exact_keyframes_and_honest_visibility(self):
+    def test_fixed_camera_three_exports_exact_keyframes_and_honest_visibility(self):
         report = self.run_video()
         self.assertTrue(report["complete"])
+        self.assertEqual(video.VIEWS, ("behind_climber", "rear_oblique", "side"))
         self.assertEqual(report["observation_size"], 636)
         self.assertEqual(report["hold_slots"], 8)
         self.assertEqual(self.encoded, [(view+"-comparison.mp4", 1440, 15) for view in video.VIEWS])
         self.assertEqual(report["prior_comparison"]["status"], "UNAVAILABLE")
         self.assertEqual(len(report["panels"]), 3)
-        self.assertEqual(len(report["keyframes"]), 8)
-        self.assertEqual(len(report["decoded_keyframes"]), 8)
-        self.assertEqual(len(report["terminal_physical_frames"]), 2)
+        self.assertEqual(len(report["keyframes"]), 12)
+        self.assertEqual(len(report["decoded_keyframes"]), 12)
+        self.assertEqual(len(report["terminal_physical_frames"]), 3)
         self.assertEqual(report["frame_cursor_s"][-1], 14/30.)
         self.assertFalse(report["pixel_visibility_verified"])
         from PIL import Image
@@ -273,6 +276,10 @@ class ContactVideoTests(unittest.TestCase):
         for view in video.VIEWS:
             self.assertTrue(report["cameras"][view]["ray_checks"]["all_clear"])
             self.assertEqual(report["cameras"][view]["ray_checks"]["landmarks"]["back"]["ray_count"], 78)
+            self.assertEqual(report["cameras"][view]["minimum_world_m"], report["bounds"]["minimum_world_m"])
+            self.assertEqual(report["cameras"][view]["maximum_world_m"], report["bounds"]["maximum_world_m"])
+            self.assertGreater(report["cameras"][view]["wallclearance"], 0.)
+        self.assertEqual(report["cameras"]["side"]["oblique_angle_deg"], 75.)
         self.assertEqual(report["bounds"]["minimum_world_m"], [-.5, -.9, .2])
         self.budget.charge.assert_not_called()
         self.assertEqual(len(self.renderers), 1)
@@ -303,18 +310,103 @@ class ContactVideoTests(unittest.TestCase):
         report = self.run_video()
         p = report["panels"][2]
         self.assertFalse(p["recorded_task_success"])
+        self.assertFalse(p["completed_horizon"])
         self.assertEqual(p["recorded_indices"][-1], 4)
         self.assertEqual(report["bounds"]["maximum_world_m"][0], 3.)
         headers = video._headers(self.captured[2], .4, 4)
         self.assertIn("FROZEN FAILURE 13 end=0.078s", headers[1])
         self.assertIn("LEFT_HAND -> H1 | phase=reach", headers[2])
         self.assertIn("active_contacts=4", headers[3])
-        self.assertIn("contact_forces=80.0", headers[3])
+        self.assertIn("|F| N LH/RH/LF/RF=5/13/0/17", headers[3])
         self.assertIn("NOT IN MP4", video._headers(self.captured[3], .5, 25)[0])
         terminal = report["terminal_physical_frames"]["behind_climber-terminal-physical.png"]
         self.assertEqual(terminal["panel_samples"]["ppo"]["sample_index"], 4)
         self.assertEqual(terminal["panel_samples"]["ppo"]["actual_duration_s"], .078)
         np.testing.assert_array_equal(v._past_indices(np.arange(26)*.02, [.078, np.nextafter(.08, 0.), .08]), [3, 3, 4])
+
+    def test_early_success_terminal_is_successful_without_completing_horizon(self):
+        self.terminate(last=4, duration=.078)
+        self.arrays["ppo_failure"][4:, 1] = 0
+        self.evaluation["arms"]["ppo"]["metrics"][1].update(failure=0, physical_valid=True, task_success=True)
+        self.write_inputs()
+        report = self.run_video()
+        p = report["panels"][2]
+        self.assertTrue(p["recorded_task_success"])
+        self.assertFalse(p["completed_horizon"])
+        self.assertTrue(p["execution_status"]["horizon_executed"])
+        self.assertTrue(report["panels"][1]["recorded_task_success"])
+        self.assertTrue(report["panels"][1]["completed_horizon"])
+        self.assertFalse(report["panels"][0]["recorded_task_success"])
+        self.assertTrue(report["panels"][0]["completed_horizon"])
+        self.assertEqual(p["terminal_index"], 4)
+        self.assertEqual(p["recorded_indices"][-1], 4)
+        headers = video._headers(self.captured[2], .4, 4)
+        self.assertIn("RECORDED TASK SUCCESS", headers[0])
+        self.assertNotIn("NOT SUCCESSFUL", headers[0])
+        self.assertIn("completed_horizon=False", headers[0])
+        self.assertIn("FROZEN END/TERMINAL end=0.078s", headers[1])
+        for view in video.VIEWS:
+            self.assertEqual(report["decoded_keyframes"][f"{view}-decoded-last.png"]["panel_sample_indices"]["ppo"], 4)
+            terminal = report["terminal_physical_frames"][f"{view}-terminal-physical.png"]["panel_samples"]["ppo"]
+            self.assertEqual((terminal["sample_index"], terminal["done"], terminal["failure"]), (4, True, 0))
+            self.assertEqual(terminal["actual_duration_s"], .078)
+
+    def test_recorded_success_still_requires_valid_task_without_abort_or_failure(self):
+        self.terminate()
+        row = self.evaluation["arms"]["ppo"]["metrics"][1]
+        for key, value in (("physical_valid", False), ("task_success", False),
+                ("operational_abort", True), ("failure", 13)):
+            with self.subTest(key=key):
+                row.update(physical_valid=True, task_success=True, operational_abort=False, failure=0)
+                row[key] = value
+                self.arrays["ppo_failure"][4:, 1] = row["failure"]
+                self.write_inputs()
+                panels, _, _, _ = video._panels(self.c, self.ec, self.evaluation, self.bank,
+                    self.account/self.trace_id/"traces.npz", self.budget)
+                self.assertFalse(panels[2]["qualified"])
+                self.assertIn("RECORDED TASK NOT SUCCESSFUL", video._headers(panels[2], .4, 4)[0])
+        self.mj.MjModel.from_xml_string.assert_not_called()
+
+    def test_vector_force_magnitudes_fit_header_without_mutating_recorded_arrays(self):
+        self.arrays["ppo_metric_active_contacts"] = np.broadcast_to([True, False, True, True], (26, 2, 4)).copy()
+        self.arrays["ppo_metric_contact_forces"][1, 1] = [[1.2345e100, 0., 0.]]*4
+        self.arrays["ppo_metric_contact_forces"][2, 1] = [[1.2345e-100, 0., 0.]]*4
+        self.write_inputs()
+        path = self.account/self.trace_id/"traces.npz"
+        source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        panels, _, _, _ = video._panels(self.c, self.ec, self.evaluation, self.bank, path, self.budget)
+        p = panels[2]
+        originals = {k: a.copy() for k, a in p["arrays"].items()}
+        for a in p["arrays"].values():
+            a.setflags(write=False)
+        self.assertEqual(p["arrays"]["metric_contact_forces"].shape, (26, 4, 3))
+        font = ImageFont.load_default()
+        for index, magnitudes in enumerate(("5/13/0/17", "/".join(["1.23e+100"]*4), "/".join(["1.23e-100"]*4))):
+            headers = video._headers(p, index*.02, index)
+            self.assertEqual(headers[3], "Recorded: active_contacts=[1,0,1,1] |F| N LH/RH/LF/RF=" + magnitudes)
+            self.assertEqual(len(headers), 4)
+            for line, text in enumerate(headers):
+                bbox = font.getbbox(text)
+                self.assertLessEqual(4+bbox[2], v.SIZE)
+                self.assertLessEqual(2+line*14+bbox[3], v.HEADER)
+        for key, original in originals.items():
+            np.testing.assert_array_equal(p["arrays"][key], original)
+            np.testing.assert_array_equal(self.arrays["ppo_"+key] if key == "time_s" else self.arrays["ppo_"+key][:, 1], original)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), source_hash)
+        self.mj.MjModel.from_xml_string.assert_not_called()
+
+    def test_scalar_force_metric_stays_a_scalar_not_a_limb_magnitude_or_total(self):
+        self.arrays["ppo_metric_contact_forces"] = np.full((26, 2), 80.)
+        self.arrays["ppo_metric_contact_forces"][1, 1] = -80.
+        self.write_inputs()
+        panels, _, _, _ = video._panels(self.c, self.ec, self.evaluation, self.bank,
+            self.account/self.trace_id/"traces.npz", self.budget)
+        for index, value in enumerate(("80", "-80")):
+            headers = video._headers(panels[2], index*.02, index)
+            self.assertIn("active_contacts=4", headers[3])
+            self.assertIn(f"contact_forces={value} N (scalar)", headers[3])
+            self.assertNotIn("|F|", headers[3])
+        self.mj.MjModel.from_xml_string.assert_not_called()
 
     def test_default_ten_second_horizon_has_exactly_300_frames(self):
         self.evaluation["contracts"]["environment"].pop("horizon_s")
@@ -324,12 +416,12 @@ class ContactVideoTests(unittest.TestCase):
             self.add_arm(arm, 500)
         self.evaluation["contracts"]["environment"].pop("horizon_s")
         self.write_inputs()
-        # Count all frames without allocating 600 full-resolution fake images.
+        # Count all frames without allocating full-resolution fake images.
         self.frames.side_effect = lambda *args: iter([np.zeros((1, 1, 3), np.uint8)]*len(args[3]))
         report = self.run_video()
         self.assertEqual(report["frame_count"], 300)
         self.assertEqual(report["duration_s"], 10.)
-        self.assertEqual([x[2] for x in self.encoded], [300, 300])
+        self.assertEqual([x[2] for x in self.encoded], [300]*3)
         self.assertEqual(report["panels"][0]["recorded_indices"][-1], 498)
 
     def test_twelve_seconds_decodes_360_frame_indices_and_separate_exact_terminal(self):
@@ -340,7 +432,7 @@ class ContactVideoTests(unittest.TestCase):
         self.frames.side_effect = lambda *args: iter([np.zeros((1, 1, 3), np.uint8)]*len(args[3]))
         report = self.run_video()
         self.assertEqual(report["frame_count"], 360)
-        self.assertEqual([x[2] for x in self.encoded], [360, 360])
+        self.assertEqual([x[2] for x in self.encoded], [360]*3)
         for view in video.VIEWS:
             records = report["decoded_keyframes"]
             self.assertEqual([records[f"{view}-decoded-{label}.png"]["frame_index"] for label in ("initial", "mid", "last")], [0, 180, 359])
@@ -413,7 +505,8 @@ class ContactVideoTests(unittest.TestCase):
         for key, bad in (("qpos", np.zeros((26, 2, 31))), ("qvel", np.full((26, 2, 31), np.nan)),
                 ("eq_active", np.full((26, 2, 2), .5)), ("done", np.zeros((26, 2), float)),
                 ("failure", np.full((26, 2), -1, int)), ("landmarks_world_m", np.zeros((26, 2, 5, 3))),
-                ("metric_active_contacts", np.zeros((26, 1)))):
+                ("metric_active_contacts", np.zeros((26, 1))), ("metric_contact_forces", np.zeros((26, 2, 4))),
+                ("metric_contact_forces", np.full((26, 2), "80"))):
             original = self.arrays["ppo_"+key]
             self.arrays["ppo_"+key] = bad
             self.write_inputs()
@@ -454,7 +547,7 @@ class ContactVideoTests(unittest.TestCase):
         self.assertFalse(report["transition_reached_in_video"])
         self.assertIn("phase=UNAVAILABLE", video._headers(self.captured[0], .4, 0)[2])
         self.assertIn("active_contacts=UNAVAILABLE", video._headers(self.captured[0], .4, 0)[3])
-        self.assertEqual(len(report["decoded_keyframes"]), 6)
+        self.assertEqual(len(report["decoded_keyframes"]), 9)
         self.assertTrue(all("transition" not in paths for paths in report["decoded_frame_paths"].values()))
 
     def test_transition_at_excluded_horizon_is_not_misrepresented_as_decoded(self):
@@ -464,10 +557,11 @@ class ContactVideoTests(unittest.TestCase):
         report = self.run_video()
         self.assertEqual(report["transition_time_s"], .5)
         self.assertFalse(report["transition_reached_in_video"])
-        self.assertEqual(len(report["decoded_keyframes"]), 6)
+        self.assertEqual(len(report["decoded_keyframes"]), 9)
 
     def test_decoded_output_preflight_refuses_existing_files_and_symlinks(self):
-        for name in ("behind_climber-decoded-last.png", "rear_oblique-terminal-physical.png"):
+        for name in ("behind_climber-decoded-last.png", "rear_oblique-terminal-physical.png",
+                "side-comparison.mp4", "side-initial.png", "side-decoded-last.png", "side-terminal-physical.png"):
             path = self.output/name
             path.symlink_to(self.root/"nonexistent-target")
             self.invalid("overwrite")
@@ -610,7 +704,7 @@ class ContactVideoTests(unittest.TestCase):
         report = self.run_video()
         self.assertEqual(report["prior_comparison"]["status"], "AVAILABLE")
         self.assertEqual(len(report["panels"]), 4)
-        self.assertEqual([x[1] for x in self.encoded], [1920, 1920])
+        self.assertEqual([x[1] for x in self.encoded], [1920]*3)
 
     def test_changed_seal_wrong_account_and_initial_state_mismatch(self):
         path = self.account/self.trace_id/"evaluation.json"
@@ -635,7 +729,8 @@ class ContactVideoTests(unittest.TestCase):
         self.write_inputs()
         report = self.run_video()
         self.assertEqual(report["bounds"]["maximum_world_m"][0], 4.1)
-        self.assertEqual(report["cameras"]["behind_climber"]["maximum_world_m"], report["cameras"]["rear_oblique"]["maximum_world_m"])
+        for view in video.VIEWS:
+            self.assertEqual(report["cameras"][view]["maximum_world_m"], report["bounds"]["maximum_world_m"])
 
     def test_cooperative_stop_and_hard_stop_never_run_backend(self):
         with patch.object(v.time, "clock_gettime", return_value=286.):
@@ -668,9 +763,24 @@ class ContactVideoTests(unittest.TestCase):
     def test_actual_frame_composition_uses_fake_renderer_only(self):
         # Restore composition, not any real rendering or encoder implementation.
         self.frames.side_effect = self.real_frames
-        report = self.run_video()
+        calls = []
+        def update_scene(data, *, camera, scene_option):
+            calls.append((data, camera, camera.lookat.copy(), camera.distance, camera.azimuth, camera.elevation))
+        with patch.object(FakeRenderer, "update_scene", side_effect=update_scene):
+            report = self.run_video()
         self.assertTrue(report["complete"])
-        self.assertEqual(self.renderers[0].render_count, 96)
+        self.assertEqual(self.renderers[0].render_count, 144)
+        for i, view in enumerate(video.VIEWS):
+            camera = report["cameras"][view]
+            view_calls = calls[i*48:(i+1)*48]
+            self.assertEqual(len(view_calls), 48)
+            for j, (data, cam, lookat, distance, azimuth, elevation) in enumerate(view_calls):
+                self.assertIs(data, self.data[j % 3])
+                # The separate terminal snapshot reconstructs the same camera.
+                self.assertIs(cam, view_calls[0 if j < 45 else 45][1])
+                np.testing.assert_array_equal(lookat, camera["lookat_world_m"])
+                self.assertEqual((distance, azimuth, elevation),
+                    (camera["distance_m"], camera["azimuth_deg"], camera["elevation_deg"]))
         from PIL import Image
         with Image.open(self.output/"behind_climber-initial.png") as image:
             pixels = np.asarray(image)
@@ -725,8 +835,8 @@ class ContactVideoTests(unittest.TestCase):
                 patch.object(v, "_tools", self.real_tools), patch.object(v, "_encode", self.real_encode), patch.object(v, "_probe", self.real_probe):
             report = self.run_video()
         self.assertTrue(report["complete"])
-        self.assertEqual(events, ["version", "version", "encoder", "probe", *(["decode"]*4), "encoder", "probe", *(["decode"]*4)])
-        self.assertEqual([c.count for c in children if c.kind == "encoder"], [15, 15])
+        self.assertEqual(events, ["version", "version"] + ["encoder", "probe", *(["decode"]*4)]*3)
+        self.assertEqual([c.count for c in children if c.kind == "encoder"], [15]*3)
         for child in children:
             self.assertEqual([child.args[i+1] for i, a in enumerate(child.args) if a == "-threads"], ["1", "1"])
 

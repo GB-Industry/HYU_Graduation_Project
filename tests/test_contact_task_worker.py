@@ -1229,6 +1229,27 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Explicit fixed0fae/checkpoint100 source"):
                 autonomous.run(request, self.budget, output, owner)
 
+    def test_closed_loop_export_is_explicit_and_default_prior_route_is_unchanged(self):
+        from scripts import contact_task_policy as policy
+        output = self.root/"current"
+        output.mkdir()
+        self.budget.job["output"] = str(output)
+        for identity, module in w.AUTHORITIES.items():
+            self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
+            for source in (dict(prior_job="prior", prior_checkpoint="checkpoint"),
+                    dict(checkpoint_job="actor", checkpoint="checkpoint")):
+                for control in ("positive", "closed_loop"):
+                    request = self.c | dict(operation="export", mode="pose_opt", native_control=control) | source
+                    self.budget.job["config"] = request
+                    with self.subTest(identity=identity, source=source, control=control), \
+                            patch.object(w, "export_prior", return_value={"route": "prior"}) as prior, \
+                            patch.object(policy, "export", return_value={"route": "portable", "actor_calls": 2}) as portable:
+                        expected = portable if control == "closed_loop" else prior
+                        other = prior if control == "closed_loop" else portable
+                        self.assertEqual(w.run(request, self.budget, output, self.supervisor), expected.return_value)
+                        expected.assert_called_once_with(request, self.budget, output, self.supervisor)
+                        other.assert_not_called()
+
     def test_fake_gpu_evaluation_matches_exact_video_producer_contract(self):
         from scripts import contact_task_video as video
         task = self.task("unload", 2)

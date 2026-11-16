@@ -227,6 +227,8 @@ def _measure(b, model, data, scene, manager, task, groups):
         feet[l].primary_region if l.is_foot and feet[l].primary_region in holds else task["source_contacts"][l.value])
         for l in limbs}
     sample = base._measure(b, model, data, scene, manager, current, groups)
+    for row in sample["native_contacts"]:
+        row["friction_coefficient"] = float(min(data.contact[row["index"]].friction[:2]))
     allowed = {frozenset((l.value.lower() + "_geom", "geom_" + task["source_contacts"][l.value])) for l in limbs}
     if task["moving_limb"]:
         allowed.add(frozenset((task["moving_limb"].lower() + "_geom", "geom_" + task["target_hold"])))
@@ -384,10 +386,12 @@ def run(c, budget, output, supervisor):
     if c.get("mode") != "native_qual" or c.get("operation") not in ("native", "edge_native"):
         raise ValueError("Require the current native_qual contact-task job")
     control = c.get("native_control", "positive")
-    if control == "closed_loop" or any(c.get(k) is not None for k in ("checkpoint", "checkpoint_job", "trace_job")):
-        raise ValueError("Native closed_loop unavailable: no authenticated portable contact_task 636 adapter; no legacy actor fallback")
-    if control not in ("zero", "positive") or c.get("controller", "task_space") != "task_space" or c.get("perturb", False):
-        raise ValueError("Require zero/positive nine-command Native reference, no perturbation")
+    learned = control == "closed_loop"
+    if (learned and not all(c.get(k) for k in ("checkpoint", "checkpoint_job", "trace_job"))
+            or not learned and any(c.get(k) is not None for k in ("checkpoint", "checkpoint_job", "trace_job"))):
+        raise ValueError("Require sealed new636 adapter export/checkpoint for closed_loop only; no legacy actor fallback")
+    if control not in ("zero", "positive", "closed_loop") or c.get("controller", "task_space") != "task_space" or c.get("perturb", False):
+        raise ValueError("Require original nine-command Native controller, no perturbation")
     horizon = c.get("horizon_s", 12.)
     if type(horizon) not in (int, float) or horizon not in (10., 12., 20.):
         raise ValueError("Native task horizon must be exactly 10, 12 or 20 seconds plus 2.5s source preparation")
@@ -429,6 +433,10 @@ def run(c, budget, output, supervisor):
         if (c.get("probe_limb") != {"LEFT_FOOT": "LF", "RIGHT_FOOT": "RF"}[probe["limb"]]
                 or c.get("edge_side") != probe["side"] or c.get("edge_roll_deg") != probe["roll_deg"]):
             raise ValueError("Native edge request differs from its sealed probe")
+    policy = policy_module = None
+    if learned:
+        from scripts import contact_task_policy as policy_module
+        policy = policy_module.native_policy(c, budget, supervisor, bank)
     output = Path(output)
     if output != output.resolve() or not output.is_dir() or (output / "qualification.json").exists():
         raise ValueError("Require the current unsealed Native output directory")
@@ -509,6 +517,9 @@ def run(c, budget, output, supervisor):
         source_ids = arrays["source_ids"][0]
         preparation, evidence, records, allocations = {}, {}, [], []
         status, reason, integrated, decisions, edge_ticks = "RUNNING", "", 0, 0, 0
+        inference_calls, observation_records = 0, []
+        previous_action = np.zeros(26)
+        policy_feedforward, policy_plan_valid = fixed.copy(), np.zeros(2, bool)
         previous_acceleration = None
         warnings = tuple(w.number for w in data.warning)
         data.ctrl[:] = preload / model.actuator_gear[:, 0]
@@ -573,6 +584,26 @@ def run(c, budget, output, supervisor):
                                 if carrier_action.shape != (1, 26) or not np.isfinite(carrier_action).all():
                                     raise ValueError("Shared positive controller must return the finite nine-active 26-carrier ABI")
                                 action = carrier_action[0, :9]
+                            elif learned:
+                                observation = policy_module.native_observation(model, pre, scene, profile, manager,
+                                    bank, pose, task, sample, dict(evidence=evidence, ticks=task_tick,
+                                        commands=command.copy(), reference=qref[qi].copy(), rate=vref[vi].copy(),
+                                        previous_action=previous_action.copy(), forbidden=forbidden.copy(),
+                                        feedforward=policy_feedforward.copy(), plan_valid=policy_plan_valid.copy()))
+                                if observation.shape != (636,) or not np.isfinite(observation).all():
+                                    raise ValueError("Invalid current physical Native636 observation")
+                                inference_calls += 1
+                                snapshot = dict(interval_index=tick, task_interval_index=task_tick,
+                                    inference_index=inference_calls, label="actual_current_physical_PRE_observation636",
+                                    observation=observation.copy(), finite=True, action_valid=False)
+                                observation_records.append(snapshot)
+                                row["policy_inference"] = snapshot
+                                carrier_action = np.asarray(policy(observation[None]))
+                                if (carrier_action.shape != (1, 26) or not np.isfinite(carrier_action).all()
+                                        or np.any(np.abs(carrier_action) > 1.) or np.any(carrier_action[:, 9:] != 0.)):
+                                    raise ValueError("Invalid learned nine-active 26-carrier action; no zero fallback")
+                                action = carrier_action[0, :9].copy()
+                                snapshot.update(carrier_action=carrier_action[0].copy(), action_valid=True)
                             else:
                                 action = np.zeros(9)
                         command = integrate_commands(command, action, task)
@@ -583,6 +614,7 @@ def run(c, budget, output, supervisor):
                             model.jnt_range[joints], names, reference_tau_s=REFERENCE_TAU_S, action_scale=ACTION_SCALE, xp=np)
                         if not mapped.valid:
                             raise ValueError("Cold FK nine-command mapper rejected geometry/ROM; not an infeasibility certificate")
+                        previous_action = np.clip(np.r_[mapped.motor_requests, command[8]], -1., 1.)
                         knot = b.direct_motor_knot(model, qref, vref, np.r_[ACTION_SCALE * mapped.motor_requests, 0.], dt=DT)
                         qref, vref = np.asarray(knot.q_ref), np.asarray(knot.qd_ref)
                         changed = grip_lifecycle(manager, scene, task, command[8], evidence.get("released", False), sample["target_distance_m"])
@@ -615,6 +647,9 @@ def run(c, budget, output, supervisor):
                         blend = min(tick * DT / .2, 1.)
                         blend = blend * blend * (3 - 2 * blend)
                         ff = (1 - blend) * preload + blend * ff
+                    else:
+                        policy_feedforward = np.asarray(ff).copy()
+                        policy_plan_valid = np.array([caches[name] is not None for name in ("low", "high")])
                     control_request = b.compute_pose_control(model, data, dict(zip(names, qref[qi])), kp=kp, kd=kd,
                         target_velocity=dict(zip(names, reference_velocity_scale * vref[vi])), feedforward=dict(zip(names, ff)))
                     row.update(pre_qpos=pre.qpos.copy(), pre_qvel=pre.qvel.copy(), commands=command.copy(), action=action.copy(),
@@ -717,8 +752,10 @@ def run(c, budget, output, supervisor):
     report = dict(complete=True, status=status, stop_reason=reason or ("task_not_met_at_horizon" if not qualified else ""),
         physical_valid=status == "HORIZON", task_success=qualified, success=qualified,
         task_id=bound["task_id"], task=task, candidate=candidate, start_id=pose["id"],
-        control=control, inference_label="independent_positive_reference" if control == "positive" else "zero_reference",
-        learned_inference=False, policy_inference_calls=0, policy_decisions=decisions, episodes=1,
+        control=control, inference_label="frozen_new636_numpy_closed_loop" if learned else
+            "independent_positive_reference" if control == "positive" else "zero_reference",
+        learned_inference=bool(inference_calls), policy_inference_calls=inference_calls,
+        policy_decisions=decisions, episodes=1,
         integrated_intervals=integrated, native_intervals=actual_intervals,
         horizon_s=float(horizon), actual_task_duration_s=max(0, integrated - PREPARATION_INTERVALS) * DT,
         backend_conformance="not_claimed; cross_backend_task_comparisons_require_identical_horizons",
@@ -748,5 +785,13 @@ def run(c, budget, output, supervisor):
         edge_probe=bank.get("edge_probe"), edge_window_s=max(0, edge_ticks - 1) * DT,
         edge_qualified=bool(is_edge and qualified), allocations=allocations,
         actual_counters=deepcopy(budget.actual))
+    if learned:
+        report.update(policy_source=policy.metadata["source_checkpoint"],
+            policy_target_qualification=policy.metadata["target_qualification"],
+            policy_observations=observation_records,
+            policy_observation_label="actual_current_physical_PRE_observation636_not_replay",
+            policy_statistics="frozen_no_adaptation", policy_period_s=DT * DECISION_INTERVALS,
+            policy_preparation_inference_calls=0, learned_diagnostic=True,
+            backend_conformance="not_claimed; requires_actual_matched_Native_and_GPU_runs_current_source_epoch")
     _write(output / "qualification.json", report)
     return _json(report)

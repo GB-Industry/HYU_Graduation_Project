@@ -39,8 +39,10 @@ Fresh producer contract (schema contact_task_evaluation_v1), no movement718 ABI:
   <arm>_metric_* arrays (T,W,...) are retained, finite numeric/bool or strings;
   active_contacts, contact_forces, phase are annotated when available. They are
   recorded labels, never measured from the display model.
-  active_contacts is an integer count 0..4 or a four-flag vector. Text uses NumPy
-  Unicode arrays, not object/pickle or byte-string arrays.
+  active_contacts is an integer count 0..4 or a four-flag vector. contact_forces
+  is (4,3) world-space vectors in N, ordered LH/RH/LF/RF; numeric scalar labels
+  are also accepted without attributing them to a limb or aggregate. Text uses
+  NumPy Unicode arrays, not object/pickle or byte-string arrays.
 * Optional frozen_prior requires prior_packet={job,artifact,sha256} on that arm.
   This binds a sealed same-account pose_opt frozen-prior.json packet with schema
   contact_task_frozen_prior_v1, state_artifact=frozen-prior.npz, state_sha256,
@@ -54,6 +56,9 @@ Pure preflight completes before importing MuJoCo. Only the old literal-state
 copy helper's kinematics/camlight are used during display; no dynamics/forces,
 actor calls or account jobs. Source files, physical parameters and wall alpha
 are untouched. The host must install its integration fence before calling.
+Three fixed wall-relative views (behind_climber, rear_oblique, side) share the
+same all-panel physical bounds. Side is a complementary 75-degree view, not an
+actor self-occlusion guarantee; primary-view pixel inspection is still required.
 Preview PNG keyframes are exact pre-encode RGB frames. After each encoder closes
 and its MP4 passes the probe, the same pinned bundled FFmpeg decodes initial,
 mid, last, and any in-movie transition frames to <view>-decoded-<label>.png.
@@ -81,7 +86,7 @@ from scripts import movement_preparation_video as movement
 from scripts import stage1_video as v
 
 ARMS = ("zero", "positive", "ppo")
-VIEWS = ("behind_climber", "rear_oblique")
+VIEWS = ("behind_climber", "rear_oblique", "side")
 SCHEMA = "contact_task_evaluation_v1"
 OBSERVATION = "contact_task_observation_v1"
 GEOMETRY = ("actor_bounds_min_world_m", "actor_bounds_max_world_m", "landmarks_world_m")
@@ -222,8 +227,9 @@ def _panels(c, ec, evaluation, bank, path, budget):
                     or np.any(contacts < 0) or np.any(contacts > (1 if contacts.ndim == 3 else 4))):
                 raise ValueError("Recorded active contacts must be counts 0..4 or four boolean flags")
             forces = arrays.get("metric_contact_forces")
-            if forces is not None and forces.dtype.kind not in "fiu":
-                raise ValueError("Recorded contact forces must be numeric")
+            if forces is not None and (forces.dtype.kind not in "fiu"
+                    or forces.shape not in ((count, nworld), (count, nworld, 4, 3))):
+                raise ValueError("Recorded contact forces must be numeric scalars or four 3-vectors")
             initials[arm] = {k: arrays[k][0].copy() for k in (*v.FIELDS, *GEOMETRY)}
             for index in range(nworld):
                 v._check(budget)
@@ -259,7 +265,7 @@ def _panels(c, ec, evaluation, bank, path, budget):
                 selected = {k: a if k == "time_s" else a[:, index] for k, a in arrays.items()}
                 panels.append(dict(name=arm, title=arm.upper(), arrays=selected, metrics=row, last=last,
                     trace_prefix=prefix, execution_status=status, qualified=(row["physical_valid"] and row["task_success"]
-                        and row["completed_horizon"] and not row["operational_abort"] and row["failure"] == 0)))
+                        and not row["operational_abort"] and row["failure"] == 0)))
     matched = ("start_id", "seed", "task", "match_signature")
     for arm in arms[1:]:
         for world_index in range(nworld):
@@ -303,17 +309,23 @@ def _headers(panel, cursor, index):
         clock += f" FROZEN {'FAILURE ' + str(failure) if failure else 'END/TERMINAL'} end={row['actual_duration_s']:.3f}s"
     elif failure:
         clock += f" FAILURE {failure}"
-    labels = []
-    for name in ("active_contacts", "contact_forces"):
-        value = a.get("metric_" + name)
-        labels.append(name + "=" + ("UNAVAILABLE" if value is None else json.dumps(value[index].tolist(), separators=(",", ":"))))
+    contacts = a.get("metric_active_contacts")
+    contact_label = ("UNAVAILABLE" if contacts is None else
+        json.dumps(contacts[index].astype(int).tolist(), separators=(",", ":")))
+    forces = a.get("metric_contact_forces")
+    if forces is None:
+        force_label = "contact_forces=UNAVAILABLE"
+    elif forces[index].ndim == 0:
+        force_label = f"contact_forces={forces[index]:.3g} N (scalar)"
+    else:
+        force_label = "|F| N LH/RH/LF/RF=" + "/".join(f"{math.hypot(*force):.3g}" for force in forces[index])
     phase = a.get("metric_phase")
     title = (panel["snapshot_note"]+" | "+panel["title"] if panel.get("snapshot_note") else
         panel["title"] + (" | RECORDED TASK SUCCESS" if panel["qualified"] else " | RECORDED TASK NOT SUCCESSFUL"))
-    return [title,
+    return [title + f" | completed_horizon={row['completed_horizon']}",
         clock, str(task["moving_limb"] or "ALL LIMBS") + " -> " + str(task["target_hold"] or "SOURCE SUPPORTS")
             + " | phase=" + ("UNAVAILABLE" if phase is None else str(phase[index].tolist())),
-        "Recorded: " + " ".join(labels)]
+        "Recorded: active_contacts=" + contact_label + " " + force_label]
 
 
 def _keyframe_indices(panels, cursors):
@@ -541,7 +553,8 @@ def video(c, budget, output, supervisor):
             transition_keyframe_note="first recorded done/phase/active-contact change; mid fallback if absent",
             visibility_sample_order=[dict(arm=p["name"], sample_count=len(p["arrays"]["time_s"])) for p in panels],
             panels=[dict(name=p["name"], metrics=p["metrics"], execution_status=p["execution_status"],
-                trace_prefix=p["trace_prefix"], recorded_task_success=p["qualified"], terminal_index=p["last"],
+                trace_prefix=p["trace_prefix"], recorded_task_success=p["qualified"],
+                completed_horizon=p["metrics"]["completed_horizon"], terminal_index=p["last"],
                 recorded_indices=p["indices"].tolist(), sample_time_s=p["arrays"]["time_s"][p["indices"]].tolist(),
                 recorded_metric_names=[k for k in p["arrays"] if k.startswith("metric_")]) for p in panels])
         # All source/trace/geometry checks above are pure and precede Native/GL.
@@ -589,7 +602,7 @@ def video(c, budget, output, supervisor):
                     actual_duration_s=p["metrics"]["actual_duration_s"], done=bool(p["arrays"]["done"][p["last"]]),
                     failure=int(p["arrays"]["failure"][p["last"]])) for p in panels})
         v._check(budget)
-        if len(report["keyframes"]) != 8:
+        if len(report["keyframes"]) != len(VIEWS)*len(key_indices):
             raise ValueError("Missing exact pre-encode keyframes")
         if len(report["decoded_keyframes"]) != len(VIEWS)*len(decoded_indices) or len(report["terminal_physical_frames"]) != len(VIEWS):
             raise ValueError("Missing actual MP4-decoded keyframes or separate terminal snapshots")

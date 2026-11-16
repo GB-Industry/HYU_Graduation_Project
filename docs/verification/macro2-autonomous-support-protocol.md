@@ -1,5 +1,12 @@
 # Autonomous Support Protocol
 
+Current status: this campaign was activated and is now permanently halted by
+the application-process-cap STOP of 2026-11-16. See
+[Autonomous Support Results](macro2-autonomous-support-results.md) for actual
+execution, learned Native evidence, accounting, preservation, and remaining
+limits. The prospective activation/design text below records the original
+protocol; it is not permission to reopen the stopped account.
+
 ## Status And Scope
 
 This is prospective infrastructure for **ONE fresh local 24-hour campaign** under

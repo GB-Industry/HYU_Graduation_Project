@@ -38,8 +38,8 @@ class CameraTests(unittest.TestCase):
             left_hand=[-.3, -.04, 1.8], right_hand=[.3, -.04, 1.8],
             left_foot=[-.2, -.03, .4], right_foot=[.2, -.03, .4])
 
-    def test_accessible_behind_and_oblique_use_actual_eye_forward_convention(self):
-        for view, angle in (("behind_climber", 0.), ("rear_oblique", 35.)):
+    def test_three_accessible_views_use_actual_eye_forward_convention(self):
+        for view, angle in (("behind_climber", 0.), ("rear_oblique", 35.), ("side", 75.)):
             with self.subTest(view=view):
                 result = camera.camera_for_view(self.bounds, self.surfaces, self.points, view=view)
                 self.assertTrue(result["ray_checks"]["all_clear"])
@@ -50,7 +50,14 @@ class CameraTests(unittest.TestCase):
                 forward = (look-eye)/result["distance_m"]
                 np.testing.assert_allclose(forward, result["reconstructed_forward_world"], atol=1e-12)
                 normal = np.array(result["outward_normal_world"])
-                self.assertAlmostEqual(np.dot((eye-look)/np.linalg.norm(eye-look), normal), math.cos(math.radians(angle)))
+                offset = (eye-look)/np.linalg.norm(eye-look)
+                np.testing.assert_allclose(offset, normal*math.cos(math.radians(angle))
+                    + np.array(result["tangent_world"])*math.sin(math.radians(angle)), atol=1e-12)
+                self.assertAlmostEqual(result["oblique_angle_deg"], angle)
+                self.assertEqual(result["minimum_world_m"], self.bounds["minimum_world_m"])
+                self.assertEqual(result["maximum_world_m"], self.bounds["maximum_world_m"])
+                self.assertTrue(result["fixed_over_entire_recording"])
+                self.assertEqual(result["wall_display"], "unchanged; no opacity edits")
                 self.assertFalse(result["pixel_visibility_verified"])
                 json.dumps(result, allow_nan=False)
 
@@ -82,12 +89,54 @@ class CameraTests(unittest.TestCase):
         surfaces = camera.wall_surfaces_from_scene(bank, xml)
         r = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
         points = {k: r@np.array(p)+[2., 3., 0.] for k, p in self.points.items()}
-        for view in ("behind_climber", "rear_oblique"):
+        for view in ("behind_climber", "rear_oblique", "side"):
             result = camera.camera_for_view(dict(minimum_world_m=[1.9, 2.5, .2], maximum_world_m=[2.9, 3.5, 2.]), surfaces, points, view)
             self.assertTrue(result["ray_checks"]["all_clear"])
             self.assertGreater(result["eye_world_m"][0], 2.)
             np.testing.assert_allclose(np.array(surfaces[0]["world_transform"])[:3, :3], r, atol=1e-12)
         self.assertIsNotNone(camera.segment_box_intersection([1., 3., 1.], [2.5, 3., 1.], surfaces[0]))
+
+    def test_side_rotates_and_translates_with_actual_wall_box(self):
+        original = camera.camera_for_view(self.bounds, self.surfaces, self.points, "side")
+        for angle in (37., 143., 251.):
+            theta = math.radians(angle)
+            r = np.array([[math.cos(theta), -math.sin(theta), 0.],
+                [math.sin(theta), math.cos(theta), 0.], [0., 0., 1.]])
+            translation = np.array([4., -7., 2.])
+            bank, xml = fixture()
+            xml = xml.replace("<worldbody>", f'<worldbody><body pos="4 -7 2" euler="0 0 {theta}">').replace("</worldbody>", "</body></worldbody>")
+            bank["scene"]["walls"][0].update(center=(r@[0., .05, 1.5]+translation).tolist(),
+                normal=(r@[0., -1., 0.]).tolist())
+            surfaces = camera.wall_surfaces_from_scene(bank, xml)
+            lo, hi = (np.array(self.bounds[key]) for key in ("minimum_world_m", "maximum_world_m"))
+            center, extent = r@((lo+hi)/2)+translation, np.abs(r)@((hi-lo)/2)
+            bounds = dict(minimum_world_m=(center-extent).tolist(), maximum_world_m=(center+extent).tolist())
+            points = {name: r@point+translation for name, point in self.points.items()}
+            with self.subTest(angle=angle):
+                result = camera.camera_for_view(bounds, surfaces, points, "side")
+                np.testing.assert_allclose(result["lookat_world_m"], center, atol=1e-12)
+                offset = (np.array(result["eye_world_m"])-center)/result["distance_m"]
+                expected = r@(np.array(original["eye_world_m"])-original["lookat_world_m"])/original["distance_m"]
+                np.testing.assert_allclose(offset, expected, atol=1e-12)
+                np.testing.assert_allclose(result["reconstructed_eye_world_m"], result["eye_world_m"], atol=1e-12)
+                self.assertGreater(result["wallclearance"], 0.)
+                self.assertTrue(result["ray_checks"]["all_clear"])
+                for point in points.values():
+                    self.assertIsNone(camera.segment_box_intersection(result["reconstructed_eye_world_m"], point, surfaces[0]))
+
+    def test_side_clearance_uses_selected_face_even_with_bounds_center_behind_wall(self):
+        bank, xml = fixture()
+        xml = xml.replace('<worldbody>', '<worldbody><body pos="4 7 2">').replace('</worldbody>', '</body></worldbody>')
+        bank["scene"]["walls"][0]["center"] = [4., 7.05, 3.5]
+        surfaces = camera.wall_surfaces_from_scene(bank, xml)
+        bounds = dict(minimum_world_m=[3.5, 6.1, 2.2], maximum_world_m=[4.5, 15., 4.])
+        points = {name: np.array(point)+[4., 7., 2.] for name, point in self.points.items()}
+        points["left_hand"] = [4., 7., 3.8]
+        result = camera.camera_for_view(bounds, surfaces, points, "side")
+        self.assertAlmostEqual(result["wallclearance"], .05)
+        self.assertLess(result["eye_world_m"][1], 7.)
+        self.assertTrue(result["eye_outside_all_wall_solids"])
+        self.assertTrue(result["ray_checks"]["all_clear"])
 
     def test_geom_local_rotation_is_composed_with_body_transform(self):
         bank, xml = fixture()
@@ -104,7 +153,7 @@ class CameraTests(unittest.TestCase):
         surfaces = camera.wall_surfaces_from_scene(bank, xml)
         points = {k: np.array(p)*[1., -1., 1.] for k, p in self.points.items()}
         bounds = dict(minimum_world_m=[-.5, 0., .2], maximum_world_m=[.5, .9, 2.])
-        for view in ("behind_climber", "rear_oblique"):
+        for view in ("behind_climber", "rear_oblique", "side"):
             result = camera.camera_for_view(bounds, surfaces, points, view)
             self.assertGreater(result["eye_world_m"][1], .9)
             self.assertTrue(result["ray_checks"]["all_clear"])
@@ -117,9 +166,12 @@ class CameraTests(unittest.TestCase):
         bank["scene"]["walls"][0].update(center=(r@[0., .05, 1.5]).tolist(), normal=(r@[0., -1., 0.]).tolist())
         surfaces = camera.wall_surfaces_from_scene(bank, xml)
         points = {k: r@p for k, p in self.points.items()}
-        result = camera.camera_for_view(self.bounds, surfaces, points)
-        self.assertAlmostEqual(result["elevation_deg"], 15.)
-        self.assertTrue(result["ray_checks"]["all_clear"])
+        for view, angle in (("behind_climber", 0.), ("rear_oblique", 35.), ("side", 75.)):
+            result = camera.camera_for_view(self.bounds, surfaces, points, view)
+            expected = math.degrees(math.asin(math.sin(theta)*math.cos(math.radians(angle))))
+            self.assertAlmostEqual(result["elevation_deg"], expected)
+            np.testing.assert_allclose(result["eye_world_m"], result["reconstructed_eye_world_m"], atol=1e-12)
+            self.assertTrue(result["ray_checks"]["all_clear"])
 
     def test_declared_normal_wrong_face_or_character_side_is_rejected(self):
         for normal in ([0., 1., 0.], [1., 1., 0.], [1., 0., 0.], [0., -2., 0.]):
@@ -157,12 +209,13 @@ class CameraTests(unittest.TestCase):
     def test_failed_occluded_landmarks_reported_honestly_across_all_samples(self):
         points = {k: np.repeat([p], 3, axis=0) for k, p in self.points.items()}
         points["left_hand"][2] = [0., .05, 1.]
-        result = camera.camera_for_view(self.bounds, self.surfaces, points)
-        self.assertFalse(result["ray_checks"]["all_clear"])
-        checks = result["ray_checks"]["landmarks"]
-        self.assertEqual(checks["left_hand"]["ray_count"], 3)
-        self.assertEqual(checks["left_hand"]["intersections"][0]["sample_index"], 2)
-        self.assertTrue(checks["back"]["all_clear"])
+        for view in ("behind_climber", "rear_oblique", "side"):
+            result = camera.camera_for_view(self.bounds, self.surfaces, points, view)
+            self.assertFalse(result["ray_checks"]["all_clear"])
+            checks = result["ray_checks"]["landmarks"]
+            self.assertEqual(checks["left_hand"]["ray_count"], 3)
+            self.assertEqual(checks["left_hand"]["intersections"][0]["sample_index"], 2)
+            self.assertTrue(checks["back"]["all_clear"])
 
     def test_serialized_matrix_normal_and_face_cannot_disagree(self):
         for key, value in (("normal_world", [0., 1., 0.]), ("half_size_m", [1.15, .1, 1.5]),
@@ -192,7 +245,8 @@ class CameraTests(unittest.TestCase):
             module = importlib.util.module_from_spec(_spec)
             _spec.loader.exec_module(module)
             surfaces = module.wall_surfaces_from_scene(self.bank, self.xml)
-            module.camera_for_view(self.bounds, surfaces, self.points)
+            for view in ("behind_climber", "rear_oblique", "side"):
+                module.camera_for_view(self.bounds, surfaces, self.points, view)
 
 
 if __name__ == "__main__":

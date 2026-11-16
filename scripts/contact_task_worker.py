@@ -1410,6 +1410,9 @@ def run(c, budget, output, supervisor):
     if operation in ("validate", "train", "evaluate"):
         return _gpu(c, budget, output, supervisor)
     if operation == "export":
+        if c.get("native_control") == "closed_loop":
+            from scripts.contact_task_policy import export
+            return export(c, budget, output, supervisor)
         return export_prior(c, budget, output, supervisor)
     if operation == "select":
         return select(c, budget, output, supervisor)
