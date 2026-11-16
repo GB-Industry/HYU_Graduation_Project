@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Offline, main-only v3 bootstrap; never creates, opens or resets an account.
+"""Offline policy preflight and the exclusive, already-sealed v3 bootstrap.
 
 Call only after the consolidated clean commit and CPU readiness. Capacity and
 test results are supplied evidence, not checks performed here. Executables are
 hashed/stat'ed, never run; historical ZIP members are data, never imported.
+production_policy() now describes prospective strict_process_tree_v2 only; it
+does not reopen v3, authorize a new account, or establish hardware readiness.
 """
 import argparse
 import hashlib
@@ -37,6 +39,7 @@ OLD_TERMINAL_SHA256 = {
 }
 FFMPEG = Path("/home/yuchan/Desktop/project/boulder_prototype-stage6/.venv/lib/python3.12/site-packages/"
     "imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v7.0.2")
+NVLINK = Path("/usr/local/cuda/bin/nvlink")
 
 
 def production_policy():
@@ -46,7 +49,7 @@ def production_policy():
     runtime, native = str(stage.RUNTIME), str(stage.NATIVE)
     script = str(ROOT / "scripts/stable_contact_task_campaign.py")
 
-    def add(name, path, role, commands, allowed_modes=modes, allowed_phases=phases):
+    def add(name, path, role, commands, allowed_modes=modes, allowed_phases=phases, *, aliases=()):
         rules = [dict(modes=list(allowed_modes), phases=list(allowed_phases), argv=argv) for argv in commands]
         key = (str(Path(path).resolve()), role)
         if key in grouped:
@@ -54,7 +57,7 @@ def production_policy():
                 if rule not in tools[grouped[key]]["rules"]:
                     tools[grouped[key]]["rules"].append(rule)
         else:
-            tools[name] = process.tool_pin(path, role, rules)
+            tools[name] = process.tool_pin(path, role, rules, aliases=aliases)
             grouped[key] = name
 
     add("launcher", runtime, "launcher", [[runtime, "-B", str(ROOT / "scripts/run_stable_contact_task_campaign.py")]])
@@ -76,6 +79,11 @@ def production_policy():
     # implementation performs exactly this bounded, read-only runtime query.
     add("uname", "/usr/bin/uname", "runtime", [["uname", "-p"]],
         ["gpu_validate", "gpu_train", "gpu_eval"], ["compile", "run"])
+    # Upstream CUDA-root discovery may use this exact installed alias even when
+    # CUDA_ROOT/PATH select the package NVCC tree. No linking command is allowed.
+    nvlink = str(NVLINK)
+    add("nvlink_version", nvlink, "runtime", [[nvlink, "--version"]],
+        ["gpu_validate", "gpu_train", "gpu_eval"], ["compile", "run"], aliases=[nvlink])
     views = ("behind_climber", "rear_oblique", "side")
     videos = {"one_of": ["{output}/" + name for name in
         ("comparison.mp4", "learned-only.mp4", *(view + "-comparison.mp4" for view in views))]}

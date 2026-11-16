@@ -1,6 +1,9 @@
 """CPU/tmp fixtures only. Never prepare real authority or run production tools.
 
-Run with: .venv/bin/python -B tests/test_stable_contact_task_authorization.py
+SQL-free prospective policy checks:
+.venv/bin/python -B tests/test_stable_contact_task_authorization.py ProspectivePolicyTests
+The legacy AuthorizationTests below use mutable tmp SQLite fixtures and are not
+part of that restricted offline run.
 These tests do not establish hardware or production-path readiness.
 """
 import builtins
@@ -35,6 +38,7 @@ def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 with patch.object(builtins, "__import__", side_effect=guarded_import):
     from scripts import prepare_stable_contact_task_authorization as prepare
+    from scripts import process_gpu_telemetry as gpu_telemetry
 
 campaign, stage, audit, process = prepare.campaign, prepare.stage, prepare.audit, prepare.process
 TOOL_PIN = process.tool_pin
@@ -139,8 +143,14 @@ class AuthorizationTests(unittest.TestCase):
         self.executable.chmod(0o700)
         self.native = self.root / "bin/native-python"
         self.native.symlink_to(self.executable)
+        self.nvlink = self.root / "bin/nvlink"
+        self.nvlink.symlink_to(self.executable)
+        self.nvml_library = self.root / "bin/inert-nvml-library"
+        self.nvml_library.write_bytes(b"Inert library metadata fixture; NEVER load.\n")
         self.tool_base = TOOL_PIN(self.executable, "worker", [])
         self.enterContext(patch.object(prepare, "ROOT", self.root))
+        self.enterContext(patch.object(prepare, "NVLINK", self.nvlink))
+        self.enterContext(patch.object(gpu_telemetry, "NVML_LIBRARY_PATH", str(self.nvml_library)))
         self.enterContext(patch.object(prepare, "OLD_TERMINAL_SHA256", self.terminal))
         self.enterContext(patch.object(campaign, "AUTH", self.target))
         self.enterContext(patch.object(campaign, "RUNS", self.runs))
@@ -193,8 +203,10 @@ class AuthorizationTests(unittest.TestCase):
 
         self.git = self.enterContext(patch.object(subprocess, "run", side_effect=git))
 
-    def fake_tool_pin(self, path, role, rules=()):
-        return dict(deepcopy(self.tool_base), path=str(Path(path).resolve()), role=role, rules=deepcopy(list(rules)))
+    def fake_tool_pin(self, path, role, rules=(), *, aliases=()):
+        canonical = str(Path(path).resolve())
+        return dict(deepcopy(self.tool_base), path=canonical, role=role, rules=deepcopy(list(rules)),
+            aliases=[process._alias_binding(alias, canonical) for alias in aliases])
 
     def save_ledger(self):
         ledger = self.old_runs / "ledger.sqlite3"
@@ -482,7 +494,7 @@ class AuthorizationTests(unittest.TestCase):
         policy = prepare.production_policy()
         self.git.assert_not_called()
         self.connection.assert_not_called()
-        self.assertEqual(policy["version"], "strict_process_tree_v1")
+        self.assertEqual(policy["version"], "strict_process_tree_v2")
         self.assertIs(type(policy["max_application_processes"]), int)
         self.assertEqual((policy["max_workers"], policy["max_application_processes"]), (1, 2))
         tools = list(policy["tools"].values())
@@ -497,7 +509,12 @@ class AuthorizationTests(unittest.TestCase):
         launcher = policy["tools"]["launcher"]["rules"][0]["argv"]
         self.assertEqual(launcher, [str(self.executable), "-B", str(self.root / "scripts/run_stable_contact_task_campaign.py")])
         self.assertEqual(policy["tools"]["tracer"]["rules"], [])
-        self.assertFalse(any("nvlink" in pin["path"] for pin in tools))
+        nvlink = policy["tools"]["nvlink_version"]
+        self.assertEqual(nvlink["role"], "runtime")
+        self.assertEqual(nvlink["rules"], [dict(modes=["gpu_validate", "gpu_train", "gpu_eval"],
+            phases=["compile", "run"], argv=[str(prepare.NVLINK), "--version"])])
+        self.assertEqual([alias["path"] for alias in nvlink["aliases"]], [str(prepare.NVLINK)])
+        self.assertEqual(policy["runtime_helper_s"], 2)
         env = policy["environment"]
         for key, value in process.ENVIRONMENT.items():
             self.assertEqual(env[key], value)
@@ -519,7 +536,7 @@ class AuthorizationTests(unittest.TestCase):
     def test_policy_hash_stat_and_type_exactness_fail_closed(self):
         policy = prepare.production_policy()
         for key, value in (("max_workers", True), ("max_application_processes", 2.0),
-                ("max_application_processes", 3), ("startup_s", 15.0), ("version", "strict_process_tree_v2")):
+                ("max_application_processes", 3), ("startup_s", 15.0), ("version", "strict_process_tree_v1")):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 process.validate_policy(policy | {key: value})
         for key, value in (("sha256", "0" * 64), ("stat", policy["tools"]["launcher"]["stat"] | {"size": 1})):
@@ -574,6 +591,106 @@ class AuthorizationTests(unittest.TestCase):
         self.executable.chmod(0o600)
         with self.assertRaises(ValueError):
             TOOL_PIN(self.executable, "worker", [])
+        self.git.assert_not_called()
+
+
+class ProspectivePolicyTests(unittest.TestCase):
+    """No grant/account creation, SQL, tool execution, or historical file reads."""
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="stable-policy-v2-", dir="/tmp/opencode")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for name in ("configs", "outputs", "bin", "cuda-11.8/bin"):
+            (self.root / name).mkdir(parents=True)
+        self.target = self.root / "configs/DO-NOT-PREPARE.json"
+        self.runs = self.root / "outputs/DO-NOT-CREATE"
+        self.executable = self.root / "bin/python"
+        self.executable.write_bytes(b"Inert interpreter metadata, never executed.\n")
+        self.executable.chmod(0o700)
+        self.native = self.root / "bin/native-python"
+        self.native.symlink_to(self.executable)
+        self.nvlink = self.root / "cuda-11.8/bin/nvlink"
+        self.nvlink.write_bytes(b"Inert nvlink metadata, not the captured historical executable.\n")
+        self.nvlink.chmod(0o700)
+        (self.root / "cuda").symlink_to("cuda-11.8", target_is_directory=True)
+        self.nvlink_alias = self.root / "cuda/bin/nvlink"
+        self.tool_base = TOOL_PIN(self.executable, "worker", [])
+        self.enterContext(patch.object(prepare, "ROOT", self.root))
+        self.enterContext(patch.object(prepare, "NVLINK", self.nvlink_alias))
+        self.enterContext(patch.object(stage, "RUNTIME", self.executable))
+        self.enterContext(patch.object(stage, "NATIVE", self.native))
+        self.enterContext(patch.object(campaign, "AUTH", self.target))
+        self.enterContext(patch.object(campaign, "RUNS", self.runs))
+        self.enterContext(patch.object(builtins, "__import__", side_effect=guarded_import))
+        self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("No tool launch")))
+        self.git = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("No command execution")))
+        self.connection = self.enterContext(patch.object(sqlite3, "connect", side_effect=AssertionError("No SQL at all")))
+        self.enterContext(patch.object(prepare, "_old_preservation", side_effect=AssertionError("No historical account access")))
+        self.enterContext(patch.object(stage.Supervisor, "_account", side_effect=AssertionError("No account API")))
+        self.enterContext(patch.object(campaign.contact.Supervisor, "__init__", side_effect=AssertionError("No old Supervisor")))
+        self.enterContext(patch.object(campaign.long, "memory_snapshot", side_effect=AssertionError("No capacity query")))
+        self.enterContext(patch.object(campaign.long.shutil, "which", side_effect=AssertionError("No PATH discovery")))
+        self.tool_pin = self.enterContext(patch.object(process, "tool_pin", side_effect=self.fake_tool_pin))
+
+    def fake_tool_pin(self, path, role, rules=(), *, aliases=()):
+        if Path(path).resolve() == self.nvlink:
+            return TOOL_PIN(path, role, rules, aliases=aliases)
+        self.assertFalse(aliases, "Only the exact future nvlink discovery alias is added")
+        return dict(deepcopy(self.tool_base), path=str(Path(path).resolve()), role=role, rules=deepcopy(list(rules)), aliases=[])
+
+    test_policy_fixed_roles_no_versions_exec_and_merged_interpreter_rules = AuthorizationTests.test_policy_fixed_roles_no_versions_exec_and_merged_interpreter_rules
+    test_policy_distinct_interpreters_get_distinct_worker_pins = AuthorizationTests.test_policy_distinct_interpreters_get_distinct_worker_pins
+    test_policy_hash_stat_and_type_exactness_fail_closed = AuthorizationTests.test_policy_hash_stat_and_type_exactness_fail_closed
+    test_policy_exact_compiler_query_video_argv_and_output_constraints = AuthorizationTests.test_policy_exact_compiler_query_video_argv_and_output_constraints
+    test_actual_tool_pin_only_hashes_tmp_metadata_without_execution = AuthorizationTests.test_actual_tool_pin_only_hashes_tmp_metadata_without_execution
+
+    def test_exact_nvlink_version_only_and_explicit_alias_target_binding(self):
+        policy = prepare.production_policy()
+        pin = policy["tools"]["nvlink_version"]
+        self.assertEqual(pin["path"], str(self.nvlink))
+        self.assertEqual(pin["sha256"], digest(self.nvlink.read_bytes()))
+        self.assertEqual(pin["stat"], process._stat(self.nvlink.stat()))
+        self.assertEqual(pin["aliases"][0]["links"][0]["target"], "cuda-11.8")
+        supervisor = object.__new__(process.ProcessSupervisionMixin)
+        supervisor.process_policy = policy
+        supervisor.directory, supervisor.authorization = self.runs, self.target
+        job = dict(id="1" * 32, output=str(self.runs / ("1" * 32)), config=dict(mode="gpu_validate"))
+        argv = [str(self.nvlink_alias), "--version"]
+        self.assertEqual(supervisor._pin(str(self.nvlink_alias), argv, "runtime", job, "compile")[0], "nvlink_version")
+        self.assertEqual(supervisor._pin(str(self.nvlink), argv, "runtime", job, "run", pin["stat"])[0], "nvlink_version")
+        for args in ([str(self.nvlink_alias), "-o", "/tmp/arbitrary.cubin"],
+                [str(self.nvlink_alias), "--version", "-arch=sm_75"], [str(self.nvlink_alias), "--help"]):
+            with self.subTest(argv=args), self.assertRaises(stage.HardViolation):
+                supervisor._pin(str(self.nvlink_alias), args, "runtime", job, "compile")
+        self.assertFalse(self.runs.exists())
+        self.assertFalse(self.target.exists())
+        self.git.assert_not_called()
+        self.connection.assert_not_called()
+
+    def test_policy_resources_and_frozen_quota_are_not_widened(self):
+        quota_before = deepcopy(campaign.QUOTA_FORMULA)
+        resources_before = deepcopy(campaign.RESOURCE_AUTHORITY)
+        policy = prepare.production_policy()
+        self.assertEqual((policy["max_workers"], policy["max_application_processes"], policy["freshness_s"],
+            policy["startup_s"], policy["runtime_helper_s"], policy["snapshot_s"]), (1, 2, 3, 15, 2, 1))
+        self.assertEqual(campaign.QUOTA_FORMULA, quota_before)
+        self.assertEqual(campaign.RESOURCE_AUTHORITY, resources_before)
+        self.assertEqual(resources_before["max_application_processes"], 2)
+        self.assertEqual(resources_before["max_workers"], 1)
+        self.assertEqual(resources_before["aggregate_cpu_tree_rss_bytes"], 8 * 1024**3)
+        self.assertEqual(resources_before["gpu_vram_bytes"], 5 * 1024**3)
+        self.assertEqual(resources_before["gpu_capacity_reserve_bytes"], 1024**3)
+
+    def test_sealed_existing_authority_is_refused_without_reading_or_rewriting_it(self):
+        self.target.write_bytes(b"Inert sealed v3 authority sentinel; do not parse or overwrite.\n")
+        before = self.target.read_bytes()
+        with patch.object(stage, "read_json", side_effect=AssertionError("Do not read the sealed authority")), \
+                patch.object(stage, "write_json", side_effect=AssertionError("Do not write a grant")):
+            with self.assertRaises(FileExistsError):
+                prepare.prepare_authorization("not-a-new-grant", "OFFLINE ONLY", verified_capacity={}, cpu_readiness_evidence={})
+        self.assertEqual(self.target.read_bytes(), before)
+        self.assertFalse(self.runs.exists())
+        self.connection.assert_not_called()
         self.git.assert_not_called()
 
 

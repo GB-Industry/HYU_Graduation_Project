@@ -19,6 +19,9 @@ placeholders; constrained arguments may be {one_of: [strings]},
 {frame_select: [0, 359]} (exact select=eq(n\\,INDEX) syntax). There are no
 basename, PATH, arbitrary regex, or interpreter/helper exemptions. Pin every
 launcher/worker/guardian interpreter separately if their executables differ.
+tool_pin(..., aliases=[absolute_path]) explicitly binds an invocation alias,
+every traversed symlink's lstat/readlink metadata, and the canonical tool pin.
+These are prospective bindings, never proof of a historical executed inode.
 Placeholders are {output}, {request}, {job}, {directory}, {authorization},
 {pid}, {guardian_pid}, and {owned} (the exact inherited watcher --owned JSON).
 Other braces/text are literal, so pinned JSON arguments need no escaping.
@@ -50,7 +53,7 @@ import time
 from scripts import stage1_campaign as stage
 
 Violation = stage.HardViolation
-VERSION = "strict_process_tree_v1"
+VERSION = "strict_process_tree_v2"
 TOKEN = "MACRO2_ACTIVE_JOB_TOKEN"
 ENVIRONMENT = {
     "XLA_FLAGS": "--xla_gpu_force_compilation_parallelism=1 --xla_gpu_enable_llvm_module_compilation_parallelism=false",
@@ -177,7 +180,42 @@ def _append(path, value, maximum, line_max=BOUNDS["json_bytes"]):
         os.close(fd)
 
 
-def tool_pin(path, role, rules=()):
+def _alias_binding(path, canonical):
+    """Resolve only an explicitly supplied alias; bound and retain every link."""
+    path = str(path)
+    initial = Path(path)
+    if (not initial.is_absolute() or str(initial) != path or ".." in initial.parts
+            or path == str(canonical) or len(path) > 4096):
+        raise ValueError("Require a distinct normalized absolute executable alias")
+    pending, current, links = deque(initial.parts[1:]), Path("/"), []
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        if part == ".":
+            continue
+        candidate = current / part
+        info = candidate.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if len(links) >= 32:
+                raise Violation("Executable alias chain exceeds bound or loops")
+            target = os.readlink(candidate)
+            links.append(dict(path=str(candidate), stat=_stat(info), target=target))
+            parts = Path(target).parts
+            if Path(target).is_absolute():
+                current, parts = Path("/"), parts[1:]
+            pending.extendleft(reversed(parts))
+        else:
+            if pending and not stat.S_ISDIR(info.st_mode):
+                raise Violation("Non-directory executable alias component")
+            current = candidate
+    if not links or str(current) != str(canonical):
+        raise Violation("Executable alias does not resolve to its pinned canonical target")
+    return dict(path=path, target=str(current), links=links)
+
+
+def tool_pin(path, role, rules=(), *, aliases=()):
     """Preflight helper for the NEW authority's bootstrap, not monitor/cleanup."""
     path = Path(path).resolve(strict=True)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -191,7 +229,13 @@ def tool_pin(path, role, rules=()):
             raise ValueError("Tool changed during preflight")
     finally:
         os.close(fd)
-    return dict(path=str(path), role=role, stat=_stat(before), sha256=digest, rules=list(rules))
+    if (not isinstance(aliases, (list, tuple)) or len(aliases) > 8
+            or len(set(map(str, aliases))) != len(aliases)):
+        raise ValueError("Require at most eight distinct explicit executable aliases")
+    bindings = [_alias_binding(alias, path) for alias in aliases]
+    if _stat(os.stat(path, follow_symlinks=False)) != _stat(before):
+        raise Violation("Canonical executable changed during alias preflight")
+    return dict(path=str(path), role=role, stat=_stat(before), sha256=digest, rules=list(rules), aliases=bindings)
 
 
 def supervision_policy(tools, environment=None):
@@ -216,13 +260,34 @@ def validate_policy(policy, *, preflight=True):
     roles = set()
     for name, pin in tools.items():
         if (not isinstance(name, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) is None
-                or not isinstance(pin, dict) or set(pin) != {"path", "role", "stat", "sha256", "rules"}
+                or not isinstance(pin, dict) or set(pin) != {"path", "role", "stat", "sha256", "rules", "aliases"}
                 or pin["role"] not in ROLES or not isinstance(pin["path"], str)
                 or not Path(pin["path"]).is_absolute() or Path(pin["path"]) != Path(pin["path"]).resolve()
                 or re.fullmatch("[0-9a-f]{64}", pin["sha256"]) is None
                 or set(pin["stat"]) != {"dev", "ino", "size", "mtime_ns", "ctime_ns", "mode"}
                 or any(type(v) is not int or v < 0 for v in pin["stat"].values())):
             raise ValueError("Invalid process tool pin")
+        aliases = pin["aliases"]
+        if not isinstance(aliases, list) or len(aliases) > 8:
+            raise ValueError("Unbounded executable aliases")
+        names = set()
+        for alias in aliases:
+            if (not isinstance(alias, dict) or set(alias) != {"path", "target", "links"}
+                    or not isinstance(alias["path"], str) or len(alias["path"]) > 4096
+                    or not Path(alias["path"]).is_absolute() or str(Path(alias["path"])) != alias["path"]
+                    or ".." in Path(alias["path"]).parts or alias["path"] in names
+                    or alias["path"] == pin["path"] or alias["target"] != pin["path"]
+                    or not isinstance(alias["links"], list) or not 1 <= len(alias["links"]) <= 32):
+                raise ValueError("Invalid explicit executable alias")
+            names.add(alias["path"])
+            for link in alias["links"]:
+                if (not isinstance(link, dict) or set(link) != {"path", "stat", "target"}
+                        or not isinstance(link["path"], str) or not Path(link["path"]).is_absolute()
+                        or not isinstance(link["target"], str) or not 0 < len(link["target"]) <= 4096
+                        or not isinstance(link["stat"], dict) or set(link["stat"]) != set(pin["stat"])
+                        or any(type(v) is not int or v < 0 for v in link["stat"].values())
+                        or not stat.S_ISLNK(link["stat"]["mode"])):
+                    raise ValueError("Invalid executable alias link binding")
         roles.add(pin["role"])
         if not isinstance(pin["rules"], list) or len(pin["rules"]) > 64:
             raise ValueError("Unbounded tool rules")
@@ -264,7 +329,7 @@ def validate_policy(policy, *, preflight=True):
                 if not valid:
                     raise ValueError("Invalid constrained tool argument")
         if preflight:
-            actual = tool_pin(pin["path"], pin["role"], pin["rules"])
+            actual = tool_pin(pin["path"], pin["role"], pin["rules"], aliases=[a["path"] for a in aliases])
             if actual != pin:
                 raise Violation("Executable hash/stat preflight binding changed: " + name)
     if not {"launcher", "worker", "guardian", "tracer"} <= roles:
@@ -545,8 +610,17 @@ class ProcessSupervisionMixin:
     def _pin(self, exe, argv, role, job, phase, info=None):
         matches = []
         for name, pin in self.process_policy["tools"].items():
-            if pin["role"] != role or exe != pin["path"]:
+            aliases = pin["aliases"]
+            if pin["role"] != role or exe not in [pin["path"], *(a["path"] for a in aliases)]:
                 continue
+            for alias in aliases:
+                if alias["path"] == exe or argv and alias["path"] == argv[0]:
+                    try:
+                        actual = _alias_binding(alias["path"], pin["path"])
+                    except (OSError, ValueError) as exc:
+                        raise Violation("Executable alias binding unavailable: " + name) from exc
+                    if actual != alias:
+                        raise Violation("Executable alias link metadata changed: " + name)
             if _stat(os.stat(pin["path"], follow_symlinks=False)) != pin["stat"] or info is not None and info != pin["stat"]:
                 raise Violation("Live executable stat binding changed: " + name)
             if any(job["config"]["mode"] in rule["modes"] and phase in rule["phases"] and self._argv(rule["argv"], argv, job) for rule in pin["rules"]):
@@ -698,13 +772,13 @@ class ProcessSupervisionMixin:
         if not successful:
             return False
         latest = successful[-1]
-        if record["exe"] == latest["exe"] and record["cmdline"] == latest["argv"]:
+        if record["exe"] == latest.get("canonical_exe", latest["exe"]) and record["cmdline"] == latest["argv"]:
             self._pin(record["exe"], record["cmdline"], node["authorized_exec_role"], job,
                 node["phase"], record["exe_stat"])
             record["exec_epoch"] = latest["wall_time"]
             return True
         parent = self._process_states[job["id"]]["records"].get(nodes[node["parent"]]["tgid"])
-        images = [(e["exe"], e["argv"]) for e in successful]
+        images = [(e.get("canonical_exe", e["exe"]), e["argv"]) for e in successful]
         if parent:
             images.append((parent["exe"], parent["cmdline"]))
         observed_at = record.get("sample_start_wall", record["last_observed_time_utc"])
@@ -797,17 +871,33 @@ class ProcessSupervisionMixin:
         _write(self._output(job) / "process-snapshot.json", dict(schema=VERSION, job=job["id"],
             watchdog_pid=job["watchdog_pid"], watchdog_start=job["watchdog_start"], clock=now,
             records=list(active.values()), native_resource_coverage=state.get("native_resource_coverage", {}),
-            query_completed=state["query_count"], query_recent=list(state["query_recent"])))
+            query_completed=state["query_count"], query_recent=list(state["query_recent"]),
+            peak_sampled_tree_rss_bytes=state.get("peak_sampled_tree_rss_bytes")))
         state.update(membership=membership, last_snapshot=now)
+
+    def _rss_peak(self, job, state, rss):
+        if rss <= state.get("peak_sampled_tree_rss_bytes", -1):
+            return
+        state["peak_sampled_tree_rss_bytes"] = rss
+        # Fixed-size atomic state survives a normal guardian return before the
+        # launcher's next SQL peak write. It never changes a ledger or receipt.
+        if job.get("watchdog_pid") == os.getpid() and job.get("watchdog_start") == stage.base.process_start(os.getpid()):
+            _write(self._output(job) / "process-rss-peak.json", dict(schema=VERSION, job=job["id"],
+                pid=job["pid"], process_start=job["process_start"], watchdog_pid=job["watchdog_pid"],
+                watchdog_start=job["watchdog_start"], clock=clock(), peak_sampled_tree_rss_bytes=rss), maximum=4096)
 
     def _native(self, job, *, final=False, _settle=0):
         state = self._state(job)
+        if final:
+            state.update(final_trace_read_complete=False, final_native_reconciled=False, native_causal_error=None)
         trace = state.get("trace")
         if trace is None:
             raise Violation("Missing native causal process capture")
         if trace.worker_pid != job["pid"] or trace.output != self._output(job):
             raise Violation("Native trace worker/job anchor differs")
         events = trace.drain(final=final)
+        if final:
+            state["final_trace_read_complete"] = True
         for event in events:
             self._event(job, dict(kind="native", evidence=event))
         phases = self._phases(job)
@@ -815,19 +905,25 @@ class ProcessSupervisionMixin:
             tgid=job["pid"], process_start=job["process_start"], identity_status="proc_verified",
             birth_wall=None, execs=[], classification="worker")}
         active = {job["pid"]}
-        error = None
+        error = causal_error = None
         for event in sorted(trace.events, key=lambda e: (e.get("return_wall", e["wall_time"]),
                 {"birth": 0, "exec": 1, "exit_intent": 2, "exit": 3, "wait": 4}[e["kind"]])):
             node = nodes.get(event["pid"])
             if node is None:
                 error = error or "Unknown native process ancestry"
+                causal_error = causal_error or "Unknown native process ancestry"
                 continue
             if node["exited"]:
                 error = error or "Native event after process exit (PID reuse)"
+                causal_error = causal_error or "Native event after process exit (PID reuse)"
                 continue
             if event["kind"] == "birth":
+                if "CLONE_UNTRACED" in event["raw"]:
+                    error = error or "Untraced native child creation is forbidden"
+                    causal_error = causal_error or "Native capture excludes an untraced child"
                 if event["child"] in nodes:
                     error = error or "Native PID reuse/duplicate identity"
+                    causal_error = causal_error or "Native PID reuse/duplicate identity"
                     continue
                 nodes[event["child"]] = dict(pid=event["child"], parent=event["pid"], thread=event["thread"],
                     tgid=node["tgid"] if event["thread"] else event["child"],
@@ -844,6 +940,7 @@ class ProcessSupervisionMixin:
                 if (child is None or child["parent"] is None or child["thread"]
                         or nodes[child["parent"]]["tgid"] != node["tgid"] or "wait4_rusage" in child):
                     error = error or "Unknown/duplicate native wait4 child identity"
+                    causal_error = causal_error or "Unknown/duplicate native wait4 child identity"
                 else:
                     child["wait4_rusage"] = event["rusage"] | dict(observer_pid=event["pid"],
                         call_wall=event["wall_time"], return_wall=event["return_wall"])
@@ -863,7 +960,8 @@ class ProcessSupervisionMixin:
                     record["exit_wall_bounds"] = [record["last_observed_time_utc"], event["wall_time"]]
                 active.discard(event["pid"])
             else:
-                node["execs"].append(event)
+                executable_event = dict(event)
+                node["execs"].append(executable_event)
                 phase = next((p["name"] for p in reversed(phases) if p["wall_time"] <= event["wall_time"]), None)
                 matched = []
                 for role in SERIAL:
@@ -875,12 +973,14 @@ class ProcessSupervisionMixin:
                 if len(matched) != 1 or event["pid"] == job["pid"] or node["thread"]:
                     error = error or "Unknown native exec identity or phase/args mismatch"
                 else:
+                    executable_event["canonical_exe"] = matched[0][1]["path"]
                     node.update(classification=matched[0][1]["role"] if node["identity_status"] == "proc_verified" else "unverified_exec",
                         authorized_exec_role=matched[0][1]["role"], tool=matched[0][0],
                         exe_sha256_preflight=matched[0][1]["sha256"], exe_stat_preflight=matched[0][1]["stat"],
-                        phase=phase)
+                        canonical_exe=matched[0][1]["path"], phase=phase)
         if len(nodes) > BOUNDS["identities"]:
             error = error or "Native process identity overflow"
+            causal_error = causal_error or "Native process identity overflow"
         for node in nodes.values():
             if node.get("authorized_exec_role") == "runtime":
                 duration = node.get("exit_wall", time.time()) - node["birth_wall"]
@@ -936,7 +1036,11 @@ class ProcessSupervisionMixin:
             if upper < node["birth_wall"] or lower > node["birth_end_wall"]:
                 node.update(identity_status="identity_mismatch", classification="unidentified")
                 error = error or "Native birth/proc start identity mismatch (PID reuse)"
+                causal_error = causal_error or "Native birth/proc start identity mismatch (PID reuse)"
         state["nodes"] = nodes
+        state["native_causal_error"] = causal_error
+        if final:
+            state["final_native_reconciled"] = True
         if error:
             if error == "Unknown native process ancestry" and not final and _settle < 3:
                 # -ff files are read sequentially; a child's exec can be flushed
@@ -1064,6 +1168,7 @@ class ProcessSupervisionMixin:
                 record["classification"] = "query"
             rss += record["rss_bytes"]
             records[pid] = record
+        self._rss_peak(job, state, rss)
         self.monitor_context = dict(job=job["id"], total_rss_bytes=rss,
             application_pids=[p.pid for p in application], watchdog_pid=guardian.pid,
             tracer_pid=tracer.pid, system_memory=self.memory(),
@@ -1110,6 +1215,7 @@ class ProcessSupervisionMixin:
                     rss += record["rss_bytes"]
                 observations.setdefault(pid, []).append(record)
                 records[pid] = state["records"][pid] = record
+                self._rss_peak(job, state, rss)
                 node.update(process_start=record["process_start"], identity_status="proc_verified")
                 if node.get("authorized_exec_role"):
                     node["classification"] = node["authorized_exec_role"]
@@ -1124,6 +1230,7 @@ class ProcessSupervisionMixin:
             time.sleep(.005)
         app_pids = {pid for pid in app_pids if pid not in nodes or not nodes[pid]["exited"]}
         self.monitor_context.update(total_rss_bytes=rss, application_pids=sorted(app_pids))
+        self._rss_peak(job, state, rss)
         if rss > self.rules["aggregate_cpu_tree_rss_bytes"]:
             raise Violation("Aggregate process-tree RSS hard limit (includes native late children)")
         phase = self._phases(job)[-1]["name"]
@@ -1283,13 +1390,15 @@ class ProcessSupervisionMixin:
 
     def cleanup(self, job):
         # No policy hashing, telemetry reads, or ledger work before stopping.
-        error = None
+        error = termination_error = None
+        termination_verified = policy_verified = False
         try:
-            clean = super().cleanup(job)
+            termination_verified = bool(super().cleanup(job))
         except Exception as exc:
-            clean, error = False, str(exc)
+            termination_error = str(exc)
         try:
             state = self._state(job)
+            state.update(final_trace_read_complete=False, final_native_reconciled=False, native_causal_error=None)
             if state.get("query_current"):
                 self._query_update(job, state, None, flush=True)
             tracer = state.get("tracer")
@@ -1334,21 +1443,54 @@ class ProcessSupervisionMixin:
                     state["records"] = validated
                 state["trace"] = NativeTrace(self._output(job), job["pid"])
                 self._native(job, final=True)
+            elif job.get("pid"):
+                raise Violation("Native trace missing for a started worker")
             if any(not n["thread"] and (n["identity_status"] not in {"proc_verified", "native_lifetime_verified"} or
                     n["pid"] != job["pid"] and n["classification"] not in SERIAL) for n in state.get("nodes", {}).values()):
                 raise Violation("Final native process identity remains unverified")
+            policy_verified = True
         except Exception as exc:
             error = str(exc)
-            clean = False
         try:
             state = self._state(job)
             ended = clock()
+            nodes = state.get("nodes", {})
+            root = nodes.get(job.get("pid"), {})
+            captured_termination = (not job.get("pid") or bool(state.get("final_trace_read_complete")
+                and state.get("final_native_reconciled") and not state.get("native_causal_error")
+                and (root.get("exited") or "exit_entry_wall" in root and not stage.base.alive(job["pid"], job["process_start"]))
+                and all(node.get("exited") for pid, node in nodes.items() if pid != job["pid"] and not node["thread"])))
+            residual_unknown = not (termination_verified and captured_termination)
+            if policy_verified and not captured_termination:
+                policy_verified = False
+                error = "Final native capture/termination evidence is incomplete"
+            peak_error = None
+            if job.get("pid"):
+                try:
+                    peak = _json(self._output(job) / "process-rss-peak.json", 4096)
+                    value = peak.get("peak_sampled_tree_rss_bytes")
+                    if (peak.get("schema") != VERSION or peak.get("job") != job["id"]
+                            or any(peak.get(key) != job[key] for key in ("pid", "process_start", "watchdog_pid", "watchdog_start"))
+                            or type(value) is not int or value < 0 or type(peak.get("clock")) not in (int, float)
+                            or not math.isfinite(peak["clock"]) or peak["clock"] > ended):
+                        raise Violation("Final cumulative sampled RSS identity/value differs")
+                    state["peak_sampled_tree_rss_bytes"] = max(state.get("peak_sampled_tree_rss_bytes", 0), value)
+                except Exception as exc:
+                    peak_error = str(exc)
+            clean = bool(termination_verified and policy_verified and not residual_unknown and peak_error is None)
             for record in [*state["records"].values(), *state.get("recent_records", [])]:
                 if not stage.base.alive(record["pid"], record["process_start"]):
                     record["exit_clock_bounds"] = [record["last_observed_clock"], ended]
                     record["exit_status"] = "not_live_at_verified_cleanup"
             final = dict(schema=VERSION, kind="cleanup", job=job["id"], observer_pid=os.getpid(),
-                clock=ended, verified=bool(clean), error=error,
+                clock=ended, verified=clean, error=error or termination_error or peak_error,
+                termination=dict(inherited_verified=termination_verified, inherited_error=termination_error,
+                    captured_tree_verified=bool(termination_verified and captured_termination),
+                    scope="Observed owned tree only; not executable compliance or proof of uncaptured descendants"),
+                policy_trace=dict(verified=policy_verified, error=error, causal_error=state.get("native_causal_error")),
+                residual_unknown=residual_unknown, peak_sampled_tree_rss_bytes=state.get("peak_sampled_tree_rss_bytes"),
+                sampled_rss_error=peak_error,
+                sampled_rss_scope="Cumulative sampled maximum, not a continuous or unsampled-child upper bound",
                 records=list(state["records"].values()) + list(state.get("recent_records", [])),
                 native_nodes=list(state.get("nodes", {}).values())[-BOUNDS["recent"]:],
                 native_resource_coverage=state.get("native_resource_coverage", {}),

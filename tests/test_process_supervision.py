@@ -555,6 +555,230 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(env["XLA_FLAGS"], p.ENVIRONMENT["XLA_FLAGS"])
         self.assertEqual(env[p.TOKEN], self.identity)
 
+    def alias_fixture(self):
+        target_dir = self.root / "cuda-11.8" / "bin"
+        target_dir.mkdir(parents=True)
+        target = target_dir / "nvlink"
+        p._write(target, dict(inert="metadata only, never executed"), exclusive=True)
+        target.chmod(0o700)
+        middle, root_alias = self.root / "cuda-current", self.root / "cuda"
+        middle.symlink_to("cuda-11.8", target_is_directory=True)
+        root_alias.symlink_to("cuda-current", target_is_directory=True)
+        alias = root_alias / "bin/nvlink"
+        rules = [dict(modes=["synthetic"], phases=["compile", "run"], argv=[str(alias), "--version"])]
+        pin = p.tool_pin(target, "runtime", rules, aliases=[alias])
+        self.supervisor.process_policy["tools"]["nvlink_version"] = pin
+        return SimpleNamespace(target=target, alias=alias, middle=middle, root_alias=root_alias, pin=pin)
+
+    def peak_fixture(self, job=None, value=500):
+        job = self.job if job is None else job
+        p._write(self.output / "process-rss-peak.json", dict(schema=p.VERSION, job=job["id"], clock=p.clock(),
+            peak_sampled_tree_rss_bytes=value, **{k: job[k] for k in ("pid", "process_start", "watchdog_pid", "watchdog_start")}))
+
+    def test_v2_alias_pin_binds_every_link_and_preserves_version_only_argv(self):
+        fixture = self.alias_fixture()
+        p.validate_policy(self.supervisor.process_policy)
+        self.assertEqual(p.VERSION, "strict_process_tree_v2")
+        self.assertEqual(fixture.pin["path"], str(fixture.target))
+        self.assertEqual(len(fixture.pin["aliases"][0]["links"]), 2)
+        self.assertEqual(fixture.pin["aliases"][0]["target"], str(fixture.target))
+        argv = [str(fixture.alias), "--version"]
+        with patch.object(p, "tool_pin", side_effect=AssertionError("No live bulk hashing")):
+            name, pin = self.supervisor._pin(str(fixture.alias), argv, "runtime", self.job, "compile")
+            self.assertEqual(name, "nvlink_version")
+            self.assertEqual(self.supervisor._pin(str(fixture.target), argv, "runtime", self.job, "run", pin["stat"])[0], name)
+        unrelated = self.root / "other-cuda"
+        unrelated.symlink_to("cuda-11.8", target_is_directory=True)
+        for exe, args in ((str(unrelated / "bin/nvlink"), argv),
+                (str(fixture.alias), [str(fixture.alias), "-o", "linked.cubin"]),
+                (str(fixture.alias), [str(fixture.alias), "--version", "--extra"])):
+            with self.subTest(exe=exe, argv=args), self.assertRaises(p.Violation):
+                self.supervisor._pin(exe, args, "runtime", self.job, "compile")
+        with self.assertRaises(p.Violation):
+            self.supervisor._pin(str(fixture.alias), argv, "runtime", self.job, "encode")
+
+    def test_alias_replacement_to_same_target_and_target_mutation_fail_closed(self):
+        fixture = self.alias_fixture()
+        argv = [str(fixture.alias), "--version"]
+        replacement = self.root / "replacement-link"
+        replacement.symlink_to("cuda-11.8", target_is_directory=True)
+        os.replace(replacement, fixture.middle)
+        self.assertEqual(fixture.alias.resolve(), fixture.target)
+        with self.assertRaisesRegex(p.Violation, "alias link metadata changed"):
+            self.supervisor._pin(str(fixture.alias), argv, "runtime", self.job, "compile")
+        with self.assertRaises(p.Violation):
+            p.validate_policy(self.supervisor.process_policy)
+        fixture.pin = p.tool_pin(fixture.target, "runtime", fixture.pin["rules"], aliases=[fixture.alias])
+        self.supervisor.process_policy["tools"]["nvlink_version"] = fixture.pin
+        fixture.target.chmod(0o600)
+        with self.assertRaisesRegex(p.Violation, "stat binding changed"):
+            self.supervisor._pin(str(fixture.target), argv, "runtime", self.job, "compile")
+
+    def test_alias_redirect_to_another_executable_is_not_a_fallback(self):
+        fixture = self.alias_fixture()
+        other = self.root / "other-cuda/bin"
+        other.mkdir(parents=True)
+        target = other / "nvlink"
+        target.write_bytes(fixture.target.read_bytes())
+        target.chmod(0o700)
+        replacement = self.root / "redirect-link"
+        replacement.symlink_to("other-cuda", target_is_directory=True)
+        os.replace(replacement, fixture.root_alias)
+        self.assertEqual(fixture.alias.resolve(), target)
+        with self.assertRaisesRegex(p.Violation, "pinned canonical target"):
+            self.supervisor._pin(str(fixture.alias), [str(fixture.alias), "--version"], "runtime", self.job, "compile")
+
+    def test_v2_alias_schema_rejects_unknown_alias_fields_and_duplicate_paths(self):
+        fixture = self.alias_fixture()
+        for mutate in (lambda pin: pin.pop("aliases"),
+                lambda pin: pin["aliases"].append(dict(pin["aliases"][0])),
+                lambda pin: pin["aliases"][0].update(target="/other/target"),
+                lambda pin: pin["aliases"][0].update(regex=".*")):
+            policy = copy.deepcopy(self.supervisor.process_policy)
+            mutate(policy["tools"]["nvlink_version"])
+            with self.assertRaises(ValueError):
+                p.validate_policy(policy, preflight=False)
+        with self.assertRaises(ValueError):
+            p.tool_pin(fixture.target, "runtime", fixture.pin["rules"], aliases=[fixture.alias, fixture.alias])
+
+    def test_v1_authority_rejected_before_account_or_parent_constructor(self):
+        rules = copy.deepcopy(self.rules)
+        rules["supervision_policy"]["version"] = "strict_process_tree_v1"
+        for pin in rules["supervision_policy"]["tools"].values():
+            pin.pop("aliases")
+        p._write(self.authorization, rules)
+        with patch.object(SyntheticBase, "__init__", side_effect=AssertionError("No account inspection")) as parent, \
+                patch.object(p.stage.Supervisor, "_account", side_effect=AssertionError("No account API")) as account, \
+                patch.object(p.stage.sqlite3, "connect", side_effect=AssertionError("No SQL")) as sql:
+            with self.assertRaisesRegex(ValueError, "version"):
+                SyntheticSupervisor(self.root, self.authorization)
+        parent.assert_not_called()
+        account.assert_not_called()
+        sql.assert_not_called()
+
+    def test_captured_serial_discovery_shape_uses_inert_prospective_alias_pins(self):
+        # Structural reproduction of supplied PIDs/argv, NOT a replay proof of
+        # the historical executed inode. All targets and traces are inert tmp data.
+        fixture = self.alias_fixture()
+        worker = 156003
+        job = self.job | dict(pid=worker)
+        self.job = job
+        self.phases()
+        tools = self.supervisor.process_policy["tools"]
+        for name, pid, role, argv in (("uname", 156209, "runtime", ["uname", "-p"]),
+                ("ptxas", 156214, "compiler", ["{exe}", "--version"])):
+            target = self.root / name
+            p._write(target, dict(inert=name), exclusive=True)
+            target.chmod(0o700)
+            argv = [str(target) if arg == "{exe}" else arg for arg in argv]
+            tools[name] = p.tool_pin(target, role, [rule(argv, ["compile", "run"])])
+        entries = [(156209, str(self.root / "uname"), ["uname", "-p"]),
+            (156214, str(self.root / "ptxas"), [str(self.root / "ptxas"), "--version"]),
+            (156215, str(fixture.alias), [str(fixture.alias), "--version"])]
+        parent = []
+        for index, (pid, exe, argv) in enumerate(entries):
+            start = 1000.1 + index * .1
+            parent.append(f'{start:.6f} vfork() = {pid} <0.000100>\n')
+            parent.append(f'{start + .001:.6f} wait4({pid}, [{{WIFEXITED(s) && WEXITSTATUS(s) == 0}}], 0, NULL) = {pid} <0.003000>\n')
+            self.trace(f'{start + .0002:.6f} execve({json.dumps(exe)}, {json.dumps(argv)}, 0x0) = 0 <0.000100>\n'
+                f'{start + .002:.6f} exit_group(0) = ?\n', pid)
+        self.trace("".join(parent), worker)
+        state = self.supervisor._state(job)
+        state["trace"] = trace = p.NativeTrace(self.output, worker)
+        nodes = self.supervisor._native(job, final=True)
+        self.assertEqual(set(nodes), {worker, 156209, 156214, 156215})
+        for pid, exe, argv in entries:
+            self.assertEqual(nodes[pid]["identity_status"], "native_lifetime_verified")
+            self.assertEqual(nodes[pid]["exe"], exe)
+            self.assertEqual(nodes[pid]["cmdline"], argv)
+            self.assertEqual(nodes[pid]["native_identity"]["parent_tgid"], worker)
+        node = nodes[156215]
+        self.assertEqual(node["classification"], "runtime")
+        self.assertEqual(node["canonical_exe"], str(fixture.target))
+        self.assertEqual(next(e for e in trace.events if e["pid"] == 156215 and e["kind"] == "exec")["exe"], str(fixture.alias))
+        live = dict(exe=str(fixture.target), cmdline=[str(fixture.alias), "--version"],
+            exe_stat=fixture.pin["stat"], last_observed_time_utc=1000.305)
+        self.assertTrue(self.supervisor._observation_epoch(job, node, live, nodes))
+        self.assertEqual(state["native_resource_coverage"]["tool_exec_count"], 3)
+        policy = self.supervisor.process_policy
+        self.assertEqual((policy["max_workers"], policy["max_application_processes"], policy["runtime_helper_s"], policy["freshness_s"]), (1, 2, 2, 3))
+
+    def test_cleanup_separates_verified_death_from_unapproved_exec_compliance(self):
+        self.phases()
+        self.trace('1000.1 fork() = 90001 <0.000001>\n'
+            '1000.4 wait4(90001, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 90001 <0.000100>\n'
+            '1000.5 +++ exited with 0 +++\n')
+        self.trace('1000.2 execve("/unapproved/tool", ["/unapproved/tool", "--version"], 0x0) = 0 <0.000001>\n'
+            '1000.3 exit_group(0) = ?\n', 90001)
+        state = self.supervisor._state(self.job)
+        state.update(trace=p.NativeTrace(self.output, self.job["pid"]), tracer=SimpleNamespace(poll=lambda: 0))
+        self.peak_fixture(value=777)
+        with patch.object(SyntheticBase, "cleanup", return_value=True):
+            self.assertFalse(self.supervisor.cleanup(self.job))
+        receipt = p._json(self.output / ("process-cleanup-" + str(os.getpid()) + ".json"))
+        self.assertTrue(receipt["termination"]["inherited_verified"])
+        self.assertTrue(receipt["termination"]["captured_tree_verified"])
+        self.assertFalse(receipt["policy_trace"]["verified"])
+        self.assertIn("Unknown native exec", receipt["policy_trace"]["error"])
+        self.assertFalse(receipt["residual_unknown"])
+        self.assertFalse(receipt["verified"])
+        self.assertEqual(receipt["peak_sampled_tree_rss_bytes"], 777)
+
+    def test_missing_capture_does_not_turn_termination_into_verified_cleanup(self):
+        with patch.object(SyntheticBase, "cleanup", return_value=True):
+            self.assertFalse(self.supervisor.cleanup(self.job))
+        receipt = p._json(self.output / ("process-cleanup-" + str(os.getpid()) + ".json"))
+        self.assertTrue(receipt["termination"]["inherited_verified"])
+        self.assertFalse(receipt["termination"]["captured_tree_verified"])
+        self.assertTrue(receipt["residual_unknown"])
+
+    def test_empty_capture_does_not_claim_policy_or_descendant_completeness(self):
+        self.phases()
+        self.trace("")
+        state = self.supervisor._state(self.job)
+        state.update(trace=p.NativeTrace(self.output, self.job["pid"]), tracer=SimpleNamespace(poll=lambda: 0))
+        self.peak_fixture()
+        with patch.object(SyntheticBase, "cleanup", return_value=True):
+            self.assertFalse(self.supervisor.cleanup(self.job))
+        receipt = p._json(self.output / ("process-cleanup-" + str(os.getpid()) + ".json"))
+        self.assertTrue(receipt["termination"]["inherited_verified"])
+        self.assertFalse(receipt["policy_trace"]["verified"])
+        self.assertIn("incomplete", receipt["policy_trace"]["error"])
+        self.assertTrue(receipt["residual_unknown"])
+
+    def test_untraced_child_keeps_residual_unknown_even_after_parent_wait(self):
+        self.phases()
+        self.trace('1000.1 clone(child_stack=NULL, flags=CLONE_UNTRACED|SIGCHLD) = 90001 <0.000001>\n'
+            '1000.4 wait4(90001, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 90001 <0.000100>\n'
+            '1000.5 +++ exited with 0 +++\n')
+        self.trace('1000.2 execve("/unapproved/tool", ["/unapproved/tool"], 0x0) = 0 <0.000001>\n', 90001)
+        state = self.supervisor._state(self.job)
+        state.update(trace=p.NativeTrace(self.output, self.job["pid"]), tracer=SimpleNamespace(poll=lambda: 0))
+        self.peak_fixture()
+        with patch.object(SyntheticBase, "cleanup", return_value=True):
+            self.assertFalse(self.supervisor.cleanup(self.job))
+        receipt = p._json(self.output / ("process-cleanup-" + str(os.getpid()) + ".json"))
+        self.assertTrue(receipt["termination"]["inherited_verified"])
+        self.assertFalse(receipt["termination"]["captured_tree_verified"])
+        self.assertTrue(receipt["residual_unknown"])
+        self.assertIn("untraced child", receipt["policy_trace"]["causal_error"])
+
+    def test_cumulative_sampled_peak_persists_past_last_sql_or_snapshot_peak(self):
+        state = self.supervisor._state(self.job)
+        self.supervisor._rss_peak(self.job, state, 100)
+        self.supervisor._rss_peak(self.job, state, 900)
+        self.supervisor._rss_peak(self.job, state, 200)
+        self.assertEqual(p._json(self.output / "process-rss-peak.json")["peak_sampled_tree_rss_bytes"], 900)
+        self.phases()
+        self.trace('1000.1 +++ exited with 0 +++\n')
+        state.update(trace=p.NativeTrace(self.output, self.job["pid"]), tracer=SimpleNamespace(poll=lambda: 0),
+            peak_sampled_tree_rss_bytes=100)
+        with patch.object(SyntheticBase, "cleanup", return_value=True):
+            self.assertTrue(self.supervisor.cleanup(self.job))
+        receipt = p._json(self.output / ("process-cleanup-" + str(os.getpid()) + ".json"))
+        self.assertEqual(receipt["peak_sampled_tree_rss_bytes"], 900)
+        self.assertIsNone(receipt["sampled_rss_error"])
+
     def test_tool_preflight_hash_and_stat_binding(self):
         bad = copy.deepcopy(self.pins)
         bad["tools"]["compiler"]["sha256"] = "0" * 64
@@ -1040,10 +1264,12 @@ class ProcessTests(unittest.TestCase):
         with patch.object(SyntheticBase, "cleanup", side_effect=lambda job: events.append("stop") or True), \
                 patch.object(self.supervisor, "_state", side_effect=lambda job: events.append("telemetry") or dict(records={})), \
                 patch.object(p, "tool_pin", side_effect=AssertionError("No cleanup preflight")):
-            self.assertTrue(self.supervisor.cleanup(self.job))
+            self.assertFalse(self.supervisor.cleanup(self.job))
         self.assertEqual(events[0], "stop")
         final = p._json(self.output / ("process-cleanup-" + str(os.getpid()) + ".json"))
-        self.assertTrue(final["verified"])
+        self.assertFalse(final["verified"])
+        self.assertTrue(final["termination"]["inherited_verified"])
+        self.assertTrue(final["residual_unknown"])
 
     def test_ptrace_denial_never_publishes_readiness(self):
         proof = self.lease()

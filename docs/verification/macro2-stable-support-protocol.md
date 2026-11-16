@@ -1,5 +1,12 @@
 # Stable Support Protocol
 
+The v3 account is now permanently STOPped. Its first cold GPU qualification
+rejected an unpinned `nvlink --version` discovery probe and recorded uncertain
+cleanup exposure. See [Stable Support Results](macro2-stable-support-results.md)
+for actual execution, captured cause, preservation and unmet deliverables. The
+subsequent offline V2 policy is prospective only; the design below does not
+authorize reopening v3 or starting another campaign from the same grant.
+
 ## Scope
 
 The new user instruction authorizes one independent local campaign after
