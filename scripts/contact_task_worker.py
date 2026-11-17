@@ -29,7 +29,8 @@ GEOMETRY = ("actor_bounds_min_world_m", "actor_bounds_max_world_m", "landmarks_w
 FIELDS = ("qpos", "qvel", "ctrl", "eq_active")
 AUTHORITIES = {"macro2-task-driven-support-v1": "scripts.contact_task_worker",
     "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker",
-    "macro2-stable-contact-support-v3": "scripts.stable_contact_task_worker"}
+    "macro2-stable-contact-support-v3": "scripts.stable_contact_task_worker",
+    "macro2-research-mode-v1": "scripts.contact_task_worker"}
 REQUIREMENTS = ("pyproject.toml", "requirements.txt", "requirements-gpu.in", "requirements-gpu.lock",
     "requirements-ppo.in", "requirements-ppo.lock")
 CONTACT_POLICY = dict(schema="contact_task_contact_policy_v1", native_support_force_tolerance_N=1e-6,
