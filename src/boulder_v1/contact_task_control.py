@@ -6,6 +6,9 @@ NumPy and JAX use the same feedback contract; no elapsed-time motion script.
 import numpy as np
 
 
+POSITIVE_CONTROL_VERSION = "contact_task_positive_control_v3"
+
+
 def positive_action(arrays, feedback, *, xp=np):
     """Return (...,26), using actual END geometry and conservative release gates.
 
@@ -14,6 +17,8 @@ def positive_action(arrays, feedback, *, xp=np):
     separation, not an open-grip command. Rest uses only the task's declared root
     region, never a foot target. Support-center body proposals are this independent
     comparator's candidates, not actor constraints, reward rules or skill proof.
+    Controller codes select fraction_v1/0 or force_feedback_v3/1 (default) only
+    for this independent comparator, never BC/teacher labels or qualification.
     Prepare/unload diagnostic codes mask only this reference action: none/0
     zeros all 26, body_only/1 keeps XYZ, support_only/2 keeps support channel 7,
     combined/3 (also the context default) is unchanged. Every measurement gate
@@ -21,6 +26,7 @@ def positive_action(arrays, feedback, *, xp=np):
     A zero carrier still leaves downstream impedance/allocation active, not passive.
     """
     moving = xp.asarray(arrays["moving_codes"])
+    fraction_v1 = xp.asarray(arrays.get("positive_controller_codes", 1)) == 0
     required_feedback = ("commands", "cold_root_position", "root_position", "reference_rate_max",
         "selected_load_N", "selected_load_ratio", "required_support_valid", "stable", "source_window_s",
         "released", "landed", "selected_attached", "target_distance", "task_window_s", "moving_limb_points")
@@ -60,13 +66,18 @@ def positive_action(arrays, feedback, *, xp=np):
     distance = xp.asarray(feedback["target_distance"])
     task_window = xp.asarray(feedback["task_window_s"])
     target_delta = target - source
-    x = xp.where(hand, xp.clip(target_delta[..., 0]*.25, -.035, .035), 0.)
+    x = xp.where(hand, xp.where(fraction_v1,
+        xp.clip(target_delta[..., 0]*.25, -.035, .035),
+        xp.clip(target_delta[..., 0]*.15, -.02, .02)), 0.)
     needs_shift = foot & ~landed & (((op == 2) & (~xp.isfinite(ratio) | (ratio > arrays["desired_force_ratios"])))
         | ((release | transfer) & ~low))
     x = xp.where(foot, xp.where(needs_shift,
-        xp.clip(support_x-cold[..., 0], -.035, .035), command[..., 0]), x)
-    z = xp.where(hand, xp.clip(target_delta[..., 2], .04, .06), xp.where(foot, .03, 0.))
-    desired_root = xp.stack((x, xp.where(hand, .015, 0.), z), axis=-1)
+        xp.where(fraction_v1, xp.clip(support_x-cold[..., 0], -.035, .035),
+            xp.clip(support_x-cold[..., 0], -.08, .08)), command[..., 0]), x)
+    z = xp.where(fraction_v1,
+        xp.where(hand, xp.clip(target_delta[..., 2], .04, .06), xp.where(foot, .03, 0.)),
+        xp.where(hand, xp.clip(target_delta[..., 2]*.5, -.03, .03), 0.))
+    desired_root = xp.stack((x, xp.where(hand & fraction_v1, .015, 0.), z), axis=-1)
     center, sizes = (xp.asarray(arrays[key]) for key in ("root_region_centers", "root_region_sizes"))
     region = xp.asarray(arrays["root_region_required"]) == 1
     region_valid = xp.all(xp.isfinite(center) & xp.isfinite(sizes) & (sizes > 0.), axis=-1)
@@ -99,10 +110,17 @@ def positive_action(arrays, feedback, *, xp=np):
     touchdown = transfer & released & ((command[..., 4] >= .97) | near)
     normal = xp.where(touchdown | landed, xp.clip(-command[..., 5]/.015, -1., 1.), normal)
     grip = xp.where(hand & transfer & released & required & feasible & near & (command[..., 5] <= .003), 1., grip)
+    offload = (ready & stable & feasible & xp.isfinite(source_window) & (source_window >= .5)
+        & xp.isfinite(ratio) & (ratio >= 0.) & ~rest & ~landed & ((op == 2) | release | transfer))
+    target_ratio = xp.where(op == 2, xp.maximum(arrays["desired_force_ratios"]-.02, 0.), .1)
+    ratio_error = ratio-target_ratio
+    # Positive action lowers the integrated fraction; negative restores over-unloading.
+    support = xp.where(offload & (xp.abs(ratio_error) > .01), xp.clip(2.*ratio_error, -.15, .25), zeros)
     measured_load = (xp.isfinite(load) & (load >= 0.)) | (xp.isfinite(ratio) & (ratio >= 0.))
-    offload = ready & measured_load & ~rest & ~landed & ((op == 2) | release | transfer)
+    fraction_offload = ready & measured_load & ~rest & ~landed & ((op == 2) | release | transfer)
     fraction = xp.where(op == 2, arrays["desired_force_ratios"], 0.)
-    support = xp.where(offload, xp.clip((command[..., 7]-fraction)/.5, 0., 1.), zeros)
+    support = xp.where(fraction_v1,
+        xp.where(fraction_offload, xp.clip((command[..., 7]-fraction)/.5, 0., 1.), zeros), support)
     support = xp.where(landed, xp.clip((command[..., 7]-1.)/.5, -1., 0.), support)
     active = xp.concatenate((root_rates, zeros[..., None], progress[..., None], normal[..., None],
         zeros[..., None], support[..., None], grip[..., None]), axis=-1)

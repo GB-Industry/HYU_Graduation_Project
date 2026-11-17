@@ -52,6 +52,45 @@ def task_fixture(operation="unload", limb="LEFT_FOOT"):
 
 
 class ContactTaskTests(unittest.TestCase):
+    def test_event_and_controller_context_are_strict_hashed_not_features_or_goal_relaxation(self):
+        scene = scene_fixture()
+        holds = [r["id"] for r in scene["contact_regions"]]
+        for op in ("prepare", "unload", "release", "transfer"):
+            original = task_fixture(op)
+            baseline = task.task_arrays([original], scene, holds)
+            self.assertFalse(baseline["event_completion"][0])
+            self.assertEqual(baseline["positive_controller_codes"][0], 1)
+            for code, controller in enumerate(("fraction_v1", "force_feedback_v3")):
+                candidate = original | dict(context=dict(completion_mode="event", positive_controller=controller))
+                normalized = task.validate_task(candidate)
+                self.assertEqual(normalized["context"], candidate["context"])
+                self.assertIsNot(normalized["context"], candidate["context"])
+                self.assertNotEqual(task.task_id(candidate, scene), task.task_id(original, scene))
+                arrays = task.task_arrays([candidate], scene, holds)
+                self.assertEqual(arrays["event_completion"].dtype, np.bool_)
+                self.assertEqual(arrays["positive_controller_codes"].dtype, np.int32)
+                self.assertEqual(arrays["positive_controller_codes"].tolist(), [code])
+                self.assertEqual(arrays["event_completion"].tolist(), [True])
+                inputs = (np.zeros((4, 3)), np.ones(4, bool), np.ones(4), 0., 0,
+                    np.zeros(9), np.zeros(3), True)
+                np.testing.assert_array_equal(task.task_features(arrays, *inputs), task.task_features(baseline, *inputs))
+                measured = dict(active_contacts=original["desired_after"], force_ratio=original["desired_force_ratio"],
+                    stable_window_s=.499, source_released=op in ("release", "transfer"),
+                    target_distance_m=0., target_reference_feasible=True)
+                self.assertFalse(task.task_satisfied(candidate, **measured))
+        for key, invalid in (("completion_mode", (None, True, 1, {}, [], "", "horizon", "Event")),
+                ("positive_controller", (None, True, 0, {}, [], "", "fraction", "force_feedback_v2"))):
+            for value in invalid:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    task.validate_task(task_fixture("prepare") | dict(context={key: value}))
+            for op in ("rest", "recovery"):
+                value = "event" if key == "completion_mode" else "fraction_v1"
+                with self.assertRaisesRegex(ValueError, key):
+                    task.validate_task(task_fixture(op) | dict(context={key: value}))
+        empty = task.task_arrays([], scene, holds)
+        self.assertEqual(empty["event_completion"].shape, (0,))
+        self.assertEqual(empty["positive_controller_codes"].shape, (0,))
+
     def test_positive_control_ablation_context_is_strict_detached_and_digest_pinned(self):
         self.assertEqual(task.POSITIVE_CONTROL_ABLATIONS, ("none", "body_only", "support_only", "combined"))
         scene = scene_fixture()

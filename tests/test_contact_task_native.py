@@ -871,6 +871,51 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
         self.assertFalse(policy["identical_contact_epsilons"])
         self.assertEqual(policy["matched_success_requires"], "independent_native_and_gpu_success_at_identical_horizons")
 
+    def test_event_prepare_stops_only_after_qualified_checked_applied_and_endpoint_interval(self):
+        task = task_fixture("prepare") | dict(context=dict(completion_mode="event", positive_controller="fraction_v1"))
+        endpoint = S(valid=True, valid_fraction=1.)
+        with patch.object(posture, "contact_task_endpoint", return_value=endpoint):
+            result = self.execute(config=self.config(task, horizon_s=12.))
+        report = result.report
+        self.assertEqual(report["status"], "TASK_SUCCESS")
+        self.assertTrue(report["physical_valid"] and report["success"] and report["task_success"])
+        self.assertEqual(report["actual_task_duration_s"], .502)
+        self.assertEqual(report["task_intervals"], 251)
+        self.assertEqual(report["native_intervals"], report["integrated_intervals"])
+        self.assertEqual(report["native_intervals"], 1501)
+        self.assertEqual(report["actual_counters"]["native_intervals"], 1501)
+        self.assertEqual(result.backend.manager.calls.count("completed_step"), 1501)
+        self.assertIn("applied", result.rows[-1])
+        self.assertIn("endpoint", result.rows[-1])
+        self.assertTrue(result.rows[-1]["task_qualified"])
+
+    def test_event_qualified_interval_still_fails_manager_limits_and_guard_counter(self):
+        task = task_fixture("prepare") | dict(context=dict(completion_mode="event"))
+        def setup(b):
+            original = b.manager.evaluate_and_update
+            def guard(applied_data=None):
+                if applied_data is not None and b.steps == 1501:
+                    return {Limb.LEFT_HAND: S(maintain=False)}
+                return original(applied_data)
+            b.manager.evaluate_and_update = guard
+        def bad_limits(b):
+            original = b._static_source_error
+            b._static_source_error = lambda model, data: "Endpoint safety failure" if b.steps == 1501 else original(model, data)
+        def bad_counter(b):
+            original = b.step
+            def step(model, data):
+                original(model, data)
+                if b.steps == 1501:
+                    b.budget.actual["native_intervals"] += 1
+            b.mujoco.mj_step = step
+        with patch.object(posture, "contact_task_endpoint", return_value=S(valid=True, valid_fraction=1.)):
+            for change in (setup, bad_limits, bad_counter):
+                with self.subTest(change=change):
+                    result = self.execute(config=self.config(task, horizon_s=12.), backend_setup=change)
+                    self.assertEqual(result.report["status"], "PHYSICAL_FAILURE")
+                    self.assertFalse(result.report["physical_valid"] or result.report["success"])
+                    self.assertTrue(result.report["evidence"]["task_qualified"])
+
     def test_sealed_zero_velocity_scale_controls_real_requested_torque_with_original_gains(self):
         rate = np.linspace(.001, .003, 25)
 
@@ -1180,7 +1225,7 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
             for changes in (dict(worker_module="scripts.arbitrary_worker"), dict(rules=None), dict(rules={}),
                     dict(rules=dict(rules, authorization_id="old-supervisor")),
                     dict(rules=dict(rules, worker_module="scripts.arbitrary_worker")),
-                    dict(worker_module=next(m for i, m in pairs if i != identity))):
+                    dict(worker_module=next(m for _, m in pairs if m != module))):
                 invalid.append(S(**(dict(authorization_id=identity, worker_module=module, rules=rules) | changes)))
 
         class ArbitrarySupervisor:

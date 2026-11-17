@@ -322,6 +322,7 @@ def watch(owned_path, authorization_path, *, gpu_query=None, memory_query=None,
     seen = {}
     failed_since = None
     previous_count = 0
+    peaks = dict(samples=0, rss_bytes=0, device_used_bytes=0, temperature_c=0., minimum_available_bytes=None)
 
     def log(kind, **fields):
         try:
@@ -442,7 +443,14 @@ def watch(owned_path, authorization_path, *, gpu_query=None, memory_query=None,
                 completed = dict(tree, at_clock=completed_at, guardian_pid=os.getpid(), guardian_start=job["guardian_start"],
                                  guardian_ready=True, memory=memory, gpu=gpu)
                 atomic_json(output / "resource.json", completed)
-                log("sample", rss_bytes=tree["rss_bytes"], processes=len(tree["processes"]))
+                peaks.update(samples=peaks["samples"] + 1, rss_bytes=max(peaks["rss_bytes"], tree["rss_bytes"]),
+                    device_used_bytes=max(peaks["device_used_bytes"], *(d["used_bytes"] for d in gpu["devices"])),
+                    temperature_c=max(peaks["temperature_c"], *(d["temperature_c"] for d in gpu["devices"])),
+                    minimum_available_bytes=memory["available_bytes"] if peaks["minimum_available_bytes"] is None else
+                        min(peaks["minimum_available_bytes"], memory["available_bytes"]))
+                atomic_json(output / "resource-peaks.json", peaks | dict(id=job["id"], at_clock=clock(), scope="sampled_not_unsampled_lifetime_bounds"))
+                log("sample", rss_bytes=tree["rss_bytes"], processes=len(tree["processes"]),
+                    devices=gpu["devices"], available_bytes=memory["available_bytes"])
                 failed_since = None
             except Exception as exc:
                 log("warning", reason="Incomplete sampling: " + str(exc))

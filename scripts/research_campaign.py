@@ -15,6 +15,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import uuid
@@ -226,6 +227,8 @@ class Supervisor:
         hard, reason, returncode, clean = False, None, None, False
         try:
             self.integrity(job)
+            job["temp_dir"] = tempfile.mkdtemp(prefix="m2-", dir="/tmp/opencode")
+            self._put(job)
             with (output / "worker.log").open("x") as log:
                 worker = subprocess.Popen([str(python), "-B", str(SCRIPT), "--worker", str(output / "request.json")],
                     cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -462,8 +465,7 @@ def dispatch(request):
             raise archive.HardViolation("Research worker request path corruption")
         budget = WorkerBudget(job, supervisor)
         gpu = job["config"]["mode"] in ("gpu_validate", "gpu_eval", "gpu_train")
-        temporary = output / "compiler-tmp"
-        temporary.mkdir(exist_ok=True)
+        temporary = Path(budget.live["temp_dir"])
         os.environ.update(MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl", CUDA_VISIBLE_DEVICES="0" if gpu else "",
             JAX_PLATFORMS="cuda" if gpu else "cpu", WARP_CACHE_PATH=str(output / "warp-cache"),
             JAX_COMPILATION_CACHE_DIR=str(output / "jax-cache"), TMPDIR=str(temporary),

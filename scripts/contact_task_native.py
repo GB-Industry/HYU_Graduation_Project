@@ -706,6 +706,8 @@ def run(c, budget, output, supervisor):
                             raise ValueError("Forbidden per-limb source recontact")
                     if scoring and state["released_now"]:
                         forbidden[moving, source_ids[moving]] = True
+                    if scoring and task["context"].get("completion_mode") == "event" and state["task_qualified"]:
+                        status = "TASK_SUCCESS"
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError, b.AttachmentStateError) as exc:
                     status, reason = "PHYSICAL_FAILURE", str(exc)
                     row["stop_reason"] = reason
@@ -723,9 +725,10 @@ def run(c, budget, output, supervisor):
                 status = "HORIZON"
     budget.check()
     actual_intervals = budget.actual["native_intervals"]
-    if status == "HORIZON" and actual_intervals != integrated:
+    if status in ("HORIZON", "TASK_SUCCESS") and actual_intervals != integrated:
         status, reason = "PHYSICAL_FAILURE", "Native integration count differs from the authoritative guard counter"
-    qualified = bool(status == "HORIZON" and evidence.get("task_qualified", False)
+    qualified = bool((status == "HORIZON" or status == "TASK_SUCCESS" and task["context"].get("completion_mode") == "event")
+        and evidence.get("task_qualified", False)
         and (not is_edge or max(0, edge_ticks - 1) * DT >= .5))
     measured = [r for r in records if "motor_applied_torque_Nm" in r]
     quality = {}
@@ -746,7 +749,7 @@ def run(c, budget, output, supervisor):
             absolute_work_J=sum(float(np.abs(r["work_J"][mask]).sum()) for r in rows))
             for group, mask in group_masks.items()}
     report = dict(complete=True, status=status, stop_reason=reason or ("task_not_met_at_horizon" if not qualified else ""),
-        physical_valid=status == "HORIZON", task_success=qualified, success=qualified,
+        physical_valid=status in ("HORIZON", "TASK_SUCCESS"), task_success=qualified, success=qualified,
         task_id=bound["task_id"], task=task, candidate=candidate, start_id=pose["id"],
         control=control, inference_label="frozen_new636_numpy_closed_loop" if learned else
             "independent_positive_reference" if control == "positive" else "zero_reference",

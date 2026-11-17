@@ -162,6 +162,26 @@ with patch.object(builtins, '__import__', side_effect=imp), patch.object(importl
             env=os.environ | dict(JAX_PLATFORMS="cpu", CUDA_VISIBLE_DEVICES=""), timeout=30)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_event_reward_and_new_exploration_contract_reject_old_profiles(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp:
+            path = Path(tmp) / "checkpoint"
+            manifest = numeric_checkpoint(path)
+            policy._contract(manifest)
+            self.assertEqual(manifest["config"]["initial_std"], .5)
+            reward = manifest["contracts"]["environment"]["reward_spec"]
+            self.assertEqual(reward["id"], "contact_task_reward_v2")
+            self.assertEqual(reward["event_mode"]["terminal_success_bonus"], 20.)
+            self.assertFalse(reward["event_mode"]["living_ready_goal_qualified_reward"])
+            old_exploration = deepcopy(manifest)
+            old_exploration["config"]["initial_std"] = .2
+            with self.assertRaises(ValueError):
+                policy._contract(old_exploration)
+            old_reward = deepcopy(manifest)
+            old_reward["contracts"]["environment"]["reward_spec"].pop("event_mode")
+            old_reward["contracts"]["environment"]["reward_spec"]["id"] = "contact_task_reward_v1"
+            with self.assertRaises(ValueError):
+                policy._contract(old_reward)
+
     def test_full_inventory_sorted_dictionary_mapping_and_frozen_stats(self):
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp:
             path = Path(tmp) / "checkpoint"

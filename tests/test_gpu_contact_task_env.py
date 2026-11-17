@@ -872,6 +872,53 @@ class ContactTaskTests(unittest.TestCase):
             self.assertEqual(e.metric_summary(twelve_seconds)[0]["actual_duration_s"], 12.)
             json.dumps(e.metric_summary(end), allow_nan=False)
 
+    def test_event_prepare_terminal_reward_without_living_reward_or_weaker_physics(self):
+        e, s, sample = self.fixture("prepare")
+        e.task_data["event_completion"] = jp.array([True, False])
+        first = self.advance(e, s, sample)
+        np.testing.assert_allclose(first.reward, [-.001, .010], atol=1e-7)
+        ready = self.run_intervals(e, s, sample, 250)
+        self.assertFalse(np.any(ready.done))
+        final = self.advance(e, ready, sample)
+        np.testing.assert_array_equal(final.success, [True, False])
+        np.testing.assert_array_equal(final.done, [True, False])
+        np.testing.assert_allclose(final.reward, [19.999, .014], atol=1e-6)
+        row = e.metric_summary(final)[0]
+        self.assertTrue(row["task_success"] and row["physical_valid"])
+        self.assertFalse(row["completed_horizon"])
+        self.assertEqual(row["actual_duration_s"], .502)
+        invalid = sample._replace(bad_contact=jp.ones(2, bool))
+        failed = self.advance(e, ready, invalid)
+        np.testing.assert_array_equal(failed.failure, 13)
+        np.testing.assert_array_equal(failed.success, False)
+        np.testing.assert_array_equal(failed.reward, -100.)
+        unstable = self.advance(e, ready, sample, velocity=.10001)
+        np.testing.assert_array_equal(unstable.success, False)
+        e._target_endpoint_feasible = lambda *args: jp.zeros(2, bool)
+        blocked = self.advance(e, ready, sample)
+        np.testing.assert_array_equal(blocked.success, False)
+
+    def test_event_foot_transfer_preserves_two_second_loading_window(self):
+        e, s, sample = self.landed_foot_fixture()
+        e.task_data["event_completion"] = jp.ones(2, bool)
+        ready = self.run_intervals(e, s, sample, 1000)
+        self.assertFalse(np.any(ready.success))
+        final = self.advance(e, ready, sample)
+        self.assertTrue(np.all(final.success))
+        np.testing.assert_allclose(final.metrics["landing_window_s"], 2., atol=1e-6)
+        np.testing.assert_allclose(final.reward, 19.999, atol=1e-6)
+
+    def test_event_unload_retains_measured_force_and_geometry_progress_rewards(self):
+        e, s, sample = self.fixture("unload", moving=(2, 3))
+        baseline = self.advance(e, s, sample)
+        e.task_data["event_completion"] = jp.array([True, False])
+        baseline = baseline._replace(metrics=dict(baseline.metrics, reach_excess_m=baseline.metrics["reach_excess_m"]+.01))
+        world, foot = jp.arange(2), s.moving-2
+        partial = sample._replace(foot_force=sample.foot_force.at[world, foot, s.source[world, s.moving]].set(10.))
+        after = self.advance(e, baseline, partial)
+        np.testing.assert_allclose(after.reward, [.301, .312], atol=1e-6)
+        np.testing.assert_allclose(after.metrics["reward_reach_progress"], .3, atol=1e-6)
+
     def test_full_endpoint_at_both_actual_root_SO3_frames_not_cold_or_projected(self):
         e, s, sample = self.fixture("prepare")
         seen = []
@@ -1439,6 +1486,8 @@ class ContactTaskTests(unittest.TestCase):
         np.testing.assert_array_equal(env._reach_joints, [MOTOR_NAMES.index(side+"_"+name)
             for name in ("shoulder_pitch", "hip_pitch") for side in ("left", "right")])
         self.assertEqual(env.contracts["reward_spec"]["root_region_progress_per_m"], 10.)
+        from scripts.contact_task_policy import reward_descriptor
+        self.assertEqual(env.contracts["reward_spec"], reward_descriptor())
         self.assertEqual(env.contracts["reward_spec"]["reach_progress_per_m"], 30.)
         self.assertEqual(env.contracts["reward_spec"]["hand_reach_interval_m"], [.04, .58])
         self.assertAlmostEqual(env.contracts["reward_spec"]["foot_outer_reach_m"],

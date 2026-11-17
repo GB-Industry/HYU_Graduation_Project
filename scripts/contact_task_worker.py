@@ -355,7 +355,7 @@ def _preflight(c, bank, budget):
 
 
 def _ppo_profile(active):
-    return dict(mode="scratch", learning_rate=.0002, initial_std=.2, clip_ratio=.2,
+    return dict(mode="scratch", learning_rate=.0002, initial_std=.5, clip_ratio=.2,
         value_coefficient=.5, entropy_coefficient=.005, max_grad_norm=.5, max_kl=.02,
         gamma=.999, gae_lambda=.995, discount_dt=.02, residual_scale=.1, epochs=2,
         minibatches=2, actor_mean_bound=2., active_actions=active)
@@ -616,17 +616,28 @@ def _native_admission(c, bank, spec, supervisor, budget):
         evidence, preparation = report.get("evidence", {}), report.get("source_preparation", {})
         intervals = 1250+round(HORIZON/PHYSICS_DT)
         duration = report.get("actual_task_duration_s")
-        qualified = (report.get("complete") is True and report.get("status") == "HORIZON"
+        event = nt[0]["context"].get("completion_mode") == "event"
+        task_steps = report.get("task_intervals")
+        clock_valid = (type(duration) in (int, float) and np.isfinite(duration) and abs(duration-HORIZON) <= 1e-6
+            and task_steps == round(HORIZON/PHYSICS_DT))
+        if event:
+            clock_valid = (type(duration) in (int, float) and np.isfinite(duration) and 0 < duration <= HORIZON
+                and type(task_steps) is int and 0 < task_steps <= round(HORIZON/PHYSICS_DT)
+                and abs(duration-task_steps*PHYSICS_DT) <= 1e-9
+                and all(type(value) is int for value in (report.get("native_intervals"), report.get("integrated_intervals"),
+                    report.get("actual_counters", {}).get("native_intervals"), report.get("source_preparation_intervals"))))
+            intervals = 1250+task_steps if type(task_steps) is int else -1
+        qualified = (report.get("complete") is True and report.get("status") == ("TASK_SUCCESS" if event else "HORIZON")
+            and (not event or report.get("success") is True)
             and report.get("physical_valid") is True and report.get("task_success") is True
             and report.get("learned_inference") is False and report.get("policy_inference_calls") == 0
             and report.get("controller", {}).get("writes_root_data") is False
             and report.get("controller", {}).get("injects_reactions") is False
             and nc.get("horizon_s", HORIZON) == report.get("horizon_s") == HORIZON
-            and type(duration) in (int, float) and np.isfinite(duration) and abs(duration-HORIZON) <= 1e-6
+            and clock_valid
             and report.get("native_intervals") == report.get("integrated_intervals") == intervals
             and report.get("actual_counters", {}).get("native_intervals") == intervals
             and report.get("source_preparation_intervals") == 1250
-            and report.get("task_intervals") == round(HORIZON/PHYSICS_DT)
             and preparation.get("task_qualified") is True and preparation.get("task_window_s", 0.) >= .5-1e-6
             and all(evidence.get(field) is True for field in ("valid", "stable", "ready", "task_qualified"))
             and evidence.get("task_window_s", 0.) >= nt[0]["stable_window_s"]-1e-6
@@ -640,7 +651,7 @@ def _native_admission(c, bank, spec, supervisor, budget):
                 sources={name: producer["sources"][name] for name in current_sources})))
     missing = [key for key, rows in witnesses.items() if not rows or not all(row["qualified"] for row in rows)]
     if missing:
-        raise ValueError("Training requires matched 12s Native AND GPU qualification for every requested source/task; missing or failed: "+str(missing))
+        raise ValueError("Training requires matched Native AND GPU qualification (12s horizon or explicit event) for every requested source/task; missing or failed: "+str(missing))
     return [row for rows in witnesses.values() for row in rows]
 
 
@@ -1030,9 +1041,19 @@ def _qualification(spec, bank, trials):
                 and row.get("task_window_s", 0.) >= task["stable_window_s"]-1e-6 for row in positive)
             nontrivial = bool(zero) and all(row.get("task_success") is False for row in zero)
             maintenance = task["operation"] == "rest" and not nontrivial
+            easy = (task["operation"] == "prepare" and task["context"].get("completion_mode") == "event"
+                and bool(zero) and all(type(row.get("task_success")) is bool for row in zero) and not nontrivial)
             evidence.append(dict(start_id=start["id"], task_id=task_id, source_preparation_valid=source,
                 matched=matched, positive_success=acquired, nontrivial=nontrivial,
                 maintenance_only=maintenance, qualified=source and matched and acquired and (nontrivial or maintenance)))
+            if task["operation"] == "prepare" and task["context"].get("completion_mode") == "event":
+                evidence[-1]["easy_baseline"] = easy
+    # Event prepare may be easy on a start, but never on every authored start.
+    for row in evidence:
+        if row.get("easy_baseline"):
+            row["qualified"] = (row["source_preparation_valid"] and row["matched"] and row["positive_success"]
+                and any(other["task_id"] == row["task_id"] and other["nontrivial"]
+                    and other["source_preparation_valid"] and other["matched"] and other["positive_success"] for other in evidence))
     complete = all(arm in trials and trials[arm]["status"].get("complete") is True
         and not trials[arm]["status"].get("cooperative_headroom_stop", True) for arm in ("zero", "positive"))
     gate = bool(evidence) and complete and all(row["qualified"] for row in evidence)
@@ -1225,7 +1246,13 @@ def _gpu(c, budget, output, supervisor):
     if c["operation"] == "train":
         native_witnesses = _native_admission(c, bank, spec, supervisor, budget)
         if c.get("phase", "anchor") == "layout_family":
-            competence = _competence_gate(c, supervisor, checkpoint, budget)
+            if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v1"
+                    and getattr(supervisor, "rules", {}).get("schema") == "research_local_v1"):
+                competence = dict(admission="phys_only_research", bank_job=c["bank_job"],
+                    qualification_sha256=_digest(qualification), physical_signature_sha256=spec["physical_signature_sha256"],
+                    native_witnesses=deepcopy(native_witnesses), learned_competence_required=False)
+            else:
+                competence = _competence_gate(c, supervisor, checkpoint, budget)
     prior = _prior_checkpoint(c, supervisor, bank, spec) if c["operation"] == "evaluate" else None
     if checkpoint is not None and checkpoint[1]["contracts"]["environment"].get("physical_profile") != bank["physical_parameters"]:
         raise ValueError("Checkpoint physical profile differs before device construction")

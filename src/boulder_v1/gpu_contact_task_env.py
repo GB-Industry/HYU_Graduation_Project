@@ -180,10 +180,13 @@ class GpuContactTaskEnv(GpuClimbingEnv):
                 all_four_supports=True, sustained_s=.5, first_sample_elapsed_s=0.,
                 yaw_criterion=False, independent_of_rest_task_success=True,
                 scope="single_authored_source_probe_not_layout_generalization"),
-            terminal="fixed_horizon_or_actual_transfer_qualified_no_phase_resets",
+            terminal="fixed_horizon_or_explicit_event_or_actual_transfer_qualified_no_phase_resets",
             failures={"12": "unresolved_allocation_not_infeasibility_certificate",
                 "13": "invalid_required_support_or_nonfinite_motor_measurement", "14": "task_not_met_at_horizon"},
-            reward_spec=dict(id="contact_task_reward_v1", failure_cost=100., effort_penalty=False,
+            reward_spec=dict(id="contact_task_reward_v2", failure_cost=100., effort_penalty=False,
+                event_mode=dict(context="completion_mode=event", terminal_success_bonus=20.,
+                    time_cost_per_s=.5, living_ready_goal_qualified_reward=False,
+                    force_reach_geometry_progress="unchanged"),
                 root_region_progress_per_m=10., reach_progress_per_m=30.,
                 geometry_progress="previous_measured_distance_minus_current_initialized_at_reset",
                 reach_geometry="actual_joint_xanchor_to_target_wrist_or_foot_END_necessary_lengths_only_not_success",
@@ -792,7 +795,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             success = jp.zeros(n, bool)
         else:
             failure = jp.where((failure == 0) & horizon & ~qualified, 14, failure)
-            success = qualified & (horizon | (op == 4)) & (failure == 0) & ~current.operational_abort
+            success = qualified & (horizon | self.task_data["event_completion"] | (op == 4)) & (failure == 0) & ~current.operational_abort
         qualified &= (failure == 0) & ~current.operational_abort
         phase = jp.where(qualified, 4, jp.where(landed, 3, jp.where(released, 2, jp.where(relief & valid, 1, 0))))
         p = jax.nn.one_hot(phase, 5)
@@ -874,7 +877,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         prior_distance = jp.linalg.norm(pre.site_xpos[:, self.effectors]-goal_positions, axis=2)[world, index]
         progress = jp.where((moving >= 0) & valid, prior_distance-distance, 0.)
         force_reward = jp.where(baseline_available & valid, jp.clip(1.-ratios[world, index], 0., 1.), 0.)
-        reward = dt*(ready.astype(jp.float32)+4.*goal+2.*qualified)
+        reward = jp.where(self.task_data["event_completion"], 20.*success-.5*dt,
+            dt*(ready.astype(jp.float32)+4.*goal+2.*qualified))
         reward += jp.where((op == 2) | (op == 3), 2.*dt*force_reward, 0.)
         reward += jp.where((op == 1) | (op == 4), 4.*progress, 0.)
         root_progress = jp.where(self.task_data["root_region_required"],

@@ -405,16 +405,18 @@ class WorkerTests(unittest.TestCase):
                 evidence = dict(valid=True, stable=True, ready=True, task_qualified=ok, task_window_s=1.,
                     applied_target_reference_feasible=True, endpoint_target_reference_feasible=True,
                     applied_root_region_inside=True, endpoint_root_region_inside=True)
-                report = dict(complete=True, status="HORIZON" if ok else "PHYSICAL_FAILURE", physical_valid=ok,
+                event = task["context"].get("completion_mode") == "event"
+                steps = 251 if event else 6000
+                report = dict(complete=True, status=("TASK_SUCCESS" if event else "HORIZON") if ok else "PHYSICAL_FAILURE", physical_valid=ok,
                     physical_signature_sha256=w._physical_signature(bank),
-                    task_success=ok, task=task, task_id=task_id, start_id=start["id"], candidate=candidate,
+                    task_success=ok, success=ok, task=task, task_id=task_id, start_id=start["id"], candidate=candidate,
                     cold_qpos=start["qpos"], geometry_id=bank["layout"]["geometry_id"],
                     model_sha256=bank["model_xml_sha256"], profile_sha256=bank["fixture_metadata"]["profile_sha256"],
-                    control="positive", edge_probe=None, horizon_s=12., actual_task_duration_s=12.,
+                    control="positive", edge_probe=None, horizon_s=12., actual_task_duration_s=steps*.002,
                     learned_inference=False, policy_inference_calls=0,
                     controller=dict(writes_root_data=False, injects_reactions=False),
-                    native_intervals=7250, integrated_intervals=7250, actual_counters=dict(native_intervals=7250),
-                    source_preparation_intervals=1250, task_intervals=6000,
+                    native_intervals=1250+steps, integrated_intervals=1250+steps, actual_counters=dict(native_intervals=1250+steps),
+                    source_preparation_intervals=1250, task_intervals=steps,
                     source_preparation=dict(task_qualified=True, task_window_s=1.), evidence=evidence)
                 result.append(self.seal_job(identity, config, {"qualification.json": report}))
         return result
@@ -543,6 +545,74 @@ class WorkerTests(unittest.TestCase):
         self.native_witnesses("foot-bank", bank, tasks, failed=failed)
         with self.assertRaisesRegex(ValueError, "missing or failed"):
             w._native_admission(c, bank, spec, self.supervisor, self.budget)
+
+    def test_event_native_admission_requires_explicit_success_integer_clock_and_all_current_rows(self):
+        tasks = [self.task("prepare") | dict(context=dict(completion_mode="event", positive_controller="fraction_v1"))]
+        bank, spec, _ = self.qualify_bank("event-bank", self.bank, tasks)
+        jobs = self.native_witnesses("event-bank", bank, tasks)
+        c = self.c | dict(bank_job="event-bank", task_list=tasks)
+        self.assertEqual(len(w._native_admission(c, bank, spec, self.supervisor, self.budget)), 3)
+        job = jobs[0]
+        original = w._read(Path(job["output"])/"qualification.json")
+        mutations = [dict(status="HORIZON"), dict(status="PHYSICAL_FAILURE"), dict(success=False),
+            dict(actual_task_duration_s=0.), dict(actual_task_duration_s=12.002), dict(actual_task_duration_s=.503),
+            dict(task_intervals=251.), dict(native_intervals=1502), dict(source_preparation_intervals=1249),
+            dict(actual_counters=dict(native_intervals=1502)), dict(evidence=dict(original["evidence"], task_qualified=False)),
+            dict(evidence=dict(original["evidence"], endpoint_target_reference_feasible=False)),
+            dict(source_preparation=dict(task_qualified=False, task_window_s=1.))]
+        for change in mutations:
+            with self.subTest(change=change):
+                self.rewrite_artifact(job["id"], "qualification.json", lambda r: r.update(original | change))
+                with self.assertRaisesRegex(ValueError, "missing or failed"):
+                    w._native_admission(c, bank, spec, self.supervisor, self.budget)
+        self.rewrite_artifact(job["id"], "qualification.json", lambda r: r.update(original))
+        failed = (bank["starts"][1]["id"], spec["task_ids"][0])
+        self.native_witnesses("event-bank", bank, tasks, failed=failed)
+        with self.assertRaisesRegex(ValueError, "missing or failed"):
+            w._native_admission(c, bank, spec, self.supervisor, self.budget)
+
+    def test_event_prepare_easy_baselines_need_another_nontrivial_start_and_every_positive(self):
+        task = self.task("prepare") | dict(context=dict(completion_mode="event"))
+        _, spec, report = self.qualify_bank("event-easy", self.bank, [task])
+        trials = deepcopy(report["trials"])
+        for row in trials["zero"]["metrics"][:2]:
+            row.update(task_success=True, actual_duration_s=.502, completed_horizon=False)
+        accepted = w._qualification(spec, self.bank, trials)
+        self.assertTrue(accepted["training_gate"])
+        self.assertTrue(accepted["source_evidence"][0]["easy_baseline"])
+        self.assertFalse(accepted["source_evidence"][0]["nontrivial"])
+        bad = deepcopy(trials)
+        bad["positive"]["metrics"][-1]["physical_valid"] = False
+        self.assertFalse(w._qualification(spec, self.bank, bad)["training_gate"])
+        for row in trials["zero"]["metrics"]:
+            row["task_success"] = True
+        self.assertFalse(w._qualification(spec, self.bank, trials)["training_gate"])
+        legacy = self.task("prepare")
+        _, legacy_spec, legacy_report = self.qualify_bank("legacy-easy", self.bank, [legacy])
+        legacy_report["trials"]["zero"]["metrics"][0]["task_success"] = True
+        self.assertFalse(w._qualification(legacy_spec, self.bank, legacy_report["trials"])["training_gate"])
+
+    def test_research_layout_family_skips_only_learned_competence_with_source_receipts(self):
+        tasks = [self.task("unload")]
+        bank, spec, qualification = self.qualify_bank("research-family", self.layout_bank("hand_lateral"), tasks)
+        self.native_witnesses("research-family", bank, tasks)
+        c = self.c | dict(operation="train", mode="gpu_train", updates=1, phase="layout_family",
+            bank_job="research-family", layout_id="hand_lateral", task_list=tasks)
+        self.supervisor.authorization_id = "macro2-research-mode-v1"
+        self.supervisor.rules = dict(schema="research_local_v1")
+        b = backend()
+        b.Env = lambda **kwargs: S(**FakeEnv(**kwargs).__dict__, validate_preparation=Mock())
+        with patch.object(w, "_device", return_value=b), patch.object(w, "_train", side_effect=lambda *a: a[-1]), \
+                patch.object(w, "_competence_gate", side_effect=AssertionError("No Research learned gate")):
+            proof = w._gpu(c, self.budget, self.root, self.supervisor)
+        self.assertEqual(proof["admission"], "phys_only_research")
+        self.assertEqual(proof["qualification_sha256"], w._digest(qualification))
+        self.assertEqual(proof["physical_signature_sha256"], spec["physical_signature_sha256"])
+        self.assertEqual(len(proof["native_witnesses"]), 3)
+        self.supervisor.rules["schema"] = "strict_old_schema"
+        with patch.object(w, "_device", side_effect=AssertionError("No device")), \
+                self.assertRaisesRegex(ValueError, "checkpoint and trace_job"):
+            w._gpu(c, self.budget, self.root, self.supervisor)
 
     def test_native_protocol_fingerprint_includes_native_owner_and_all_common_sources(self):
         sources = w._physical_sources()
