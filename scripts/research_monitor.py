@@ -36,7 +36,12 @@ def _regular(info):
         raise ValueError("Expected an unaliased regular file")
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, durable=False):
+    """Atomic runtime publication; scientific durable artifacts use archive I/O.
+
+    Leases and progress are ephemeral control data. A storage fsync must not
+    block their publication; their final contents are hashed at job closeout.
+    """
     path = Path(path)
     if os.path.lexists(path):
         _regular(path.lstat())
@@ -45,7 +50,8 @@ def atomic_json(path, value):
         with os.fdopen(fd, "w", encoding="ascii") as stream:
             json.dump(value, stream, allow_nan=False, ensure_ascii=True)
             stream.flush()
-            os.fsync(stream.fileno())
+            if durable:
+                os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)

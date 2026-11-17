@@ -37,6 +37,16 @@ class ResearchMonitorTests(unittest.TestCase):
                          rss_bytes=1024, cpu_s=2., threads=3, exe="/usr/bin/sleep",
                          cmdline=["sleep", "60"], cwd=str(monitor.ROOT), token=None, role="member"), **overrides)
 
+    def test_runtime_publication_does_not_wait_for_durable_storage(self):
+        path = self.output / "ephemeral-lease.json"
+        with patch.object(monitor.os, "fsync") as sync:
+            monitor.atomic_json(path, {"sequence": 1})
+            sync.assert_not_called()
+            self.assertEqual(monitor.read_json(path), {"sequence": 1})
+            monitor.atomic_json(path, {"sequence": 2}, durable=True)
+            sync.assert_called_once()
+        self.assertEqual(monitor.read_json(path), {"sequence": 2})
+
     def tree(self, job):
         job["_known"] = {str(job["pid"]): job["process_start"]}
         return dict(id=job["id"], pid=job["pid"], process_start=job["process_start"], boot_id=job["boot_id"],

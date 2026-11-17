@@ -33,3 +33,24 @@ frames. They and decoded transition frames were not included in this initial
 nine-image inspection. The sealed exporter reports remain unchanged, including
 their deliberately default `pixel_visibility_verified=false` flags; this file
 records the subsequent human-visible inspection separately.
+
+## Hand-Unloading Comparison
+
+A second actual export is
+`outputs/macro2-research-mode-v1/9078843faf7a44b88c00a49a7838c30f`, from
+frozen evaluation `66ac39c6d2714f2e8d4b74e594936d8c`.
+
+Image-capable reads inspected all three `*-decoded-mid.png` views, the
+behind-climber decoded initial/last/transition frames, and oblique/side decoded
+last frames. The behind-climber view keeps the opaque wall behind the complete
+climber. Its transition frame shows the positive controller entering unloading;
+the final frame truthfully freezes its successful 6.924 s endpoint while the
+unsuccessful PPO/zero panels continue to their horizon. The labels retain all
+four source contacts; this is unloading preparation, not hand release or target
+acquisition. Oblique/side views expose the positive controller's body/arm pose
+change and the same bilateral self-overlap limitation as the rest export.
+
+Both comparison exports preserve zero, independent positive, and actual PPO
+panels. Neither visual inspection nor the positive controller's success is a
+claim of learned unloading or naturalness. No new decoding or rendering was
+performed after the final genuine supervision-loss hard stop.

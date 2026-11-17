@@ -1,0 +1,55 @@
+{
+  "policy": "research_local_v1",
+  "account": "outputs/macro2-research-mode-v1",
+  "status": "hard_stopped_reliable_supervision_loss",
+  "hard_event": "hard-events/46c48ae9bded4d20bc6bd22a1f456036.json",
+  "charged_runtime_s": 15392.798230247572,
+  "terminal_jobs": {"total": 41, "succeeded": 38, "failed": 3, "open": 0},
+  "historical_pins_verified": 9110,
+  "known_interactions": {
+    "final_result_ppo_and_readiness": 49408,
+    "separate_partial_prepare_completed_metrics": 18048,
+    "ordinary_ppo_excluding_readiness": 67200,
+    "readiness_only": 256,
+    "total_known_completed": 67456,
+    "hand_tasks_only": 66688,
+    "foot_training": 0,
+    "unlogged_interrupted_exposure": null
+  },
+  "known_ppo_and_readiness_optimizer": {"attempted": 740, "accepted": 707, "rejected": 33, "BC_attempts": 0},
+  "hand_unload_frozen_evaluation": {"checkpoint_18": "0/6", "checkpoint_41": "0/6", "checkpoint_41_physical_validity": "6/6"},
+  "prepare_training": {
+    "job": "a787402aff1a4a0e81b2b0ec18209e5b",
+    "new_logged_cycles": 141,
+    "success_events": 445,
+    "failure_events": 106,
+    "independent_frozen_evaluation": null,
+    "seen_training_starts": ["movement_anchor_nominal", "movement_anchor_offset"],
+    "heldout_start_training_snapshots": 0,
+    "blocks": [
+      {"cycles": "0-24", "mean_reward": -0.644621, "successes": 37, "failures": 25, "success_percent": 59.68},
+      {"cycles": "25-49", "mean_reward": -0.391935, "successes": 52, "failures": 20, "success_percent": 72.22},
+      {"cycles": "50-74", "mean_reward": -0.491286, "successes": 56, "failures": 24, "success_percent": 70.0},
+      {"cycles": "75-99", "mean_reward": -0.394037, "successes": 76, "failures": 25, "success_percent": 75.25},
+      {"cycles": "100-124", "mean_reward": 0.560287, "successes": 138, "failures": 7, "success_percent": 95.17},
+      {"cycles": "125-140", "mean_reward": 0.512975, "successes": 86, "failures": 5, "success_percent": 94.51}
+    ]
+  },
+  "latest_partial_checkpoint": {
+    "path": "a787402aff1a4a0e81b2b0ec18209e5b/checkpoint-0000000169",
+    "state_sha256": "8bd589031caecb59c275b4956345184f6cda4f6280a10bba34e3762c0c6ec738",
+    "cumulative_interactions_including_parent": 65024,
+    "new_prepare_interactions_in_checkpoint": 16384,
+    "logged_prepare_interactions_beyond_checkpoint": 1664,
+    "qualified_or_selected_policy": false
+  },
+  "reference_qualification": {
+    "hand_prepare": {"layout": "movement_anchor", "distinct_starts": 3, "Native_positive": "3/3", "GPU_positive": "6/6", "GPU_zero": "0/6"},
+    "foot_unload": {"layout": "asymmetric", "distinct_starts": 1, "Native_positive": "1/1", "GPU_positive_repeats": "6/6", "GPU_zero_repeats": "0/6", "whole_family_qualified": false}
+  },
+  "videos": [
+    {"job": "81015a09b2164ec5a424a326dc7a0ffd", "task": "rest", "views": ["behind_climber", "rear_oblique", "side"], "decoded_images_visually_inspected": true},
+    {"job": "9078843faf7a44b88c00a49a7838c30f", "task": "hand_unload", "views": ["behind_climber", "rear_oblique", "side"], "decoded_images_visually_inspected": true}
+  ],
+  "not_established": ["frozen_prepare_competence", "learned_unloading", "learned_hand_release_or_transfer", "learned_foot_movement", "unseen_layout_generalization", "loaded_medial_lateral_edging", "moving_task_Native_learned_closed_loop", "naturalness"]
+}

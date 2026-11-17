@@ -1,5 +1,12 @@
 # Local Research Mode
 
+Final status: this Research account reached a genuine reliable-supervision-loss
+hard stop during preparation PPO. No further expensive work is permitted under
+it. See [Research Results](macro2-research-results.md) for actual GPU, physics,
+learning, video and preservation evidence. The earlier additive lifecycle review
+does not resolve this separate hard event. The final offline change removing
+runtime-control fsync is prospective, not hardware qualification or a new grant.
+
 `research_local_v1` is an independent 172800-active-second authorization and
 account, not a modification of strict supervision or a reopening of any STOP.
 The canonical entry point is `scripts/research_campaign.py`; authority is
