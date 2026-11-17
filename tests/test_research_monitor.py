@@ -40,7 +40,8 @@ class ResearchMonitorTests(unittest.TestCase):
     def tree(self, job):
         job["_known"] = {str(job["pid"]): job["process_start"]}
         return dict(id=job["id"], pid=job["pid"], process_start=job["process_start"], boot_id=job["boot_id"],
-                    at_clock=self.now, rss_bytes=1024, cpu_s=2., complete=True, processes=[self.record()])
+                    at_clock=self.now, rss_bytes=1024, cpu_s=2., ownership_complete=True, complete=True,
+                    processes=[self.record()])
 
     def run_watch(self, *, gpu=None, memory=None, tree=None, ticks=3, cleanup=True, factory=None, sleeper=None, owner_alive=True):
         monitor.atomic_json(self.owned, self.job)
@@ -215,6 +216,276 @@ class ResearchMonitorTests(unittest.TestCase):
         self.assertTrue(monitor.cleanup(job, timeout_s=2))
         self.assertTrue(all(not monitor.alive(p, start) for p, start in identities.items()))
         self.assertIsNone(unrelated.poll())
+
+    def test_record_metadata_gaps_are_independent_and_zombies_are_not_live(self):
+        for missing in ("exe", "cmdline", "cwd"):
+            with self.subTest(missing=missing):
+                fields = monitor._fields(os.getpid())
+                fields[0], fields[19] = "R", str(100 * monitor.HZ)
+
+                def readlink(path):
+                    if path.endswith("/" + missing):
+                        raise FileNotFoundError(path)
+                    return "/usr/bin/sleep" if path.endswith("/exe") else str(monitor.ROOT)
+
+                reads = [FileNotFoundError("cmdline") if missing == "cmdline" else b"sleep\0", b""]
+                with patch.object(monitor, "_fields", return_value=fields), \
+                     patch.object(monitor.os, "readlink", side_effect=readlink), \
+                     patch.object(monitor.Path, "read_bytes", side_effect=reads), \
+                     patch.object(monitor, "_regular") as regular:
+                    record = monitor._record(900010)
+                    self.assertEqual(record["process_start"], 100.)
+                    self.assertTrue(monitor.alive(900010, 100.))
+                    expected = dict(exe="/usr/bin/sleep", cmdline=["sleep"], cwd=str(monitor.ROOT))
+                    expected[missing] = None
+                    self.assertEqual({k: record[k] for k in expected}, expected)
+                    for state in ("Z", "X"):
+                        fields[0] = state
+                        self.assertIsNone(monitor._record(900010))
+                        self.assertFalse(monitor.alive(900010, 100.))
+                    regular.assert_not_called()  # proc fields do not use JSON inode checks.
+
+    def test_cleanup_empty_targets_ignores_protected_metadata_and_exit_race(self):
+        for role, exits in (("owner", False), ("guardian", False), ("guardian", True)):
+            with self.subTest(role=role, exits_after_collection=exits):
+                job = dict(self.job, owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+                records = {p: self.record(p, pgid=p, sid=p) for p in (10, 11)}
+                pid = 10 if role == "owner" else 11
+
+                def collect(p):
+                    record = records.get(p)
+                    if p == pid and exits and record and record["cwd"] is None:
+                        records.pop(p, None)  # Exit after _record's final live check.
+                    return record
+
+                with patch.object(monitor.Path, "iterdir", side_effect=lambda: [Path(str(p)) for p in records]), \
+                     patch.object(monitor, "_record", side_effect=collect), \
+                     patch.object(monitor, "alive", side_effect=lambda p, start: p in records and start == 100.), \
+                     patch.object(monitor, "snapshot", wraps=monitor.snapshot) as sampled, \
+                     patch.object(monitor, "_signal") as sent, patch.object(monitor.os, "killpg") as group, \
+                     patch.object(monitor.time, "sleep") as slept:
+                    if exits:
+                        monitor.atomic_json(self.owned, job)
+                        forbidden = Mock(side_effect=AssertionError("Worker already exited; queries forbidden"))
+                        self.assertIsNone(monitor.watch(self.owned, self.auth, gpu_query=forbidden, memory_query=forbidden))
+                        forbidden.assert_not_called()
+                        self.assertFalse((self.output / "hard_event.json").exists())
+                        sampled.reset_mock()
+                    records[pid].update(exe=None, cmdline=None, cwd=None)
+                    self.assertTrue(monitor.cleanup(job, timeout_s=10))
+                    self.assertEqual(sampled.call_count, 1)
+                    self.assertEqual(job["_known"], {})
+                    self.assertEqual(job["_aux"], {})
+                    observation = monitor.read_json(self.output / f"cleanup-observation-{os.getpid()}.json")
+                    self.assertTrue(observation["verified"])
+                    self.assertTrue(observation["census"]["ownership_complete"])
+                    self.assertTrue(observation["census"]["complete"])
+                    slept.assert_not_called()
+                    sent.assert_not_called()
+                    group.assert_not_called()
+                    if not exits:
+                        records[pid]["cwd"] = str(monitor.ROOT)
+                    self.assertTrue(monitor.cleanup(job, timeout_s=10))
+
+    def test_cleanup_tracer_exit_during_parent_snapshot_recovers(self):
+        job = dict(self.job, owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+        tracer = self.record(12, ppid=11, pgid=12, sid=12, exe=None, cmdline=None, cwd=None, role="aux")
+        monitor.atomic_json(self.output / "resource.json", dict(self.tree(job), processes=[self.record(), tracer]))
+        records = {p: self.record(p, pgid=p, sid=p) for p in (10, 11)}
+        records[12] = tracer
+
+        def collect(pid):
+            record = records.get(pid)
+            if pid == 12:
+                records.pop(pid, None)  # The tracer exits after being sampled.
+            return record
+
+        with patch.object(monitor.Path, "iterdir", side_effect=lambda: [Path(str(p)) for p in records]), \
+             patch.object(monitor, "_record", side_effect=collect), \
+             patch.object(monitor, "alive", side_effect=lambda pid, start: pid in records and start == 100.), \
+             patch.object(monitor, "_signal") as sent, patch.object(monitor.os, "killpg") as group, \
+             patch.object(monitor.time, "sleep") as slept:
+            self.assertTrue(monitor.cleanup(job))
+            sent.assert_called_once_with(12, 100., signal.SIGTERM)
+            group.assert_not_called()
+            slept.assert_called_once()
+            self.assertEqual(job["_known"], {})
+            self.assertEqual(job["_aux"], {})
+
+    def test_cleanup_missing_live_owned_identity_is_not_an_empty_tree_proof(self):
+        def sleep(seconds):
+            self.now += seconds
+
+        for role in ("member", "aux"):
+            for state in ("live_unreadable", "zombie", "exited", "pid_reused"):
+                with self.subTest(role=role, state=state):
+                    self.now = 100.
+                    job = dict(self.job, owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+                    saved = self.record(12, ppid=1, sid=12, pgid=12, role=role)
+                    monitor.atomic_json(self.output / "resource.json", dict(self.tree(job), processes=[saved]))
+                    records = {p: self.record(p, pgid=p, sid=p) for p in (10, 11)}
+                    if state == "pid_reused":
+                        records[12] = dict(saved, process_start=101.)
+
+                    def alive(pid, start):
+                        return (pid in records and start == records[pid]["process_start"]) or (
+                            pid == 12 and start == 100. and state == "live_unreadable")
+
+                    with patch.object(monitor.Path, "iterdir", return_value=[Path(str(p)) for p in records]), \
+                         patch.object(monitor, "_record", side_effect=records.get), \
+                         patch.object(monitor, "alive", side_effect=alive), \
+                         patch.object(monitor, "clock", side_effect=lambda: self.now), \
+                         patch.object(monitor.time, "sleep", side_effect=sleep) as slept, \
+                         patch.object(monitor, "_signal") as sent, patch.object(monitor.os, "killpg") as group:
+                        self.assertEqual(monitor.cleanup(job, timeout_s=.2), state != "live_unreadable")
+                        known = job["_known" if role == "member" else "_aux"]
+                        self.assertEqual(known, {"12": 100.} if state == "live_unreadable" else {})
+                        observation = monitor.read_json(self.output / f"cleanup-observation-{os.getpid()}.json")
+                        self.assertEqual(observation["verified"], state != "live_unreadable")
+                        self.assertEqual(observation["census"]["ownership_complete"], state != "live_unreadable")
+                        if state == "live_unreadable":
+                            self.assertGreater(slept.call_count, 0)
+                            self.assertAlmostEqual(self.now, 100.2)
+                            self.assertIn("unresolved", observation["reason"])
+                        else:
+                            slept.assert_not_called()
+                        sent.assert_not_called()
+                        group.assert_not_called()
+
+    def test_cleanup_retries_missing_identities_until_known_group_and_aux_are_gone(self):
+        job = dict(self.job, owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+        member = self.record(900002, ppid=1)
+        auxiliary = self.record(12, ppid=1, pgid=12, sid=12, role="aux")
+        monitor.atomic_json(self.output / "resource.json",
+                            dict(self.tree(job), processes=[self.record(), member, auxiliary]))
+        records = {p: self.record(p, pgid=p, sid=p) for p in (10, 11)}
+        live = {p: 100. for p in (10, 11, 12, 900002)}
+        rounds = 0
+
+        def sleep(seconds):
+            nonlocal rounds
+            self.now += seconds
+            rounds += 1
+            if rounds == 1:
+                records.update({900002: member, 12: auxiliary, 900003: self.record(900003, ppid=1)})
+                live[900003] = 100.
+
+        def stop(pid, start, sig):
+            self.assertEqual(start, 100.)
+            records.pop(pid, None)
+            live.pop(pid, None)
+
+        with patch.object(monitor.Path, "iterdir", side_effect=lambda: [Path(str(p)) for p in records]), \
+             patch.object(monitor, "_record", side_effect=records.get), \
+             patch.object(monitor, "alive", side_effect=lambda pid, start: live.get(pid) == start), \
+             patch.object(monitor, "clock", side_effect=lambda: self.now), \
+             patch.object(monitor.time, "sleep", side_effect=sleep), \
+             patch.object(monitor, "_signal", side_effect=stop) as sent, \
+             patch.object(monitor.os, "killpg") as group:
+            self.assertTrue(monitor.cleanup(job, timeout_s=1))
+        self.assertGreaterEqual(rounds, 2)
+        self.assertEqual({call.args[0] for call in sent.call_args_list}, {12, 900002, 900003})
+        self.assertEqual(group.call_count, 1)
+        self.assertEqual(group.call_args.args[0], job["pid"])
+        self.assertEqual(job["_known"], {})
+        self.assertEqual(job["_aux"], {})
+        observation = monitor.read_json(self.output / f"cleanup-observation-{os.getpid()}.json")
+        self.assertTrue(observation["verified"])
+        self.assertTrue(observation["census"]["ownership_complete"])
+        self.assertEqual({r["role"] for r in observation["census"]["processes"]}, {"owner", "guardian"})
+
+    def test_snapshot_live_member_metadata_gap_keeps_ownership_not_sample_completeness(self):
+        records = {900001: self.record(exe=None, cmdline=None, cwd=None)}
+        job = dict(self.job, owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+        with patch.object(monitor.Path, "iterdir", return_value=[Path("900001")]), \
+             patch.object(monitor, "_record", side_effect=records.get), \
+             patch.object(monitor, "alive", side_effect=lambda pid, start: pid == 900001 and start == 100.):
+            tree = monitor.snapshot(job)
+        self.assertTrue(tree["ownership_complete"])
+        self.assertFalse(tree["complete"])
+        self.assertEqual(tree["rss_bytes"], 1024)
+        self.assertEqual(job["_known"], {"900001": 100.})
+
+    def test_watch_worker_exit_with_protected_metadata_gaps_is_normal(self):
+        self.job.update(owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+        monitor.atomic_json(self.owned, self.job)
+        records = {p: self.record(p, pgid=p, sid=p) for p in (10, 11)}
+        for record in records.values():
+            record.update(exe=None, cmdline=None, cwd=None)
+        forbidden = Mock(side_effect=AssertionError("No GPU, memory query, tracing or signals expected"))
+        with patch.object(monitor.Path, "iterdir", return_value=[Path(str(p)) for p in records]), \
+             patch.object(monitor, "_record", side_effect=records.get), \
+             patch.object(monitor, "alive", side_effect=lambda pid, start: pid in records and start == 100.), \
+             patch.object(monitor, "query_gpu", forbidden), patch.object(monitor.subprocess, "Popen", forbidden), \
+             patch.object(monitor, "_signal", forbidden), patch.object(monitor.os, "killpg", forbidden):
+            event = monitor.watch(self.owned, self.auth, gpu_query=forbidden, memory_query=forbidden)
+        forbidden.assert_not_called()
+        self.assertIsNone(event)
+        self.assertFalse((self.output / "hard_event.json").exists())
+        self.assertFalse((self.output / "job_event.json").exists())
+        self.assertTrue(monitor.read_json(self.output / f"cleanup-observation-{os.getpid()}.json")["verified"])
+        self.assertFalse((self.output / "resource.json").exists())
+
+    def test_real_cpu_worker_zombie_guardian_exit_and_final_parent_census(self):
+        def reap(process):
+            (self.output / "stop-monitor").touch()
+            if process.stdin and not process.stdin.closed:
+                process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+        worker = subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            env={**os.environ, monitor.TOKEN: "cpu-teardown-" + self.output.name, "CUDA_VISIBLE_DEVICES": ""})
+        self.addCleanup(reap, worker)
+        start = monitor.process_start(worker.pid)
+        job = dict(self.job, id="cpu-teardown-" + self.output.name, pid=worker.pid,
+                   process_start=start, started_clock=start)
+        job.pop("guardian_pid")
+        job.pop("guardian_start")
+        monitor.atomic_json(self.owned, job)
+        monitor.atomic_json(self.auth, self.rules)
+        code = (
+            "import sys,time\n"
+            "from scripts import research_monitor as m\n"
+            "def forbidden(*a,**kw): raise AssertionError('Real tools/GPU forbidden')\n"
+            "m.query_gpu = m.subprocess.Popen = forbidden\n"
+            "event=m.watch(sys.argv[1],sys.argv[2],\n"
+            " gpu_query=lambda job:dict(devices=[dict(used_bytes=0,total_bytes=8*m.GIB,\n"
+            " free_bytes=8*m.GIB,temperature_c=40,ecc_uncorrected=[None,0])]),\n"
+            " memory_query=lambda:dict(available_bytes=16*m.GIB),\n"
+            " sleep=lambda seconds:time.sleep(min(.01,seconds)))\n"
+            "raise SystemExit(event is not None)\n")
+        guardian = subprocess.Popen([sys.executable, "-B", "-c", code, str(self.owned), str(self.auth)],
+            cwd=monitor.ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+            env={k: v for k, v in os.environ.items() if k != monitor.TOKEN})
+        self.addCleanup(guardian.stderr.close)
+        self.addCleanup(reap, guardian)
+        job.update(guardian_pid=guardian.pid, guardian_start=monitor.process_start(guardian.pid))
+        deadline = time.monotonic() + 5
+        while not (self.output / "resource.json").exists():
+            self.assertIsNone(guardian.poll(), "CPU guardian exited before its first fake-resource sample")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        lease = monitor.read_json(self.output / "resource.json")
+        self.assertTrue(lease["guardian_ready"] and lease["ownership_complete"])
+        worker.stdin.close()
+        _, stderr = guardian.communicate(timeout=5)
+        self.assertEqual(guardian.returncode, 0, stderr.decode(errors="replace"))
+        self.assertEqual(monitor._fields(worker.pid)[0], "Z")
+        self.assertFalse(monitor.alive(worker.pid, start))
+        self.assertEqual(worker.wait(timeout=2), 0)
+        self.assertTrue(monitor.cleanup(job, timeout_s=2))
+        self.assertEqual(job["_known"], {})
+        self.assertEqual(job["_aux"], {})
+        for pid in (guardian.pid, os.getpid()):
+            observation = monitor.read_json(self.output / f"cleanup-observation-{pid}.json")
+            self.assertTrue(observation["verified"])
+            self.assertFalse(any(r["role"] in ("member", "aux") for r in observation["census"]["processes"]))
+        self.assertFalse((self.output / "hard_event.json").exists())
 
     def test_watch_ready_complete_lease_novel_commands_spikes_and_optional_nvml(self):
         self.rules["gpu_monitor"] = {"gpu_uuid": "CPU-ONLY-PIN"}

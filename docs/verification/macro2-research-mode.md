@@ -63,3 +63,43 @@ hand/foot feasibility and learning, rather than extended rest-only optimization.
 The implementation reuses pure configuration/quota functions, archive helpers
 and the metered Native integration fence. It does not subclass any historical
 Supervisor or reuse the strict process-admission, lifecycle or failure policy.
+
+## Research Incident Review
+
+Current Research job `273db2cae43640d586d2059076b73fae` completed its Native
+task and returned zero, but a cleanup-verification false-negative generated a
+STOP. A CPU reproduction exposed the conflation of disappearing protected
+guardian metadata with worker containment. The original failing census was not
+logged, so its exact internal cause remains unresolved. Subsequent containment
+checks found no surviving owned processes; complete immutable results and all
+recorded resource samples remained valid, with no worker/guardian hard event.
+
+An append-only `cleanup-incident-review.json` adjudicates this current Research
+lifecycle incident as recoverable under the granted research policy. The
+original STOP, failed terminal receipt, and conservative 900-second charge remain
+byte-for-byte unchanged. It is not a historical-account halt-clear API. The
+exception requires a normal zero exit, matching sealed artifacts/counters,
+bounded sampled resources, no recorded hard event, and a fresh empty owned
+census. Subsequent genuine hard events are independently sticky. Cleanup now
+distinguishes ownership from diagnostic metadata and verifies after guardian
+shutdown; targeted CPU and repeated actual Native tests passed.
+
+## Scientific Curriculum
+
+Explicit event-completed prepare/unload/release tasks finish only after their
+unchanged simultaneous physical goal window. This is not retroactive promotion
+of older fixed-horizon failures. New event rewards/profile contracts distinguish
+the new experiment, while contact, force, friction, torque, ROM and stability
+gates remain unchanged.
+
+Research PPO supports H16/H32/H64 using the actual configured horizon for every
+rollout and charge; strict H64 behavior and the quota V1 formula remain unchanged.
+Shorter rollouts test more frequent optimizer feedback without pretending to
+increase executed interactions.
+
+`research_nominal` is an explicitly restricted source curriculum. Its fresh bank
+contains the exact parent nominal pose only, with sealed parent lineage and
+unaltered excluded entries/digests. It needs fresh Native/GPU qualification and
+does not qualify the original whole family. Six evaluation worlds are six
+repeats of one pose, not six independent starts; restricted evidence cannot
+establish whole-family selection/test competence.

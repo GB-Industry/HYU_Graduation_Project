@@ -90,12 +90,13 @@ def _record(pid):
                       rss_bytes=max(0, int(fields[21])) * os.sysconf("SC_PAGE_SIZE"),
                       cpu_s=(int(fields[11]) + int(fields[12])) / HZ,
                       threads=int(fields[17]), exe=None, cmdline=None, cwd=None, token=None)
-        try:
-            record.update(exe=os.readlink(f"/proc/{pid}/exe"),
-                          cmdline=Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").rstrip("\0").split("\0"),
-                          cwd=os.readlink(f"/proc/{pid}/cwd"))
-        except OSError:
-            pass
+        for key, query in (("exe", lambda: os.readlink(f"/proc/{pid}/exe")),
+                ("cmdline", lambda: Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").rstrip("\0").split("\0")),
+                ("cwd", lambda: os.readlink(f"/proc/{pid}/cwd"))):
+            try:
+                record[key] = query()
+            except OSError:
+                pass
         try:
             environment = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
             record["token"] = next((v[len(TOKEN) + 1:].decode(errors="replace")
@@ -151,11 +152,13 @@ def snapshot(job) -> dict:
                    **{str(p): records[p]["process_start"] for p in auxiliary}}
     selected = [dict(records[p], role=protected.get(p, "member" if p in members else "aux"))
                 for p in sorted(members | auxiliary | protected.keys())]
+    ownership_complete = not missing and all(p in records or not alive(p, start) for p, start in expected)
     return dict(id=job["id"], pid=job["pid"], process_start=job["process_start"], boot_id=job["boot_id"],
                 at_clock=clock(), processes=selected, rss_bytes=sum(r["rss_bytes"] for r in selected),
                 cpu_s=sum(r["cpu_s"] for r in selected),
-                complete=not missing and all(p in records or not alive(p, start) for p, start in expected)
-                and all(r["exe"] and r["cmdline"] and r["cwd"] for r in selected))
+                ownership_complete=ownership_complete,
+                complete=ownership_complete and all(r["role"] in ("owner", "guardian") or
+                    (r["exe"] and r["cmdline"] and r["cwd"]) for r in selected))
 
 
 def provenance(record, job):
@@ -226,8 +229,13 @@ def cleanup(job, timeout_s=10) -> bool:
         while True:
             tree = snapshot(job)  # Preserve reparented group identities BEFORE killpg.
             targets = [r for r in tree["processes"] if r["role"] in ("member", "aux") and r["pid"] != os.getpid()]
-            if not targets:
-                return tree["complete"]
+            if not targets and tree.get("ownership_complete", tree["complete"]):
+                try:
+                    atomic_json(Path(job["output"]) / ("cleanup-observation-" + str(os.getpid()) + ".json"),
+                        dict(verified=True, at_clock=clock(), census=tree))
+                except OSError:
+                    pass  # Diagnostic I/O is not evidence of surviving compute.
+                return True
             sig = signal.SIGTERM if first else signal.SIGKILL
             group = [r for r in targets if r["sid"] == r["pgid"] == job["pid"]]
             if group and job["pid"] != os.getpgrp() and not any(
@@ -240,6 +248,8 @@ def cleanup(job, timeout_s=10) -> bool:
             for r in targets:
                 _signal(r["pid"], r["process_start"], sig)
             if clock() >= end:
+                atomic_json(Path(job["output"]) / ("cleanup-observation-" + str(os.getpid()) + ".json"),
+                    dict(verified=False, at_clock=clock(), reason="Owned census unresolved after cleanup window", census=tree))
                 return False
             time.sleep(min(.1, max(0, end - clock())))
             first = False

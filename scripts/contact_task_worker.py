@@ -84,6 +84,12 @@ def _own_jobs(supervisor):
     return status["jobs"]
 
 
+def _research_authority(supervisor):
+    return (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v1"
+        and getattr(supervisor, "worker_module", None) == "scripts.contact_task_worker"
+        and getattr(supervisor, "rules", {}).get("schema") == "research_local_v1")
+
+
 @cache
 def _pure():
     # Never execute boulder_v1.__init__ for pre-device contract validation.
@@ -201,6 +207,11 @@ def load_bank(c, supervisor, *, validated=False):
     name = "validated-bank.json" if is_validation or is_edge_validation else "bank.json"
     _producer(supervisor, job["id"], (job["config"]["mode"],), (name,))
     bank = _read(Path(job["output"])/name)
+    if "research_scope" in bank:
+        from scripts.research_campaign import authenticate_nominal
+        authenticate_nominal(c, bank, job, supervisor)
+    elif c.get("phase") == "research_nominal" or job["config"].get("phase") == "research_nominal":
+        raise ValueError("research_nominal requires its authenticated restricted bank")
     _bank_identity(bank, c)
     if ("edge_probe" in bank) != (job["config"].get("operation") in ("edge_author", "edge_gpu")):
         raise ValueError("Edge/reference producer scope mismatch")
@@ -239,10 +250,13 @@ def _backend_contract():
 def _physical_signature(bank):
     # Native and GPU use different interpreters. Pin shared source/locks here;
     # installed package versions belong to the NN execution contract instead.
+    # Bind restricted Native receipts without changing the reusable NN contract.
+    scope = dict(scope_digest=_digest(bank["research_scope"]),
+        research_source_sha256=_sha(ROOT/"scripts/research_campaign.py")) if "research_scope" in bank else {}
     return _digest(dict(model_xml_sha256=bank["model_xml_sha256"], profile=bank["physical_parameters"],
         controller=bank["controller"], edge_probe=bank.get("edge_probe"),
         clocks=[HORIZON, INNER_DT, PHYSICS_DT, POLICY_DT], contact_policy=CONTACT_POLICY,
-        sources=_physical_sources()))
+        sources=_physical_sources(), **scope))
 
 
 def _spec(c, bank):
@@ -285,6 +299,8 @@ def _spec(c, bank):
         source_sha256=_digest({key: bank[key] for key in
             ("layout", "fixture_metadata", "physical_parameters", "controller", "starts")}),
         start_ids=[s["id"] for s in bank["starts"]])
+    if "research_scope" in bank:
+        spec.update(scope_digest=_digest(bank["research_scope"]), research_scope=deepcopy(bank["research_scope"]))
     return tasks, spec
 
 
@@ -300,19 +316,27 @@ def _headroom(budget, reserve=360.):
     return budget.job["runtime_cap_s"]-elapsed > reserve
 
 
-def _preflight(c, bank, budget):
+def _preflight(c, bank, budget, research=False):
     _request_guard(c)
     tasks, spec = _spec(c, bank)
     operation = c["operation"]
     if "edge_probe" in bank:
         raise ValueError("Edge-only banks cannot qualify tasks or train/evaluate an NN; use edge_gpu")
-    if len(bank["starts"]) != 3 or {s["family"] for s in bank["starts"]} != {"nominal", "offset", "heldout"}:
+    scoped = "research_scope" in bank
+    if scoped:
+        if (research is not True or c.get("phase") != "research_nominal"
+                or not _research_authority(getattr(budget, "supervisor", None))
+                or _digest(bank) != _digest(load_bank(c, budget.supervisor))):
+            raise ValueError("Require authenticated Research nominal scope")
+    elif c.get("phase") == "research_nominal" or len(bank["starts"]) != 3 or {s["family"] for s in bank["starts"]} != {"nominal", "offset", "heldout"}:
         raise ValueError("Require all three requested authored source starts; incomplete banks are not filtered into qualification")
     if c["controller"] == "motor_rates" and operation in ("validate", "evaluate"):
         raise NotImplementedError("Independent 26-motor positive comparator is not implemented; no fabricated positive")
     if operation == "train":
         definition = next(row for row in _pure().layout.contract()["layouts"] if row["id"] == bank["layout"]["id"])
         phase = c.get("phase", "anchor")
+        if scoped:
+            phase = "anchor"
         if bank["layout"]["partition"] != "train" or phase not in ("anchor", "layout_family"):
             raise ValueError("Training requires a registered train partition and anchor/layout_family phase; validation/test never train")
         initial = {"movement_anchor": ("B_hand", set(_pure().task.LIMBS[:2])),
@@ -334,10 +358,12 @@ def _preflight(c, bank, budget):
                     and task["moving_limb"] in family.get("moving_limbs", []) for family in _pure().layout.contract()["tasks"])
             if not allowed:
                 raise ValueError("Requested limb category is not registered for this layout/initial category")
-        if (c["updates"] < 1 or c["horizon"] != 64 or c.get("policy_lr", .0002) != .0002
+        if (c["updates"] < 1 or c["horizon"] not in ((16, 32, 64) if research else (64,)) or c.get("policy_lr", .0002) != .0002
                 or not any(s["split"] == "train" for s in bank["starts"])):
-            raise ValueError("Teacher-free PPO requires train sources, H64, positive cycles and LR=.0002")
+            raise ValueError("Teacher-free PPO requires train sources, H64 (Research H16/32/64), positive cycles and LR=.0002")
         return tasks, spec, [tasks]
+    if scoped and c["nworld"] != 6:
+        raise ValueError("Restricted qualification/evaluation requires six repeats of the one nominal start")
     if c["nworld"] not in (6, 8) or 2*len(bank["starts"]) > c["nworld"] or c["decisions"] < STEPS:
         raise ValueError("Qualification/evaluation needs 6/8 worlds, indexed source pairs covering every start and >=600 inner steps")
     catalog = spec["tasks"]
@@ -648,7 +674,8 @@ def _native_admission(c, bank, spec, supervisor, budget):
         witnesses[key].append(dict(job=producer["id"], start_id=key[0], task_id=key[1], qualified=bool(qualified),
             qualification_sha256=producer["details"]["files"]["qualification.json"],
             native_source_proof=dict(physical_signature_sha256=spec["physical_signature_sha256"],
-                sources={name: producer["sources"][name] for name in current_sources})))
+                sources={name: producer["sources"][name] for name in current_sources},
+                **({"scope_digest": spec["scope_digest"]} if "scope_digest" in spec else {}))))
     missing = [key for key, rows in witnesses.items() if not rows or not all(row["qualified"] for row in rows)]
     if missing:
         raise ValueError("Training requires matched Native AND GPU qualification (12s horizon or explicit event) for every requested source/task; missing or failed: "+str(missing))
@@ -839,6 +866,8 @@ def select(c, budget, output, supervisor):
         raise ValueError("POLICY_SELECTED is write-once")
     bank = load_bank(c, supervisor, validated=True)
     _, spec = _spec(c, bank)
+    if "research_scope" in bank:
+        raise ValueError("Restricted nominal curriculum cannot establish whole-family selection/test competence")
     if bank["layout"]["partition"] != "train" or "edge_probe" in bank:
         raise ValueError("Selection scope must come from qualified train geometry, never test/edge probes")
     _admission(c, bank, supervisor, spec)
@@ -853,7 +882,7 @@ def select(c, budget, output, supervisor):
     for geometry in competence["seen_geometry_ids"]:
         proved = False
         for entry in history:
-            if entry["binding"]["layout_geometry_id"] != geometry:
+            if entry["binding"]["layout_geometry_id"] != geometry or "research_scope" in entry["binding"]:
                 continue
             budget.check()
             producer = _producer(supervisor, entry["bank_job"], ("gpu_validate",))
@@ -1030,6 +1059,8 @@ def _qualification(spec, bank, trials):
                     ("layout_geometry_id", "physical_signature_sha256", "model_xml_sha256"))
                 and isinstance(z["match_signature"].get("start_state_sha256"), str)
                 and len(z["match_signature"]["start_state_sha256"]) == 64 for z, p in zip(zero, positive))
+            if "research_scope" in spec:
+                matched = matched and len(zero) == 6 and {row["world"] for row in zero} == set(range(6))
             source = bool(positive) and all(row.get("source_preparation_valid") is True for row in (*zero, *positive))
             acquired = bool(positive) and all(row.get("physical_valid") is True and row.get("task_success") is True
                 and row.get("both_epochs_support_valid") is True and not row.get("operational_abort", True)
@@ -1060,13 +1091,14 @@ def _qualification(spec, bank, trials):
     return dict(schema="contact_task_qualification_v1", binding=deepcopy(spec), trials=trials,
         source_evidence=evidence, training_gate=gate, physical_qualified=gate,
         status="TASK_QUALIFIED" if gate else "UNQUALIFIED", stage3_qualified=False,
-        quality_scope="matched_success_only_physical_integrals_no_naturalness_score")
+        quality_scope="matched_success_only_physical_integrals_no_naturalness_score",
+        **({"research_scope": spec["research_scope"], "whole_family_qualified": False} if "research_scope" in spec else {}))
 
 
 class _TrainingCarrier:
     """26-wide learner carrier; one RL transition holds the actor for .2 seconds.
 
-    The frozen training quota counts actual RL transitions (N*H64), not the ten
+    The frozen training quota counts actual RL transitions (N*H), not the ten
     motor intervals within each transition. Evaluation meters those separately.
     """
     action_size = 26
@@ -1110,7 +1142,7 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
         layout_family_admission=deepcopy(competence)))
     history["jobs"] = list(dict.fromkeys([*history["jobs"], budget.job["id"]]))
     rollout = _TrainingCarrier(b, env)
-    kernels = b.g.training_kernels(rollout, 64, cfg)
+    kernels = b.g.training_kernels(rollout, c["horizon"], cfg)
     state, completed, attempted, last, reason = env.reset(), 0, 0, 0., None
     def save():
         _phase(budget, "run")
@@ -1123,12 +1155,12 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
         for cycle in range(c["updates"]):
             if not _headroom(budget, 360.+max(60., 2.5*last)):
                 break
-            amount = c["nworld"]*64
+            amount = c["nworld"]*c["horizon"]
             _quota_room(budget, amount)
             _quota_room(budget, 4, "optimizer_updates")
             budget.charge("policy_decisions", amount)
             before = time.monotonic()
-            next_state, proposal, metric = b.g.train(rollout, state, updates=1, horizon=64,
+            next_state, proposal, metric = b.g.train(rollout, state, updates=1, horizon=c["horizon"],
                 budget=budget, learner=learner, config=cfg, kernels=kernels)
             b.jax.block_until_ready(proposal)
             if cycle == 0:
@@ -1153,11 +1185,12 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
         "PLANNED_CYCLES_COMPLETED" if completed == c["updates"] else "COOPERATIVE_STOP",
         reason=reason, final_checkpoint=save(), completed_updates=completed,
         scientific_training_completed=not reason and completed == c["updates"],
-        RL_transitions=attempted*c["nworld"]*64, teacher_targets=False, imitation=False,
+        RL_transitions=attempted*c["nworld"]*c["horizon"], teacher_targets=False, imitation=False,
         BC_attempts=0, physical_policy_qualification=False, stage3_qualified=False,
         contracts=contract, actual_resources=deepcopy(budget.actual),
         curriculum_scope="requested_categories_on_physically_qualified_fixed_layouts_only",
-        trained_geometry_ids=history["trained_geometry_ids"], stage2_complete=False)
+        trained_geometry_ids=history["trained_geometry_ids"], stage2_complete=False,
+        **({"research_scope": spec["research_scope"]} if "research_scope" in spec else {}))
 
 
 def _save_traces(output, traces):
@@ -1238,7 +1271,8 @@ def _gpu(c, budget, output, supervisor):
     if c.get("horizon_s", HORIZON) != HORIZON:
         raise ValueError("GPU task evaluation/training uses the exact 12s environment contract")
     bank = load_bank(c, supervisor, validated=c["operation"] != "validate")
-    tasks, spec, batches = _preflight(c, bank, budget)
+    research = _research_authority(supervisor)
+    tasks, spec, batches = _preflight(c, bank, budget, research=research)
     qualification = None if c["operation"] == "validate" else _admission(c, bank, supervisor, spec)
     checkpoint = _checkpoint(c, supervisor)
     _policy_guard(c, bank, spec, checkpoint, supervisor)
@@ -1246,8 +1280,7 @@ def _gpu(c, budget, output, supervisor):
     if c["operation"] == "train":
         native_witnesses = _native_admission(c, bank, spec, supervisor, budget)
         if c.get("phase", "anchor") == "layout_family":
-            if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v1"
-                    and getattr(supervisor, "rules", {}).get("schema") == "research_local_v1"):
+            if research:
                 competence = dict(admission="phys_only_research", bank_job=c["bank_job"],
                     qualification_sha256=_digest(qualification), physical_signature_sha256=spec["physical_signature_sha256"],
                     native_witnesses=deepcopy(native_witnesses), learned_competence_required=False)
@@ -1391,6 +1424,8 @@ def _gpu(c, budget, output, supervisor):
         frozen_checkpoint=dict(job=c["checkpoint_job"], artifact=c["checkpoint"], sha256=checkpoint[1]["state_sha256"]),
         prior_comparison=prior["comparison"],
         quality_scope="matched_success_only_physical_integrals_no_naturalness_score")
+    if "research_scope" in spec:
+        report.update(research_scope=spec["research_scope"], scope_digest=spec["scope_digest"], whole_family_qualified=False)
     trace_output.update({f"batch_{index}_{arm}_{name}": value for index, (_, _, traces) in enumerate(recorded)
         for arm, trace in traces.items() for name, value in trace.items()})
     _save_traces(output, trace_output)
@@ -1398,8 +1433,7 @@ def _gpu(c, budget, output, supervisor):
     return report
 
 
-def run(c, budget, output, supervisor):
-    """Host hook. STOP, deadlines and ownership errors always propagate."""
+def _run_guard(c, budget, output, supervisor):
     budget.check()
     _request_guard(c)
     from scripts.contact_task_campaign import OPERATIONS, QUOTA_CONTRACT, QUOTA_VERSION
@@ -1419,16 +1453,25 @@ def run(c, budget, output, supervisor):
     if operation in ("legacy_probe", "import", "legacy_video"):
         if c.get("task_list") is not None:
             raise ValueError("Legacy comparisons/recording imports require absent contact tasks; no 459/718-to-636 conversion")
-        budget.check()
-        module = importlib.import_module("scripts.contact_task_legacy")
-        name = {"legacy_probe": "run", "import": "import_recording", "legacy_video": "legacy_video"}[operation]
-        return getattr(module, name)(c, budget, output, supervisor)
+        return operation
     if c.get("variant", 0) != 0 or c.get("action_scale", 1.) != 1. or c.get("reward_variant", "rest") != "rest":
         raise ValueError("No legacy variants, actuator scaling or reward substitution")
     if c.get("model_variant", "goal_relative") != "goal_relative":
         raise ValueError("Contact tasks never select legacy model/observation variants")
     if c.get("repeats", 1) != 1:
         raise ValueError("Contact task repeats are not implemented or quota multipliers")
+    return operation
+
+
+def run(c, budget, output, supervisor):
+    """Host hook. STOP, deadlines and ownership errors always propagate."""
+    output = Path(output)
+    operation = _run_guard(c, budget, output, supervisor)
+    if operation in ("legacy_probe", "import", "legacy_video"):
+        budget.check()
+        module = importlib.import_module("scripts.contact_task_legacy")
+        name = {"legacy_probe": "run", "import": "import_recording", "legacy_video": "legacy_video"}[operation]
+        return getattr(module, name)(c, budget, output, supervisor)
     if operation == "monitor_probe":
         duration = min(15., max(0., budget.job["runtime_cap_s"]-5.5-
             (time.clock_gettime(time.CLOCK_BOOTTIME)-budget._started_clock)))
@@ -1439,6 +1482,8 @@ def run(c, budget, output, supervisor):
         return dict(complete=True, status="MONITOR_PROBE", duration_cap_s=15., optimizer_updates=0, physics_steps=0)
     if operation == "author":
         budget.check()
+        if c.get("phase") == "research_nominal":
+            raise ValueError("Restricted author derivation requires the Research dispatcher, never pose optimization")
         from boulder_v1.contact_task_layout import author_bank
         bank = author_bank(c, budget)
         _bank_identity(bank, c)

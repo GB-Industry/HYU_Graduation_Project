@@ -81,6 +81,7 @@ class Supervisor:
         self._normalizer = object.__new__(contract.Supervisor)
         self._normalizer.rules = self.rules
         self._history_cache = {}
+        self._review_cache = None
 
     @contextmanager
     def db(self):
@@ -117,7 +118,7 @@ class Supervisor:
         with self.db() as db:
             rows = db.execute("SELECT payload FROM jobs ORDER BY rowid").fetchall()
         jobs = [json.loads(row[0]) for row in rows]
-        reason = monitor.read_json(self.directory / "STOP.json")["reason"] if (self.directory / "STOP.json").exists() else None
+        reason = self.halt_reason()
         charged = sum(j.get("charged_runtime_s", 0.) for j in jobs)
         reserved = sum(j["runtime_cap_s"] for j in jobs if j["state"] not in FINAL)
         return dict(jobs=jobs, halt_reason=reason, charged_runtime_s=charged,
@@ -125,13 +126,107 @@ class Supervisor:
 
     def record_hard_stop(self, identity, error):
         path = self.directory / "STOP.json"
+        if path.exists() and self.halt_reason() is None:
+            events = self.directory / "hard-events"
+            events.mkdir(exist_ok=True)
+            path = events / (uuid.uuid4().hex + ".json")
         if not path.exists():
             archive.write_json(path, dict(schema="research_hard_stop_v1", job=identity,
                 reason=str(error), at_utc=time.time()), readonly=True)
 
+    def halt_reason(self):
+        """Genuine hard events stay sticky; one reviewed lifecycle defect is additive.
+
+        This is not a historical-account recovery API. The original incident,
+        failed receipt and conservative charge are never rewritten or reused.
+        """
+        events = sorted((self.directory / "hard-events").glob("*.json"))
+        if events:
+            return monitor.read_json(events[0])["reason"]
+        stop = self.directory / "STOP.json"
+        if not stop.exists():
+            return None
+        original = monitor.read_json(stop)
+        review_path = self.directory / "cleanup-incident-review.json"
+        if not review_path.exists():
+            return original["reason"]
+        stamp = (sha(stop), sha(review_path))
+        if self._review_cache == stamp:
+            return None
+        review = monitor.read_json(review_path)
+        job = self.get(original["job"])
+        directory = Path(job["output"])
+        # A resource/worker-integrity event, nonzero exit, changed receipt, or
+        # unresolved owned lifetime can never use this ordinary-defect path.
+        valid = (original["reason"] == "Job failed; owned-process cleanup could not be verified"
+            and review.get("classification") == "recoverable_supervisor_verification_defect"
+            and review.get("incident_sha256") == stamp[0] and review.get("authorization_sha256") == self._authorization_sha256
+            and review.get("job") == job["id"] and job["details"].get("returncode") == 0
+            and job["state"] == "failed" and job["charged_runtime_s"] == review.get("unchanged_charged_runtime_s")
+            and not (directory / "hard_event.json").exists()
+            and sha(directory / "supervisor.json") == review.get("terminal_receipt_sha256")
+            and sha(directory / "result.json") == review.get("result_sha256") == job["details"]["files"].get("result.json"))
+        result = monitor.read_json(directory / "result.json")
+        valid &= result.get("complete") is True and result.get("actual_resources") == job.get("actual_resources")
+        peaks = monitor.read_json(directory / "resource-peaks.json")
+        valid &= (peaks["rss_bytes"] <= self.rules["aggregate_cpu_tree_rss_bytes"]
+            and peaks["device_used_bytes"] <= self.rules["gpu_vram_bytes"]
+            and peaks["temperature_c"] < self.rules["max_gpu_temperature_c"]
+            and peaks["minimum_available_bytes"] >= self.rules["system_available_reserve_bytes"])
+        for name, digest in job["details"]["files"].items():
+            valid &= sha(directory / name) == digest
+        lease = monitor.read_json(directory / "resource.json")
+        job["_known"] = {str(r["pid"]): r["process_start"] for r in lease["processes"] if r["role"] == "member"}
+        job["_aux"] = {str(r["pid"]): r["process_start"] for r in lease["processes"] if r["role"] == "aux"}
+        census = monitor.snapshot(job)
+        valid &= census["ownership_complete"] and not any(r["role"] in ("member", "aux") for r in census["processes"])
+        if not valid:
+            return original["reason"]
+        self._review_cache = stamp
+        return None
+
+    def review_cleanup_failure(self, identity):
+        """Append current Research incident adjudication; never edit a STOP/receipt."""
+        stop = self.directory / "STOP.json"
+        original = monitor.read_json(stop)
+        if (original["job"] != identity or original["reason"] != "Job failed; owned-process cleanup could not be verified"
+                or list((self.directory / "hard-events").glob("*.json"))):
+            raise ValueError("Not an eligible current Research lifecycle-verification incident")
+        job = self.get(identity)
+        directory = Path(job["output"])
+        if job["details"].get("returncode") != 0 or (directory / "hard_event.json").exists():
+            raise ValueError("A genuine recorded resource/integrity event cannot be reviewed away")
+        resource = monitor.read_json(directory / "resource.json")
+        job["_known"] = {str(r["pid"]): r["process_start"] for r in resource["processes"] if r["role"] == "member"}
+        job["_aux"] = {str(r["pid"]): r["process_start"] for r in resource["processes"] if r["role"] == "aux"}
+        census = monitor.snapshot(job)
+        if not census["ownership_complete"] or any(r["role"] in ("member", "aux") for r in census["processes"]):
+            raise ValueError("Owned execution remains unresolved")
+        review = dict(schema="research_cleanup_review_v1", classification="recoverable_supervisor_verification_defect",
+            authorization_sha256=self._authorization_sha256, incident_sha256=sha(stop), job=identity,
+            terminal_receipt_sha256=sha(directory / "supervisor.json"), result_sha256=sha(directory / "result.json"),
+            unchanged_charged_runtime_s=job["charged_runtime_s"], census=census, at_utc=time.time(),
+            repair_sources={name: sha(ROOT / "scripts" / name) for name in ("research_monitor.py", "research_campaign.py")},
+            evidence="CPU reproduction: exiting protected guardian diagnostic metadata was incorrectly used for worker containment. "
+                "Cleanup now retries ownership gaps and verifies after guardian shutdown. Original internal failing census was not "
+                "recorded, so its exact cause remains unresolved. Complete immutable result, normal exit, fresh empty owned census, "
+                "no recorded hard resource/integrity event, and bounded sampled resources support recoverable current-incident adjudication. "
+                "Original STOP, failed job, conservative charge and every historical account remain unchanged.")
+        path = self.directory / "cleanup-incident-review.json"
+        archive.write_json(path, review, readonly=True)
+        if self.halt_reason() is not None:
+            raise ValueError("Reviewed evidence did not establish safe Research continuation")
+        return review
+
     def validate_config(self, config):
         probe = config.get("operation") == "runtime_probe"
-        c = self._normalizer.validate_config(config | ({"operation": "train", "mode": "gpu_train"} if probe else {}))
+        nominal = config.get("phase") == "research_nominal"
+        inherited = config | ({"phase": "anchor"} if nominal else {})
+        c = self._normalizer.validate_config(inherited | ({"operation": "train", "mode": "gpu_train"} if probe else {}))
+        if nominal:
+            c["phase"] = "research_nominal"
+            if c["operation"] == "author" and (not c.get("bank_job") or c["updates"] != 0 or c["decisions"] != 0):
+                raise ValueError("Nominal derivation requires an explicit parent and zero updates/decisions")
         if probe:
             if c["updates"] != 1 or c["horizon"] != 64 or c["nworld"] > 8:
                 raise ValueError("Production readiness uses exactly one H64 cycle and <=8 worlds")
@@ -178,10 +273,11 @@ class Supervisor:
         if type(runtime_cap_s) not in (int, float) or not 30 <= runtime_cap_s <= maximum:
             raise ValueError("Invalid research runtime cap")
         self.verify_history()
+        halted = self.halt_reason()
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             jobs = [json.loads(p) for p, in db.execute("SELECT payload FROM jobs")]
-            if (self.directory / "STOP.json").exists() or (self.directory / "CLOSED.json").exists():
+            if halted or (self.directory / "CLOSED.json").exists():
                 raise RuntimeError("Research account stopped/closed")
             if any(j["state"] not in FINAL for j in jobs):
                 raise RuntimeError("One active research worker; helpers are not workers")
@@ -270,8 +366,10 @@ class Supervisor:
         except Exception as exc:
             reason = type(exc).__name__ + ": " + str(exc)
         finally:
+            cleanup_end = monitor.clock() + self.rules["cleanup_timeout_s"]
             if worker is not None:
-                clean = monitor.cleanup(job, timeout_s=self.rules["cleanup_timeout_s"])
+                if worker.poll() is None:
+                    monitor.cleanup(job, timeout_s=max(.1, cleanup_end-monitor.clock()))
                 try:
                     worker.wait(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -283,8 +381,12 @@ class Supervisor:
                 except subprocess.TimeoutExpired:
                     guardian.kill()
                     guardian.wait(timeout=2)
+            if worker is not None:
+                clean = monitor.cleanup(job, timeout_s=max(.1, cleanup_end-monitor.clock()))
             if worker is None:
                 clean = True
+        if (output / "hard_event.json").exists():
+            hard, reason = True, monitor.read_json(output / "hard_event.json")["reason"]
         if not clean:
             hard, reason = True, (reason or "Job failed") + "; owned-process cleanup could not be verified"
         if hard:
@@ -384,7 +486,7 @@ class WorkerBudget:
 
     def check(self):
         output = Path(self.job["output"])
-        if (output / "hard_event.json").exists() or (self.supervisor.directory / "STOP.json").exists():
+        if (output / "hard_event.json").exists() or self.supervisor.halt_reason():
             raise archive.HardViolation("Research safety/integrity STOP")
         if not monitor.alive(self.live["owner_pid"], self.live["owner_start"]):
             raise JobFailure("Launcher lost")
@@ -410,6 +512,72 @@ class WorkerBudget:
         if not self.native_guard_installed or self.job["config"]["mode"] != "native_qual":
             raise archive.HardViolation("Unmetered Native integration requested")
         yield self
+
+
+def nominal_source(c, supervisor):
+    """Exact restricted derivative, never a new pose or a parent qualification."""
+    from copy import deepcopy
+    from scripts import contact_task_worker as w
+    if not w._research_authority(supervisor) or c.get("phase") != "research_nominal":
+        raise ValueError("Nominal source scope requires actual Research authority and phase")
+    parent = w._producer(supervisor, c.get("bank_job"), ("pose_opt",), ("bank.json", "model.xml"))
+    bank = w._read(Path(parent["output"]) / "bank.json")
+    w._bank_identity(bank, c)
+    if (parent["config"].get("operation") != "author" or parent["config"].get("phase") == "research_nominal"
+            or "research_scope" in bank or "edge_probe" in bank
+            or bank["layout"]["partition"] != "train" or len(bank["starts"]) != 3
+            or {(s["family"], s["split"]) for s in bank["starts"]} !=
+                {("nominal", "train"), ("offset", "train"), ("heldout", "heldout")}
+            or bank.get("authoring", {}).get("complete") is not True
+            or parent["details"]["files"]["model.xml"] != bank["model_xml_sha256"]):
+        raise ValueError("Require a complete sealed original train author, not a filtered/relabeled bank")
+    entries = [dict(index=i, start=deepcopy(s), sha256=w._digest(s)) for i, s in enumerate(bank["starts"])]
+    selected = next(row for row in entries if row["start"]["family"] == "nominal")
+    scope = dict(schema="research_nominal_source_scope_v1", phase="research_nominal",
+        parent_job=parent["id"], parent_bank_sha256=parent["details"]["files"]["bank.json"],
+        selected=selected, excluded=[row for row in entries if row is not selected],
+        whole_family_qualified=False, scope="nominal_train_only_not_parent_family")
+    derived = deepcopy(bank)
+    derived.update(starts=[deepcopy(selected["start"])], research_scope=scope,
+        authoring=dict(complete=False, restricted_derivation_complete=True, optimizer_calls=0,
+            admitted_starts=1, scope=scope["scope"]))
+    w._bank_identity(derived, c)
+    return derived
+
+
+def authenticate_nominal(c, bank, producer, supervisor):
+    from scripts import contact_task_worker as w
+    if not w._research_authority(supervisor) or c.get("phase") != "research_nominal":
+        raise ValueError("Restricted banks require actual Research authority and phase")
+    author = producer if producer["config"]["mode"] == "pose_opt" else w._producer(
+        supervisor, producer["config"].get("bank_job"), ("pose_opt",))
+    ac = author["config"]
+    if (ac.get("operation") != "author" or ac.get("phase") != "research_nominal"
+            or ac.get("updates") != 0 or ac.get("decisions") != 0
+            or producer["config"].get("phase") != "research_nominal"):
+        raise ValueError("Require a sealed restricted author derivation")
+    w._producer(supervisor, author["id"], ("pose_opt",), ("bank.json", "source-scope.json", "model.xml"))
+    expected = nominal_source(ac, supervisor)
+    allowed = {"task_qualification", "training_gate", "physical_signature_sha256"} if producer["config"]["mode"] == "gpu_validate" else set()
+    if (w._digest(w._read(Path(author["output"]) / "bank.json")) != w._digest(expected)
+            or w._digest(w._read(Path(author["output"]) / "source-scope.json")) != w._digest(expected["research_scope"])
+            or author["details"]["files"]["model.xml"] != expected["model_xml_sha256"]
+            or w._digest({key: value for key, value in bank.items() if key not in allowed}) != w._digest(expected)):
+        raise ValueError("Restricted source manifest or exact parent physical fields changed")
+
+
+def derive_nominal(c, budget, output, supervisor):
+    from scripts import contact_task_worker as w
+    w._run_guard(c, budget, output, supervisor)
+    if c["operation"] != "author" or c["mode"] != "pose_opt" or c["updates"] != 0 or c["decisions"] != 0:
+        raise ValueError("Restricted derivation is a zero-optimizer author operation")
+    bank = nominal_source(c, supervisor)
+    w._write(output / "bank.json", bank)
+    w._write(output / "source-scope.json", bank["research_scope"])
+    with (output / "model.xml").open("x") as stream:
+        stream.write(bank["fixture_metadata"]["mjcf_xml"])
+    return dict(complete=True, status="RESTRICTED_SOURCE_DERIVED", research_scope=bank["research_scope"],
+        authoring=bank["authoring"], training_gate=False, physical_validated=False, RL_transitions=0, optimizer_updates=0)
 
 
 def runtime_probe(c, budget, output, supervisor):
@@ -473,8 +641,12 @@ def dispatch(request):
         os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:4]))
         from scripts import contact_task_worker
         with archive.integration_fence(budget):
-            report = runtime_probe(job["config"], budget, output, supervisor) if job["config"]["operation"] == "runtime_probe" else \
-                contact_task_worker.run(job["config"], budget, output, supervisor)
+            c = job["config"]
+            if c["operation"] == "author" and c.get("phase") == "research_nominal":
+                report = derive_nominal(c, budget, output, supervisor)
+            else:
+                report = runtime_probe(c, budget, output, supervisor) if c["operation"] == "runtime_probe" else \
+                    contact_task_worker.run(c, budget, output, supervisor)
         supervisor.integrity(job)
         budget.check()
         archive.write_json(output / "result.json", report | dict(schema="stage1_result_v1", actual_resources=budget.actual), readonly=True)
