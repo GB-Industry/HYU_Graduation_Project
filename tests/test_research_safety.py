@@ -53,8 +53,10 @@ class ResearchSafetyTests(unittest.TestCase):
                 gpu_query=query or (lambda job: dict(devices=[copy.deepcopy(self.device)])))
 
     def control(self, state="RUN", **extra):
+        now = safety.clock_ns()
         return dict(safety._identity(self.job), schema="research_control_v2", state=state,
-                    owner_tick_ns=safety.clock_ns(), deadline_ns=self.job["deadline_ns"], diag_pid=0, diag_start=0, **extra)
+                    owner_tick_ns=now, deadline_ns=self.job["deadline_ns"], diag_pid=0, diag_start=0,
+                    **((dict(active_exit_ns=now) if state == "STOP" else {}) | extra))
 
     def reap(self, process):
         if process.is_alive():
@@ -289,6 +291,87 @@ class ResearchSafetyTests(unittest.TestCase):
                  patch.object(safety, "stop_owned", return_value=(True, {})):
                 event = safety.run_sampler(samples.fd, self.reader(control).fd, self.job, self.rules)
             self.assertEqual((event["class"], event["hard"]), (classification, hard))
+
+    def test_sampler_adjudicates_expiry_before_worker_death_stop_and_inflight_stop(self):
+        for exit_mode in ("worker", "stop", "inflight_worker", "inflight_stop", "inflight_stop_late_valid"):
+            for age in (safety.LEASE_NS-1, safety.LEASE_NS, safety.LEASE_NS+1):
+                with self.subTest(exit_mode=exit_mode, age=age):
+                    samples, control = self.channel(), self.channel()
+                    now, running, queries = [100_000_000_000], [True], []
+                    def exit_active():
+                        now[0] = 100_000_000_000+age
+                        if "stop" in exit_mode:
+                            control.write(self.control(state="STOP"))
+                        else:
+                            running[0] = False
+                            control.write(self.control())
+                    def query(job):
+                        queries.append(now[0])
+                        if len(queries) == 1:
+                            return dict(devices=[copy.deepcopy(self.device)])
+                        exit_active()
+                        if "stop" in exit_mode:
+                            now[0] += 1_000_000_000  # Query returns after P's active boundary.
+                        if exit_mode.endswith("late_valid"):
+                            return dict(devices=[copy.deepcopy(self.device)])
+                        raise RuntimeError("Driver query failed")
+                    def sleep(seconds):
+                        if not running[0] or "active_exit_ns" in control.read():
+                            return
+                        if exit_mode.startswith("inflight"):
+                            now[0] = 100_000_000_000+safety.LEASE_NS-1_000_000_000
+                            control.write(self.control())
+                        else:
+                            exit_active()
+                    def cleanup(*args):
+                        now[0] += 30_000_000_000
+                        return True, {}
+                    with patch.object(safety, "clock_ns", side_effect=lambda: now[0]), \
+                            patch.object(safety.time, "sleep", side_effect=sleep), \
+                            patch.object(safety.monitor, "alive", side_effect=lambda pid, start: pid != self.job["pid"] or running[0]), \
+                            patch.object(safety.monitor, "snapshot", side_effect=self.tree), \
+                            patch.object(safety, "memory_snapshot", return_value=dict(available_bytes=16*safety.GIB)), \
+                            patch.object(safety, "query_gpu", side_effect=query), \
+                            patch.object(safety, "stop_owned", side_effect=cleanup):
+                        control.write(self.control())
+                        event = safety.run_sampler(samples.fd, self.reader(control).fd, self.job, self.rules)
+                    terminal = samples.read()
+                    self.assertTrue(terminal["cleanup_complete"])
+                    if age >= safety.LEASE_NS:
+                        self.assertEqual((event["class"], event["hard"]), ("supervision_lost", True))
+                        self.assertTrue(terminal["event"]["hard"])
+                    else:
+                        self.assertIsNone(event)
+                        self.assertIsNone(terminal["event"])
+
+    def test_gated_stop_is_not_admission_but_forwarded_run_cannot_be_missed(self):
+        for admitted in (False, True):
+            with self.subTest(admitted=admitted):
+                samples, control = self.channel(), self.channel()
+                now = [100_000_000_000]
+                def stop(seconds):
+                    now[0] += safety.LEASE_NS
+                    control.write(self.control(state="STOP", verified_sample_sequence=int(admitted)))
+                with patch.object(safety, "clock_ns", side_effect=lambda: now[0]), \
+                        patch.object(safety.time, "sleep", side_effect=stop), \
+                        patch.object(safety.monitor, "alive", return_value=True), \
+                        patch.object(safety.monitor, "snapshot", side_effect=self.tree), \
+                        patch.object(safety, "memory_snapshot", return_value=dict(available_bytes=16*safety.GIB)), \
+                        patch.object(safety, "query_gpu", return_value=dict(devices=[self.device])), \
+                        patch.object(safety, "stop_owned", return_value=(True, {})):
+                    control.write(self.control(state="GATED"))
+                    event = safety.run_sampler(samples.fd, self.reader(control).fd, self.job, self.rules)
+                if admitted:
+                    self.assertEqual((event["class"], event["hard"]), ("supervision_lost", True))
+                else:
+                    self.assertIsNone(event)
+
+    def test_stop_requires_a_bounded_active_exit_timestamp(self):
+        command = self.control(state="STOP")
+        self.assertEqual(safety._control(command, self.job), command)
+        for boundary in (None, False, 0, -1, command["owner_tick_ns"]+1):
+            with self.subTest(boundary=boundary), self.assertRaisesRegex(ValueError, "active-exit"):
+                safety._control(command | dict(active_exit_ns=boundary), self.job)
 
     def test_optional_diagnostics_pause_cannot_block_ram_sampling(self):
         samples, control, progress, events = [self.channel() for _ in range(4)]

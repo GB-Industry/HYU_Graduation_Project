@@ -25,6 +25,7 @@ import numpy as np
 from boulder_v1.contact_task import LIMBS, OPERATIONS, task_arrays, task_satisfied
 from boulder_v1.contact_task_layout import HOLD_ORDER, TARGETS, layout_candidate, _foundation, _scene
 from boulder_v1.contact_task_posture import ContactTaskReference
+from boulder_v1.contact_task_brake import action_contract, controller_contract
 from boulder_v1.contact_task_edge import probe_spec
 from boulder_v1.gpu_contact_task_env import (ABI, OBSERVATION_VERSION, ALLOCATION_PERIOD,
     PREPARATION_INTERVALS, ContactTaskState, ContactTaskMeasurements, GpuContactTaskEnv)
@@ -88,7 +89,7 @@ class ContactTaskTests(unittest.TestCase):
         e.__dict__.update(original.__dict__)
         del e.__dict__["_observe"]
         e._preparing, e._prepared, e.controller = False, dict(original._prepared), controller
-        e.action_size = e.active_actions = 9 if controller == "task_space" else 26
+        e.action_size = e.active_actions = action_contract(controller)[1]
         e.train_only, e.split, e.seed = False, "all", 7
         e.reference_tau_s, e.action_scale = 1.5, .25
         e.holds = HOLD_ORDER
@@ -372,7 +373,68 @@ class ContactTaskTests(unittest.TestCase):
                 jp.tile(jp.eye(3), (2, 1, 1)), jp.zeros(2, bool), jp.zeros(2), jp.zeros((2, 3)))
         with patch("boulder_v1.gpu_contact_task_env.contact_task_requests", side_effect=invalid):
             result = jax.jit(e._native)(s, jp.zeros((2, 9)))
-        np.testing.assert_array_equal(result.failure, 1)
+            np.testing.assert_array_equal(result.failure, 1)
+
+    def test_brake_decoder_neutral_legacy_and_freely_selected_hold_with_bounded_rate_decay(self):
+        legacy, old, _ = self.fixture()
+        env, state, sample = self.fixture(controller="task_space_brake")
+        for e in (legacy, env):
+            e._refresh_feedforward = lambda state, grip: state
+        self.assertEqual(env.action_size, 10)
+        np.testing.assert_array_equal(state.metrics["positive_brake_ready"], False)
+        self.assertEqual(state.metrics["positive_brake_ready"].dtype.kind, "b")
+        np.testing.assert_array_equal(state.obs, old.obs)
+        owner = lambda env, state, action: state._replace(previous_action=action)
+        with patch.object(GpuClimbingEnv, "_native", owner):
+            a = jp.ones((2, 9))*.1
+            expected = legacy._native(old, a)
+            actual = env._native(state, jp.concatenate((a, jp.zeros((2, 1))), axis=-1))
+            for name in ("commands", "previous_action", "support_fraction"):
+                np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+            np.testing.assert_array_equal(actual.metrics["mapper_target_reference"], expected.metrics["mapper_target_reference"])
+            # No automatic feasibility/stability gate is allowed on actor channel 9.
+            state = state._replace(reference=state.reference+.001,
+                data=state.data.replace(qvel=state.data.qvel.at[:, 0].set(.2)))
+            held = jax.jit(env._native)(state, jp.zeros((2, 10)).at[:, 9].set(1.))
+            np.testing.assert_array_equal(held.previous_action[:, :25], 0.)
+            np.testing.assert_array_equal(held.metrics["mapper_valid"], True)
+            np.testing.assert_array_equal(held.data.qpos, state.data.qpos)
+            moving = env._native(state, jp.zeros((2, 10)).at[:, 9].set(1.).at[:, 5].set(1.))
+            for world, start in ((0, 3), (1, 8)):
+                mask = np.zeros(25, bool)
+                mask[start:start+5] = True
+                np.testing.assert_array_equal(moving.previous_action[world, :25][~mask], 0.)
+                self.assertGreater(np.linalg.norm(moving.previous_action[world, :25][mask]), 0.)
+        reference, rate = state.reference, jp.ones((2, 25))*.125
+        for _ in range(33):
+            previous = rate
+            reference, rate, bad = motor_reference(reference, rate, env._reference_action(held.previous_action[:, :25]), env.ranges, env.dt)
+            self.assertFalse(np.any(bad))
+            self.assertLessEqual(float(jp.max(jp.abs(rate))), .125001)
+            self.assertLessEqual(float(jp.max(jp.abs(rate-previous))), 2.*env.dt+1e-7)
+        np.testing.assert_array_equal(rate, 0.)
+        self.assertLessEqual(float(jp.max(jp.abs(reference-state.reference))), .004)
+        np.testing.assert_array_equal(env._observe(state._replace(metrics=dict(state.metrics,
+            positive_brake_ready=jp.ones(2, bool))), state.data, sample).obs,
+            env._observe(state, state.data, sample).obs)
+
+    def test_positive_brake_metric_latches_only_actual_feasible_stable_source_window_and_resets(self):
+        env, state, sample = self.fixture("prepare", controller="task_space_brake")
+        env._target_endpoint_feasible = lambda *args: jp.ones(2, bool)
+        state = state._replace(metrics=dict(state.metrics, source_ticks=jp.full(2, 249, jp.int32)))
+        short = self.advance(env, state, sample)
+        np.testing.assert_array_equal(short.metrics["positive_brake_ready"], False)
+        ready = self.advance(env, short, sample)
+        np.testing.assert_array_equal(ready.metrics["positive_brake_ready"], True)
+        env._target_endpoint_feasible = lambda *args: jp.zeros(2, bool)
+        np.testing.assert_array_equal(self.advance(env, ready, sample).metrics["positive_brake_ready"], True)
+        np.testing.assert_array_equal(self.advance(env, short, sample).metrics["positive_brake_ready"], False)
+        env._target_endpoint_feasible = lambda *args: jp.ones(2, bool)
+        env._stable = lambda *args: jp.zeros(2, bool)
+        np.testing.assert_array_equal(self.advance(env, short, sample).metrics["positive_brake_ready"], False)
+        reset = env._make_state(state.start_index, state.key, state.episode+1, prepared=True)
+        np.testing.assert_array_equal(reset.metrics["positive_brake_ready"], False)
+        self.assertEqual(reset.obs.shape, (2, 636))
 
     def test_allocator_masks_all_four_and_pending_first_hand_release(self):
         for moving in ((0, 1), (2, 3)):
@@ -1457,6 +1519,7 @@ class ContactTaskTests(unittest.TestCase):
             preserved = dict(env.__dict__)
             env.__dict__.update(original.__dict__)
             env.__dict__.update(preserved)
+            env.contracts, env.identity = {}, copy.deepcopy(original.identity)
             env.nworld, env.decimation, env.decision_dt = kwargs["nworld"], kwargs["decimation"], .002*kwargs["decimation"]
             env.starts = original.starts
             env._source_equalities = original._bank_equalities
@@ -1470,6 +1533,11 @@ class ContactTaskTests(unittest.TestCase):
             env.prep_report = [dict(id=s["id"], prep_valid=True) for s in env.starts]
         with patch.object(GpuClimbingEnv, "__init__", base), patch.object(GpuContactTaskEnv, "_prepare_starts", prepare):
             env = GpuContactTaskEnv(nworld=2, bank=bank, tasks=[self.task()], train_only=True)
+            braked = GpuContactTaskEnv(nworld=2, bank=bank, tasks=[self.task()], train_only=True, controller="task_space_brake")
+        self.assertEqual(braked.contracts["abi"], "contact_task_brake_motor_v1")
+        self.assertEqual(braked.action_size, 10)
+        self.assertEqual(braked.contracts["controller"], controller_contract(env.contracts["controller"]))
+        self.assertEqual(braked.contracts["observation"], env.contracts["observation"])
         self.assertEqual(env.contracts["abi"], ABI)
         self.assertEqual(env.contracts["observation"]["id"], OBSERVATION_VERSION)
         self.assertEqual(env.contracts["observation"]["size"], 636)

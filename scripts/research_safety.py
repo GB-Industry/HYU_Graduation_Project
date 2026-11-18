@@ -6,7 +6,8 @@ Channel(fd, writable=True) owns a duplicate of the sole writer. Close explicitly
 Job/control identity uses id, nonce, authorization_id, boot_id, pid/process_start
 (worker), owner_pid/owner_start. Control schema is research_control_v2, with
 state GATED/RUN/STOP, owner_tick_ns, deadline_ns, diag_pid/diag_start (0 until
-registered). Job has the same absolute CLOCK_BOOTTIME deadline_ns. Rules/job are
+registered), and pre-cleanup active_exit_ns on STOP. Job has the same absolute
+CLOCK_BOOTTIME deadline_ns. Rules/job are
 validated copies in RAM, not paths. P must independently enforce validate_sample
 freshness, cache every observed owned identity, and warn, NOT stop W, on stale D.
 stop_owned returns (verified: bool, summary: dict), excludes P/G/D, writes nothing.
@@ -360,6 +361,9 @@ def _control(value, job):
             or value["state"] not in ("GATED", "RUN", "STOP") or value["deadline_ns"] != job["deadline_ns"]
             or type(value["owner_tick_ns"]) is not int or not 0 < value["owner_tick_ns"] <= clock_ns()):
         raise ValueError("Invalid control identity/state/clock")
+    if value["state"] == "STOP" and (type(value.get("active_exit_ns")) is not int
+            or not 0 < value["active_exit_ns"] <= value["owner_tick_ns"]):
+        raise ValueError("Invalid active-exit boundary")
     pid, start = value["diag_pid"], value["diag_start"]
     if type(pid) is not int or pid < 0 or (pid and (not math.isfinite(start) or start <= 0)):
         raise ValueError("Invalid diagnostic identity")
@@ -386,6 +390,7 @@ def run_sampler(sample_rw_fd, control_ro_fd, job, rules):
     started, command, last = clock_ns(), None, dict(_identity(job), schema="research_sample_v2",
         guardian_pid=job["guardian_pid"], guardian_start=job["guardian_start"], mandatory_valid=False,
         census_complete=False, owned=[], good_sequence=0, last_good_sample_begin_ns=0)
+    last_good, admitted = started, False
 
     def publish(value):
         nonlocal last
@@ -430,28 +435,34 @@ def run_sampler(sample_rw_fd, control_ro_fd, job, rules):
         return event
 
     def refresh():
-        nonlocal command
+        nonlocal command, admitted
         try:
             candidate = _control(control.read(), job)
             if command and candidate["owner_tick_ns"] < command["owner_tick_ns"]:
                 raise ValueError("Control heartbeat replay")
             command = candidate
+            admitted |= candidate["state"] == "RUN" or (
+                type(candidate.get("verified_sample_sequence")) is int and candidate["verified_sample_sequence"] > 0)
         except BusyError:
             pass
+
+    def expired(now):
+        boundary = command["active_exit_ns"] if command and command["state"] == "STOP" else now
+        return admitted and boundary-last_good >= LEASE_NS
 
     job["_discovery"] = discovery
     try:
         while True:
-            if not monitor.alive(job["owner_pid"], job["owner_start"]):
-                return finish("recoverable_launcher_lost")
             try:
                 refresh()
             except (ValueError, KeyError, TypeError):
                 return finish("supervision_lost", True)
             now = clock_ns()
-            if (command and command["state"] == "RUN" and now - command["owner_tick_ns"] >= LEASE_NS
+            if (expired(now) or command and command["state"] == "RUN" and now - command["owner_tick_ns"] >= LEASE_NS
                     or command is None and now - started >= LEASE_NS):
                 return finish("supervision_lost", True)
+            if not monitor.alive(job["owner_pid"], job["owner_start"]):
+                return finish("recoverable_launcher_lost")
             if command and command["state"] == "STOP" or not monitor.alive(job["pid"], job["process_start"]):
                 return finish()
             if now >= job["deadline_ns"]:
@@ -464,14 +475,20 @@ def run_sampler(sample_rw_fd, control_ro_fd, job, rules):
             except (ValueError, KeyError, TypeError):
                 return finish("supervision_lost", True, observation)
             now = clock_ns()
+            boundary = command["active_exit_ns"] if command and command["state"] == "STOP" else now
+            # A query completing after STOP cannot retroactively renew the active lease.
+            if observation["mandatory_valid"] and observation["sample_end_ns"] <= boundary:
+                last_good = observation["sample_begin_ns"]
+            if (expired(now)
+                    or command and command["state"] == "RUN" and now-command["owner_tick_ns"] >= LEASE_NS):
+                return finish("supervision_lost", True, observation)
             if not monitor.alive(job["owner_pid"], job["owner_start"]):
                 return finish("recoverable_launcher_lost", observation=observation)
             if now >= job["deadline_ns"]:
                 return finish("recoverable_deadline", observation=observation)
             if command and command["state"] == "STOP":
                 return finish(observation=observation)
-            if (now - job.get("_last_good_ns", started) >= LEASE_NS
-                    or command and command["state"] == "RUN" and now - command["owner_tick_ns"] >= LEASE_NS):
+            if now-last_good >= LEASE_NS:
                 gated = command is not None and command["state"] == "GATED"
                 return finish("recoverable_gated_startup" if gated else "supervision_lost", not gated, observation)
             try:
@@ -481,6 +498,8 @@ def run_sampler(sample_rw_fd, control_ro_fd, job, rules):
             except BusyError:
                 pass
             time.sleep(.5)
+    except Exception as exc:
+        return finish("recoverable_sampler_exception: " + type(exc).__name__ + ": " + str(exc))
     finally:
         output.close()
         control.close()
@@ -501,6 +520,7 @@ def run_diagnostics(sample_ro_fd, control_ro_fd, progress_ro_fd, diag_event_rw_f
     samples, control = Channel(sample_ro_fd), Channel(control_ro_fd)
     progress, events = Channel(progress_ro_fd), Channel(diag_event_rw_fd, writable=True)
     output, seen, nvml, tracer, attempted, delayed = Path(job["output"]), {}, None, None, False, False
+    unidentified = {}
     try:
         while True:
             try:
@@ -521,10 +541,20 @@ def run_diagnostics(sample_ro_fd, control_ro_fd, progress_ro_fd, diag_event_rw_f
                 job.update(guardian_pid=record["guardian_pid"], guardian_start=record["guardian_start"])
                 tree = monitor.snapshot(job)
                 diagnostic = dict(record, diagnostic_processes=tree["processes"], diagnostic_observed_ns=clock_ns())
+                live_members = {(r["pid"], r["process_start"]) for r in tree["processes"] if r["role"] == "member"}
+                unidentified = {k: v for k, v in unidentified.items() if k in live_members}
                 for r in tree["processes"]:
                     if r["role"] != "member":
                         continue
-                    finding = monitor.provenance(r, job) if all(r.get(k) for k in ("exe", "cmdline", "cwd")) else "recoverable_untrusted"
+                    key = (r["pid"], r["process_start"])
+                    if not all(r.get(k) for k in ("exe", "cmdline", "cwd")) or r["cmdline"] == [""]:
+                        first = unidentified.setdefault(key, clock_ns())
+                        if clock_ns()-first < 3_000_000_000 or not monitor.alive(*key):
+                            continue  # Exit/exec metadata races are not untrusted-code evidence.
+                        finding = "recoverable_untrusted"
+                    else:
+                        unidentified.pop(key, None)
+                        finding = monitor.provenance(r, job)
                     if finding != "trusted":
                         seen[(r["pid"], r["process_start"])] = dict(process=r, **{"class": finding},
                             hard=finding == "unauthorized_compute", observed_ns=clock_ns())

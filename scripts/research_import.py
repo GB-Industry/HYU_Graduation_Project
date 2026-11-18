@@ -9,7 +9,10 @@ No historical Supervisor or ledger is opened, and no old success is inferred.
 """
 from copy import deepcopy
 import hashlib
+import importlib
 import json
+import math
+import os
 from pathlib import Path, PurePosixPath
 import stat
 import zipfile
@@ -28,10 +31,25 @@ APPROVED = {
     "prior41": ("aeae840d921a448481d27b7d406a8b03", "checkpoint-0000000041", "succeeded"),
 }
 # Reviewed owner-only changes: authority/nominal scope, PPO horizon and scientific
-# admission. No physics, controller, observation, reward, learner or lock exception.
+# admission. These epochs do not alter physics, controller math, observation, reward, learner or locks.
 REVIEWED_OWNER_SOURCES = {"scripts/contact_task_worker.py": frozenset((
     "0e75812108e8a21b587655aceda91fe7daf56cca614830ad79eab2ca1cf61292",
     "d5077743b554ee88d783a3dc3c08fc40d99d32c11e0f69501d95df1ff091cd65"))}
+# Reviewed against those exact archived epochs: only opt-in brake dispatch/ABI
+# and brake-only metrics; legacy task_space arithmetic and observations unchanged.
+# The new pure module has no archived counterpart. No other source gets an exception.
+REVIEWED_BRAKE_SOURCES = {
+    "scripts/contact_task_native.py": "93c4a43a4c57415a95976be39afb258d17c7dd8cbaafa8eb69a78b8f6fdebabe",
+    "src/boulder_v1/gpu_contact_task_env.py": "c42d909d15a4edb86db863adab1bd93feae3d99528a83346494429dac6b4e2e9"}
+REVIEWED_BRAKE_BRIDGES = {
+    "scripts/contact_task_native.py": "8eef854b964ae0e6d2f823083bcedbfcdd2e4c855a6f59f6b71fb9b4ae07ee7c",
+    "src/boulder_v1/gpu_contact_task_env.py": "2aa2d787dcdd4a32d9f153b1a12f049d7c64eff1e0021ee5cfc8bb5b6f716ce5",
+    "src/boulder_v1/contact_task_brake.py": "0928daf3625092250aeb0b59462142218c78f1e2e654ca0939cf5b916b3f440a"}
+BRAKE_COMPATIBILITY = "reviewed_v2_brake_extension_unchanged_legacy9_environment"
+BRAKE_REASON = ("Research V2 scientific architecture authority: explicit new 10-action task_space_brake controller; "
+    "reviewed bridge preserves the conditional legacy9 environment, learner, observation, task, old controller math "
+    "and requirements exactly. Numeric initialization is not checkpoint resumption, producer promotion or physical qualification.")
+BRAKE_CHECKPOINT = "checkpoint-0000000000"
 ZERO = dict.fromkeys(("episodes", "evaluation", "teacher", "policy_decisions", "native_intervals", "optimizer_updates"), 0)
 
 
@@ -77,7 +95,8 @@ def _source_spec(supervisor, key):
         raise ValueError("Source specification differs from approved identity/inventory/old-account pins")
     current = w._physical_sources()
     if any(sources.get(n) != sha and sources.get(n) not in REVIEWED_OWNER_SOURCES.get(n, ())
-            for n, sha in current.items()):
+            and not (n in REVIEWED_BRAKE_BRIDGES and sha == REVIEWED_BRAKE_BRIDGES[n]
+                and sources.get(n) == REVIEWED_BRAKE_SOURCES.get(n)) for n, sha in current.items()):
         raise ValueError("Archived nonowner physical/NN source mismatch or unreviewed owner source")
     return spec
 
@@ -114,11 +133,19 @@ def _archive(path, sources, budget):
                 raise ValueError("Archived source member hash mismatch")
 
 
-def _numeric(path, pins):
+def _numeric(path, pins, *, original=None):
     for name in ("manifest.json", "state.npz"):
         _pinned(path / name, pins[name])
     manifest = read_json(path / "manifest.json")
-    policy._contract(manifest)
+    if original is None:
+        policy._contract(manifest)
+    else:
+        legacy = deepcopy(manifest)
+        legacy.update(contracts=original["contracts"], config=w._ppo_profile(9))
+        policy._contract(legacy)
+        if (manifest.get("config") != w._ppo_profile(10)
+                or manifest.get("contracts") != _brake().initializer_contract(original["contracts"])):
+            raise ValueError("Require exact new brake10 contracts, not a shape-only legacy9 promotion")
     inventory = policy.numeric_inventory()
     history = manifest.get("curriculum", {})
     if (manifest.get("arrays") != inventory or manifest.get("state_sha256") != pins["state.npz"]
@@ -146,11 +173,17 @@ def _numeric(path, pins):
 
 
 def _provenance(job, key, spec):
-    return dict(schema="research_checkpoint_import_v2", authorization_id=AUTH_ID,
+    result = dict(schema="research_checkpoint_import_v2", authorization_id=AUTH_ID,
         authorization_sha256=job["authorization_sha256"], import_job=job["id"], import_key=key,
         source_spec=spec, original_bytes_unchanged=True, old_producer_state=spec["state"],
         old_producer_promoted=False, inherited_qualification=False, historical_refund=False,
         initializer_only=True, fresh_physical_admission_required=True)
+    bridges = {n: sha for n, sha in REVIEWED_BRAKE_BRIDGES.items() if job.get("sources", {}).get(n) == sha
+        and spec["sources"].get(n) != sha}
+    if bridges:
+        result.update(source_compatibility=BRAKE_COMPATIBILITY, compatibility_reason=BRAKE_REASON,
+            reviewed_bridge_sources=bridges)
+    return result
 
 
 def _receipt(key, name, provenance_sha256):
@@ -275,4 +308,201 @@ def imported_checkpoint(c, supervisor, contract=None, purpose="evaluate"):
                     dict(job=job["id"], artifact=name, sha256=manifest["state_sha256"]))
         if not evaluated:
             raise ValueError("Continuation requires complete independent new-account frozen prepare169 evaluation first")
+    return path, manifest
+
+
+def _brake():
+    # The private pure package never executes boulder_v1.__init__ or an engine.
+    return importlib.import_module(w._pure().task.__package__ + ".contact_task_brake")
+
+
+def _cpu_learning():
+    if os.environ.get("JAX_PLATFORMS") != "cpu":
+        raise ValueError("Brake initialization requires explicit CPU-only JAX selection before backend discovery")
+    import jax
+    if any(device.platform != "cpu" for device in jax.devices()):
+        raise ValueError("Brake initialization requires CPU-only JAX selected by the V2 launcher")
+    return jax, importlib.import_module(w._pure().task.__package__ + ".gpu_learning")
+
+
+def _brake_config(c, supervisor):
+    if (c.get("operation") != "initialize_brake" or c.get("controller") != "task_space_brake"
+            or c.get("mode") != "pose_opt" or c != supervisor.validate_config(c)):
+        raise ValueError("Require normalized numeric-only V2 initialize_brake config")
+
+
+def _frozen_evaluation(c, supervisor, original, identity=None):
+    """Authenticate current-account frozen evaluation, never historical qualification."""
+    for candidate in w._own_jobs(supervisor):
+        ec = candidate["config"]
+        if (identity is not None and candidate["id"] != identity or candidate["state"] != "succeeded"
+                or candidate.get("authorization_sha256") != supervisor._authorization_sha256
+                or candidate.get("details", {}).get("failure_category") == "hard_stop"
+                or ec.get("operation") != "evaluate" or ec.get("controller") != "task_space"
+                or ec.get("checkpoint_job") != c["checkpoint_job"] or ec.get("checkpoint") != c["checkpoint"]
+                or ec.get("phase") == "research_nominal"):
+            continue
+        sealed = w._producer(supervisor, candidate["id"], ("gpu_eval",), ("evaluation.json",))
+        report = read_json(Path(sealed["output"]) / "evaluation.json")
+        if (report.get("schema") == "contact_task_evaluation_v1" and report.get("complete") is True
+                and report.get("catalog_complete") is True and "research_scope" not in report
+                and report.get("stats_adaptation") is False and report.get("optimizer_updates") == 0
+                and report.get("contracts") == original["contracts"] and report.get("frozen_checkpoint") ==
+                    dict(job=c["checkpoint_job"], artifact=c["checkpoint"], sha256=original["state_sha256"])):
+            return dict(job=sealed["id"], artifact="evaluation.json",
+                sha256=sealed["details"]["files"]["evaluation.json"], authorization_sha256=sealed["authorization_sha256"])
+    raise ValueError("Brake initialization requires complete authenticated current-account frozen prepare169 evaluation first")
+
+
+def _brake_provenance(job, c, path, original, evaluation):
+    return dict(schema="research_brake_initializer_v2", authorization_id=AUTH_ID,
+        authorization_sha256=job["authorization_sha256"], initializer_job=job["id"],
+        import_job=c["checkpoint_job"], import_key="prepare169", checkpoint=c["checkpoint"],
+        original_manifest_sha256=w._sha(path / "manifest.json"), original_state_sha256=original["state_sha256"],
+        import_provenance_sha256=w._sha(path.parent / "provenance.json"), frozen_evaluation=evaluation,
+        source_compatibility=BRAKE_COMPATIBILITY, compatibility_reason=BRAKE_REASON,
+        reviewed_archived_sources=REVIEWED_BRAKE_SOURCES, reviewed_bridge_sources=REVIEWED_BRAKE_BRIDGES,
+        transformation=dict(from_active_actions=9, to_active_actions=10, carrier_size=26, observation_size=636,
+            copied="hidden_layers_critic_actor_channels_0_to_8_log_std_0_to_8_observation_stats_exact",
+            reset_channel=9, actor_column=0., actor_bias=0., log_std=math.log(.5),
+            inactive_channels="original_parameters_retained_effective_exact_zero_mask",
+            optimizer="fresh_init_on_new_parameters", rng="fresh_init_learner", seed=c["seed"], counters="fresh_zero"),
+        original_bytes_unchanged=True, old_producer_promoted=False, inherited_qualification=False,
+        checkpoint_resume=False, initializer_only=True, fresh_physical_admission_required=True,
+        teacher_targets=False, external_learning=False, physical_policy_qualification=False)
+
+
+def _brake_history(original, provenance, digest):
+    return dict(stage=policy.FAMILY, teacher_free=True, jobs=[], qualification_history=[],
+        trained_geometry_ids=deepcopy(original["curriculum"]["trained_geometry_ids"]),
+        data_initializer=dict(kind="explicit_9_to_10_brake_initialization", import_job=provenance["import_job"],
+            original_manifest_sha256=provenance["original_manifest_sha256"],
+            original_state_sha256=provenance["original_state_sha256"], provenance_sha256=digest,
+            transformation=provenance["transformation"], historical_exposure_only=True, inherited_qualification=False))
+
+
+def _brake_receipt(provenance_sha256, manifest):
+    return dict(complete=True, status="BRAKE_INITIALIZED", checkpoint=BRAKE_CHECKPOINT,
+        final_checkpoint=BRAKE_CHECKPOINT, provenance_sha256=provenance_sha256,
+        contracts=manifest["contracts"], initializer_only=True, checkpoint_resume=False,
+        training_gate=False, physical_policy_qualification=False, stats_adaptation=False,
+        optimizer_updates=0, physics_steps=0, actor_calls=0, BC_attempts=0,
+        learner_counters=dict.fromkeys(("step", "accepted", "rejected", "rollouts", "environment_transitions",
+            "simulated_seconds", "bc_attempts", "bc_accepted", "bc_samples"), 0), actual_resources=deepcopy(ZERO))
+
+
+def _brake_numeric(path, pins, source, original):
+    manifest = _numeric(path, pins, original=original)
+    # Validate the semantic transformation as well as the full unchanged 41-leaf ABI.
+    with np.load(source / "state.npz", allow_pickle=False) as old, np.load(path / "state.npz", allow_pickle=False) as new:
+        for i in (*range(9), 29, 30, 31):
+            name = f"leaf_{i:04d}"
+            expected = old[name].copy()
+            if i == 0:
+                expected[9] = 0.
+            elif i == 1:
+                expected[:, 9] = 0.
+            elif i == 8:
+                expected[9] = np.float32(math.log(.5))
+            if not np.array_equal(new[name], expected):
+                raise ValueError("Brake initialization did not preserve original parameters/statistics exactly")
+        if any(np.any(new[f"leaf_{i:04d}"] != 0) for i in (*range(9, 28), *range(32, 41))):
+            raise ValueError("Brake initializer optimizer/counters/BC must be entirely fresh zero")
+    return manifest
+
+
+def initialize_brake(c, budget, output, supervisor):
+    """CPU numeric initialization only; no actor calls, learning or physical admission."""
+    _authority(supervisor)
+    _brake_config(c, supervisor)
+    w._request_guard(c)
+    budget.check()
+    job, output = budget.job, Path(output)
+    live = supervisor.get(job["id"])
+    if (c != job["config"] or live.get("config") != c or live.get("id") != job["id"]
+            or live.get("state") != "running" or live.get("output") != str(output)
+            or output != output.resolve() or output != Path(job["output"])
+            or output != Path(supervisor.directory) / job["id"]
+            or job.get("quota") != ZERO or budget.actual != ZERO
+            or not _hash(job.get("authorization_sha256"))
+            or job["authorization_sha256"] != supervisor._authorization_sha256
+            or live.get("authorization_sha256") != job["authorization_sha256"]):
+        raise ValueError("Require current V2 zero-resource POSE_OPT brake initializer job/config/output")
+    checked(output, directory=True)
+    supervisor.integrity(job)
+    source_c = c | dict(controller="task_space")
+    source, original = imported_checkpoint(source_c, supervisor)
+    if supervisor.get(c["checkpoint_job"])["config"].get("import_key") != "prepare169":
+        raise ValueError("Brake initialization requires imported prepare169, never prior41")
+    evaluation = _frozen_evaluation(source_c, supervisor, original)
+    jax, g = _cpu_learning()
+    with jax.default_device(jax.devices("cpu")[0]):
+        budget.check()
+        old, old_cfg, restored = g.load_checkpoint(source, expected_contracts=original["contracts"])
+        if (restored != original or vars(old_cfg) != w._ppo_profile(9)
+                or any(int(getattr(old, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))):
+            raise ValueError("Original CPU restore/config/zero-BC differs from authenticated full learner")
+        cfg = g.PPOConfig(**w._ppo_profile(10))
+        fresh = g.init_learner(636, seed=c["seed"], config=cfg)
+        params = dict(hidden=old.params["hidden"], critic=old.params["critic"],
+            actor=dict(w=old.params["actor"]["w"].at[:, 9].set(0.), b=old.params["actor"]["b"].at[9].set(0.)),
+            log_std=old.params["log_std"].at[9].set(math.log(.5)))
+        learner = fresh._replace(params=params, stats=old.stats, opt_state=g.optimizer(cfg).init(params))
+        jax.block_until_ready(learner)
+        budget.check()
+        if imported_checkpoint(source_c, supervisor) != (source, original):
+            raise ValueError("Imported source changed during brake initialization")
+        if _frozen_evaluation(source_c, supervisor, original, evaluation["job"]) != evaluation:
+            raise ValueError("Frozen evaluation changed during brake initialization")
+        supervisor.integrity(job)
+        if budget.actual != ZERO:
+            raise ValueError("Numeric brake initialization consumed forbidden execution resources")
+        provenance = _brake_provenance(job, c, source, original, evaluation)
+        w._write(output / "provenance.json", provenance)
+        digest = w._sha(output / "provenance.json")
+        manifest = g.save_checkpoint(output / BRAKE_CHECKPOINT, learner, config=cfg,
+            contracts=_brake().initializer_contract(original["contracts"]), curriculum=_brake_history(original, provenance, digest))
+    path = output / BRAKE_CHECKPOINT
+    pins = {n: w._sha(path / n) for n in ("manifest.json", "state.npz")}
+    if _brake_numeric(path, pins, source, original) != manifest:
+        raise ValueError("Saved brake initializer differs from CPU numeric learner")
+    budget.check()
+    supervisor.integrity(job)
+    if budget.actual != ZERO:
+        raise ValueError("Numeric brake initialization consumed forbidden execution resources")
+    receipt = _brake_receipt(digest, manifest)
+    w._write(output / "initializer.json", receipt)
+    return receipt
+
+
+def initialized_brake_checkpoint(c, supervisor, contract=None, purpose="evaluate"):
+    """Resolve only a sealed fresh initializer. Native/GPU training gates stay with the caller."""
+    _authority(supervisor)
+    if (c.get("controller") != "task_space_brake" or c.get("checkpoint") != BRAKE_CHECKPOINT
+            or purpose not in ("evaluate", "train")):
+        raise ValueError("Require explicit brake10 initializer checkpoint/name/evaluate-or-train purpose")
+    job = w._producer(supervisor, c.get("checkpoint_job"), ("pose_opt",),
+        ("provenance.json", "initializer.json", BRAKE_CHECKPOINT + "/manifest.json", BRAKE_CHECKPOINT + "/state.npz"))
+    _brake_config(job["config"], supervisor)
+    if (job.get("authorization_sha256") != supervisor._authorization_sha256 or job.get("quota") != ZERO
+            or job.get("details", {}).get("failure_category") == "hard_stop"):
+        raise ValueError("Require actual current V2 initializer producer, never old/hard-stopped promotion")
+    directory = Path(job["output"])
+    provenance = read_json(directory / "provenance.json")
+    source_c = job["config"] | dict(controller="task_space")
+    source, original = imported_checkpoint(source_c, supervisor)
+    evaluation = _frozen_evaluation(source_c, supervisor, original, provenance.get("frozen_evaluation", {}).get("job"))
+    if provenance != _brake_provenance(job, job["config"], source, original, evaluation):
+        raise ValueError("Brake initializer provenance mismatch")
+    path = directory / BRAKE_CHECKPOINT
+    pins = {n: job["details"]["files"][BRAKE_CHECKPOINT + "/" + n] for n in ("manifest.json", "state.npz")}
+    manifest = _brake_numeric(path, pins, source, original)
+    digest = w._sha(directory / "provenance.json")
+    receipt = _brake_receipt(digest, manifest)
+    result = read_json(directory / "result.json")
+    if (read_json(directory / "initializer.json") != receipt or any(result.get(k) != v for k, v in receipt.items())
+            or manifest.get("curriculum") != _brake_history(original, provenance, digest)
+            or manifest.get("external_cost_totals") is not None
+            or contract is not None and manifest["contracts"] != contract):
+        raise ValueError("Brake initializer exact contracts/history/zero-resource receipt mismatch")
     return path, manifest

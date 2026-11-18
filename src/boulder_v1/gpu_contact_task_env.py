@@ -20,6 +20,7 @@ from . import contact_task_layout
 from .contact_geometry import canonical_geometry
 from .contact_task import LIMBS, OPERATIONS, FEATURE_NAMES, bind_task, task_arrays, task_features
 from .contact_task_posture import contact_task_endpoint, contact_task_requests
+from . import contact_task_brake
 from .gpu_env import GpuClimbingEnv, Measurements, State, ROM_EPS
 from .gpu_support import allocate, point_jacobians
 from .static_state import initialize_static_reference, _unexpected_loaded_contacts
@@ -40,7 +41,8 @@ ContactTaskMeasurements = namedtuple("ContactTaskMeasurements", (*Measurements._
 class GpuContactTaskEnv(GpuClimbingEnv):
     """Constant per-world tasks; no stance chain, phase reset or scripted motion.
 
-    task_space accepts nine actor channels. motor_rates explicitly accepts 26:
+    task_space accepts nine actor channels; task_space_brake adds raw channel 9
+    for reference braking. motor_rates explicitly accepts 26:
     0:25 are direct hinge rate requests; 25 is hand grip OR foot support intent,
     never a posture/plan channel. Both retain the original .25 action scale.
     """
@@ -50,7 +52,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
                  train_only=False):
         if (type(nworld) is not int or not 1 <= nworld <= 4096 or type(seed) is not int
                 or type(train_only) is not bool or split not in ("all", "train", "heldout", "validation", "test")
-                or controller not in ("task_space", "motor_rates")
+                or controller not in ("task_space", "task_space_brake", "motor_rates")
                 or type(decimation) is not int or not 1 <= decimation <= 10
                 or type(horizon_s) not in (int, float) or not math.isfinite(horizon_s)
                 or not .5 <= horizon_s < 60.
@@ -67,7 +69,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         self.tasks = tasks
         self.split, self.seed, self.train_only = split, seed, train_only
         self.controller = controller
-        self.action_size = self.active_actions = 9 if controller == "task_space" else 26
+        self.action_abi, self.action_size = contact_task_brake.action_contract(controller)
+        self.active_actions = self.action_size
         self.horizon_s, self.horizon_ticks = float(horizon_s), round(horizon_s/self.dt)
         self.reference_tau_s, self.action_scale = 1.5, .25
         self._preparing, self._prepared = True, None
@@ -133,11 +136,13 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             preparation="1250_actual_all4_native_intervals_cold_reference_retained",
             writes_physical_root_pose=False, applies_root_wrench=False, attaches_feet=False,
             injects_planned_reactions=False, inherits_source_qualification=False)
+        if controller == contact_task_brake.MODE:
+            descriptor = contact_task_brake.controller_contract(descriptor)
         model_abi = {k: int(getattr(self.native, k)) for k in ("nq", "nv", "nu", "neq")}
         family = dict(model_abi=model_abi, physical_profile=self.identity["profile"],
             hold_slots=8, source_supports=4, prospective_targets=4,
             task_schema="contact_task_v1", goal_schema="actual_compiled_canonical_END_frames_v1")
-        self.contracts.update(abi=ABI, observation_version=OBSERVATION_VERSION,
+        self.contracts.update(abi=self.action_abi, observation_version=OBSERVATION_VERSION,
             observation=dict(id=OBSERVATION_VERSION, size=636, hold_slots=8,
                 task_feature_names=list(FEATURE_NAMES), layout=self.observation_layout),
             observation_size=636, observation_layout=self.observation_layout,
@@ -197,7 +202,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         self.contracts["actual_identity"] = dict(model_xml_sha256=self.identity["model_xml_sha256"],
             geometry_id=geometry_id(self.scene.to_dict()), bank_sha256=hashlib.sha256(
                 json.dumps(self.bank, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
-        self.identity.update(contact_task_abi=ABI, observation_version=OBSERVATION_VERSION,
+        self.identity.update(contact_task_abi=self.action_abi, observation_version=OBSERVATION_VERSION,
             contact_task_controller=descriptor,
             source_preload_scope=self.contracts["source_preload_scope"])
         self._compiled_reset = jax.jit(self._reset)
@@ -399,6 +404,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             "target_distance_m", "applied_target_distance_m", "target_necessary_bound_m", "edge_window_s", "edge_window_max_s",
             "edge_min_sole_load_N", "edge_fraction_min", "edge_centroid_min")}
         m.update(reward_root_region_progress=jp.zeros(n), reward_reach_progress=jp.zeros(n))
+        if self.controller == contact_task_brake.MODE:
+            m["positive_brake_ready"] = jp.zeros(n, bool)
         for name in ("intervals", "source_ticks", "task_ticks", "separation_samples", "landing_samples", "phase", "edge_samples"):
             m[name] = jp.zeros(n, jp.int32)
         for name in ("source_separated", "task_qualified", "target_acquired", "target_necessary_feasible", "pending_release",
@@ -670,9 +677,9 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             op = self.task_data["operation_codes"]
             can_grip = ((op == OPERATIONS.index("release")) | (op == OPERATIONS.index("transfer"))) & (s.moving < 2) & (s.moving >= 0)
             command = s.commands
-            if self.controller == "task_space":
+            if self.controller in ("task_space", contact_task_brake.MODE):
                 rates = jp.asarray([.025, .015, .02, .1, .35, .015, .015, -.5, 0.])
-                command = jp.clip(command+self.dt*raw*rates,
+                command = jp.clip(command+self.dt*raw[:, :9]*rates,
                     jp.asarray([-.1, -.05, -.08, -.2, 0., 0., -.04, 0., -1.]),
                     jp.asarray([.1, .05, .08, .2, 1., .03, .04, 1., 1.]))
                 command = command.at[:, 8].set(jp.where(can_grip, raw[:, 8], 0.))
@@ -683,13 +690,19 @@ class GpuContactTaskEnv(GpuClimbingEnv):
                 # Rest has no selected limb; this zero-progress hand carrier
                 # lets the shared mapper retain all four cold END constraints.
                 moving = jp.maximum(s.moving, 0)
-                result = contact_task_requests(self._bank_qpos[indices], s.reference, command, moving,
+                mapper = contact_task_requests
+                options = {}
+                if self.controller == contact_task_brake.MODE:
+                    mapper = contact_task_brake.brake_requests
+                    pre = self.forward(s.data)
+                    options = dict(root_position=pre.qpos[:, :3], root_rotation=pre.xmat[:, self.root_body], brake=raw[:, 9])
+                result = mapper(self._bank_qpos[indices], s.reference, command, moving,
                     self.cold_frames["hand_points"][indices], self.cold_frames["hand_normals"][indices],
                     self.cold_frames["foot_points"][indices], self.cold_frames["foot_rotations"][indices],
                     jp.where(rest[:, None], self.cold_frames["hand_points"][indices, 0], self.task_data["target_positions"]),
                     jp.where(rest[:, None], self.cold_frames["hand_normals"][indices, 0], self.task_data["target_normals"]),
                     self.target_rotations, self.ranges, self.motor_names,
-                    reference_tau_s=self.reference_tau_s, action_scale=self.action_scale, xp=jp)
+                    reference_tau_s=self.reference_tau_s, action_scale=self.action_scale, xp=jp, **options)
                 requests, valid = result.motor_requests, result.valid & finite
                 m = dict(s.metrics, mapper_valid=valid, mapper_valid_fraction=result.valid_fraction,
                     mapper_target_reference=result.target_reference, mapper_virtual_root_position=result.virtual_root_position)
@@ -845,6 +858,9 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             phase_applied_edge_available_s=old["phase_applied_edge_available_s"]+dt*p[:, :, None]*applied.foot_patch[:, None, :, 7],
             motor_torque_squared_Nm2_s=old["motor_torque_squared_Nm2_s"]+dt*jp.square(torque),
             motor_saturation_s=old["motor_saturation_s"]+dt*saturation)
+        if self.controller == contact_task_brake.MODE:
+            m["positive_brake_ready"] = old["positive_brake_ready"] | (
+                feasible & ready & (jp.maximum(source_ticks-1, 0)*dt >= .5) & (not self._preparing))
         for epoch, sample, gap in zip(("applied", "endpoint"), (applied, end), gaps):
             m[epoch+"_assembled_contacts"] = sample.assembled_contacts
             m[epoch+"_sole_normal_load_N"] = sample.sole_normal_load

@@ -889,6 +889,39 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
         self.assertIn("endpoint", result.rows[-1])
         self.assertTrue(result.rows[-1]["task_qualified"])
 
+    def test_brake_positive_native_local_latch_and_measured_mapper_dispatch_without_actor(self):
+        calls = []
+        def mapper(*args, **kwargs):
+            calls.append((np.asarray(args[2]).copy(), {k: deepcopy(v) for k, v in kwargs.items() if k != "xp"}))
+            return posture.contact_task_requests(*args, reference_tau_s=kwargs["reference_tau_s"],
+                action_scale=kwargs["action_scale"], xp=np)
+        backend = []
+        def setup(b):
+            backend.append(b)
+        # Readiness is true long enough to latch, then deliberately lost. This
+        # is synthetic plumbing evidence, never a Native physical witness.
+        def endpoint(*args, **kwargs):
+            return S(valid=backend[0].steps < 515, valid_fraction=1.)
+        with patch.object(native, "PREPARATION_INTERVALS", 252), \
+                patch.object(posture, "contact_task_endpoint", side_effect=endpoint), \
+                patch.object(native._brake_api(), "brake_requests", side_effect=mapper):
+            result = self.execute(config=self.config(task_fixture("release"), native_control="positive",
+                controller="task_space_brake", horizon_s=12.), fail_step=654, backend_setup=setup)
+        self.assertTrue(result.report["positive_brake_ready"])
+        self.assertFalse(result.report["learned_inference"])
+        self.assertEqual(result.report["controller"]["reference_brake_channel"], 9)
+        self.assertFalse(result.report["controller"]["writes_root_data"])
+        self.assertFalse(result.report["controller"]["injects_reactions"])
+        self.assertEqual(calls[0][1]["brake"], 0.)
+        self.assertEqual(calls[-1][1]["brake"], 1.)
+        np.testing.assert_array_equal(calls[-1][1]["root_position"], result.backend.data.qpos[:3])
+        np.testing.assert_array_equal(calls[-1][1]["root_rotation"], result.backend.data.xmat[1].reshape(3, 3))
+        task_rows = [r for r in result.rows if r["stage"] == "task"]
+        self.assertEqual(len(task_rows[0]["action"]), 10)
+        self.assertEqual(task_rows[0]["source_window_s"], 0.)
+        self.assertEqual(task_rows[-1]["action"][9], 1.)
+        self.assertFalse(result.report["evidence"]["target_reference_feasible"])
+
     def test_event_qualified_interval_still_fails_manager_limits_and_guard_counter(self):
         task = task_fixture("prepare") | dict(context=dict(completion_mode="event"))
         def setup(b):

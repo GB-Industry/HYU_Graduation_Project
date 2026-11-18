@@ -56,9 +56,15 @@ def _backend():
     return backend
 
 
-def _positive_action(arrays, feedback):
-    shared = importlib.import_module(_api()[0].__package__ + ".contact_task_control")
+def _positive_action(arrays, feedback, controller="task_space"):
+    _brake_api().action_contract(controller)
+    shared = _brake_api() if controller == _brake_api().MODE else importlib.import_module(_api()[0].__package__ + ".contact_task_control")
     return shared.positive_action(arrays, feedback, xp=np)
+
+
+@cache
+def _brake_api():
+    return importlib.import_module(_api()[0].__package__ + ".contact_task_brake")
 
 
 def _load_bank(c, supervisor):
@@ -386,8 +392,11 @@ def run(c, budget, output, supervisor):
     if (learned and not all(c.get(k) for k in ("checkpoint", "checkpoint_job", "trace_job"))
             or not learned and any(c.get(k) is not None for k in ("checkpoint", "checkpoint_job", "trace_job"))):
         raise ValueError("Require sealed new636 adapter export/checkpoint for closed_loop only; no legacy actor fallback")
-    if control not in ("zero", "positive", "closed_loop") or c.get("controller", "task_space") != "task_space" or c.get("perturb", False):
-        raise ValueError("Require original nine-command Native controller, no perturbation")
+    controller = c.get("controller", "task_space")
+    _, active_actions = _brake_api().action_contract(controller)
+    if (control not in ("zero", "positive", "closed_loop") or controller == "motor_rates" or c.get("perturb", False)
+            or learned and controller != "task_space"):
+        raise ValueError("Require Native task-space controller, existing nine-action portable adapter for closed_loop only, no perturbation")
     horizon = c.get("horizon_s", 12.)
     if type(horizon) not in (int, float) or horizon not in (10., 12., 20.):
         raise ValueError("Native task horizon must be exactly 10, 12 or 20 seconds plus 2.5s source preparation")
@@ -505,7 +514,7 @@ def run(c, budget, output, supervisor):
         if is_edge:
             prep_task["edge_probe"] = bank["edge_probe"]
         qref, vref = q0.copy(), np.zeros(31)
-        command, action = np.zeros(9), np.zeros(9)
+        command, action = np.zeros(9), np.zeros(active_actions)
         command[7] = 1.
         caches, plans = {}, {}
         cache_key, allocation_tick = None, -ALLOCATION_PERIOD
@@ -514,6 +523,7 @@ def run(c, budget, output, supervisor):
         preparation, evidence, records, allocations = {}, {}, [], []
         status, reason, integrated, decisions, edge_ticks = "RUNNING", "", 0, 0, 0
         inference_calls, observation_records = 0, []
+        positive_brake_ready = False
         previous_action = np.zeros(26)
         policy_feedforward, policy_plan_valid = fixed.copy(), np.zeros(2, bool)
         previous_acceleration = None
@@ -576,10 +586,12 @@ def run(c, budget, output, supervisor):
                             if arrays["root_region_required"][0]:
                                 feedback["rest_region_center"] = arrays["root_region_centers"]
                             if control == "positive":
-                                carrier_action = np.asarray(_positive_action(arrays, feedback))
+                                if controller == _brake_api().MODE:
+                                    feedback["positive_brake_ready"] = np.array([positive_brake_ready], dtype=bool)
+                                carrier_action = np.asarray(_positive_action(arrays, feedback, controller))
                                 if carrier_action.shape != (1, 26) or not np.isfinite(carrier_action).all():
-                                    raise ValueError("Shared positive controller must return the finite nine-active 26-carrier ABI")
-                                action = carrier_action[0, :9]
+                                    raise ValueError("Shared positive controller must return the finite task-space 26-carrier ABI")
+                                action = carrier_action[0, :active_actions]
                             elif learned:
                                 observation = policy_module.native_observation(model, pre, scene, profile, manager,
                                     bank, pose, task, sample, dict(evidence=evidence, ticks=task_tick,
@@ -601,13 +613,17 @@ def run(c, budget, output, supervisor):
                                 action = carrier_action[0, :9].copy()
                                 snapshot.update(carrier_action=carrier_action[0].copy(), action_valid=True)
                             else:
-                                action = np.zeros(9)
-                        command = integrate_commands(command, action, task)
+                                action = np.zeros(active_actions)
+                        command = integrate_commands(command, action[:9], task)
                         carrier = max(moving, 0)
-                        mapped = posture.contact_task_requests(q0, qref[qi], command, carrier, hands, normals, feet, shoes,
+                        mapper, options = posture.contact_task_requests, {}
+                        if controller == _brake_api().MODE:
+                            mapper = _brake_api().brake_requests
+                            options = dict(root_position=pre.qpos[:3], root_rotation=np.asarray(pre.xmat[root_body]).reshape(3, 3), brake=action[9])
+                        mapped = mapper(q0, qref[qi], command, carrier, hands, normals, feet, shoes,
                             arrays["target_positions"][0] if moving >= 0 else hands[0],
                             arrays["target_normals"][0] if moving >= 0 else normals[0], target_rotation,
-                            model.jnt_range[joints], names, reference_tau_s=REFERENCE_TAU_S, action_scale=ACTION_SCALE, xp=np)
+                            model.jnt_range[joints], names, reference_tau_s=REFERENCE_TAU_S, action_scale=ACTION_SCALE, xp=np, **options)
                         if not mapped.valid:
                             raise ValueError("Cold FK nine-command mapper rejected geometry/ROM; not an infeasibility certificate")
                         previous_action = np.clip(np.r_[mapped.motor_requests, command[8]], -1., 1.)
@@ -680,6 +696,9 @@ def run(c, budget, output, supervisor):
                     state["selected_load_N"] = max(s["resultant_N"][moving] for s in (applied, end)) if moving >= 0 else 0.
                     if scoring:
                         evidence = state
+                        if controller == _brake_api().MODE and control == "positive":
+                            positive_brake_ready = positive_brake_ready or bool(state["target_reference_feasible"]
+                                and state["ready"] and state["source_window_s"] >= .5)
                     else:
                         preparation = state
                     row.update(state)
@@ -784,6 +803,9 @@ def run(c, budget, output, supervisor):
         edge_probe=bank.get("edge_probe"), edge_window_s=max(0, edge_ticks - 1) * DT,
         edge_qualified=bool(is_edge and qualified), allocations=allocations,
         actual_counters=deepcopy(budget.actual))
+    if controller == _brake_api().MODE:
+        report["controller"] = _brake_api().controller_contract(report["controller"])
+        report["positive_brake_ready"] = positive_brake_ready
     if learned:
         report.update(policy_source=policy.metadata["source_checkpoint"],
             policy_target_qualification=policy.metadata["target_qualification"],

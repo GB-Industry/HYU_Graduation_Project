@@ -35,6 +35,21 @@ or scheduler starvation. Complete ownership telemetry has a bounded RAM record;
 overflow means incomplete supervision, not permission to omit resource users.
 PPO/scientific artifacts retain durable writes and exact hash verification.
 
+The cooperative worker may use the launcher's identity-bound, accepted mandatory
+sample sequence and original BEGIN, including when its own sample read is busy.
+This is not heartbeat-based freshness. The launcher independently adjudicates a
+final sample at RUN exit before STOP/cleanup. The sampler checks expiry before
+normal worker-death/STOP handling, including queries completing during shutdown;
+late query results cannot retroactively renew an expired active lease. Optional
+diagnostic teardown does not extend the active lease boundary. Cleanup remains
+bounded and fully charged, and unsafe/hard terminal events remain sticky.
+
+The V2 cooperative-cache incident has an additive, narrowly verified review:
+every independent launcher/sampler observation remained fresh and cleanup was
+verified. Its original STOP, failed receipt and charge remain unchanged. That
+review cannot clear genuine mandatory expiry, unsafe resources, or a later hard
+event. No historical account is reviewed or reopened by this mechanism.
+
 ## Frozen Candidate
 
 `prepare169` imports only authorization-pinned original checkpoint bytes from
@@ -53,3 +68,28 @@ establish no hardware reliability or learned competence.
 All prior account files, stops, reviews, charges and partial artifacts are pinned
 and read as data only. New quota V1 arithmetic remains frozen; the new account
 has its own 172800 cleanup-inclusive active seconds and no historical credit.
+
+## Opt-In Braking Experiment
+
+`task_space_brake` has a distinct ten-active-channel action ABI. Channel 9 >0.5
+holds support references; selected-limb motion is solved at measured full root
+XYZ/SO(3), through the original geometric, motor-rate and acceleration limits.
+Neutral braking preserves legacy task-space arithmetic. It is a freely selected
+actor action, not an automatic feasibility mask or physical-body freeze.
+
+`initialize_brake` first requires a completed frozen evaluation of the imported
+169 candidate. It copies hidden/critic weights, actor channels 0-8 and observation
+statistics, initializes channel 9 neutrally, and creates fresh optimizer/RNG and
+zero learner counters under the explicit new contract. It neither resumes the
+old ABI nor inherits physical admission. Exact reviewed source bridges are
+pinned and tested against the checked-out files; arbitrary learner, dependency
+or controller changes remain rejected.
+
+The independent positive reference preserves fraction-v1 preparation. After its
+measured readiness latch, a requested force-feedback controller governs support
+channel 7 with the original live gates. This is neither a learned-action rule
+nor a teacher target. Legacy runtime readiness remains nine-action only; brake
+runtime probes are rejected rather than mislabeled.
+
+See [V2 Results](macro2-research-v2-results.md) for actual successes, failures,
+source-epoch limits, decoded-pixel inspection and the current training blocker.

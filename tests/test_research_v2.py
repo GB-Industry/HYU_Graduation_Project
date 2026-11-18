@@ -1,4 +1,4 @@
-"""Eight CPU/tmp-only V2 bootstrap/host tests. No real prepare or GPU execution."""
+"""CPU/tmp-only V2 bootstrap/host tests. No real prepare or GPU execution."""
 import builtins
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -14,7 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace as S
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +63,161 @@ class ResearchV2Tests(unittest.TestCase):
 
     def reserve(self, **config):
         return self.supervisor.reserve(config, 60)
+
+    def test_blocked_worker_can_use_verified_watchdog_sample_not_heartbeat(self):
+        now = v2.safety.clock_ns()
+        identity = dict(id="cpu-job", nonce="cpu-nonce", authorization_id=v2.AUTH_ID, boot_id="cpu-boot",
+            pid=123, process_start=1., owner_pid=456, owner_start=2.)
+        live = identity | dict(state="RUN", deadline_ns=now+100_000_000_000,
+            owner_tick_ns=now, verified_sample_sequence=20, verified_sample_begin_ns=now-500_000_000)
+        budget = object.__new__(v2.WorkerBudget)
+        budget.live, budget.sequence, budget.last_good = identity | dict(deadline_ns=live["deadline_ns"]), 1, now-30_000_000_000
+        budget.control = S(read=lambda: live)
+        budget.samples = S(read=lambda: dict(mandatory_valid=False, phase="gpu", unsafe_resources=False))
+        with patch.object(v2.monitor, "alive", return_value=True):
+            budget.check()
+            self.assertEqual(budget.last_good, live["verified_sample_begin_ns"])
+            live["verified_sample_begin_ns"] = now-30_000_000_000
+            budget.last_good = now-30_000_000_000
+            with self.assertRaises(v2.base.JobFailure):
+                budget.check()
+            budget.samples = S(read=lambda: dict(unsafe_resources=True))
+            with self.assertRaises(archive.HardViolation):
+                budget.check()
+
+    def test_worker_sample_read_exceptions_still_use_identity_bound_forwarded_proof(self):
+        now = v2.safety.clock_ns()
+        identity = dict(id="cpu-job", nonce="cpu-nonce", authorization_id=v2.AUTH_ID, boot_id="cpu-boot",
+            pid=123, process_start=1., owner_pid=456, owner_start=2.)
+        live = identity | dict(state="RUN", deadline_ns=now+100_000_000_000,
+            owner_tick_ns=now, verified_sample_sequence=20, verified_sample_begin_ns=now-500_000_000)
+        budget = object.__new__(v2.WorkerBudget)
+        budget.live, budget.sequence = identity | dict(deadline_ns=live["deadline_ns"]), 1
+        budget.control = S(read=Mock(return_value=live))
+        with patch.object(v2.monitor, "alive", return_value=True):
+            for error in (v2.safety.BusyError, ValueError):
+                with self.subTest(error=error):
+                    budget.samples = S(read=Mock(side_effect=error("Transient sample read")))
+                    budget.last_good = now-30_000_000_000
+                    budget.check()
+                    self.assertEqual(budget.last_good, live["verified_sample_begin_ns"])
+                    with patch.dict(live, nonce="foreign"), self.assertRaises(archive.HardViolation):
+                        budget.check()
+                    with patch.dict(live, state="STOP"), self.assertRaisesRegex(v2.base.JobFailure, "shutdown"):
+                        budget.check()
+                    budget.last_good = now-30_000_000_000
+                    with patch.dict(live, verified_sample_begin_ns=budget.last_good), self.assertRaises(v2.base.JobFailure):
+                        budget.check()
+            for frame in (dict(unsafe_resources=True), dict(event=dict(hard=True))):
+                budget.samples = S(read=Mock(return_value=frame))
+                for error in (None, v2.safety.BusyError("Control busy"), ValueError("Control invalid")):
+                    budget.control.read.side_effect = error
+                    with self.subTest(frame=frame, error=error), self.assertRaises(archive.HardViolation):
+                        budget.check()
+                budget.control.read.side_effect = None
+                with patch.dict(live, state="STOP"), self.assertRaises(archive.HardViolation):
+                    budget.check()
+
+    def watchdog_exit(self, age_ns, *, frame="replay", guardian_first=False, earlier_hard=None):
+        """Script P/W/G interleavings with real memfds and a temporary account only."""
+        self.exit_count = getattr(self, "exit_count", 0)+1
+        supervisor = v2.Supervisor(self.root/f"exit-{self.exit_count}", self.auth)
+        job = supervisor.reserve(dict(operation="monitor_probe", updates=0), 60)
+        output = Path(job["output"])
+        archive.write_json(output/"result.json", dict(complete=True, actual_resources=dict(v2.base.ZERO)))
+        now, command, channels, cached, reads = [100_000_000_000], {}, [], {}, []
+        worker = S(pid=900001, returncode=None)
+        def poll():
+            if reads:
+                now[0] = 100_000_000_000+age_ns
+                worker.returncode = 0
+            return worker.returncode
+        def wait(timeout):
+            worker.returncode = 0
+            return 0
+        worker.poll, worker.wait = poll, wait
+        guardian = S(pid=900002, returncode=0, poll=lambda: 0 if guardian_first else None, wait=lambda timeout: 0)
+        logger = S(pid=900003, returncode=0, wait=lambda timeout: 0)
+        create, write = v2.safety.Channel.create, v2.safety.Channel.write
+        def channel():
+            value = create()
+            channels.append(os.fstat(value.fd).st_ino)
+            return value
+        def publish(channel, value):
+            if value.get("schema") == "research_control_v2":
+                command.update(value)
+            write(channel, value)
+        def read(channel):
+            index = channels.index(os.fstat(channel.fd).st_ino)
+            if index != 0:
+                return dict(hard_violation=earlier_hard) if index == 2 and earlier_hard else {}
+            reads.append(command["state"])
+            if len(reads) == 1:
+                cached.update({k: command[k] for k in v2.safety.IDENTITY}, schema="research_sample_v2",
+                    guardian_pid=guardian.pid, guardian_start=100., mandatory_valid=True, census_complete=True,
+                    good_sequence=1, sample_begin_ns=now[0], sample_end_ns=now[0], publish_ns=now[0],
+                    last_good_sample_begin_ns=now[0], phase="complete", owned=[])
+                return dict(cached)
+            if len(reads) > 2:
+                return dict(cached, mandatory_valid=False, phase="stopped", cleanup_complete=True, event=None)
+            if frame in ("busy", "invalid"):
+                raise (v2.safety.BusyError if frame == "busy" else ValueError)("Final read unavailable")
+            if frame == "fresh":
+                return dict(cached, good_sequence=2, sample_begin_ns=now[0], sample_end_ns=now[0],
+                    publish_ns=now[0], last_good_sample_begin_ns=now[0])
+            return dict(cached, **(dict(unsafe_resources=True) if frame == "unsafe" else
+                dict(event=dict(hard=True, reason="Terminal hard event")) if frame == "hard" else {}))
+        def cleanup(*args):
+            self.assertEqual(command["state"], "STOP")
+            if reads[-1] != "STOP":
+                self.assertEqual(command["active_exit_ns"], now[0])
+            now[0] += 30_000_000_000  # Cleanup/D latency is not active compute time.
+            return True, dict(verified=True)
+        with patch.object(subprocess, "Popen", side_effect=[worker, guardian, logger]), \
+                patch.object(v2.safety.Channel, "create", side_effect=channel), \
+                patch.object(v2.safety.Channel, "write", new=publish), \
+                patch.object(v2.safety.Channel, "read", new=read), \
+                patch.object(v2.safety, "clock_ns", side_effect=lambda: now[0]), \
+                patch.object(v2.monitor, "clock", side_effect=lambda: now[0]/1e9), \
+                patch.object(v2.monitor, "process_start", return_value=100.), \
+                patch.object(v2.safety, "stop_owned", side_effect=cleanup), \
+                patch.object(v2.tempfile, "mkdtemp", return_value=str(self.root)), \
+                patch.object(v2.time, "sleep"), redirect_stdout(io.StringIO()):
+            result = supervisor.execute(job["id"])
+        return result, archive.read_json(output/"safety-summary.json"), reads
+
+    def test_active_exit_expiry_is_hard_even_when_worker_exits_between_iterations(self):
+        for age in (v2.safety.LEASE_NS, v2.safety.LEASE_NS+1):
+            for frame in ("replay", "busy", "invalid"):
+                for guardian_first in (False, True):
+                    with self.subTest(age=age, frame=frame, guardian_first=guardian_first):
+                        job, summary, reads = self.watchdog_exit(age, frame=frame, guardian_first=guardian_first)
+                        self.assertEqual(job["details"]["failure_category"], "hard_stop")
+                        self.assertIn("sample expired", job["details"]["reason"])
+                        self.assertEqual(summary["maximum_sample_age_ns"], age)
+                        self.assertEqual(summary["active_exit_ns"], 100_000_000_000+age)
+                        self.assertEqual(reads, ["GATED", "RUN", "STOP"])
+                        stop = archive.read_json(Path(job["output"]).parent/"STOP.json")
+                        self.assertIn("sample expired", stop["reason"])
+
+    def test_fresh_active_exit_and_new_final_sample_ignore_late_cleanup_time(self):
+        for frame in ("replay", "fresh", "busy", "invalid"):
+            with self.subTest(frame=frame):
+                job, summary, reads = self.watchdog_exit(v2.safety.LEASE_NS-1, frame=frame)
+                self.assertEqual(job["state"], "succeeded")
+                self.assertFalse(job["details"]["hard_limit"])
+                self.assertLess(summary["maximum_sample_age_ns"], v2.safety.LEASE_NS)
+                self.assertEqual(summary["samples_seen"], 2 if frame == "fresh" else 1)
+                self.assertEqual(reads, ["GATED", "RUN", "STOP"])
+
+    def test_active_exit_unsafe_and_hard_frames_win_and_existing_hard_event_is_sticky(self):
+        for frame in ("unsafe", "hard"):
+            with self.subTest(frame=frame):
+                job, _, _ = self.watchdog_exit(1_000_000_000, frame=frame)
+                self.assertEqual(job["details"]["failure_category"], "hard_stop")
+        job, _, _ = self.watchdog_exit(0, frame="unsafe", earlier_hard="Original hard event")
+        self.assertEqual(job["details"]["failure_category"], "hard_stop")
+        self.assertEqual(job["details"]["reason"], "Original hard event")
 
     def bootstrap_fixture(self):
         """Small synthetic terminal history, including two full numeric initializers."""
@@ -205,6 +360,15 @@ class ResearchV2Tests(unittest.TestCase):
         with patch.dict(self.supervisor.rules, schema="research_local_v1"):
             self.assertFalse(w._research_authority(self.supervisor))
 
+    def test_brake_runtime_probe_is_rejected_before_reservation(self):
+        request = dict(operation="runtime_probe", controller="task_space_brake", updates=1,
+            horizon=64, nworld=1, task_list=[REST])
+        for config in (request, request | dict(mode="gpu_train")):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "nine-action"):
+                self.supervisor.reserve(config, 60)
+        self.assertFalse(self.runs.exists())
+        self.no_launch.assert_not_called()
+
     def test_fresh_scope_retains_no_history_and_old_failed_producer_is_ineligible(self):
         old_bytes = self.old.read_bytes()
         self.assertEqual(self.supervisor.status()["jobs"], [])
@@ -233,7 +397,7 @@ class ResearchV2Tests(unittest.TestCase):
         self.assertEqual(failed["details"]["failure_category"], "recoverable_job_failure")
         self.assertIsNone(failed["actual_resources"])
         self.assertTrue(archive.read_json(Path(failed["output"]) / "safety-summary.json")["cleanup"]["never_launched"])
-        gated = S(pid=900001, poll=lambda: None, wait=lambda timeout: 0)
+        gated = S(pid=900001, returncode=None, poll=lambda: None, wait=lambda timeout: 0)
         ticks = itertools.count(1_000_000_000, 2_000_000_000)
         with patch.object(subprocess, "Popen", return_value=gated) as launch, \
                 patch.object(v2.monitor, "process_start", return_value=v2.monitor.clock()), \

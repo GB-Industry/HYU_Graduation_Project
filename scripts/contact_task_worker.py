@@ -99,7 +99,7 @@ def _pure():
     package.__path__ = [str(ROOT / "src/boulder_v1")]
     sys.modules[name] = package
     modules = [importlib.import_module(name+"."+part) for part in
-        ("contact_task", "contact_task_layout", "contact_task_control", "contact_task_edge")]
+        ("contact_task", "contact_task_layout", "contact_task_control", "contact_task_edge", "contact_task_brake")]
     # This PRIVATE copy runs the factory's complete provenance preflight with
     # inert owners. Actual construction later uses the untouched real factory.
     def model(xml):
@@ -111,7 +111,7 @@ def _pure():
         return SimpleNamespace(body_subtreemass=np.asarray([sum(masses)]),
             body=lambda name: SimpleNamespace(id=0), opt=SimpleNamespace(gravity=gravity))
     modules[1]._backend = lambda: SimpleNamespace(model=model, data=lambda model: None)
-    return SimpleNamespace(task=modules[0], layout=modules[1], control=modules[2], edge=modules[3])
+    return SimpleNamespace(task=modules[0], layout=modules[1], control=modules[2], edge=modules[3], brake=modules[4])
 
 
 def _device():
@@ -223,6 +223,7 @@ def _physical_sources():
     sources = ("scripts/contact_task_worker.py", "scripts/contact_task_native.py",
         "src/boulder_v1/contact_task.py", "src/boulder_v1/contact_task_layout.py",
         "src/boulder_v1/contact_task_control.py", "src/boulder_v1/contact_task_posture.py",
+        "src/boulder_v1/contact_task_brake.py",
         "src/boulder_v1/contact_task_edge.py", "src/boulder_v1/gpu_contact_task_env.py",
         "src/boulder_v1/gpu_env.py", "src/boulder_v1/gpu_support.py", "src/boulder_v1/gpu_model.py",
         "src/boulder_v1/gpu_learning.py", "src/boulder_v1/contact_geometry.py", "src/boulder_v1/static_state.py",
@@ -319,6 +320,7 @@ def _headroom(budget, reserve=360.):
 
 def _preflight(c, bank, budget, research=False):
     _request_guard(c)
+    _pure().brake.action_contract(c["controller"])
     tasks, spec = _spec(c, bank)
     operation = c["operation"]
     if "edge_probe" in bank:
@@ -389,17 +391,19 @@ def _ppo_profile(active):
 
 
 def binding(env):
-    active = 9 if env.controller == "task_space" else 26
+    abi, active = _pure().brake.action_contract(env.controller)
     if (env.observation_size != OBSERVATION_SIZE or env.active_actions != active or env.action_size != active
-            or len(env.holds) != 8 or env.contracts["abi"] != ABI
+            or len(env.holds) != 8 or env.contracts["abi"] != abi
             or env.contracts["observation_version"] != OBSERVATION
             or env.contracts["model_abi"] != _bank_identity(env.bank, dict(layout_id=env.bank["layout"]["id"]))
             or env.identity["model_xml_sha256"] != env.bank["model_xml_sha256"]
             or env.decision_dt != INNER_DT or env.dt != PHYSICS_DT or env.horizon_s != HORIZON):
         raise ValueError("Require exact original-physics H8/636 contact-task ABI")
+    if env.controller == _pure().brake.MODE and env.contracts["controller"] != _pure().brake.controller_contract(env.contracts["controller"]):
+        raise ValueError("Require explicit brake controller descriptor, not shape-only compatibility")
     return dict(model_abi=dict(family=FAMILY, **env.contracts["model_abi"]),
         observation=deepcopy(env.contracts["observation"]),
-        action=dict(id=ABI, interface=env.controller, size=26, active_actions=active,
+        action=dict(id=abi, interface=env.controller, size=26, active_actions=active,
             environment_size=active, inactive_carrier="exact_zero"), profile="baseline",
         environment=dict(controller=deepcopy(env.contracts["controller"]),
             reward_spec=deepcopy(env.contracts["reward_spec"]),
@@ -411,11 +415,16 @@ def binding(env):
 
 
 def _checkpoint(c, supervisor, contract=None):
+    abi, active = _pure().brake.action_contract(c["controller"])
     identity, name = c.get("checkpoint_job"), c.get("checkpoint")
     if identity is None and name is None:
         return None
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Require a bounded checkpoint name")
+    if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and supervisor.get(identity)["config"].get("operation") == "initialize_brake"):
+        from scripts.research_import import initialized_brake_checkpoint
+        return initialized_brake_checkpoint(c, supervisor, contract, purpose=c.get("operation", "evaluate"))
     if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
             and supervisor.get(identity)["config"].get("operation") == "import_checkpoint"):
         from scripts.research_import import imported_checkpoint
@@ -424,7 +433,6 @@ def _checkpoint(c, supervisor, contract=None):
     path = Path(job["output"])/name
     manifest = _read(path/"manifest.json")
     contracts = manifest.get("contracts", {})
-    active = 9 if c["controller"] == "task_space" else 26
     action = contracts.get("action", {})
     model, environment = contracts.get("model_abi", {}), contracts.get("environment", {})
     if (job["config"].get("operation") != "train" or manifest.get("schema") != "boulder_gpu_learner_v1"
@@ -439,8 +447,10 @@ def _checkpoint(c, supervisor, contract=None):
             or environment.get("contact_policy") != CONTACT_POLICY
             or any(environment.get(key) != value for key, value in (("horizon_s", HORIZON),
                 ("inner_period_s", INNER_DT), ("physics_timestep_s", PHYSICS_DT), ("policy_period_s", POLICY_DT)))
-            or action.get("id") != ABI or action.get("size") != 26
+            or action.get("id") != abi or action.get("size") != 26
             or action.get("interface") != c["controller"] or action.get("active_actions") != active
+            or action.get("environment_size") != active or action.get("inactive_carrier") != "exact_zero"
+            or c["controller"] == _pure().brake.MODE and environment.get("controller") != _pure().brake.controller_contract(environment.get("controller", {}))
             or manifest.get("config") != _ppo_profile(active)
             or manifest.get("curriculum", {}).get("teacher_free") is not True
             or contract is not None and contracts != contract):
@@ -937,7 +947,8 @@ def _initial(b, env, seed):
 
 
 def _positive(b, env, initial):
-    if env.controller != "task_space":
+    _pure().brake.action_contract(env.controller)
+    if env.controller == "motor_rates":
         raise NotImplementedError("26-motor positive must be independently implemented")
     xp, arrays = b.jp, env.task_data
     def policy(state):
@@ -964,6 +975,9 @@ def _positive(b, env, initial):
             root_goal_delta_m=m["root_goal_delta_m"], root_half_size_m=m["root_half_size_m"],
             root_region_required=m["root_region_required"],
             task_window_s=m["task_window_s"], moving_limb_points=endpoint.site_xpos[:, env.effectors])
+        if env.controller == _pure().brake.MODE:
+            feedback["positive_brake_ready"] = m["positive_brake_ready"]
+            return _pure().brake.positive_action(arrays, feedback, xp=xp)
         return _pure().control.positive_action(arrays, feedback, xp=xp)
     return policy
 
@@ -1147,6 +1161,12 @@ def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
         raise ValueError("Resume requires exact NN family/physics/profile/layout-registry contracts")
     imported = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
         and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "import_checkpoint")
+    brake_initializer = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+        and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "initialize_brake")
+    if brake_initializer:
+        verified = _checkpoint(c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name), supervisor, contract)
+        if verified != checkpoint:
+            raise ValueError("Brake initializer changed before exact learner restore")
     if imported:
         from scripts.research_import import imported_checkpoint
         verified = imported_checkpoint(c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name),

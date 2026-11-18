@@ -67,7 +67,7 @@ def numeric_checkpoint(path, contract, history=None, *, bc_attempts=0, weight=0.
     with (path/"state.npz").open("xb") as stream:
         np.savez(stream, **arrays)
     manifest = dict(schema="boulder_gpu_learner_v1", state_sha256=w._sha(path/"state.npz"),
-        contracts=contract, config=w._ppo_profile(9), curriculum=dict(teacher_free=True) if history is None else history,
+        contracts=contract, config=w._ppo_profile(contract["action"]["active_actions"]), curriculum=dict(teacher_free=True) if history is None else history,
         arrays={name: dict(shape=list(value.shape), dtype=str(value.dtype)) for name, value in arrays.items()})
     w._write(path/"manifest.json", manifest)
     return manifest
@@ -107,16 +107,19 @@ class FakeEnv:
         self.task_ids = [w._pure().task.bind_task(t, bank["fixture_metadata"]["scene"])["task_id"] for t in tasks]
         self.prep_valid = np.ones(len(self.starts), bool)
         self.prep_report = [dict(id=s["id"], prep_valid=True) for s in self.starts]
-        self.action_size = self.active_actions = 9 if controller == "task_space" else 26
+        abi, self.action_size = w._pure().brake.action_contract(controller)
+        self.active_actions = self.action_size
         self.observation_size, self.holds = 636, tuple(w._pure().layout.HOLD_ORDER)
         self.dt, self.decision_dt, self.horizon_s = .002, .02, 12.
         self.identity = dict(model_xml_sha256=bank["model_xml_sha256"])
-        self.contracts = dict(abi=w.ABI, observation_version=w.OBSERVATION,
+        self.contracts = dict(abi=abi, observation_version=w.OBSERVATION,
             model_abi=w._bank_identity(bank, dict(layout_id=bank["layout"]["id"])),
             observation=dict(id=w.OBSERVATION, size=636, hold_slots=8),
             controller=dict(id="fake_task_controller"), network_contract=dict(family="fake_H8"),
             reward_spec=dict(id="contact_task_reward_v1", failure_cost=100., effort_penalty=False),
             GPU_source_preparation_intervals=nworld*1250)
+        if controller == "task_space_brake":
+            self.contracts["controller"] = w._pure().brake.controller_contract(self.contracts["controller"])
         if "edge_probe" in bank:
             self.contracts["edge_qualification"] = dict(both_epochs=True, minimum_band_fraction=.70,
                 minimum_signed_normalized_centroid=.5, minimum_sole_load_BW=.15, all_four_supports=True,
@@ -304,7 +307,7 @@ class WorkerTests(unittest.TestCase):
             qualification_history=[] if spec is None else [dict(binding=spec)])
         manifest = numeric_checkpoint(output/"checkpoint", contract, history, bc_attempts=bc_attempts, weight=weight)
         job = dict(id=identity, state="succeeded", output=str(output),
-            config=dict(mode="gpu_train", operation="train", controller="task_space"), details=dict(files={
+            config=dict(mode="gpu_train", operation="train", controller=manifest["contracts"]["action"]["interface"]), details=dict(files={
                 "checkpoint/"+name: w._sha(output/"checkpoint"/name) for name in ("state.npz", "manifest.json")}))
         return sealed_receipts(job), manifest
 
@@ -491,6 +494,55 @@ class WorkerTests(unittest.TestCase):
             mutate(bank)
             with self.assertRaises(ValueError):
                 w._bank_identity(bank, self.c)
+
+    def test_brake_binding_preflight_and_checkpoint_are_explicit_not_carrier_shape_only(self):
+        normal = w.binding(FakeEnv(6, self.bank, [self.task()]))
+        contract = w.binding(FakeEnv(6, self.bank, [self.task()], controller="task_space_brake"))
+        self.assertEqual(contract, self.api.brake.initializer_contract(normal))
+        config = self.c | dict(controller="task_space_brake")
+        self.assertEqual(w._preflight(config, self.bank, self.budget)[1]["controller"], "task_space_brake")
+        job, manifest = self.sealed_checkpoint("brake-actor", contract=contract)
+        self.jobs[job["id"]] = job
+        request = config | dict(checkpoint_job=job["id"], checkpoint="checkpoint")
+        self.assertEqual(w._checkpoint(request, self.supervisor, contract)[1], manifest)
+        with self.assertRaisesRegex(ValueError, "636 checkpoint"):
+            w._checkpoint(request | dict(controller="task_space"), self.supervisor)
+        old, _ = self.sealed_checkpoint("old-nine-actor", contract=normal)
+        self.jobs[old["id"]] = old
+        with self.assertRaisesRegex(ValueError, "636 checkpoint"):
+            w._checkpoint(request | dict(checkpoint_job=old["id"]), self.supervisor)
+        for change in (dict(id=w.ABI), dict(active_actions=9), dict(environment_size=9), dict(inactive_carrier="ignored")):
+            modified = deepcopy(manifest)
+            modified["contracts"]["action"].update(change)
+            with patch.object(w, "_read", return_value=modified), self.assertRaisesRegex(ValueError, "636 checkpoint"):
+                w._checkpoint(request, self.supervisor)
+        sources = w._physical_sources()
+        self.assertIn("src/boulder_v1/contact_task_brake.py", sources)
+
+    def test_brake_initializer_bridge_requires_explicit_owner_then_exact_reverified_restore(self):
+        contract = w.binding(FakeEnv(6, self.bank, [self.task()], controller="task_space_brake"))
+        manifest = dict(contracts=contract, curriculum=dict(teacher_free=True, qualification_history=[],
+            jobs=[], trained_geometry_ids=[], data_initializer=dict(kind="explicit_9_to_10_brake_initialization")))
+        checkpoint = (self.root/"initializer"/"checkpoint-brake", manifest)
+        request = self.c | dict(controller="task_space_brake", checkpoint_job="initializer", checkpoint="checkpoint-brake", operation="train")
+        self.supervisor.authorization_id = "macro2-research-mode-v2"
+        self.jobs["initializer"] = dict(config=dict(operation="initialize_brake"))
+        owner = ModuleType("scripts.research_import")
+        owner.initialized_brake_checkpoint = Mock(return_value=checkpoint)
+        with patch.dict(sys.modules, {owner.__name__: owner}):
+            self.assertEqual(w._checkpoint(request, self.supervisor, contract), checkpoint)
+        owner.initialized_brake_checkpoint.assert_called_once_with(request, self.supervisor, contract, purpose="train")
+        cfg = S(**w._ppo_profile(10))
+        learner = S(_fields=("bc_attempts",), bc_attempts=0)
+        b = S(g=S(PPOConfig=lambda **kw: S(**kw), load_checkpoint=Mock(return_value=(learner, cfg, manifest))))
+        with patch.object(w, "_checkpoint", return_value=checkpoint) as check:
+            actual = w._load_learner(b, request, contract, checkpoint, supervisor=self.supervisor)
+        self.assertEqual(actual[2], manifest["curriculum"])
+        self.assertIsNot(actual[2], manifest["curriculum"])
+        check.assert_called_once_with(request, self.supervisor, contract)
+        with patch.object(w, "_checkpoint", return_value=(checkpoint[0], manifest | dict(changed=True))), \
+                self.assertRaisesRegex(ValueError, "changed before exact learner restore"):
+            w._load_learner(b, request, contract, checkpoint, supervisor=self.supervisor)
 
     def test_initial_hand_and_foot_categories_are_independent_and_geometry_specific(self):
         for layout, limbs in (("movement_anchor", (0, 1)), ("asymmetric", (2, 3))):
@@ -1618,6 +1670,11 @@ class WorkerTests(unittest.TestCase):
         np.testing.assert_array_equal(captured[1]["reach_excess_m"], .06)
         self.assertEqual(captured[1]["root_goal_delta_m"].shape, (n, 3))
         self.assertEqual(captured[1]["root_half_size_m"].shape, (n, 3))
+        env.controller = "task_space_brake"
+        metrics["positive_brake_ready"] = np.array([False, True])
+        with patch.object(self.api.brake, "positive_action", side_effect=control):
+            w._positive(backend(), env, state)(state)
+        np.testing.assert_array_equal(captured[-1]["positive_brake_ready"], [False, True])
 
     def test_edge_factory_and_gpu_proof_are_separate_from_task_and_nn_gates(self):
         bank = self.edge_bank()
