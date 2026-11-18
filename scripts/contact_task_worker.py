@@ -30,7 +30,8 @@ FIELDS = ("qpos", "qvel", "ctrl", "eq_active")
 AUTHORITIES = {"macro2-task-driven-support-v1": "scripts.contact_task_worker",
     "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker",
     "macro2-stable-contact-support-v3": "scripts.stable_contact_task_worker",
-    "macro2-research-mode-v1": "scripts.contact_task_worker"}
+    "macro2-research-mode-v1": "scripts.contact_task_worker",
+    "macro2-research-mode-v2": "scripts.contact_task_worker"}
 REQUIREMENTS = ("pyproject.toml", "requirements.txt", "requirements-gpu.in", "requirements-gpu.lock",
     "requirements-ppo.in", "requirements-ppo.lock")
 CONTACT_POLICY = dict(schema="contact_task_contact_policy_v1", native_support_force_tolerance_N=1e-6,
@@ -85,9 +86,9 @@ def _own_jobs(supervisor):
 
 
 def _research_authority(supervisor):
-    return (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v1"
-        and getattr(supervisor, "worker_module", None) == "scripts.contact_task_worker"
-        and getattr(supervisor, "rules", {}).get("schema") == "research_local_v1")
+    return ((getattr(supervisor, "authorization_id", None), getattr(supervisor, "rules", {}).get("schema")) in
+        (("macro2-research-mode-v1", "research_local_v1"), ("macro2-research-mode-v2", "research_local_v2"))
+        and getattr(supervisor, "worker_module", None) == "scripts.contact_task_worker")
 
 
 @cache
@@ -415,6 +416,10 @@ def _checkpoint(c, supervisor, contract=None):
         return None
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Require a bounded checkpoint name")
+    if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and supervisor.get(identity)["config"].get("operation") == "import_checkpoint"):
+        from scripts.research_import import imported_checkpoint
+        return imported_checkpoint(c, supervisor, contract, purpose=c.get("operation", "evaluate"))
     job = _producer(supervisor, identity, ("gpu_train",), (name+"/manifest.json", name+"/state.npz"))
     path = Path(job["output"])/name
     manifest = _read(path/"manifest.json")
@@ -477,7 +482,8 @@ def _prior_checkpoint(c, supervisor, bank, spec):
     job = _producer(supervisor, identity, ("gpu_train", "pose_opt"))
     packet_ref = packet = None
     source_identity = identity
-    if job["config"]["mode"] == "pose_opt":
+    if job["config"]["mode"] == "pose_opt" and not (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and job["config"].get("operation") == "import_checkpoint"):
         _producer(supervisor, identity, ("pose_opt",), ("frozen-prior.json", "frozen-prior.npz"))
         if job["config"].get("operation") != "export":
             raise ValueError("A prior packet must be a sealed contact-task export")
@@ -494,11 +500,19 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         packet_ref = dict(job=identity, artifact="frozen-prior.json", sha256=_sha(directory/"frozen-prior.json"))
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Frozen prior training source requires a bounded checkpoint name")
-    source_job = _producer(supervisor, source_identity, ("gpu_train",), (name+"/manifest.json", name+"/state.npz"))
-    path = Path(source_job["output"])/name
-    manifest = _read(path/"manifest.json")
+    imported = (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+        and supervisor.get(source_identity)["config"].get("operation") == "import_checkpoint")
+    if imported:
+        from scripts.research_import import imported_checkpoint
+        checkpoint = imported_checkpoint(c | dict(checkpoint_job=source_identity, checkpoint=name), supervisor)
+        path, manifest = checkpoint
+        source_job = supervisor.get(source_identity)
+    else:
+        source_job = _producer(supervisor, source_identity, ("gpu_train",), (name+"/manifest.json", name+"/state.npz"))
+        path = Path(source_job["output"])/name
+        manifest = _read(path/"manifest.json")
     width = manifest.get("contracts", {}).get("observation", {}).get("size")
-    if (manifest.get("schema") != "boulder_gpu_learner_v1" or source_job["config"].get("operation") != "train"
+    if (manifest.get("schema") != "boulder_gpu_learner_v1" or source_job["config"].get("operation") != ("import_checkpoint" if imported else "train")
             or manifest.get("state_sha256") != _sha(path/"state.npz")):
         raise ValueError("Prior checkpoint source/schema/state receipt mismatch")
     if packet is not None and (packet.get("observation") != manifest["contracts"]["observation"]
@@ -515,13 +529,14 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         return dict(checkpoint=None, comparison=dict(status="UNAVAILABLE", fabricated_zero=False,
             requested_job=identity, observation_size=width, state_sha256=manifest["state_sha256"],
             reason="Authenticated old prior is cross-ABI; no 459/718 policy can consume the 636 task state"))
-    checkpoint = _checkpoint(c | dict(checkpoint_job=source_identity, checkpoint=name), supervisor)
+    if not imported:
+        checkpoint = _checkpoint(c | dict(checkpoint_job=source_identity, checkpoint=name), supervisor)
     contract = manifest["contracts"]
     if contract["environment"]["physical_profile"] != bank["physical_parameters"]:
         raise ValueError("Frozen prior physical profile differs from this bank")
     keys = ("controller", "layout_geometry_id", "physical_signature_sha256", "model_xml_sha256", "source_sha256", "start_ids")
     history = manifest["curriculum"]
-    if not any(all(entry.get("binding", {}).get(key) == spec[key] for key in keys)
+    if not imported and not any(all(entry.get("binding", {}).get(key) == spec[key] for key in keys)
             and set(spec["task_ids"]) <= set(entry["binding"].get("task_ids", []))
             for entry in history.get("qualification_history", [])):
         raise ValueError("Frozen prior lacks this permitted bank/task/physical-signature qualification")
@@ -529,8 +544,11 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         raise ValueError("Frozen prior was exposed to this heldout layout")
     if packet is not None and packet.get("physical_signature_sha256") != spec["physical_signature_sha256"]:
         raise ValueError("Frozen prior packet differs from its authenticated source")
+    if imported:
+        _admission(c, bank, supervisor, spec)
     return dict(checkpoint=checkpoint, packet_ref=packet_ref, comparison=dict(status="AVAILABLE", fabricated_zero=False,
-        source_checkpoint=dict(job=source_identity, checkpoint=name), state_sha256=manifest["state_sha256"]))
+        source_checkpoint=dict(job=source_identity, checkpoint=name), state_sha256=manifest["state_sha256"],
+        **({"import_provenance_sha256": _sha(Path(source_job["output"])/"provenance.json")} if imported else {})))
 
 
 def _prior_packet(c, budget, output, checkpoint, spec):
@@ -1120,23 +1138,36 @@ class _TrainingCarrier:
         return getattr(self.env, name)
 
 
-def _load_learner(b, c, contract, checkpoint):
+def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
     cfg = b.g.PPOConfig(**_ppo_profile(contract["action"]["active_actions"]))
     if checkpoint is None:
         return b.g.init_learner(OBSERVATION_SIZE, seed=c["seed"], config=cfg), cfg, dict(
             teacher_free=True, stage=FAMILY, qualification_history=[], trained_geometry_ids=[], jobs=[])
     if checkpoint[1]["contracts"] != contract:
         raise ValueError("Resume requires exact NN family/physics/profile/layout-registry contracts")
+    imported = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+        and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "import_checkpoint")
+    if imported:
+        from scripts.research_import import imported_checkpoint
+        verified = imported_checkpoint(c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name),
+            supervisor, contract, purpose=c.get("operation", "evaluate"))
+        if verified != checkpoint:
+            raise ValueError("Imported initializer changed before exact learner restore")
     learner, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
     if (manifest != checkpoint[1] or restored != cfg or any(int(getattr(learner, name))
             for name in learner._fields if name.startswith("bc_"))):
         raise ValueError("Only exact teacher-free resume is permitted; no BC or parameter transfer")
-    return learner, restored, deepcopy(manifest["curriculum"])
+    history = deepcopy(manifest["curriculum"])
+    if imported and c.get("operation") == "train":
+        history.update(jobs=[], qualification_history=[], data_initializer=dict(
+            schema="research_data_initializer_v2", import_job=checkpoint[0].parent.name,
+            original_manifest=deepcopy(manifest), provenance=_read(checkpoint[0].parent/"provenance.json")))
+    return learner, restored, history
 
 
 def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract, native_witnesses, competence):
     _phase(budget, "compile")
-    learner, cfg, history = _load_learner(b, c, contract, checkpoint)
+    learner, cfg, history = _load_learner(b, c, contract, checkpoint, supervisor=getattr(budget, "supervisor", None))
     history["qualification_history"].append(dict(bank_job=c["bank_job"], binding=spec,
         qualification_sha256=_digest(qualification), native_witnesses=deepcopy(native_witnesses),
         layout_family_admission=deepcopy(competence)))
@@ -1323,10 +1354,10 @@ def _gpu(c, budget, output, supervisor):
             return _train(b, env, c, spec, qualification, checkpoint, budget, output, contract, native_witnesses, competence)
         policies = {}
         if c["operation"] == "evaluate":
-            learner, cfg, _ = _load_learner(b, c, contract, checkpoint)
+            learner, cfg, _ = _load_learner(b, c, contract, checkpoint, supervisor=supervisor)
             policies["ppo"] = b.jax.jit(lambda state: b.g.infer(learner, state.obs, config=cfg))
             if prior["checkpoint"] is not None:
-                prior_learner, prior_cfg, _ = _load_learner(b, c, contract, prior["checkpoint"])
+                prior_learner, prior_cfg, _ = _load_learner(b, c, contract, prior["checkpoint"], supervisor=supervisor)
                 policies["frozen_prior"] = b.jax.jit(lambda state: b.g.infer(prior_learner, state.obs, config=prior_cfg))
                 if prior["packet_ref"] is None:
                     prior["packet_ref"] = _prior_packet(c, budget, output, prior["checkpoint"], spec)
@@ -1441,7 +1472,8 @@ def _run_guard(c, budget, output, supervisor):
     output = Path(output)
     if (c != budget.job["config"] or output != Path(budget.job["output"])
             or output != Path(supervisor.directory)/budget.job["id"] or output != output.resolve()
-            or not output.is_dir() or OPERATIONS.get(operation) != c.get("mode")
+            or not output.is_dir() or ("pose_opt" if operation == "import_checkpoint" and
+                getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2" else OPERATIONS.get(operation)) != c.get("mode")
             or c.get("quota_contract") != QUOTA_CONTRACT or type(c.get("quota_version")) is not int
             or c["quota_version"] != QUOTA_VERSION):
         raise ValueError("Require current proven contact-task job/config/output/frozen quota")
@@ -1467,6 +1499,9 @@ def run(c, budget, output, supervisor):
     """Host hook. STOP, deadlines and ownership errors always propagate."""
     output = Path(output)
     operation = _run_guard(c, budget, output, supervisor)
+    if operation == "import_checkpoint":
+        from scripts.research_import import import_checkpoint
+        return import_checkpoint(c, budget, output, supervisor)
     if operation in ("legacy_probe", "import", "legacy_video"):
         budget.check()
         module = importlib.import_module("scripts.contact_task_legacy")

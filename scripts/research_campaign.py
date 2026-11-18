@@ -59,24 +59,28 @@ def boot():
 class Supervisor:
     authorization_id = AUTH_ID
     worker_module = "scripts.contact_task_worker"
+    canonical_authorization = AUTH
+    canonical_directory = RUNS
+    worker_script = SCRIPT
+    policy = POLICY
 
     def __init__(self, directory=None, authorization=None):
-        self.directory = Path(RUNS if directory is None else directory).absolute()
-        self.authorization = Path(AUTH if authorization is None else authorization).absolute()
+        self.directory = Path(self.canonical_directory if directory is None else directory).absolute()
+        self.authorization = Path(self.canonical_authorization if authorization is None else authorization).absolute()
         self.rules = monitor.read_json(self.authorization)
         self._authorization_sha256 = sha(self.authorization)
         if (self.directory != self.directory.resolve() or self.authorization != self.authorization.resolve()
-                or self.rules.get("authorization_id") != AUTH_ID or self.rules.get("worker_module") != self.worker_module
+                or self.rules.get("authorization_id") != self.authorization_id or self.rules.get("worker_module") != self.worker_module
                 or self.rules.get("approval", {}).get("approved") is not True):
             raise ValueError("Require independent canonical Research Mode authority")
-        for key, value in POLICY.items():
+        for key, value in self.policy.items():
             if key not in self.rules or type(self.rules[key]) is not type(value) or self.rules[key] != value:
                 raise ValueError("Frozen Research Mode policy mismatch: " + key)
         if (self.rules.get("quota_contract") != contract.QUOTA_CONTRACT
                 or type(self.rules.get("quota_version")) is not int or self.rules["quota_version"] != 1
                 or self.rules.get("quota_formula") != contract.QUOTA_FORMULA):
             raise ValueError("Require unchanged explicit task quota V1")
-        if not self.rules.get("unit_test_only") and (self.directory != RUNS or self.authorization != AUTH):
+        if not self.rules.get("unit_test_only") and (self.directory != self.canonical_directory or self.authorization != self.canonical_authorization):
             raise ValueError("One canonical fresh research account")
         self._normalizer = object.__new__(contract.Supervisor)
         self._normalizer.rules = self.rules
@@ -326,7 +330,7 @@ class Supervisor:
             job["temp_dir"] = tempfile.mkdtemp(prefix="m2-", dir="/tmp/opencode")
             self._put(job)
             with (output / "worker.log").open("x") as log:
-                worker = subprocess.Popen([str(python), "-B", str(SCRIPT), "--worker", str(output / "request.json")],
+                worker = subprocess.Popen([str(python), "-B", str(self.worker_script), "--worker", str(output / "request.json")],
                     cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 job.update(state="running", pid=worker.pid, process_start=monitor.process_start(worker.pid),
                     owner_pid=os.getpid(), owner_start=monitor.process_start(os.getpid()))
@@ -335,7 +339,7 @@ class Supervisor:
                 monitor.atomic_json(output / "owned.json", job)
                 guard_env = dict(env)
                 guard_env.pop(monitor.TOKEN, None)
-                guardian = subprocess.Popen([str(RUNTIME), "-B", str(SCRIPT), "--watch", str(output / "owned.json")],
+                guardian = subprocess.Popen([str(RUNTIME), "-B", str(self.worker_script), "--watch", str(output / "owned.json")],
                     cwd=ROOT, env=guard_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 job.update(guardian_pid=guardian.pid, guardian_start=monitor.process_start(guardian.pid))
                 self._put(job)
@@ -592,11 +596,18 @@ def runtime_probe(c, budget, output, supervisor):
     contracts = w.binding(env)
     cfg = b.g.PPOConfig(**w._ppo_profile(9))
     if c["checkpoint_job"] is not None:
-        parent = w._producer(supervisor, c["checkpoint_job"], ("gpu_train",),
-            (c["checkpoint"] + "/manifest.json", c["checkpoint"] + "/state.npz"))
-        if parent["config"]["operation"] != "runtime_probe":
-            raise ValueError("Readiness restores only an authenticated readiness checkpoint")
-        learner, restored, _ = b.g.load_checkpoint(Path(parent["output"]) / c["checkpoint"], expected_contracts=contracts)
+        parent = supervisor.get(c["checkpoint_job"])
+        if (supervisor.authorization_id == "macro2-research-mode-v2"
+                and parent["config"].get("operation") == "import_checkpoint"):
+            from scripts.research_import import imported_checkpoint
+            path, _ = imported_checkpoint(c, supervisor, contracts, purpose="runtime_probe")
+        else:
+            parent = w._producer(supervisor, c["checkpoint_job"], ("gpu_train",),
+                (c["checkpoint"] + "/manifest.json", c["checkpoint"] + "/state.npz"))
+            if parent["config"]["operation"] != "runtime_probe":
+                raise ValueError("Readiness restores only an authenticated readiness checkpoint")
+            path = Path(parent["output"]) / c["checkpoint"]
+        learner, restored, _ = b.g.load_checkpoint(path, expected_contracts=contracts)
         if restored != cfg:
             raise ValueError("Readiness checkpoint config mismatch")
     else:
