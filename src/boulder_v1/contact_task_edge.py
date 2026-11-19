@@ -108,7 +108,7 @@ def author_bank(c, budget, source):
     if type(candidate) is not int or not 0 <= candidate < len(source["starts"]) or "edge_probe" in source:
         raise ValueError("Require one original H8 source candidate")
     budget.check()
-    model, _, scene, profile, _, metadata = layout.make_fixture(source)
+    model, _, scene, profile, _, metadata = _source_fixture(source)
     b = _backend()
     seed = layout._vector(source["starts"][candidate]["qpos"], 32)
     root, frames = b.reference_frames(model, seed)
@@ -180,7 +180,7 @@ def make_fixture(bank, profile=None):
         raise ValueError("Edge source cold seed/admission binding mismatch")
     for name in ("preload", "stance_feedforward"):
         layout._vector(entry[name], 25)
-    model, data, scene, physical, _, _ = layout.make_fixture(source, profile)
+    model, data, scene, physical, _, _ = _source_fixture(source, profile)
     weight = float(model.body_subtreemass[model.body("climber_root").id]) * float(np.linalg.norm(model.opt.gravity))
     if not math.isclose(probe["minimum_load_N"], .15 * weight, rel_tol=0, abs_tol=1e-8):
         raise ValueError("Edge minimum load differs from actual baseline BW")
@@ -188,3 +188,12 @@ def make_fixture(bank, profile=None):
     if xml_hash != bank["model_xml_sha256"] or _digest(physical.to_dict()) != metadata["profile_sha256"]:
         raise ValueError("Edge XML/profile mismatch")
     return model, data, scene, physical, pose.copy(), deepcopy(metadata)
+
+
+def _source_fixture(source, profile=None):
+    if "contact_adoption" in source:
+        from .contact_task_contact import make_fixture
+        return make_fixture(source, profile)
+    if "contact_variant" in source:
+        raise ValueError("Edge derivatives require explicit adoption, not diagnostic promotion")
+    return layout.make_fixture(source, profile)

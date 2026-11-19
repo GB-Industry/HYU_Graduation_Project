@@ -66,12 +66,76 @@ def _phase(budget, name):
 
 
 def _request_guard(c):
+    _policy_sampling(c)
+    if c.get("controller") == "task_space_reach":
+        _task_horizon(c)
     if c.get("perturb", False) is not False:
         raise ValueError("Contact-task perturbation is not implemented; reject before backend/auth execution")
     if c.get("phase") == "qualified_randomization":
         raise NotImplementedError("qualified_randomization is not implemented; only fixed registered layouts are supported")
     if c.get("operation") == "train" and any(c.get(key) is not None for key in ("prior_job", "prior_checkpoint")):
         raise ValueError("Training resumes an exact checkpoint_job/checkpoint; prior_job is a frozen evaluation comparator, never silently ignored")
+
+
+def _policy_sampling(c):
+    """Opt-in inference settings, deliberately absent from physics/learner bindings."""
+    mode, seed = c.get("policy_sampling", "mean"), c.get("policy_sampling_seed")
+    if not {"policy_sampling", "policy_sampling_seed"} & c.keys():
+        return mode, seed
+    if (mode not in ("mean", "frozen_gaussian") or "policy_sampling" not in c
+            or "policy_sampling_seed" in c and (type(seed) is not int or not 0 <= seed <= 0xffffffff)
+            or mode == "frozen_gaussian" and seed is None):
+        raise ValueError("Require policy_sampling=mean|frozen_gaussian and an explicit uint32 Gaussian sampling seed")
+    if (not c.get("checkpoint_job") or not c.get("checkpoint")
+            or not (c.get("operation") in ("evaluate", "video") or c.get("operation") in ("export", "native")
+                 and c.get("controller") in ("task_space_target", "task_space_reach") and c.get("phase") == "contact_physical"
+                and c.get("native_control") == "closed_loop")):
+        raise ValueError("Policy sampling is inference-only: evaluate or target closed-loop export/Native")
+    if c.get("controller") == "task_space_target" and (type(c.get("seed", 0)) is not int or c.get("seed", 0) != 0):
+        raise ValueError("Target qualification environment seed remains 0; policy_sampling_seed is separate")
+    return mode, seed
+
+
+def _task_horizon(c):
+    """Only the explicit adopted Reach20 protocol extends the 12s NN task budget."""
+    if c.get("controller") == "task_space_reach":
+        if c.get("phase") != "contact_physical" or type(c.get("horizon_s")) is not float or c.get("horizon_s") != 20.:
+            raise ValueError("Reach20 requires contact_physical and explicit horizon_s=20.0")
+        return 20.
+    return HORIZON
+
+
+def _frozen_policy(b, learner, cfg, seed, nworld):
+    """One explicit PRNG clock per decision, independent world substreams, no dead draws."""
+    raw = np.asarray(learner.params["log_std"])
+    if raw.shape != (26,) or not np.isfinite(raw).all():
+        raise ValueError("Require finite actual learned log_std[26]")
+    key = b.jax.random.PRNGKey(seed)
+    sample = b.jax.jit(b.jax.vmap(lambda obs, k: b.g.infer(learner, obs, config=cfg, key=k)))
+    metadata = dict(policy_sampling="frozen_gaussian", policy_sampling_seed=seed,
+        rng="jax_split_per_decision_fold_in_world", policy_period_s=POLICY_DT,
+        decision_calls=0, world_actor_calls=[0]*nworld, sampled_world_actions=0,
+        learned_log_std=raw.tolist(), log_std_clip=[-7., .5], actor_mean_bound=cfg.actor_mean_bound,
+        active_actions=cfg.active_actions, stats_adaptation=False, optimizer_updates=0,
+        initial_prng_key=np.asarray(key).tolist(), final_prng_key=np.asarray(key).tolist())
+
+    def policy(state):
+        nonlocal key
+        live = np.flatnonzero(~np.asarray(state.done))
+        action = b.jp.zeros((nworld, 26), b.jp.float32)
+        if len(live):
+            key, draw = b.jax.random.split(key)
+            keys = b.jax.vmap(lambda i: b.jax.random.fold_in(draw, i))(b.jp.asarray(live, b.jp.uint32))
+            action = action.at[live].set(sample(state.obs[live], keys))
+            metadata["decision_calls"] += 1
+            metadata["sampled_world_actions"] += len(live)
+            for world in live:
+                metadata["world_actor_calls"][int(world)] += 1
+            metadata["final_prng_key"] = np.asarray(key).tolist()
+        return action
+
+    policy.sampling_metadata = metadata
+    return policy
 
 
 def _categories(tasks):
@@ -99,7 +163,7 @@ def _pure():
     package.__path__ = [str(ROOT / "src/boulder_v1")]
     sys.modules[name] = package
     modules = [importlib.import_module(name+"."+part) for part in
-        ("contact_task", "contact_task_layout", "contact_task_control", "contact_task_edge", "contact_task_brake")]
+        ("contact_task", "contact_task_layout", "contact_task_control", "contact_task_edge", "contact_task_brake", "contact_task_stance", "contact_task_contact", "contact_task_reward")]
     # This PRIVATE copy runs the factory's complete provenance preflight with
     # inert owners. Actual construction later uses the untouched real factory.
     def model(xml):
@@ -109,9 +173,11 @@ def _pure():
             else sum(float(geom.get("mass")) for geom in body.findall("geom")) for body in actor.iter("body")]
         gravity = np.fromstring(tree.find("option").get("gravity", "0 0 -9.81"), sep=" ")
         return SimpleNamespace(body_subtreemass=np.asarray([sum(masses)]),
-            body=lambda name: SimpleNamespace(id=0), opt=SimpleNamespace(gravity=gravity))
+            body=lambda name: SimpleNamespace(id=0), opt=SimpleNamespace(gravity=gravity,
+                impratio=float(tree.find("option").get("impratio", "1")), cone=0,
+                noslip_iterations=int(tree.find("option").get("noslip_iterations", "0"))))
     modules[1]._backend = lambda: SimpleNamespace(model=model, data=lambda model: None)
-    return SimpleNamespace(task=modules[0], layout=modules[1], control=modules[2], edge=modules[3], brake=modules[4])
+    return SimpleNamespace(task=modules[0], layout=modules[1], control=modules[2], edge=modules[3], brake=modules[4], stance=modules[5], contact=modules[6], reward=modules[7])
 
 
 def _device():
@@ -120,7 +186,8 @@ def _device():
     from boulder_v1 import gpu_learning as g
     from boulder_v1.gpu_contact_task_env import GpuContactTaskEnv
     from boulder_v1.contact_task_edge import make_fixture as edge_fixture
-    return SimpleNamespace(jax=jax, jp=jp, g=g, Env=GpuContactTaskEnv, edge_fixture=edge_fixture)
+    from boulder_v1.contact_task_contact import make_fixture as contact_fixture
+    return SimpleNamespace(jax=jax, jp=jp, g=g, Env=GpuContactTaskEnv, edge_fixture=edge_fixture, contact_fixture=contact_fixture)
 
 
 def _producer(supervisor, identity, modes, names=()):
@@ -186,7 +253,17 @@ def _producer(supervisor, identity, modes, names=()):
 
 def _bank_identity(bank, c):
     api = _pure()
-    (api.edge if "edge_probe" in bank else api.layout).make_fixture(bank)
+    if "contact_variant" in bank:
+        variant = api.contact.preflight(bank)
+        api.layout.make_fixture(variant["parent_bank"])
+        if "contact_impratio" in c and (type(c["contact_impratio"]) is not int
+                or c["contact_impratio"] != variant["contact_impratio"]):
+            raise ValueError("Requested contact_impratio differs from bank variant")
+    else:
+        adopted_edge = "contact_adoption" in bank.get("edge_source_bank", {})
+        if not adopted_edge and ("contact_impratio" in c or c.get("phase") in (api.contact.PHASE, api.contact.PHYSICAL_PHASE)):
+            raise ValueError("Contact diagnostics require an explicit derivative bank")
+        (api.edge if "edge_probe" in bank else api.layout).make_fixture(bank)
     if (bank["fixture"] != c.get("fixture", api.layout.FIXTURE)
             or bank["layout"]["id"] != c.get("layout_id", "movement_anchor")
             or c.get("layout_seed") is not None or not bank["starts"]):
@@ -198,22 +275,83 @@ def _bank_identity(bank, c):
     return dict(nq=32, nv=31, nu=25, neq=len(tree.findall("./equality/*")))
 
 
+def _contact_parent(supervisor):
+    """Use only the existing current-account seal proof, never an old Supervisor."""
+    api = _pure()
+    if (getattr(supervisor, "authorization_id", None) != "macro2-research-mode-v2"
+            or not _research_authority(supervisor)):
+        raise ValueError("Contact derivative requires the current Research V2 account")
+    job = _producer(supervisor, api.contact.PARENT_JOB, ("pose_opt",), ("bank.json",))
+    pc = job["config"]
+    if (pc.get("operation") != "author" or pc.get("phase", "anchor") != "anchor"
+            or pc.get("bank_job") is not None or "contact_impratio" in pc):
+        raise ValueError("Contact parent must be the original full author")
+    bank = _read(Path(job["output"])/"bank.json")
+    _bank_identity(bank, pc)
+    return bank, job["details"]["files"]["bank.json"]
+
+
 def load_bank(c, supervisor, *, validated=False):
     job = _producer(supervisor, c.get("bank_job"), ("pose_opt", "gpu_validate"))
     is_validation = job["config"].get("operation") == "validate" and job["config"]["mode"] == "gpu_validate"
     is_edge_validation = job["config"].get("operation") == "edge_gpu" and job["config"]["mode"] == "gpu_validate"
     if (validated and not is_validation or not (is_validation or is_edge_validation)
-            and (job["config"]["mode"] != "pose_opt" or job["config"].get("operation") not in ("author", "edge_author"))):
+            and (job["config"]["mode"] != "pose_opt" or job["config"].get("operation") not in ("author", "edge_author", "adopt_contact"))):
         raise ValueError("Require sealed contact-task author/validation producer, not an old bank")
     name = "validated-bank.json" if is_validation or is_edge_validation else "bank.json"
     _producer(supervisor, job["id"], (job["config"]["mode"],), (name,))
     bank = _read(Path(job["output"])/name)
+    if "contact_adoption" in bank:
+        contact = _pure().contact
+        if (c.get("phase") != contact.PHYSICAL_PHASE or job["config"].get("phase") != contact.PHYSICAL_PHASE
+                or c.get("operation") not in ("native", "validate", "train", "evaluate", "export", "edge_author")
+                or c.get("operation") == "export" and (c.get("controller") not in (_pure().stance.TARGET_MODE, _pure().stance.REACH_MODE)
+                    or c.get("native_control") != "closed_loop" or c.get("mode") != "pose_opt")
+                or not is_validation and job["config"].get("operation") != "adopt_contact"):
+            raise ValueError("Adopted banks require explicit contact_physical author/qualification lineage")
+        contact.preflight(bank)
+        author = job if not is_validation else _producer(supervisor, job["config"].get("bank_job"),
+            ("pose_opt",), ("bank.json", "model.xml"))
+        from scripts.contact_task_adoption import authored
+        expected = authored(author["config"], supervisor)
+        if _digest(contact.authored_bank(bank)) != _digest(expected):
+            raise ValueError("Adopted bank differs from exact same-account evidence rederivation")
+        if (author["config"].get("operation") != "adopt_contact"
+                or author["config"] != supervisor.validate_config(author["config"])
+                or author.get("authorization_sha256") != supervisor._authorization_sha256
+                or _digest(_read(Path(author["output"])/"bank.json")) != _digest(expected)
+                or author["details"]["files"]["model.xml"] != expected["model_xml_sha256"]):
+            raise ValueError("Require the explicit sealed adoption author, never flag promotion")
+        if not is_validation and "task_qualification" in bank:
+            raise ValueError("Adoption author cannot inherit qualification")
+    elif "contact_variant" in bank:
+        contact = _pure().contact
+        if (c.get("phase") != contact.PHASE or c.get("operation") not in ("native", "validate")
+                or any(c.get(k) is not None for k in ("checkpoint_job", "checkpoint", "prior_job", "prior_checkpoint", "trace_job"))
+                or c.get("native_control", "positive") not in ("zero", "positive")
+                or job["config"].get("phase") != contact.PHASE):
+            raise ValueError("Contact diagnostic banks cannot train/evaluate/resume/export actors")
+        parent, parent_hash = _contact_parent(supervisor)
+        variant = contact.preflight(bank)
+        expected = contact.derive_bank(parent, variant["contact_impratio"],
+            parent_job=contact.PARENT_JOB, parent_bank_sha256=parent_hash)
+        if _digest(bank) != _digest(expected):
+            raise ValueError("Contact derivative differs from its same-account sealed original author")
+        declared = job["config"].get("contact_impratio")
+        if (declared is not None and declared != variant["contact_impratio"]
+                or not is_validation and declared is None):
+            raise ValueError("Contact producer config/variant mismatch")
     if "research_scope" in bank:
         from scripts.research_campaign import authenticate_nominal
         authenticate_nominal(c, bank, job, supervisor)
     elif c.get("phase") == "research_nominal" or job["config"].get("phase") == "research_nominal":
         raise ValueError("research_nominal requires its authenticated restricted bank")
     _bank_identity(bank, c)
+    if "contact_adoption" in bank.get("edge_source_bank", {}):
+        author = job if not is_edge_validation else _producer(supervisor, job["config"]["bank_job"], ("pose_opt",), ("bank.json",))
+        source = load_bank(c | dict(operation="edge_author", bank_job=author["config"].get("bank_job")), supervisor)
+        if _digest(source) != _digest(bank["edge_source_bank"]):
+            raise ValueError("Edge contact source differs from sealed adoption author")
     if ("edge_probe" in bank) != (job["config"].get("operation") in ("edge_author", "edge_gpu")):
         raise ValueError("Edge/reference producer scope mismatch")
     return bank
@@ -223,7 +361,8 @@ def _physical_sources():
     sources = ("scripts/contact_task_worker.py", "scripts/contact_task_native.py",
         "src/boulder_v1/contact_task.py", "src/boulder_v1/contact_task_layout.py",
         "src/boulder_v1/contact_task_control.py", "src/boulder_v1/contact_task_posture.py",
-        "src/boulder_v1/contact_task_brake.py",
+        "src/boulder_v1/contact_task_brake.py", "src/boulder_v1/contact_task_stance.py", "src/boulder_v1/contact_task_contact.py",
+        "src/boulder_v1/contact_task_reward.py",
         "src/boulder_v1/contact_task_edge.py", "src/boulder_v1/gpu_contact_task_env.py",
         "src/boulder_v1/gpu_env.py", "src/boulder_v1/gpu_support.py", "src/boulder_v1/gpu_model.py",
         "src/boulder_v1/gpu_learning.py", "src/boulder_v1/contact_geometry.py", "src/boulder_v1/static_state.py",
@@ -249,16 +388,20 @@ def _backend_contract():
         requirements_sha256={name: _sha(ROOT/name) for name in REQUIREMENTS})
 
 
-def _physical_signature(bank):
+def _physical_signature(bank, *, sources=None, horizon_s=HORIZON):
     # Native and GPU use different interpreters. Pin shared source/locks here;
     # installed package versions belong to the NN execution contract instead.
     # Bind restricted Native receipts without changing the reusable NN contract.
     scope = dict(scope_digest=_digest(bank["research_scope"]),
         research_source_sha256=_sha(ROOT/"scripts/research_campaign.py")) if "research_scope" in bank else {}
+    if "contact_variant" in bank:
+        scope["contact_variant_sha256"] = _digest(bank["contact_variant"])
+    if "contact_adoption" in bank:
+        scope["contact_adoption_sha256"] = _digest(bank["contact_adoption"])
     return _digest(dict(model_xml_sha256=bank["model_xml_sha256"], profile=bank["physical_parameters"],
         controller=bank["controller"], edge_probe=bank.get("edge_probe"),
-        clocks=[HORIZON, INNER_DT, PHYSICS_DT, POLICY_DT], contact_policy=CONTACT_POLICY,
-        sources=_physical_sources(), **scope))
+        clocks=[horizon_s, INNER_DT, PHYSICS_DT, POLICY_DT], contact_policy=CONTACT_POLICY,
+        sources=_physical_sources() if sources is None else sources, **scope))
 
 
 def _spec(c, bank):
@@ -292,7 +435,7 @@ def _spec(c, bank):
         # display and digest consumers see the same task even without context.
         tasks.append(api.validate_task(task))
     catalog = list({key: value for key, value in zip(ids, tasks)}.values())
-    signature = _physical_signature(bank)
+    signature = _physical_signature(bank, horizon_s=_task_horizon(c))
     if bank.get("physical_signature_sha256", signature) != signature:
         raise ValueError("Bank physical signature changed")
     spec = dict(schema="contact_task_qualification_v1", seed=c["seed"], controller=c["controller"],
@@ -301,6 +444,8 @@ def _spec(c, bank):
         source_sha256=_digest({key: bank[key] for key in
             ("layout", "fixture_metadata", "physical_parameters", "controller", "starts")}),
         start_ids=[s["id"] for s in bank["starts"]])
+    if c.get("controller") == _pure().stance.REACH_MODE:
+        spec.update(task_horizon_s=_task_horizon(c), task_budget_contract="contact_task_reach20_v1")
     if "research_scope" in bank:
         spec.update(scope_digest=_digest(bank["research_scope"]), research_scope=deepcopy(bank["research_scope"]))
     return tasks, spec
@@ -320,8 +465,16 @@ def _headroom(budget, reserve=360.):
 
 def _preflight(c, bank, budget, research=False):
     _request_guard(c)
+    adopted = "contact_adoption" in bank
+    if adopted:
+        _pure().contact.preflight(bank)
+        if c.get("phase") != _pure().contact.PHYSICAL_PHASE:
+            raise ValueError("Adopted physics requires explicit contact_physical phase")
+    if "contact_variant" in bank and not adopted and c["operation"] != "validate":
+        raise ValueError("Contact diagnostic banks cannot train/evaluate actors")
     _pure().brake.action_contract(c["controller"])
     tasks, spec = _spec(c, bank)
+    steps = round(_task_horizon(c)/INNER_DT)
     operation = c["operation"]
     if "edge_probe" in bank:
         raise ValueError("Edge-only banks cannot qualify tasks or train/evaluate an NN; use edge_gpu")
@@ -338,7 +491,7 @@ def _preflight(c, bank, budget, research=False):
     if operation == "train":
         definition = next(row for row in _pure().layout.contract()["layouts"] if row["id"] == bank["layout"]["id"])
         phase = c.get("phase", "anchor")
-        if scoped:
+        if scoped or adopted:
             phase = "anchor"
         if bank["layout"]["partition"] != "train" or phase not in ("anchor", "layout_family"):
             raise ValueError("Training requires a registered train partition and anchor/layout_family phase; validation/test never train")
@@ -367,8 +520,8 @@ def _preflight(c, bank, budget, research=False):
         return tasks, spec, [tasks]
     if scoped and c["nworld"] != 6:
         raise ValueError("Restricted qualification/evaluation requires six repeats of the one nominal start")
-    if c["nworld"] not in (6, 8) or 2*len(bank["starts"]) > c["nworld"] or c["decisions"] < STEPS:
-        raise ValueError("Qualification/evaluation needs 6/8 worlds, indexed source pairs covering every start and >=600 inner steps")
+    if c["nworld"] not in (6, 8) or 2*len(bank["starts"]) > c["nworld"] or c["decisions"] < steps:
+        raise ValueError("Qualification/evaluation needs 6/8 worlds, all indexed source pairs and the full controller task budget")
     catalog = spec["tasks"]
     limit = 4 if operation == "validate" else 2
     if len(catalog) > limit:
@@ -379,7 +532,7 @@ def _preflight(c, bank, budget, research=False):
         raise ValueError("Task catalog exceeds frozen arm/batch pass bound")
     # Source construction scans native intervals, not env.step/policy decisions.
     # Its actual interval count is retained separately in the preparation report.
-    _quota_room(budget, c["nworld"]*passes*STEPS)
+    _quota_room(budget, c["nworld"]*passes*steps)
     return tasks, spec, [[task] for task in catalog]
 
 
@@ -392,15 +545,26 @@ def _ppo_profile(active):
 
 def binding(env):
     abi, active = _pure().brake.action_contract(env.controller)
+    horizon = _task_horizon(dict(controller=env.controller, phase="contact_physical", horizon_s=env.horizon_s))
     if (env.observation_size != OBSERVATION_SIZE or env.active_actions != active or env.action_size != active
             or len(env.holds) != 8 or env.contracts["abi"] != abi
             or env.contracts["observation_version"] != OBSERVATION
             or env.contracts["model_abi"] != _bank_identity(env.bank, dict(layout_id=env.bank["layout"]["id"]))
             or env.identity["model_xml_sha256"] != env.bank["model_xml_sha256"]
-            or env.decision_dt != INNER_DT or env.dt != PHYSICS_DT or env.horizon_s != HORIZON):
+            or env.decision_dt != INNER_DT or env.dt != PHYSICS_DT or env.horizon_s != horizon):
         raise ValueError("Require exact original-physics H8/636 contact-task ABI")
-    if env.controller == _pure().brake.MODE and env.contracts["controller"] != _pure().brake.controller_contract(env.contracts["controller"]):
-        raise ValueError("Require explicit brake controller descriptor, not shape-only compatibility")
+    extension = _pure().stance if env.controller in _pure().stance.MODES else _pure().brake
+    options = dict(mode=env.controller) if env.controller in _pure().stance.MODES else {}
+    if env.controller in (_pure().brake.MODE, *_pure().stance.MODES) and env.contracts["controller"] != extension.controller_contract(env.contracts["controller"], **options):
+        raise ValueError("Require explicit controller descriptor, not shape-only compatibility")
+    if env.contracts["reward_spec"] != _pure().reward.spec(env.controller, "contact_adoption" in env.bank):
+        raise ValueError("Require exact versioned reward units for this controller/bank")
+    numerics = {}
+    if "contact_adoption" in env.bank or "contact_adoption" in env.bank.get("edge_source_bank", {}):
+        expected = _pure().contact.contact_numerics()
+        if env.contracts.get("contact_numerics") != expected:
+            raise ValueError("Adopted GPU binding requires explicit verified contact numerics")
+        numerics["contact_numerics"] = expected
     return dict(model_abi=dict(family=FAMILY, **env.contracts["model_abi"]),
         observation=deepcopy(env.contracts["observation"]),
         action=dict(id=abi, interface=env.controller, size=26, active_actions=active,
@@ -411,16 +575,34 @@ def binding(env):
             network_contract=deepcopy(env.contracts["network_contract"]),
             backend_contract=_backend_contract(), contact_policy=deepcopy(CONTACT_POLICY),
             layout_registry_sha256=_sha(_pure().layout.CONTRACT),
-            horizon_s=HORIZON, inner_period_s=INNER_DT, physics_timestep_s=PHYSICS_DT, policy_period_s=POLICY_DT))
+            horizon_s=horizon, inner_period_s=INNER_DT, physics_timestep_s=PHYSICS_DT, policy_period_s=POLICY_DT, **numerics))
 
 
 def _checkpoint(c, supervisor, contract=None):
     abi, active = _pure().brake.action_contract(c["controller"])
+    extension = _pure().stance if c["controller"] in _pure().stance.MODES else _pure().brake
+    options = dict(mode=c["controller"]) if c["controller"] in _pure().stance.MODES else {}
     identity, name = c.get("checkpoint_job"), c.get("checkpoint")
     if identity is None and name is None:
         return None
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Require a bounded checkpoint name")
+    if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and supervisor.get(identity)["config"].get("operation") == "initialize_reach"):
+        from scripts.research_reach import initialized_checkpoint
+        return initialized_checkpoint(c, supervisor, contract, purpose=c.get("operation", "evaluate"))
+    if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and supervisor.get(identity)["config"].get("operation") == "initialize_target"):
+        from scripts.research_import import initialized_target_checkpoint
+        return initialized_target_checkpoint(c, supervisor, contract, purpose=c.get("operation", "evaluate"))
+    if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and supervisor.get(identity)["config"].get("operation") == "initialize_value"):
+        from scripts.research_import import initialized_value_checkpoint
+        return initialized_value_checkpoint(c, supervisor, contract, purpose=c.get("operation", "evaluate"))
+    if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+            and supervisor.get(identity)["config"].get("operation") == "initialize_stance"):
+        from scripts.research_import import initialized_stance_checkpoint
+        return initialized_stance_checkpoint(c, supervisor, contract, purpose=c.get("operation", "evaluate"))
     if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
             and supervisor.get(identity)["config"].get("operation") == "initialize_brake"):
         from scripts.research_import import initialized_brake_checkpoint
@@ -445,12 +627,17 @@ def _checkpoint(c, supervisor, contract=None):
             or environment.get("layout_registry_sha256") != _sha(_pure().layout.CONTRACT)
             or environment.get("backend_contract") != _backend_contract()
             or environment.get("contact_policy") != CONTACT_POLICY
-            or any(environment.get(key) != value for key, value in (("horizon_s", HORIZON),
+            or environment.get("reward_spec") not in (_pure().reward.raw_spec(), _pure().reward.scaled_spec())
+            or environment.get("reward_spec") == _pure().reward.scaled_spec() and (
+                c["controller"] not in _pure().stance.MODES or c.get("phase") != _pure().contact.PHYSICAL_PHASE)
+            or environment.get("contact_numerics") != (_pure().contact.contact_numerics()
+                if c.get("phase") == _pure().contact.PHYSICAL_PHASE else None)
+            or any(environment.get(key) != value for key, value in (("horizon_s", _task_horizon(c)),
                 ("inner_period_s", INNER_DT), ("physics_timestep_s", PHYSICS_DT), ("policy_period_s", POLICY_DT)))
             or action.get("id") != abi or action.get("size") != 26
             or action.get("interface") != c["controller"] or action.get("active_actions") != active
             or action.get("environment_size") != active or action.get("inactive_carrier") != "exact_zero"
-            or c["controller"] == _pure().brake.MODE and environment.get("controller") != _pure().brake.controller_contract(environment.get("controller", {}))
+            or c["controller"] in (_pure().brake.MODE, *_pure().stance.MODES) and environment.get("controller") != extension.controller_contract(environment.get("controller", {}), **options)
             or manifest.get("config") != _ppo_profile(active)
             or manifest.get("curriculum", {}).get("teacher_free") is not True
             or contract is not None and contracts != contract):
@@ -490,9 +677,10 @@ def _prior_checkpoint(c, supervisor, bank, spec):
     if identity is None:
         raise ValueError("Frozen prior requires an explicit same-account prior_job")
     job = _producer(supervisor, identity, ("gpu_train", "pose_opt"))
+    reach_initializer = c.get("controller") == "task_space_reach" and job["config"].get("operation") == "initialize_reach"
     packet_ref = packet = None
     source_identity = identity
-    if job["config"]["mode"] == "pose_opt" and not (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+    if job["config"]["mode"] == "pose_opt" and not reach_initializer and not (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
             and job["config"].get("operation") == "import_checkpoint"):
         _producer(supervisor, identity, ("pose_opt",), ("frozen-prior.json", "frozen-prior.npz"))
         if job["config"].get("operation") != "export":
@@ -517,12 +705,17 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         checkpoint = imported_checkpoint(c | dict(checkpoint_job=source_identity, checkpoint=name), supervisor)
         path, manifest = checkpoint
         source_job = supervisor.get(source_identity)
+    elif reach_initializer:
+        from scripts.research_reach import initialized_checkpoint
+        checkpoint = initialized_checkpoint(c | dict(checkpoint_job=identity, checkpoint=name), supervisor)
+        path, manifest = checkpoint
+        source_job = job
     else:
         source_job = _producer(supervisor, source_identity, ("gpu_train",), (name+"/manifest.json", name+"/state.npz"))
         path = Path(source_job["output"])/name
         manifest = _read(path/"manifest.json")
     width = manifest.get("contracts", {}).get("observation", {}).get("size")
-    if (manifest.get("schema") != "boulder_gpu_learner_v1" or source_job["config"].get("operation") != ("import_checkpoint" if imported else "train")
+    if (manifest.get("schema") != "boulder_gpu_learner_v1" or source_job["config"].get("operation") != ("initialize_reach" if reach_initializer else "import_checkpoint" if imported else "train")
             or manifest.get("state_sha256") != _sha(path/"state.npz")):
         raise ValueError("Prior checkpoint source/schema/state receipt mismatch")
     if packet is not None and (packet.get("observation") != manifest["contracts"]["observation"]
@@ -546,18 +739,28 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         raise ValueError("Frozen prior physical profile differs from this bank")
     keys = ("controller", "layout_geometry_id", "physical_signature_sha256", "model_xml_sha256", "source_sha256", "start_ids")
     history = manifest["curriculum"]
-    if not imported and not any(all(entry.get("binding", {}).get(key) == spec[key] for key in keys)
-            and set(spec["task_ids"]) <= set(entry["binding"].get("task_ids", []))
+    explicit_target = "policy_sampling" in c and c.get("controller") == "task_space_target"
+    prior_spec = spec
+    if explicit_target and not imported:
+        from scripts.contact_task_target_policy import _source_seals
+        seals = _source_seals(source_job)
+        prior_spec = spec | dict(physical_signature_sha256=_physical_signature(bank, sources=seals))
+    if not imported and not reach_initializer and not any(all(entry.get("binding", {}).get(key) == prior_spec[key] for key in keys)
+            and (explicit_target or set(spec["task_ids"]) <= set(entry["binding"].get("task_ids", [])))
             for entry in history.get("qualification_history", [])):
         raise ValueError("Frozen prior lacks this permitted bank/task/physical-signature qualification")
     if bank["layout"]["partition"] != "train" and spec["layout_geometry_id"] in history.get("trained_geometry_ids", []):
         raise ValueError("Frozen prior was exposed to this heldout layout")
     if packet is not None and packet.get("physical_signature_sha256") != spec["physical_signature_sha256"]:
         raise ValueError("Frozen prior packet differs from its authenticated source")
-    if imported:
+    if imported or reach_initializer:
         _admission(c, bank, supervisor, spec)
     return dict(checkpoint=checkpoint, packet_ref=packet_ref, comparison=dict(status="AVAILABLE", fabricated_zero=False,
         source_checkpoint=dict(job=source_identity, checkpoint=name), state_sha256=manifest["state_sha256"],
+        **(dict(untrained_semantics=True, policy_role="untrained_Reach20_initializer", inherited_qualification=False)
+            if reach_initializer else {}),
+        **(dict(inference_only=True, task_training_exposure_claimed=False, archived_source_seals=seals,
+            current_task_qualification_required=True) if explicit_target and not imported else {}),
         **({"import_provenance_sha256": _sha(Path(source_job["output"])/"provenance.json")} if imported else {})))
 
 
@@ -610,6 +813,14 @@ def _admission(c, bank, supervisor, spec):
             or report.get("training_gate") is not True):
         raise ValueError("Require current sealed source/task/seed/controller qualification before any device")
     rebuilt = _qualification(spec, bank, report["trials"])
+    if "contact_adoption" in bank:
+        options = report.get("effective_options", [])
+        if len(options) != len(spec["tasks"]) or any(o.get("native_impratio") != 100
+                or o.get("gpu_impratio") != 100 or o.get("gpu_options_verified") is not True
+                or o.get("model_xml_sha256") != bank["model_xml_sha256"]
+                or o.get("contact_numerics") != _pure().contact.contact_numerics() for o in options):
+            raise ValueError("Adopted qualification requires verified compiled contact numerics")
+        rebuilt["effective_options"] = options
     if rebuilt != report or not rebuilt["training_gate"]:
         raise ValueError("Qualification evidence does not prove every requested source/task")
     return report
@@ -619,7 +830,8 @@ def _native_admission(c, bank, spec, supervisor, budget):
     """Every current source/task needs a sealed independent Native positive proof."""
     from scripts.stage1_campaign import HardViolation
     current_sources = _physical_sources()
-    if spec["physical_signature_sha256"] != _physical_signature(bank):
+    horizon = _task_horizon(c)
+    if spec["physical_signature_sha256"] != _physical_signature(bank, horizon_s=horizon):
         raise ValueError("Native admission requires fresh GPU qualification for the current physical protocol")
     required = {(start["id"], task_id) for start in bank["starts"] for task_id in spec["task_ids"]}
     witnesses = {key: [] for key in sorted(required)}
@@ -668,15 +880,15 @@ def _native_admission(c, bank, spec, supervisor, budget):
                 or report.get("edge_probe") is not None or report.get("control") != "positive"):
             raise ValueError("Native source/task/model/profile receipt mismatch")
         evidence, preparation = report.get("evidence", {}), report.get("source_preparation", {})
-        intervals = 1250+round(HORIZON/PHYSICS_DT)
+        intervals = 1250+round(horizon/PHYSICS_DT)
         duration = report.get("actual_task_duration_s")
         event = nt[0]["context"].get("completion_mode") == "event"
         task_steps = report.get("task_intervals")
-        clock_valid = (type(duration) in (int, float) and np.isfinite(duration) and abs(duration-HORIZON) <= 1e-6
-            and task_steps == round(HORIZON/PHYSICS_DT))
+        clock_valid = (type(duration) in (int, float) and np.isfinite(duration) and abs(duration-horizon) <= 1e-6
+            and task_steps == round(horizon/PHYSICS_DT))
         if event:
-            clock_valid = (type(duration) in (int, float) and np.isfinite(duration) and 0 < duration <= HORIZON
-                and type(task_steps) is int and 0 < task_steps <= round(HORIZON/PHYSICS_DT)
+            clock_valid = (type(duration) in (int, float) and np.isfinite(duration) and 0 < duration <= horizon
+                and type(task_steps) is int and 0 < task_steps <= round(horizon/PHYSICS_DT)
                 and abs(duration-task_steps*PHYSICS_DT) <= 1e-9
                 and all(type(value) is int for value in (report.get("native_intervals"), report.get("integrated_intervals"),
                     report.get("actual_counters", {}).get("native_intervals"), report.get("source_preparation_intervals"))))
@@ -687,7 +899,7 @@ def _native_admission(c, bank, spec, supervisor, budget):
             and report.get("learned_inference") is False and report.get("policy_inference_calls") == 0
             and report.get("controller", {}).get("writes_root_data") is False
             and report.get("controller", {}).get("injects_reactions") is False
-            and nc.get("horizon_s", HORIZON) == report.get("horizon_s") == HORIZON
+            and nc.get("horizon_s", HORIZON) == report.get("horizon_s") == horizon
             and clock_valid
             and report.get("native_intervals") == report.get("integrated_intervals") == intervals
             and report.get("actual_counters", {}).get("native_intervals") == intervals
@@ -706,18 +918,20 @@ def _native_admission(c, bank, spec, supervisor, budget):
                 **({"scope_digest": spec["scope_digest"]} if "scope_digest" in spec else {}))))
     missing = [key for key, rows in witnesses.items() if not rows or not all(row["qualified"] for row in rows)]
     if missing:
-        raise ValueError("Training requires matched Native AND GPU qualification (12s horizon or explicit event) for every requested source/task; missing or failed: "+str(missing))
+        raise ValueError("Training requires matched Native AND GPU qualification at the declared task horizon for every source/task; missing or failed: "+str(missing))
     return [row for rows in witnesses.values() for row in rows]
 
 
 def _evaluation_evidence(c, supervisor, checkpoint, identity, budget):
     """Authenticate full-source category evidence; failed rows stay in its denominator."""
     budget.check()
+    horizon = _task_horizon(c)
+    maximum_steps = round(horizon/INNER_DT)
     job = _producer(supervisor, identity, ("gpu_eval",), ("evaluation.json", "traces.npz", "model.xml"))
     ec = job["config"]
     policy = dict(job=c["checkpoint_job"], artifact=c["checkpoint"], sha256=checkpoint[1]["state_sha256"])
     if (ec.get("operation") != "evaluate" or ec.get("phase") != "validation" or ec.get("seed") != c["seed"]
-            or ec.get("controller") != c["controller"] or ec.get("horizon_s", HORIZON) != HORIZON
+            or ec.get("controller") != c["controller"] or ec.get("horizon_s", HORIZON) != horizon
             or ec.get("checkpoint_job") != policy["job"] or ec.get("checkpoint") != policy["artifact"]):
         raise ValueError("Competence requires the exact frozen source checkpoint and evaluation seed")
     _request_guard(ec)
@@ -754,8 +968,8 @@ def _evaluation_evidence(c, supervisor, checkpoint, identity, budget):
             steps = status.get("actual_inner_steps")
             own = [row for row in rows if row.get("batch") == batch]
             if (status.get("complete") is not True or status.get("cooperative_headroom_stop") is not False
-                    or type(steps) is not int or not 0 <= steps <= STEPS
-                    or status.get("horizon_executed") is not (steps == STEPS)
+                    or type(steps) is not int or not 0 <= steps <= maximum_steps
+                    or status.get("horizon_executed") is not (steps == maximum_steps)
                     or len(own) != n or {row.get("world") for row in own} != set(range(n))):
                 raise ValueError("Competence has incomplete/duplicate/filtered episodes or clocks")
             prefix = f"batch_{batch}_ppo_"
@@ -783,9 +997,9 @@ def _evaluation_evidence(c, supervisor, checkpoint, identity, budget):
                         or not isinstance(state_hash, str) or len(state_hash) != 64
                         or signature != dict(start_state_sha256=state_hash, contact_task_sha256=_digest(task), **report["binding"])
                         or row.get("done") is not True or row.get("failure") != int(failure[-1, world])
-                        or not clock or not 0 <= ticks <= round(HORIZON/PHYSICS_DT)
+                        or not clock or not 0 <= ticks <= round(horizon/PHYSICS_DT)
                         or abs(ticks*PHYSICS_DT-duration) > 1e-6
-                        or row.get("completed_horizon") is not (ticks == round(HORIZON/PHYSICS_DT))
+                        or row.get("completed_horizon") is not (ticks == round(horizon/PHYSICS_DT))
                         or np.any(failure[terminal:, world] != failure[terminal, world])
                         or any(type(row.get(field)) is not bool for field in ("physical_valid", "task_success", "operational_abort"))):
                     raise ValueError("Competence row source/task/seed/physical signature differs from its sealed trace")
@@ -975,8 +1189,13 @@ def _positive(b, env, initial):
             root_goal_delta_m=m["root_goal_delta_m"], root_half_size_m=m["root_half_size_m"],
             root_region_required=m["root_region_required"],
             task_window_s=m["task_window_s"], moving_limb_points=endpoint.site_xpos[:, env.effectors])
-        if env.controller == _pure().brake.MODE:
+        if env.controller in (_pure().brake.MODE, *_pure().stance.MODES):
             feedback["positive_brake_ready"] = m["positive_brake_ready"]
+            if env.controller == _pure().stance.REACH_MODE:
+                gaps = xp.minimum(m["applied_source_gap_m"], m["endpoint_source_gap_m"])
+                feedback["selected_source_gap_m"] = xp.sum(xp.where(selected, gaps, 0.), axis=-1)
+            if env.controller in (_pure().stance.TARGET_MODE, _pure().stance.REACH_MODE):
+                return _pure().stance.positive_action(arrays, feedback, mode=env.controller, xp=xp)
             return _pure().brake.positive_action(arrays, feedback, xp=xp)
         return _pure().control.positive_action(arrays, feedback, xp=xp)
     return policy
@@ -985,6 +1204,7 @@ def _positive(b, env, initial):
 def evaluate(b, env, initial, policy, budget):
     """At most 600 real batched steps; freeze finished worlds, stop when all end."""
     budget.check()
+    steps = round(getattr(env, "horizon_s", HORIZON)/INNER_DT)
     def step(state, action):
         candidate = env.step(state, action[:, :env.action_size])
         return env._select(state.done, candidate, state)
@@ -1000,7 +1220,7 @@ def evaluate(b, env, initial, policy, budget):
             saved.setdefault(name, []).append(np.asarray(value).copy())
     snapshot(state)
     stopped = False
-    while completed < STEPS and not bool(np.all(np.asarray(state.done))):
+    while completed < steps and not bool(np.all(np.asarray(state.done))):
         if not _headroom(budget, 360.+max(30., 2.5*last)):
             stopped = True
             break
@@ -1035,10 +1255,13 @@ def evaluate(b, env, initial, policy, budget):
         raise ValueError("All failed and successful world rows must be retained")
     terminal_success = all(row.get("physical_valid") is True and row.get("task_success") is True
         and row.get("failure") == 0 and not row.get("operational_abort", True) for row in rows)
-    ending = ("COOPERATIVE_STOP" if stopped else "HORIZON" if completed == STEPS else
+    ending = ("COOPERATIVE_STOP" if stopped else "HORIZON" if completed == steps else
         "PHYSICAL_TERMINAL_SUCCESS" if terminal_success else "PHYSICAL_TERMINAL_FAILURE")
-    status = dict(complete=True, status=ending, actual_inner_steps=completed, horizon_executed=completed == STEPS,
+    status = dict(complete=True, status=ending, actual_inner_steps=completed, horizon_executed=completed == steps,
         cooperative_headroom_stop=stopped, policy_decisions=completed*env.nworld)
+    sampling_metadata = getattr(policy, "sampling_metadata", None)
+    if isinstance(sampling_metadata, dict):
+        status.update(deepcopy(sampling_metadata))
     return rows, trace, status
 
 
@@ -1068,6 +1291,10 @@ def _trials(b, env, c, spec, budget, policies):
                 both_epochs_support_valid=bool(row.get("valid_support_fraction", 0.) >= 1.-1e-5),
                 match_signature=dict(start_state_sha256=initial_hashes[world], contact_task_sha256=_digest(expected_task),
                     **{key: spec[key] for key in ("layout_geometry_id", "physical_signature_sha256", "model_xml_sha256")}))
+            if "task_horizon_s" in spec:
+                row["match_signature"].update(task_horizon_s=spec["task_horizon_s"], task_budget_contract=spec["task_budget_contract"])
+            if arm in ("ppo", "frozen_prior"):
+                row.update(policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"))
         trials[arm], traces[arm] = dict(metrics=rows, status=status), trace
         if status["cooperative_headroom_stop"]:
             break
@@ -1102,6 +1329,11 @@ def _qualification(spec, bank, trials):
                 and (task["root_region"] is None or all(row.get(epoch+"_root_region_inside") is True
                     for epoch in ("applied", "endpoint")))
                 and row.get("task_window_s", 0.) >= task["stable_window_s"]-1e-6 for row in positive)
+            if "task_horizon_s" in spec:
+                acquired &= all(row.get("match_signature", {}).get("task_horizon_s") == spec["task_horizon_s"]
+                    and row["match_signature"].get("task_budget_contract") == spec["task_budget_contract"]
+                    and type(row.get("actual_duration_s")) in (int, float)
+                    and 0 < row["actual_duration_s"] <= spec["task_horizon_s"] for row in positive)
             nontrivial = bool(zero) and all(row.get("task_success") is False for row in zero)
             maintenance = task["operation"] == "rest" and not nontrivial
             easy = (task["operation"] == "prepare" and task["context"].get("completion_mode") == "event"
@@ -1119,11 +1351,32 @@ def _qualification(spec, bank, trials):
                     and other["source_preparation_valid"] and other["matched"] and other["positive_success"] for other in evidence))
     complete = all(arm in trials and trials[arm]["status"].get("complete") is True
         and not trials[arm]["status"].get("cooperative_headroom_stop", True) for arm in ("zero", "positive"))
-    gate = bool(evidence) and complete and all(row["qualified"] for row in evidence)
+    if "contact_adoption" in bank:
+        sizes = set()
+        for arm in ("zero", "positive"):
+            rows = trials.get(arm, {}).get("metrics", [])
+            statuses = trials.get(arm, {}).get("batch_statuses", [])
+            complete &= (len(statuses) == len(spec["tasks"]) and all(s.get("complete") is True
+                and s.get("cooperative_headroom_stop") is False for s in statuses))
+            for batch, task in enumerate(spec["tasks"]):
+                own = [r for r in rows if r.get("batch") == batch]
+                sizes.add(len(own))
+                complete &= (len(own) in (6, 8) and {r.get("world") for r in own} == set(range(len(own)))
+                    and all(r.get("task") == task and r.get("start_id") ==
+                        bank["starts"][r["world"]//2 % len(bank["starts"])]["id"] for r in own))
+            complete &= len(rows) == sum(1 for r in rows if r.get("batch") in range(len(spec["tasks"])))
+        complete &= len(sizes) == 1
+    success = bool(evidence) and complete and all(row["qualified"] for row in evidence)
+    diagnostic = "contact_variant" in bank and "contact_adoption" not in bank
+    gate = success and not diagnostic
     return dict(schema="contact_task_qualification_v1", binding=deepcopy(spec), trials=trials,
         source_evidence=evidence, training_gate=gate, physical_qualified=gate,
-        status="TASK_QUALIFIED" if gate else "UNQUALIFIED", stage3_qualified=False,
+        status=("CONTACT_DIAGNOSTIC_SUCCESS" if success else "CONTACT_DIAGNOSTIC_FAILURE") if diagnostic
+            else "TASK_QUALIFIED" if gate else "UNQUALIFIED", stage3_qualified=False,
         quality_scope="matched_success_only_physical_integrals_no_naturalness_score",
+        **(dict(diagnostic_only=True, physical_scope="contact_diagnostic_only", diagnostic_success=success,
+            whole_family_qualified=False, full_task_qualified=False,
+            contact_impratio=bank["contact_variant"]["contact_impratio"]) if diagnostic else {}),
         **({"research_scope": spec["research_scope"], "whole_family_qualified": False} if "research_scope" in spec else {}))
 
 
@@ -1161,12 +1414,12 @@ def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
         raise ValueError("Resume requires exact NN family/physics/profile/layout-registry contracts")
     imported = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
         and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "import_checkpoint")
-    brake_initializer = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
-        and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "initialize_brake")
-    if brake_initializer:
+    explicit_initializer = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+        and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") in ("initialize_brake", "initialize_stance", "initialize_value", "initialize_target", "initialize_reach"))
+    if explicit_initializer:
         verified = _checkpoint(c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name), supervisor, contract)
         if verified != checkpoint:
-            raise ValueError("Brake initializer changed before exact learner restore")
+            raise ValueError("Explicit initializer changed before exact learner restore")
     if imported:
         from scripts.research_import import imported_checkpoint
         verified = imported_checkpoint(c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name),
@@ -1232,6 +1485,7 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
             stream.flush()
             if completed % 16 == 0:
                 save()
+    failures = np.asarray(state.metrics["terminal_failure_counts"]) if "terminal_failure_counts" in state.metrics else None
     return dict(complete=True, status="SCIENTIFIC_FAILURE" if reason else
         "PLANNED_CYCLES_COMPLETED" if completed == c["updates"] else "COOPERATIVE_STOP",
         reason=reason, final_checkpoint=save(), completed_updates=completed,
@@ -1239,6 +1493,10 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
         RL_transitions=attempted*c["nworld"]*c["horizon"], teacher_targets=False, imitation=False,
         BC_attempts=0, physical_policy_qualification=False, stage3_qualified=False,
         contracts=contract, actual_resources=deepcopy(budget.actual),
+        terminal_failure_histogram_by_task={task_id: dict(task=env.tasks[env.task_ids.index(task_id)],
+            failure_counts={str(code): int(failures[np.asarray(env.task_ids)[
+                np.arange(env.nworld) % len(env.task_ids)] == task_id, code].sum()) for code in range(1, 15)})
+            for task_id in dict.fromkeys(env.task_ids)} if failures is not None else {},
         curriculum_scope="requested_categories_on_physically_qualified_fixed_layouts_only",
         trained_geometry_ids=history["trained_geometry_ids"], stage2_complete=False,
         **({"research_scope": spec["research_scope"]} if "research_scope" in spec else {}))
@@ -1309,6 +1567,8 @@ def edge_gpu(c, budget, output, supervisor):
         edge_probe=probe, edge_contract=edge_contract, binding=spec, contracts=contract, trials=trials,
         native_conformance_claimed=False, stage3_qualified=False,
         scope="single_authored_source_edge_probe_only_not_rest_task_or_NN_layout_competence")
+    if "contact_adoption" in bank.get("edge_source_bank", {}):
+        report["effective_options"] = deepcopy(env.identity["effective_options"])
     _write(output/"qualification.json", report)
     _write(output/"validated-bank.json", dict(bank, edge_qualification=report, training_gate=False,
         physical_signature_sha256=spec["physical_signature_sha256"]))
@@ -1319,16 +1579,21 @@ def edge_gpu(c, budget, output, supervisor):
 def _gpu(c, budget, output, supervisor):
     _phase(budget, "compile")
     _request_guard(c)
-    if c.get("horizon_s", HORIZON) != HORIZON:
-        raise ValueError("GPU task evaluation/training uses the exact 12s environment contract")
+    horizon = _task_horizon(c)
+    steps = round(horizon/INNER_DT)
+    if c.get("horizon_s", HORIZON) != horizon:
+        raise ValueError("GPU task budget must match the scoped controller contract")
     bank = load_bank(c, supervisor, validated=c["operation"] != "validate")
     research = _research_authority(supervisor)
     tasks, spec, batches = _preflight(c, bank, budget, research=research)
     qualification = None if c["operation"] == "validate" else _admission(c, bank, supervisor, spec)
     checkpoint = _checkpoint(c, supervisor)
+    if "policy_sampling" in c and c.get("controller") in ("task_space_target", "task_space_reach") and checkpoint is not None:
+        from scripts.contact_task_target_policy import _source_seals
+        _source_seals(_producer(supervisor, c["checkpoint_job"], ("gpu_train", "pose_opt")))
     _policy_guard(c, bank, spec, checkpoint, supervisor)
     native_witnesses = competence = None
-    if c["operation"] == "train":
+    if c["operation"] == "train" or "contact_adoption" in bank and c["operation"] == "evaluate":
         native_witnesses = _native_admission(c, bank, spec, supervisor, budget)
         if c.get("phase", "anchor") == "layout_family":
             if research:
@@ -1355,8 +1620,9 @@ def _gpu(c, budget, output, supervisor):
         budget.check()
         if not _headroom(budget, 420.):
             break
-        env = b.Env(nworld=c["nworld"], bank=bank, tasks=batch, split="all", horizon_s=HORIZON,
-            seed=c["seed"], controller=c["controller"], decimation=10, train_only=c["operation"] == "train")
+        options = dict(factory=partial(b.contact_fixture, bank)) if "contact_variant" in bank else {}
+        env = b.Env(nworld=c["nworld"], bank=bank, tasks=batch, split="all", horizon_s=horizon,
+            seed=c["seed"], controller=c["controller"], decimation=10, train_only=c["operation"] == "train", **options)
         current = binding(env)
         if contract is not None and contract != current:
             raise ValueError("Network family changed across task batches")
@@ -1365,6 +1631,8 @@ def _gpu(c, budget, output, supervisor):
             raise ValueError("Checkpoint differs from exact new NN/physical ABI")
         preparations.append(dict(batch=index, report=env.prep_report, tasks=batch,
             actual_GPU_source_preparation_native_intervals=env.contracts["GPU_source_preparation_intervals"]))
+        if "contact_variant" in bank:
+            preparations[-1]["effective_options"] = deepcopy(env.identity["effective_options"])
         if index == 0:
             with (output/"model.xml").open("x") as stream:
                 stream.write(bank["fixture_metadata"]["mjcf_xml"])
@@ -1375,10 +1643,14 @@ def _gpu(c, budget, output, supervisor):
         policies = {}
         if c["operation"] == "evaluate":
             learner, cfg, _ = _load_learner(b, c, contract, checkpoint, supervisor=supervisor)
-            policies["ppo"] = b.jax.jit(lambda state: b.g.infer(learner, state.obs, config=cfg))
+            sampling, sampling_seed = _policy_sampling(c)
+            policies["ppo"] = (_frozen_policy(b, learner, cfg, sampling_seed, env.nworld) if sampling == "frozen_gaussian"
+                else b.jax.jit(lambda state: b.g.infer(learner, state.obs, config=cfg)))
             if prior["checkpoint"] is not None:
                 prior_learner, prior_cfg, _ = _load_learner(b, c, contract, prior["checkpoint"], supervisor=supervisor)
-                policies["frozen_prior"] = b.jax.jit(lambda state: b.g.infer(prior_learner, state.obs, config=prior_cfg))
+                policies["frozen_prior"] = (_frozen_policy(b, prior_learner, prior_cfg, sampling_seed, env.nworld)
+                    if sampling == "frozen_gaussian" else
+                    b.jax.jit(lambda state: b.g.infer(prior_learner, state.obs, config=prior_cfg)))
                 if prior["packet_ref"] is None:
                     prior["packet_ref"] = _prior_packet(c, budget, output, prior["checkpoint"], spec)
                     prior["comparison"]["video_requires_separate_pose_opt_packet"] = True
@@ -1407,8 +1679,11 @@ def _gpu(c, budget, output, supervisor):
         accepted = deepcopy(bank)
         # Authored-pose flags remain false: strict factory provenance is NOT
         # rewritten as dynamic evidence. Qualification has its own sealed scope.
-        accepted.update(task_qualification=report, training_gate=report["training_gate"],
-            physical_signature_sha256=spec["physical_signature_sha256"])
+        if "contact_variant" in bank:
+            report["effective_options"] = [row["effective_options"] for row in preparations]
+        if "contact_variant" not in bank or "contact_adoption" in bank:
+            accepted.update(task_qualification=report, training_gate=report["training_gate"],
+                physical_signature_sha256=spec["physical_signature_sha256"])
         _write(output/"validated-bank.json", accepted)
         _write(output/"qualification.json", report)
         _save_traces(output, {f"batch_{i}_{arm}_{name}": value for i, (_, _, traces) in enumerate(recorded)
@@ -1419,6 +1694,11 @@ def _gpu(c, budget, output, supervisor):
     # source batch, not a success-filtered subset.
     arms, trace_output = {}, {}
     arm_names = ("zero", "positive", "ppo", "frozen_prior") if prior["checkpoint"] is not None else ("zero", "positive", "ppo")
+    cooperative = len(recorded) != len(batches) or any(trial["status"]["cooperative_headroom_stop"]
+        for _, trials, _ in recorded for trial in trials.values())
+    catalog_complete = len(recorded) == len(batches) and all(set(trials) == set(arm_names)
+        and all(trial["status"]["complete"] and not trial["status"]["cooperative_headroom_stop"]
+            for trial in trials.values()) for _, trials, _ in recorded)
     for arm in arm_names:
         selected = []
         for world in range(c["nworld"]):
@@ -1429,29 +1709,55 @@ def _gpu(c, budget, output, supervisor):
             selected.append((trial[0], trial[1], world))
         if len(selected) != c["nworld"]:
             continue
-        steps = min(item[0]["status"]["actual_inner_steps"] for item in selected)
-        # Partial catalog runs are not displayable; do not synthesize missing
-        # states by padding or claim rows match a truncated terminal trace.
-        if any(item[0]["status"]["actual_inner_steps"] != steps for item in selected):
-            continue
+        lengths = [trial["status"]["actual_inner_steps"] for trial, _, _ in selected]
+        steps = max(lengths)
+        aligned = len(set(lengths)) > 1
+        if aligned:
+            # Display only: every source batch must actually have ended. Never
+            # turn a cooperative/partial/nonterminal catalog into a full movie.
+            if not catalog_complete or any(
+                    not all(row.get("done") is True and row.get("operational_abort") is False for row in trials[arm]["metrics"])
+                    or not np.all(traces[arm]["done"][-1])
+                    for _, trials, traces in recorded):
+                continue
+            for trial, trace, _ in selected:
+                actual = trial["status"]["actual_inner_steps"]
+                if (not np.array_equal(trace["time_s"], np.arange(actual+1, dtype=np.float64)*INNER_DT)
+                        or any(value.shape[0] != actual+1 for value in trace.values())):
+                    raise ValueError("Terminal alignment requires the common exact recorded time grid")
         rows = [trial["metrics"][world] for trial, _, world in selected]
-        cooperative = any(trial["status"]["cooperative_headroom_stop"] for trial, _, _ in selected)
+        arm_cooperative = any(trial["status"]["cooperative_headroom_stop"] for trial, _, _ in selected)
         terminal_success = all(row.get("physical_valid") is True and row.get("task_success") is True
             and row.get("failure") == 0 and not row.get("operational_abort", True) for row in rows)
-        ending = ("COOPERATIVE_STOP" if cooperative else "HORIZON" if steps == STEPS else
+        ending = ("COOPERATIVE_STOP" if arm_cooperative else "HORIZON" if steps == round(horizon/INNER_DT) else
             "PHYSICAL_TERMINAL_SUCCESS" if terminal_success else "PHYSICAL_TERMINAL_FAILURE")
         arms[arm] = dict(metrics=rows, status=dict(complete=True, status=ending, actual_inner_steps=steps,
-            horizon_executed=steps == STEPS, cooperative_headroom_stop=cooperative))
+            horizon_executed=steps == round(horizon/INNER_DT), cooperative_headroom_stop=arm_cooperative))
+        if arm in ("ppo", "frozen_prior"):
+            arms[arm].update(policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"))
+        if aligned:
+            arms[arm]["terminal_freeze_alignment"] = dict(schema="contact_task_terminal_freeze_alignment_v1",
+                display_only=True, method="repeat_actual_final_terminal_state", inner_period_s=INNER_DT,
+                display_inner_steps=steps, display_recorded_length=steps+1,
+                source_batch_actual_inner_steps=[trials[arm]["status"]["actual_inner_steps"] for _, trials, _ in recorded],
+                source_batch_recorded_lengths=[len(traces[arm]["time_s"]) for _, _, traces in recorded],
+                per_row_actual_recorded_lengths=[length+1 for length in lengths],
+                per_row_end_times_s=[row["actual_duration_s"] for row in rows],
+                additional_policy_decisions=0, additional_physics_intervals=0,
+                raw_traces="unchanged_batch_prefix_arrays")
         if arm == "frozen_prior":
             arms[arm]["prior_packet"] = prior["packet_ref"]
         for name in selected[0][1]:
-            trace_output[arm+"_"+name] = selected[0][1][name] if name == "time_s" else np.stack(
-                [trace[name][:, world] for _, trace, world in selected], axis=1)
-    cooperative = len(recorded) != len(batches) or any(trial["status"]["cooperative_headroom_stop"]
-        for _, trials, _ in recorded for trial in trials.values())
-    catalog_complete = len(recorded) == len(batches) and all(set(trials) == set(arm_names)
-        and all(trial["status"]["complete"] and not trial["status"]["cooperative_headroom_stop"]
-            for trial in trials.values()) for _, trials, _ in recorded)
+            if name == "time_s":
+                trace_output[arm+"_"+name] = np.arange(steps+1, dtype=np.float64)*INNER_DT
+            else:
+                values = []
+                for _, trace, world in selected:
+                    value = trace[name][:, world]
+                    if len(value) < steps+1:
+                        value = np.concatenate((value, np.repeat(value[-1:], steps+1-len(value), axis=0)))
+                    values.append(value)
+                trace_output[arm+"_"+name] = np.stack(values, axis=1)
     complete = catalog_complete and len(arms) == len(arm_names) and not cooperative
     comparisons = []
     for left, right in ((left, right) for index, left in enumerate(arm_names) for right in arm_names[index+1:]):
@@ -1465,16 +1771,21 @@ def _gpu(c, budget, output, supervisor):
                 integrals={arm: {key: row.get(key) for key in keys} for arm, row in ((left, a), (right, other))}
                     if matched_success else None))
     report = dict(schema="contact_task_evaluation_v1", complete=complete, catalog_complete=catalog_complete,
+        display_complete=len(arms) == len(arm_names) and not cooperative,
         status="COOPERATIVE_STOP" if cooperative else "EVALUATION_FINISHED" if complete else "CATALOG_EVALUATION_FINISHED",
         contracts=contract,
         binding={key: spec[key] for key in ("layout_geometry_id", "physical_signature_sha256", "model_xml_sha256")},
         arms=arms, catalog_trials=all_trials, stats_adaptation=False, optimizer_updates=0,
+        policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"),
+        sampling_comparison="same_initial_states_separate_stream_state_same_seed_common_random_numbers_no_success_filtering",
         layout_id=bank["layout"]["id"], partition=bank["layout"]["partition"], seed=c["seed"],
         trained_geometry_ids=checkpoint[1]["curriculum"]["trained_geometry_ids"],
         strategy_comparisons=comparisons, physical_policy_qualification=False,
         frozen_checkpoint=dict(job=c["checkpoint_job"], artifact=c["checkpoint"], sha256=checkpoint[1]["state_sha256"]),
         prior_comparison=prior["comparison"],
         quality_scope="matched_success_only_physical_integrals_no_naturalness_score")
+    if "task_horizon_s" in spec:
+        report["binding"].update(task_horizon_s=spec["task_horizon_s"], task_budget_contract=spec["task_budget_contract"])
     if "research_scope" in spec:
         report.update(research_scope=spec["research_scope"], scope_digest=spec["scope_digest"], whole_family_qualified=False)
     trace_output.update({f"batch_{index}_{arm}_{name}": value for index, (_, _, traces) in enumerate(recorded)
@@ -1492,7 +1803,7 @@ def _run_guard(c, budget, output, supervisor):
     output = Path(output)
     if (c != budget.job["config"] or output != Path(budget.job["output"])
             or output != Path(supervisor.directory)/budget.job["id"] or output != output.resolve()
-            or not output.is_dir() or ("pose_opt" if operation == "import_checkpoint" and
+            or not output.is_dir() or ("pose_opt" if operation in ("import_checkpoint", "initialize_stance", "initialize_value", "initialize_target", "initialize_reach", "adopt_contact") and
                 getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2" else OPERATIONS.get(operation)) != c.get("mode")
             or c.get("quota_contract") != QUOTA_CONTRACT or type(c.get("quota_version")) is not int
             or c["quota_version"] != QUOTA_VERSION):
@@ -1522,6 +1833,21 @@ def run(c, budget, output, supervisor):
     if operation == "import_checkpoint":
         from scripts.research_import import import_checkpoint
         return import_checkpoint(c, budget, output, supervisor)
+    if operation == "initialize_stance":
+        from scripts.research_import import initialize_stance
+        return initialize_stance(c, budget, output, supervisor)
+    if operation == "initialize_value":
+        from scripts.research_import import initialize_value
+        return initialize_value(c, budget, output, supervisor)
+    if operation == "initialize_target":
+        from scripts.research_import import initialize_target
+        return initialize_target(c, budget, output, supervisor)
+    if operation == "initialize_reach":
+        from scripts.research_reach import initialize
+        return initialize(c, budget, output, supervisor)
+    if operation == "adopt_contact":
+        from scripts.contact_task_adoption import adopt_contact
+        return adopt_contact(c, budget, output, supervisor)
     if operation in ("legacy_probe", "import", "legacy_video"):
         budget.check()
         module = importlib.import_module("scripts.contact_task_legacy")
@@ -1537,6 +1863,21 @@ def run(c, budget, output, supervisor):
         return dict(complete=True, status="MONITOR_PROBE", duration_cap_s=15., optimizer_updates=0, physics_steps=0)
     if operation == "author":
         budget.check()
+        if c.get("phase") == _pure().contact.PHASE:
+            contact = _pure().contact
+            if (c.get("bank_job") != contact.PARENT_JOB or c.get("updates") != 0 or c.get("decisions") != 0
+                    or c.get("nworld") != 1 or c.get("candidate", 0) != 0 or c.get("task_list") is not None):
+                raise ValueError("Contact derivation requires the pinned parent and zero work")
+            parent, parent_hash = _contact_parent(supervisor)
+            bank = contact.derive_bank(parent, c.get("contact_impratio"),
+                parent_job=contact.PARENT_JOB, parent_bank_sha256=parent_hash)
+            _bank_identity(bank, c)
+            _write(output/"bank.json", bank)
+            with (output/"model.xml").open("x") as stream:
+                stream.write(bank["fixture_metadata"]["mjcf_xml"])
+            return dict(complete=True, status="CONTACT_DIAGNOSTIC_AUTHORED", diagnostic_only=True,
+                training_gate=False, physical_qualified=False, contact_impratio=c["contact_impratio"],
+                model_xml_sha256=bank["model_xml_sha256"], optimizer_updates=0, physics_steps=0, actor_calls=0)
         if c.get("phase") == "research_nominal":
             raise ValueError("Restricted author derivation requires the Research dispatcher, never pose optimization")
         from boulder_v1.contact_task_layout import author_bank
@@ -1551,7 +1892,12 @@ def run(c, budget, output, supervisor):
         return _gpu(c, budget, output, supervisor)
     if operation == "export":
         if c.get("native_control") == "closed_loop":
-            from scripts.contact_task_policy import export
+            if c.get("controller") in (_pure().stance.TARGET_MODE, _pure().stance.REACH_MODE):
+                from scripts.contact_task_target_policy import export
+            elif c.get("controller") == "task_space":
+                from scripts.contact_task_policy import export
+            else:
+                raise ValueError("No qualified portable closed-loop ABI for this controller")
             return export(c, budget, output, supervisor)
         return export_prior(c, budget, output, supervisor)
     if operation == "select":

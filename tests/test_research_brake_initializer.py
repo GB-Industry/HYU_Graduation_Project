@@ -318,7 +318,8 @@ class BrakeInitializerTests(unittest.TestCase):
         self.assertEqual(self.supervisor.rules["old_account_sha256"], pins)
 
     def test_reviewed_bridge_hashes_match_checked_out_sources(self):
-        for name, digest in imp.REVIEWED_BRAKE_BRIDGES.items():
+        # The old map remains brake02's provenance, not the current source epoch.
+        for name, digest in imp.CURRENT_REVIEWED_BRIDGES.items():
             with self.subTest(name=name):
                 self.assertEqual(w._sha(ROOT / name), digest)
 

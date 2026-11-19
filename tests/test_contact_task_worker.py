@@ -116,7 +116,7 @@ class FakeEnv:
             model_abi=w._bank_identity(bank, dict(layout_id=bank["layout"]["id"])),
             observation=dict(id=w.OBSERVATION, size=636, hold_slots=8),
             controller=dict(id="fake_task_controller"), network_contract=dict(family="fake_H8"),
-            reward_spec=dict(id="contact_task_reward_v1", failure_cost=100., effort_penalty=False),
+            reward_spec=w._pure().reward.spec(controller, "contact_adoption" in bank),
             GPU_source_preparation_intervals=nworld*1250)
         if controller == "task_space_brake":
             self.contracts["controller"] = w._pure().brake.controller_contract(self.contracts["controller"])
@@ -1456,6 +1456,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([len(panel["arrays"]["time_s"]) for panel in panels], [601, 41, 41])
 
     def test_mixed_catalog_unequal_terminal_lengths_retain_all_rows_and_raw_traces(self):
+        from scripts import contact_task_video as video
         tasks = [self.task("transfer", i) for i in (0, 1)]
         c = self.c | dict(operation="evaluate", mode="gpu_eval", task_list=tasks*3,
             checkpoint_job="train", checkpoint="checkpoint", bank_job="bank")
@@ -1464,7 +1465,8 @@ class WorkerTests(unittest.TestCase):
         class CatalogEnv(FakeEnv):
             def __init__(self, **kwargs):
                 super().__init__(**kwargs)
-                self.terminal_ticks = 400 if self.tasks[0]["moving_limb"] == "LEFT_HAND" else 600
+                # Reproduce the real mixed-catalog 420/589 recorded-step split.
+                self.terminal_ticks = 4200 if self.tasks[0]["moving_limb"] == "LEFT_HAND" else 5890
             def step(self, state, action):
                 after = super().step(state, action)
                 return after._replace(failure=np.where(after.done & ~after.metrics["controlled"], 13, 0))
@@ -1472,23 +1474,66 @@ class WorkerTests(unittest.TestCase):
         b.Env = CatalogEnv
         action = np.broadcast_to(np.r_[np.full(9, .1), np.zeros(17)], (6, 26))
         b.g = S(infer=lambda learner, obs, config: action)
-        with patch.object(w, "load_bank", return_value=self.bank), patch.object(w, "_admission", return_value={}), \
+        bank = dict(self.bank, physical_signature_sha256=w._physical_signature(self.bank))
+        with patch.object(w, "load_bank", return_value=bank), patch.object(w, "_admission", return_value={}), \
                 patch.object(w, "_checkpoint", return_value=checkpoint), patch.object(w, "_device", return_value=b), \
                 patch.object(w, "_load_learner", return_value=(None, None, {})), \
                 patch.object(w, "_positive", return_value=lambda state: action):
             report = w._gpu(c, self.budget, self.root, S(directory=self.root))
-        self.assertFalse(report["complete"])
+        self.assertTrue(report["complete"])
         self.assertTrue(report["catalog_complete"])
-        self.assertEqual(report["status"], "CATALOG_EVALUATION_FINISHED")
-        self.assertEqual(self.budget.actual["policy_decisions"], 3*(40+60)*6)
+        self.assertTrue(report["display_complete"])
+        self.assertEqual(report["status"], "EVALUATION_FINISHED")
+        self.assertEqual(self.budget.actual["policy_decisions"], 3*(420+589)*6)
         for arm in ("zero", "positive", "ppo"):
             self.assertEqual(len(report["catalog_trials"][arm]["metrics"]), 12)
+            alignment = report["arms"][arm]["terminal_freeze_alignment"]
+            self.assertEqual(alignment["source_batch_recorded_lengths"], [421, 590])
+            self.assertEqual(alignment["per_row_actual_recorded_lengths"], [421, 590]*3)
+            self.assertEqual(alignment["per_row_end_times_s"], [8.4, 11.78]*3)
+            self.assertEqual(alignment["additional_policy_decisions"], 0)
         self.assertEqual(sum(row["failure"] == 13 for row in report["catalog_trials"]["zero"]["metrics"]), 12)
         with np.load(self.root/"traces.npz", allow_pickle=False) as archive:
-            for batch, count in ((0, 41), (1, 61)):
+            for batch, count in ((0, 421), (1, 590)):
                 for arm in ("zero", "positive", "ppo"):
                     self.assertEqual(archive[f"batch_{batch}_{arm}_qpos"].shape, (count, 6, 32))
                     self.assertEqual(len(archive[f"batch_{batch}_{arm}_time_s"]), count)
+            for arm in ("zero", "positive", "ppo"):
+                np.testing.assert_array_equal(archive[arm+"_time_s"], np.arange(590)*w.INNER_DT)
+                for name in ("qpos", "qvel", "ctrl", "eq_active", "done", "failure", *w.GEOMETRY, "metric_phase"):
+                    display = archive[arm+"_"+name]
+                    np.testing.assert_array_equal(display[:421, 0], archive[f"batch_0_{arm}_{name}"][:, 0])
+                    np.testing.assert_array_equal(display[420:, 0], np.repeat(display[420:421, 0], 170, axis=0))
+        panels, _, _, _ = video._panels(c | dict(candidate=0), c, report, bank, self.root/"traces.npz", self.budget)
+        self.assertEqual([panel["last"] for panel in panels], [420, 420, 420])
+        original_trials = w._trials
+        for mutation in ("cooperative", "missing_arm", "nonterminal_row", "nonterminal_trace", "incomplete_status"):
+            def incomplete(*args):
+                trials, traces = original_trials(*args)
+                if mutation == "cooperative":
+                    trials["positive"]["status"]["cooperative_headroom_stop"] = True
+                elif mutation == "missing_arm":
+                    del trials["ppo"], traces["ppo"]
+                elif mutation == "nonterminal_row":
+                    trials["positive"]["metrics"][-1]["done"] = False
+                elif mutation == "nonterminal_trace":
+                    traces["positive"]["done"][-1, -1] = False
+                else:
+                    trials["positive"]["status"]["complete"] = False
+                return trials, traces
+            output = self.root/mutation
+            output.mkdir()
+            with self.subTest(mutation=mutation), patch.object(w, "load_bank", return_value=bank), \
+                    patch.object(w, "_admission", return_value={}), patch.object(w, "_checkpoint", return_value=checkpoint), \
+                    patch.object(w, "_device", return_value=b), patch.object(w, "_load_learner", return_value=(None, None, {})), \
+                    patch.object(w, "_positive", return_value=lambda state: action), patch.object(w, "_trials", side_effect=incomplete):
+                partial = w._gpu(c, self.budget, output, S(directory=self.root))
+            self.assertFalse(partial["complete"])
+            self.assertFalse(partial["display_complete"])
+            self.assertNotIn("positive", partial["arms"])
+            with np.load(output/"traces.npz", allow_pickle=False) as archive:
+                self.assertIn("batch_0_positive_qpos", archive.files)
+                self.assertNotIn("positive_qpos", archive.files)
 
     def test_native_hook_retains_partial_400_interval_capture(self):
         output = self.root/"current"
@@ -1522,8 +1567,13 @@ class WorkerTests(unittest.TestCase):
 
     def test_teacher_free_h64_training_counts_and_checkpoint_cadence(self):
         b = backend()
-        env = FakeEnv(6, self.bank, [self.task()])
-        env.reset = lambda: w._initial(b, env, 7)
+        env = FakeEnv(6, self.bank, [self.task(), self.task("unload", 0)]*3)
+        def reset():
+            initial = w._initial(b, env, 7)
+            counts = np.zeros((6, 15), np.int32)
+            counts[:, 13] = np.arange(1, 7)
+            return initial._replace(metrics=dict(initial.metrics, terminal_failure_counts=counts))
+        env.reset = reset
         c = self.c | dict(operation="train", updates=17, bank_job="bank")
         contract = w.binding(env)
         _, spec = w._spec(c, self.bank)
@@ -1557,6 +1607,10 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(result["teacher_targets"])
         self.assertEqual(result["BC_attempts"], 0)
         self.assertEqual(len(calls), 17)
+        histogram = result["terminal_failure_histogram_by_task"]
+        self.assertEqual(len(histogram), 2)
+        self.assertEqual(histogram[env.task_ids[0]]["failure_counts"]["13"], 1+3+5)
+        self.assertEqual(histogram[env.task_ids[1]]["failure_counts"]["13"], 2+4+6)
 
     def test_training_carrier_retains_one_policy_transition_with_terminal_padding(self):
         b = backend()

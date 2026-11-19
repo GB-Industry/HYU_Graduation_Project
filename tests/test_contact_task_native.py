@@ -1126,6 +1126,59 @@ with patch.object(builtins, "__import__", side_effect=guarded_import), \\
         self.assertTrue(np.all(encodings[1]["plan_valid"]))
         self.assertGreater(np.max(np.abs(encodings[1]["previous_action"])), 0.)
 
+    def test_target_policy_observes_allocation_only_while_motors_keep_sole_correction(self):
+        from scripts import contact_task_target_policy as policy
+        allocated, correction = np.linspace(1., 2., 25), np.full(25, .75)
+        slot = slice(*policy.observation_layout()["feedforward"])
+
+        def setup(b):
+            for name in ("qacc", "qfrc_bias", "qfrc_passive", "qfrc_constraint"):
+                setattr(b.data, name, np.zeros(31))
+
+        def encode(model, data, scene, profile, manager, bank, pose, task, sample, state):
+            obs = np.zeros(636, np.float32)
+            obs[slot] = state["feedforward"]/model.actuator_gear[:, 0]
+            return obs
+
+        def mapper(initial, reference, *args, **kwargs):
+            return S(valid=True, motor_requests=np.zeros(25), target_reference=reference)
+
+        for controller, horizon in (("task_space_target", 12.), ("task_space_reach", 20.)):
+            calls = []
+
+            def actor(obs):
+                calls.append(obs.copy())
+                action = np.zeros((1, 26), np.float32)
+                action[0, 7], action[0, 9] = -1., 1.
+                return action
+
+            actor.metadata = dict(source_checkpoint={}, target_qualification={})
+            with self.subTest(controller=controller), patch.object(native, "PREPARATION_INTERVALS", 252), \
+                    patch.object(posture, "contact_task_endpoint", return_value=S(valid=True, valid_fraction=1.)), \
+                    patch.object(native._stance_api(), "stance_requests", side_effect=mapper), \
+                    patch.object(native._stance_api(), "reach_requests", side_effect=mapper), \
+                    patch.object(native, "_stance_diagnostics", return_value={}), \
+                    patch.object(native, "_stance_support_torque", return_value=(correction, {})), \
+                    patch.object(policy, "native_policy", return_value=actor), \
+                    patch.object(policy, "native_observation", side_effect=encode), \
+                    patch.object(policy, "observation_state", return_value={}), \
+                    patch.object(policy, "advance_observation_state", return_value={}), \
+                    patch.object(policy, "_infer", side_effect=AssertionError("No NN execution")):
+                result = self.execute(config=self.config(task_fixture("transfer"), native_control="closed_loop",
+                    phase="contact_physical", controller=controller, horizon_s=horizon, decisions=100,
+                    checkpoint_job="fake", checkpoint="fake", trace_job="fake"), fail_step=354,
+                    allocation=lambda *a, **k: (allocated.copy(), {}), backend_setup=setup)
+            self.assertEqual(len(calls), 2, result.report["stop_reason"])
+            self.assertEqual(result.report["policy_preparation_inference_calls"], 0)
+            np.testing.assert_array_equal(calls[0][0, slot], 0.)
+            np.testing.assert_allclose(calls[1][0, slot], allocated/100., rtol=0, atol=1e-9)
+            for control in result.backend.controls[252:]:
+                np.testing.assert_array_equal(list(control["feedforward"].values()), allocated+correction)
+            for row in result.rows:
+                if row["stage"] == "task":
+                    np.testing.assert_array_equal(row["motor_feedforward_Nm"], allocated+correction)
+            self.assertFalse(result.report["physical_valid"])
+
     def test_closed_loop_real_encoder_resets_task_clocks_and_encodes_qualified_phase(self):
         from scripts import contact_task_policy as policy
         calls = []

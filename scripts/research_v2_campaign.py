@@ -123,26 +123,95 @@ class Supervisor(base.Supervisor):
         if not isinstance(config, dict):
             raise ValueError("Require a Research V2 config object")
         imported = config.get("operation") == "import_checkpoint"
-        initialize = config.get("operation") == "initialize_brake"
-        brake = config.get("controller") == "task_space_brake"
+        stance_initialize = config.get("operation") == "initialize_stance"
+        value_initialize = config.get("operation") == "initialize_value"
+        target_initialize = config.get("operation") == "initialize_target"
+        reach_initialize = config.get("operation") == "initialize_reach"
+        initialize = config.get("operation") in ("initialize_brake", "initialize_stance", "initialize_value", "initialize_target", "initialize_reach")
+        adopt = config.get("operation") == "adopt_contact"
+        diagnostic = config.get("phase") == "contact_diagnostic"
+        physical = config.get("phase") == "contact_physical"
+        impratio = config.get("contact_impratio")
+        if ("contact_impratio" in config and (not (diagnostic or physical) or type(impratio) is not int
+                    or impratio not in ((100,) if physical else (10, 100)))
+                or diagnostic and config.get("operation") not in ("author", "native", "validate")):
+            raise ValueError("Contact diagnostics allow only author/native/validate and explicit impratio 10/100")
+        brake = config.get("controller") in ("task_space_brake", "task_space_stance", "task_space_target", "task_space_reach")
+        reach = config.get("controller") == "task_space_reach"
+        target_export = (config.get("operation") == "export" and config.get("controller") in ("task_space_target", "task_space_reach")
+            and config.get("native_control") == "closed_loop")
+        if config.get("controller") in ("task_space_target", "task_space_reach") and not physical:
+            raise ValueError("Target support requires explicit contact_physical mode")
         if brake and config.get("operation") == "runtime_probe":
             raise ValueError("Runtime readiness is legacy nine-action task_space only, not task_space_brake")
         key = config.get("import_key")
-        inherited = {k: v for k, v in config.items() if k != "import_key"}
+        from scripts.contact_task_worker import _policy_sampling
+        _policy_sampling(config)
+        inherited = {k: v for k, v in config.items() if k not in
+            ("import_key", "contact_impratio", "policy_sampling", "policy_sampling_seed")}
+        if reach:
+            from scripts.contact_task_worker import _task_horizon
+            _task_horizon(config)
+            inherited["horizon_s"] = 12.  # Legacy normalizer; restored only for scoped Reach20 below.
+        if diagnostic or physical:
+            inherited["phase"] = "anchor"
         if brake:
             inherited["controller"] = "task_space"
         if initialize:
-            if (not brake or config.get("mode", "pose_opt") != "pose_opt"
+            expected_controller = ("task_space_reach" if reach_initialize else "task_space_target" if target_initialize else
+                "task_space_stance" if stance_initialize or value_initialize else "task_space_brake")
+            source_name = ("checkpoint-0000000032" if reach_initialize else "checkpoint-0000000094" if value_initialize else
+                "checkpoint-0000000000" if stance_initialize or target_initialize else "checkpoint-0000000169")
+            if (config.get("controller") != expected_controller or config.get("mode", "pose_opt") != "pose_opt"
                     or type(config.get("updates")) is not int or config["updates"] != 0
                     or type(config.get("decisions")) is not int or config["decisions"] != 0
                     or config.get("task_list") is not None
-                    or not config.get("checkpoint_job") or config.get("checkpoint") != "checkpoint-0000000169"):
-                raise ValueError("Brake initialization requires explicit imported prepare169, task_space_brake and zero work")
-        if imported or initialize:
+                    or not config.get("checkpoint_job") or config.get("checkpoint") != source_name
+                    or stance_initialize and (not physical or config["checkpoint_job"] != "02ec1ffff78a47c0879f2538cba31028")
+                    or value_initialize and (not physical or config["checkpoint_job"] != "46d1ad0546ac49b9a9062895adbb2bef")
+                    or target_initialize and (not physical or config["checkpoint_job"] != "78a5e929bbb14547a94c2b11cf45541f")
+                    or reach_initialize and (not physical or config["checkpoint_job"] != "9b0307fc56c54b3aafb95a1c0d154d72")):
+                raise ValueError("Initialization requires the explicit source checkpoint/controller and zero work")
+        if adopt and (not physical or config.get("mode", "pose_opt") != "pose_opt"
+                or type(config.get("updates")) is not int or config["updates"] != 0
+                or type(config.get("decisions")) is not int or config["decisions"] != 0):
+            raise ValueError("Contact adoption requires explicit contact_physical POSE_OPT and zero work")
+        if imported or initialize or adopt:
             inherited.update(operation="author", mode="pose_opt", task_list=None)
         c = super().validate_config(inherited)
+        if diagnostic:
+            from scripts.contact_task_worker import _pure
+            contact = _pure().contact
+            if (not c.get("bank_job") or c["updates"] != 0 or c["perturb"]
+                    or any(c.get(k) is not None for k in ("checkpoint_job", "checkpoint", "prior_job", "prior_checkpoint", "trace_job"))
+                    or c["native_control"] not in ("zero", "positive")):
+                raise ValueError("Contact diagnostics cannot train, resume, infer or export an actor")
+            if c["operation"] == "author" and (impratio is None or c["bank_job"] != contact.PARENT_JOB
+                    or c["decisions"] != 0 or c["nworld"] != 1 or c["candidate"] != 0 or c["task_list"] is not None):
+                raise ValueError("Contact author requires the pinned original author, explicit impratio and zero work")
+            c["phase"] = contact.PHASE
+            if "contact_impratio" in config:
+                c["contact_impratio"] = impratio
         if brake:
-            c["controller"] = "task_space_brake"
+            c["controller"] = config["controller"]
+        if reach:
+            c["horizon_s"] = 20.
+        if physical:
+            from scripts.contact_task_worker import _pure
+            contact = _pure().contact
+            if config.get("operation") not in ("adopt_contact", "initialize_stance", "initialize_value", "initialize_target", "initialize_reach", "native", "validate", "train", "evaluate", "edge_author", "edge_native", "edge_gpu", "video") and not target_export:
+                raise ValueError("Contact physical requires explicit adoption, initialization or standard qualification/train/evaluate")
+            c["phase"] = contact.PHYSICAL_PHASE
+            if "contact_impratio" in config:
+                c["contact_impratio"] = impratio
+            if adopt:
+                if ((c["bank_job"] != contact.DIAGNOSTIC_AUTHOR and c["layout_id"] not in ("hand_lateral", "validation_support")) or c["trace_job"] != contact.DIAGNOSTIC_GPU
+                        or impratio != 100 or c["nworld"] != 1 or c["candidate"] != 0
+                        or c["controller"] != "task_space_stance" or config.get("task_list") is not None
+                        or c["perturb"] or any(c.get(k) is not None for k in
+                            ("checkpoint_job", "checkpoint", "prior_job", "prior_checkpoint"))):
+                    raise ValueError("Require pinned diagnostic author/GPU, stance controller, impratio100 and no actor")
+                c["operation"] = "adopt_contact"
         if imported:
             if brake or key not in ("prepare169", "prior41") or c["updates"] or c["decisions"] or c["nworld"] != 1:
                 raise ValueError("Require approved zero-work checkpoint import")
@@ -153,7 +222,16 @@ class Supervisor(base.Supervisor):
             if c["nworld"] != 1 or c["phase"] == "research_nominal" or any(c.get(k) is not None
                     for k in ("bank_job", "trace_job", "prior_job", "prior_checkpoint")) or c["perturb"]:
                 raise ValueError("Brake initialization is numeric-only, not bank/trajectory/prior promotion")
-            c["operation"] = "initialize_brake"
+            c["operation"] = config["operation"]
+        for field in ("policy_sampling", "policy_sampling_seed"):
+            if field in config:
+                c[field] = config[field]
+        _policy_sampling(c)
+        if target_export:
+            from scripts.contact_task_target_policy import _request
+            _request(c)
+            if c["nworld"] != 1:
+                raise ValueError("Target portable export is one CPU worker")
         return c
 
     def execute(self, identity, *, diagnostic_delay_s=0):
@@ -535,9 +613,12 @@ def dispatch(args):
             if c["operation"] == "import_checkpoint":
                 from scripts.research_import import import_checkpoint
                 report = import_checkpoint(c, budget, output, supervisor)
-            elif c["operation"] == "initialize_brake":
-                from scripts.research_import import initialize_brake
-                report = initialize_brake(c, budget, output, supervisor)
+            elif c["operation"] in ("initialize_brake", "initialize_stance", "initialize_value", "initialize_target"):
+                from scripts import research_import
+                report = getattr(research_import, c["operation"])(c, budget, output, supervisor)
+            elif c["operation"] == "initialize_reach":
+                from scripts.research_reach import initialize
+                report = initialize(c, budget, output, supervisor)
             elif c["operation"] == "runtime_probe":
                 report = base.runtime_probe(c, budget, output, supervisor)
             elif c["operation"] == "author" and c.get("phase") == "research_nominal":

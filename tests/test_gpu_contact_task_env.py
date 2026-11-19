@@ -89,6 +89,7 @@ class ContactTaskTests(unittest.TestCase):
         e.__dict__.update(original.__dict__)
         del e.__dict__["_observe"]
         e._preparing, e._prepared, e.controller = False, dict(original._prepared), controller
+        e.reward_scale = 1.
         e.action_size = e.active_actions = action_contract(controller)[1]
         e.train_only, e.split, e.seed = False, "all", 7
         e.reference_tau_s, e.action_scale = 1.5, .25
@@ -981,6 +982,42 @@ class ContactTaskTests(unittest.TestCase):
         np.testing.assert_allclose(after.reward, [.301, .312], atol=1e-6)
         np.testing.assert_allclose(after.metrics["reward_reach_progress"], .3, atol=1e-6)
 
+    def test_uniform_v3_scaling_changes_only_reward_units_not_physics_or_effort(self):
+        for operation in ("rest", "prepare", "unload", "release", "transfer"):
+            for failure in (0, 13, 14):
+                e, s, sample = self.fixture(operation)
+                e.task_data["event_completion"] = jp.array([True, False])
+                s = s._replace(metrics=dict(s.metrics, reach_excess_m=s.metrics["reach_excess_m"]+.01))
+                raw = self.advance(e, s, sample, failure=failure, torque=.5, velocity=.02)
+                e.reward_scale = .01
+                scaled_start = s._replace(metrics=dict(s.metrics, raw_episode_return=jp.zeros(2)))
+                scaled = self.advance(e, scaled_start, sample, failure=failure, torque=.5, velocity=.02)
+                with self.subTest(operation=operation, failure=failure):
+                    np.testing.assert_array_equal(scaled.reward, raw.reward*np.float32(.01))
+                    np.testing.assert_array_equal(scaled.metrics["raw_episode_return"], raw.metrics["episode_return"])
+                    np.testing.assert_array_equal(scaled.metrics["episode_return"], raw.metrics["episode_return"]*np.float32(.01))
+                    for name in ContactTaskState._fields:
+                        if name in ("reward", "metrics"):
+                            continue
+                        for a, b in zip(jax.tree.leaves(getattr(raw, name)), jax.tree.leaves(getattr(scaled, name))):
+                            np.testing.assert_array_equal(a, b)
+                    for name in raw.metrics:
+                        if name != "episode_return":
+                            np.testing.assert_array_equal(raw.metrics[name], scaled.metrics[name])
+        e, s, sample = self.fixture("prepare")
+        e.task_data["event_completion"] = jp.ones(2, bool)
+        ready = self.run_intervals(e, s, sample, 250)
+        raw = self.advance(e, ready, sample)
+        e.reward_scale = .01
+        scaled = self.advance(e, ready._replace(metrics=dict(ready.metrics, raw_episode_return=ready.metrics["episode_return"],
+            episode_return=ready.metrics["episode_return"]*.01)), sample)
+        self.assertTrue(np.all(scaled.success))
+        np.testing.assert_allclose(scaled.reward, .19999, atol=1e-7)
+        np.testing.assert_allclose(scaled.metrics["raw_episode_return"], raw.metrics["episode_return"], atol=1e-6)
+        e._preparing = True
+        preparing = self.advance(e, scaled, sample)
+        np.testing.assert_array_equal(preparing.reward, 0.)
+
     def test_full_endpoint_at_both_actual_root_SO3_frames_not_cold_or_projected(self):
         e, s, sample = self.fixture("prepare")
         seen = []
@@ -1480,6 +1517,7 @@ class ContactTaskTests(unittest.TestCase):
     def test_train_only_reset_pool_and_only_reset_keys_advance(self):
         e, s, _ = self.fixture()
         e.train_only, e._reset_pool = True, jp.array([0, 1])
+        s = s._replace(metrics=dict(s.metrics, terminal_failure_counts=jp.zeros((2, 15), jp.int32)))
         s = s._replace(done=jp.array([True, False]))
         result = jax.jit(e._reset_done)(s)
         self.assertIn(int(result.start_index[0]), (0, 1))
@@ -1490,6 +1528,21 @@ class ContactTaskTests(unittest.TestCase):
         aborted = s._replace(operational_abort=jp.ones(2, bool))
         unchanged = jax.jit(e._reset_done)(aborted)
         np.testing.assert_array_equal(unchanged.key, s.key)
+
+    def test_training_terminal_failures_count_before_reset_without_counting_frozen_or_aborted_rows(self):
+        e, _, _ = self.fixture()
+        e.train_only = True
+        s = e._make_state(jp.array([0, 1]), jax.random.split(jax.random.PRNGKey(7), 2), jp.zeros(2, jp.int32), prepared=True)
+        s = s._replace(done=jp.ones(2, bool), failure=jp.array([13, 14]))
+        reset = jax.jit(e._reset_done)
+        after = reset(s)
+        self.assertFalse(np.any(after.done))
+        np.testing.assert_array_equal(after.metrics["terminal_failure_counts"][:, 13:15], [[1, 0], [0, 1]])
+        again = reset(after)
+        np.testing.assert_array_equal(after.metrics["terminal_failure_counts"], again.metrics["terminal_failure_counts"])
+        terminal = after._replace(done=jp.ones(2, bool), failure=jp.array([0, 13]), operational_abort=jp.array([False, True]))
+        result = reset(terminal)
+        np.testing.assert_array_equal(result.metrics["terminal_failure_counts"], after.metrics["terminal_failure_counts"])
 
     def test_measure_counts_zero_force_nonhold_contacts_and_sole_bottom_load(self):
         e, s, sample = self.fixture()

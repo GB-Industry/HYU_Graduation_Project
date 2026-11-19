@@ -115,6 +115,12 @@ def _panels(c, ec, evaluation, bank, path, budget):
     binding = evaluation.get("binding", {})
     expected = dict(layout_geometry_id=bank.get("layout", {}).get("geometry_id"),
         physical_signature_sha256=bank.get("physical_signature_sha256"), model_xml_sha256=bank.get("model_xml_sha256"))
+    if ec.get("controller") == "task_space_reach":
+        if (horizon != 20. or ec.get("horizon_s") != 20. or c.get("horizon_s") != 20.
+                or env.get("controller", {}).get("task_budget_s") != 20.
+                or contracts.get("action", {}).get("id") != "contact_task_reach_motor_v1"):
+            raise ValueError("Reach20 video requires the explicit ABI/controller/task horizon")
+        expected.update(task_horizon_s=20., task_budget_contract="contact_task_reach20_v1")
     if (evaluation.get("schema") != SCHEMA or evaluation.get("complete") is not True
             or evaluation.get("stats_adaptation") is not False or evaluation.get("optimizer_updates") != 0
             or ec.get("operation") != "evaluate" or observation.get("id") != OBSERVATION
@@ -138,6 +144,14 @@ def _panels(c, ec, evaluation, bank, path, budget):
     if any((key not in c or key not in ec or c[key] != ec[key]) for key in
             ("fixture", "layout_id", "layout_seed", "controller", "checkpoint_job", "checkpoint") if key in c or key in ec):
         raise ValueError("Video differs from recorded layout/controller/checkpoint source")
+    sampling = ec.get("policy_sampling", "mean")
+    sampling_seed = ec.get("policy_sampling_seed")
+    if (sampling not in ("mean", "frozen_gaussian")
+            or sampling == "frozen_gaussian" and (type(sampling_seed) is not int or not 0 <= sampling_seed <= 0xffffffff)
+            or c.get("policy_sampling", "mean") != sampling or c.get("policy_sampling_seed") != sampling_seed
+            or evaluation.get("policy_sampling", "mean") != sampling
+            or evaluation.get("policy_sampling_seed") != sampling_seed):
+        raise ValueError("Video must preserve the explicit frozen policy sampling profile")
     tasks = ec.get("task_list")
     if not isinstance(tasks, list) or len(tasks) not in (1, nworld):
         raise ValueError("Require recorded task_list world assignment")
@@ -263,7 +277,11 @@ def _panels(c, ec, evaluation, bank, path, budget):
                 if index != world:
                     continue
                 selected = {k: a if k == "time_s" else a[:, index] for k, a in arrays.items()}
-                panels.append(dict(name=arm, title=arm.upper(), arrays=selected, metrics=row, last=last,
+                title = arm.upper()+((" GAUSSIAN seed="+str(sampling_seed)) if arm in ("ppo", "frozen_prior")
+                    and sampling == "frozen_gaussian" else " MEAN" if arm in ("ppo", "frozen_prior") else "")
+                if arm == "frozen_prior" and evaluation.get("prior_comparison", {}).get("untrained_semantics") is True:
+                    title += " UNTRAINED Reach20"
+                panels.append(dict(name=arm, title=title, arrays=selected, metrics=row, last=last,
                     trace_prefix=prefix, execution_status=status, qualified=(row["physical_valid"] and row["task_success"]
                         and not row["operational_abort"] and row["failure"] == 0)))
     matched = ("start_id", "seed", "task", "match_signature")
@@ -277,7 +295,7 @@ def _panels(c, ec, evaluation, bank, path, budget):
     return panels, horizon, observation, model
 
 
-def _prior(evaluation, supervisor, budget, report):
+def _prior(evaluation, supervisor, budget, report, source_job=None):
     trial = evaluation["arms"].get("frozen_prior")
     if trial is None:
         return dict(status="UNAVAILABLE", reason="No actual sealed frozen-prior recording supplied; no zero substitute")
@@ -285,7 +303,15 @@ def _prior(evaluation, supervisor, budget, report):
     if (not isinstance(packet, dict) or not isinstance(packet.get("job"), str)
             or packet.get("artifact") != "frozen-prior.json" or not _sha(packet.get("sha256"))):
         raise ValueError("frozen_prior requires an actual sealed prior packet")
-    _, directory = movement._sealed(supervisor, packet["job"], "pose_opt",
+    mode = "pose_opt"
+    embedded = source_job is not None and packet["job"] == source_job.get("id")
+    if embedded:
+        if source_job.get("config", {}).get("operation") != "evaluate" or source_job["config"].get("mode") != "gpu_eval":
+            raise ValueError("Embedded prior packet requires its own sealed evaluation producer")
+        from scripts.contact_task_worker import _producer
+        _producer(supervisor, packet["job"], ("gpu_eval",), ("frozen-prior.json", "frozen-prior.npz"))
+        mode = "gpu_eval"
+    _, directory = movement._sealed(supervisor, packet["job"], mode,
         ("frozen-prior.json", "frozen-prior.npz"), budget, report)
     if report["input_sha256"][str(directory / "frozen-prior.json")] != packet["sha256"]:
         raise ValueError("Prior packet digest differs from recorded policy source")
@@ -297,6 +323,28 @@ def _prior(evaluation, supervisor, budget, report):
             or prior.get("physical_signature_sha256") != evaluation["binding"]["physical_signature_sha256"]
             or any(r.get("policy_state_sha256") != prior["state_sha256"] for r in trial["metrics"])):
         raise ValueError("Unmatched sealed prior packet/recorded policy state")
+    if embedded:
+        from scripts.contact_task_worker import _producer, _read
+        source = prior.get("source_checkpoint", {})
+        identity, name = source.get("job"), source.get("checkpoint")
+        if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
+            raise ValueError("Embedded prior source checkpoint must be explicit and bounded")
+        producer = _producer(supervisor, identity, ("gpu_train", "pose_opt"), (name+"/manifest.json", name+"/state.npz"))
+        if producer["config"].get("operation") != "train":
+            from scripts.research_reach import initialized_checkpoint
+            if (producer["config"].get("operation") != "initialize_reach"
+                    or evaluation.get("contracts", {}).get("action", {}).get("interface") != "task_space_reach"
+                    or evaluation.get("prior_comparison", {}).get("untrained_semantics") is not True):
+                raise ValueError("Only the explicit untrained Reach20 initializer may supply a numeric-only prior")
+            initialized_checkpoint(producer["config"] | dict(checkpoint_job=identity, checkpoint=name), supervisor)
+        manifest = _read(Path(producer["output"])/name/"manifest.json")
+        if (source.get("manifest_sha256") != producer["details"]["files"][name+"/manifest.json"]
+                or prior.get("source_manifest") != manifest or prior.get("contracts") != evaluation["contracts"]
+                or manifest.get("state_sha256") != prior["state_sha256"]
+                or producer["details"]["files"][name+"/state.npz"] != prior["state_sha256"]
+                or prior.get("stats_adaptation") is not False or prior.get("optimizer_updates") != 0
+                or prior.get("BC_attempts") != 0):
+            raise ValueError("Embedded prior differs from its sealed actual frozen numeric source")
     return dict(status="AVAILABLE", packet=packet, state_sha256=prior["state_sha256"])
 
 
@@ -497,9 +545,15 @@ def video(c, budget, output, supervisor):
     try:
         v._check(budget)
         supervisor.integrity(job)
+        from scripts.contact_task_worker import _producer
+        # Archived source epochs may be displayed, never requalified by render.
+        # Authenticate the current-account receipts/source bundles as well as
+        # the literal states consumed by the existing recording verifier.
+        _producer(supervisor, c["trace_job"], ("gpu_eval",), ("model.xml", "evaluation.json", "traces.npz"))
         producer, directory = movement._sealed(supervisor, c["trace_job"], "gpu_eval",
             ("model.xml", "evaluation.json", "traces.npz"), budget, report)
         ec = producer["config"]
+        _producer(supervisor, ec["bank_job"], ("gpu_validate",), ("validated-bank.json",))
         bank_job, bank_dir = movement._sealed(supervisor, ec["bank_job"], "gpu_validate", ("validated-bank.json",), budget, report)
         if bank_job["config"].get("operation") != "validate":
             raise ValueError("Require sealed validation bank")
@@ -515,7 +569,7 @@ def video(c, budget, output, supervisor):
         panels, horizon, observation, dimensions = _panels(c, ec, evaluation, bank, directory/"traces.npz", budget)
         if dimensions["neq"] != neq:
             raise ValueError("XML equality count differs from trace contract")
-        prior = _prior(evaluation, supervisor, budget, report)
+        prior = _prior(evaluation, supervisor, budget, report, source_job=producer)
         api = _geometry()
         surfaces = api.wall_surfaces_from_scene(bank, xml)
         for surface in surfaces:
@@ -543,6 +597,7 @@ def video(c, budget, output, supervisor):
         if transition is not None and transition <= cursors[-1]:
             decoded_indices["transition"] = key_indices["transition"]
         report.update(source_job=producer["id"], candidate=c["candidate"], duration_s=horizon, frame_count=len(cursors),
+            policy_sampling=ec.get("policy_sampling", "mean"), policy_sampling_seed=ec.get("policy_sampling_seed"),
             observation_id=observation["id"], observation_size=observation["size"], hold_slots=observation["hold_slots"],
             model_sha256=model_hash, match_signature=panels[0]["metrics"]["match_signature"], prior_comparison=prior,
             cameras=cameras, wall_surfaces=surfaces, bounds=bounds, target_support_bounds=support,

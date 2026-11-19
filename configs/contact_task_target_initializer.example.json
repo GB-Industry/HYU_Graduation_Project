@@ -1,0 +1,11 @@
+{
+  "operation": "initialize_target",
+  "mode": "pose_opt",
+  "phase": "contact_physical",
+  "controller": "task_space_target",
+  "checkpoint_job": "78a5e929bbb14547a94c2b11cf45541f",
+  "checkpoint": "checkpoint-0000000000",
+  "updates": 0,
+  "decisions": 0,
+  "seed": 0
+}

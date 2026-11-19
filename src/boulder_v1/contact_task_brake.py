@@ -35,6 +35,13 @@ def initializer_contract(old_contracts):
 
 def action_contract(controller):
     """Reject unknown modes instead of silently interpreting them as motor rates."""
+    from .contact_task_stance import ABI as STANCE_ABI, MODE as STANCE_MODE, TARGET_MODE, TARGET_ABI, REACH_MODE, REACH_ABI
+    if controller == REACH_MODE:
+        return REACH_ABI, 10
+    if controller == TARGET_MODE:
+        return TARGET_ABI, 10
+    if controller == STANCE_MODE:
+        return STANCE_ABI, 10
     if controller not in ("task_space", MODE, "motor_rates"):
         raise ValueError("Unknown contact-task controller: " + str(controller))
     return (ABI, 10) if controller == MODE else ("contact_task_motor_v1", 9 if controller == "task_space" else 26)

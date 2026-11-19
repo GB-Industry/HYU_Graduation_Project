@@ -49,22 +49,71 @@ def _backend():
     from scripts import stage2_native
     from boulder_v1.contact_task_layout import make_fixture
     from boulder_v1.contact_task_edge import make_fixture as make_edge_fixture
+    from boulder_v1.contact_task_contact import make_fixture as make_contact_fixture
     from boulder_v1.grasp import AttachmentStateError
     backend = stage2_native._backend()
     backend.make_fixture, backend.make_edge_fixture = make_fixture, make_edge_fixture
+    backend.make_contact_fixture = make_contact_fixture
     backend.AttachmentStateError = AttachmentStateError
     return backend
 
 
 def _positive_action(arrays, feedback, controller="task_space"):
     _brake_api().action_contract(controller)
-    shared = _brake_api() if controller == _brake_api().MODE else importlib.import_module(_api()[0].__package__ + ".contact_task_control")
+    if controller in (_stance_api().TARGET_MODE, _stance_api().REACH_MODE):
+        return _stance_api().positive_action(arrays, feedback, mode=controller, xp=np)
+    shared = _brake_api() if controller in (_brake_api().MODE, _stance_api().MODE) else importlib.import_module(_api()[0].__package__ + ".contact_task_control")
     return shared.positive_action(arrays, feedback, xp=np)
 
 
 @cache
 def _brake_api():
     return importlib.import_module(_api()[0].__package__ + ".contact_task_brake")
+
+
+@cache
+def _stance_api():
+    return importlib.import_module(_api()[0].__package__ + ".contact_task_stance")
+
+
+def _stance_diagnostics(b, model, endpoint, reference, rate, target):
+    """Endpoint scratch only: subtreeVel must never mutate the live owner."""
+    b.mujoco.mj_subtreeVel(model, endpoint)
+    root = model.body("climber_root").id
+    qi = model.jnt_qposadr[model.actuator_trnid[:, 0]]
+    vi = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+    feet = [model.geom(name.lower()+"_geom").id for name in LIMBS[2:]]
+    return dict(endpoint_qacc=endpoint.qacc.copy(), qfrc_bias=endpoint.qfrc_bias.copy(),
+        qfrc_passive=endpoint.qfrc_passive.copy(), qfrc_constraint=endpoint.qfrc_constraint.copy(),
+        reference=reference.copy(), reference_rate=rate.copy(), mapper_target_reference=np.asarray(target).copy(),
+        tracking_error_rad=reference-endpoint.qpos[qi], tracking_rate_error_rad_s=rate-endpoint.qvel[vi],
+        foot_geom_centers_world_m=endpoint.geom_xpos[feet].copy(),
+        foot_geom_rotations=endpoint.geom_xmat[feet].reshape(2, 3, 3).copy(),
+        subtree_com_world_m=endpoint.subtree_com[root].copy(),
+        subtree_linear_velocity_m_s=endpoint.subtree_linvel[root].copy(),
+        subtree_angular_momentum=endpoint.subtree_angmom[root].copy())
+
+
+def _stance_support_torque(b, model, pre, sample, feet, shoes, moving, enabled):
+    """Actual PRE END Jacobians; only actuated hinge torques leave this helper."""
+    dofs = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+    loaded = np.asarray(sample["sole_loads_N"])
+    mask = (np.asarray(sample["support_valid"], bool)[2:] & np.isfinite(loaded) & (loaded > 5.)
+        & (np.arange(2)+2 != moving) & enabled & sample["finite"]
+        & sample["loaded_contacts_valid"] & sample["slip_valid"])
+    torque, force, moment = np.zeros(25), np.zeros((2, 3)), np.zeros((2, 3))
+    for foot, limb in enumerate(LIMBS[2:]):
+        if not mask[foot]:
+            continue
+        geom = model.geom(limb.lower()+"_geom")
+        point = np.asarray(pre.site(limb.lower()+"_site").xpos)
+        jv, jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+        b.mujoco.mj_jac(model, pre, jv, jr, point, int(geom.bodyid[0]))
+        force[foot], moment[foot] = _stance_api().support_wrench(point, feet[foot],
+            np.asarray(pre.geom_xmat[geom.id]).reshape(3, 3), shoes[foot], jv @ pre.qvel, jr @ pre.qvel, True)
+        torque += jv[:, dofs].T @ force[foot]+jr[:, dofs].T @ moment[foot]
+    return torque, dict(sole_impedance_enabled=mask, sole_impedance_force_world_N=force,
+        sole_impedance_moment_world_Nm=moment, sole_impedance_torque_Nm=torque.copy())
 
 
 def _load_bank(c, supervisor):
@@ -84,12 +133,14 @@ def _load_bank(c, supervisor):
     return load_bank(c, supervisor)
 
 
-def integrate_commands(command, action, task):
+def integrate_commands(command, action, task, controller="task_space"):
     command, action = np.asarray(command, float), np.asarray(action, float)
     if (command.shape != (9,) or action.shape != (9,) or not np.isfinite([command, action]).all()
             or np.any(np.abs(action) > 1.) or np.any(command < BOUNDS[:, 0]) or np.any(command > BOUNDS[:, 1])):
         raise ValueError("Require nine bounded finite task-space commands/actions")
     result = np.clip(command + DT * RATES * action, BOUNDS[:, 0], BOUNDS[:, 1])
+    if controller in (_stance_api().TARGET_MODE, _stance_api().REACH_MODE):
+        result[7] = _stance_api().integrate_support_target(command[7], action[7], DT)
     can_grip = task["operation"] in ("release", "transfer") and task["moving_limb"] in LIMBS[:2]
     result[8] = action[8] if can_grip else 0.
     if task["moving_limb"] is None:
@@ -299,7 +350,7 @@ def _measure(b, model, data, scene, manager, task, groups):
     return sample
 
 
-def _allocation(b, model, data, scene, manager, sample, active, cold_points):
+def _allocation(b, model, data, scene, manager, sample, active, cold_points, *, patch_center=False):
     """All actual contacts, fixed LF/RF/LH/RH blocks; disabled forces are zero."""
     active = np.asarray(active, bool)
     gravity = np.zeros(model.nv)
@@ -324,7 +375,7 @@ def _allocation(b, model, data, scene, manager, sample, active, cold_points):
             bottom = local[:, 2] <= -.8
             if not len(xyz) or not np.isfinite(xyz).all() or not np.isfinite(loads).all():
                 raise ValueError("Actual admissible sole point unavailable")
-            point = (np.average(xyz[bottom], axis=0, weights=loads[bottom]) if loads[bottom].sum() > 5.
+            point = (np.average(xyz[bottom], axis=0, weights=loads[bottom]) if not patch_center and loads[bottom].sum() > 5.
                 else xyz.mean(axis=0))
             body = int(shoe.bodyid[0])
             feet[block] = (b.canonical_geometry(region).foot_surface_frame.rotation, min(1.8, region.friction))
@@ -385,6 +436,8 @@ def edge_native(c, budget, output, supervisor):
 
 def run(c, budget, output, supervisor):
     """One current job, one bound task, one cold candidate, no retry or reset."""
+    from scripts.contact_task_worker import _policy_sampling
+    _policy_sampling(c)
     if c.get("mode") != "native_qual" or c.get("operation") not in ("native", "edge_native"):
         raise ValueError("Require the current native_qual contact-task job")
     control = c.get("native_control", "positive")
@@ -395,9 +448,12 @@ def run(c, budget, output, supervisor):
     controller = c.get("controller", "task_space")
     _, active_actions = _brake_api().action_contract(controller)
     if (control not in ("zero", "positive", "closed_loop") or controller == "motor_rates" or c.get("perturb", False)
-            or learned and controller != "task_space"):
-        raise ValueError("Require Native task-space controller, existing nine-action portable adapter for closed_loop only, no perturbation")
+            or learned and controller not in ("task_space", _stance_api().TARGET_MODE, _stance_api().REACH_MODE)):
+        raise ValueError("Require Native task-space controller; closed_loop supports only explicit legacy9 or target10 adapters, no perturbation")
     horizon = c.get("horizon_s", 12.)
+    if controller == _stance_api().REACH_MODE:
+        from scripts.contact_task_worker import _task_horizon
+        _task_horizon(c)
     if type(horizon) not in (int, float) or horizon not in (10., 12., 20.):
         raise ValueError("Native task horizon must be exactly 10, 12 or 20 seconds plus 2.5s source preparation")
     if type(c.get("decisions")) is not int or c["decisions"] < math.ceil(horizon / (DT * DECISION_INTERVALS)):
@@ -409,8 +465,8 @@ def run(c, budget, output, supervisor):
         raise ValueError("Require Native runtime <=1800s and interval quota <=30000")
     api, layout, posture, _ = _api()
     bank = _load_bank(c, supervisor)
-    from scripts.contact_task_worker import _physical_signature
-    physical_signature = _physical_signature(bank)
+    from scripts.contact_task_worker import _physical_signature, _task_horizon
+    physical_signature = _physical_signature(bank, horizon_s=_task_horizon(c))
     tasks = c.get("task_list")
     if type(tasks) is not list or len(tasks) != 1:
         raise ValueError("Supply exactly one task per Native episode")
@@ -439,8 +495,12 @@ def run(c, budget, output, supervisor):
                 or c.get("edge_side") != probe["side"] or c.get("edge_roll_deg") != probe["roll_deg"]):
             raise ValueError("Native edge request differs from its sealed probe")
     policy = policy_module = None
+    target_learned = learned and controller in (_stance_api().TARGET_MODE, _stance_api().REACH_MODE)
     if learned:
-        from scripts import contact_task_policy as policy_module
+        if target_learned:
+            from scripts import contact_task_target_policy as policy_module
+        else:
+            from scripts import contact_task_policy as policy_module
         policy = policy_module.native_policy(c, budget, supervisor, bank)
     output = Path(output)
     if output != output.resolve() or not output.is_dir() or (output / "qualification.json").exists():
@@ -452,8 +512,15 @@ def run(c, budget, output, supervisor):
     # the already-installed budget guard; this owner never installs another fence.
     with budget.native_guard():
         b = _backend()
-        factory = b.make_edge_fixture if is_edge else b.make_fixture
+        factory = b.make_contact_fixture if "contact_variant" in bank else b.make_edge_fixture if is_edge else b.make_fixture
         model, data, scene, profile, _, metadata = factory(bank, profile=None)
+        effective_options = None
+        if "contact_variant" in bank:
+            from scripts.contact_task_worker import _pure
+            effective_options = _pure().contact.effective_options(bank, model)
+        elif "contact_adoption" in bank.get("edge_source_bank", {}):
+            from scripts.contact_task_worker import _pure
+            effective_options = _pure().contact.effective_options(bank["edge_source_bank"], model)
         if (json.loads(json.dumps(scene.to_dict())) != bank["fixture_metadata"]["scene"]
                 or profile.to_dict() != bank["physical_parameters"]
                 or hashlib.sha256(metadata["mjcf_xml"].encode()).hexdigest() != bank["model_xml_sha256"]
@@ -527,6 +594,7 @@ def run(c, budget, output, supervisor):
         previous_action = np.zeros(26)
         policy_feedforward, policy_plan_valid = fixed.copy(), np.zeros(2, bool)
         previous_acceleration = None
+        target_policy_state = None
         warnings = tuple(w.number for w in data.warning)
         data.ctrl[:] = preload / model.actuator_gear[:, 0]
         with (output / "model.xml").open("x") as stream:
@@ -542,11 +610,21 @@ def run(c, budget, output, supervisor):
                 if task_tick == 0:
                     if preparation.get("task_window_s", 0.) < .5:
                         status, reason = "PHYSICAL_FAILURE", "Source preparation lacks uninterrupted all-four .5s stability"
+                        if controller in _stance_api().MODES:
+                            row = dict(interval_index=tick, task_interval_index=task_tick, stage="task",
+                                native_start_s=float(data.time), integrated=False, stop_reason=reason)
+                            try:
+                                row["stance_diagnostics"] = _stance_diagnostics(b, model, b.fresh_data(model, data),
+                                    qref[qi], vref[vi], qref[qi])
+                            except (ValueError, FloatingPointError, np.linalg.LinAlgError) as diagnostic_error:
+                                row["stance_diagnostic_error"] = str(diagnostic_error)
+                            stream.write(json.dumps(_json(row), allow_nan=False) + "\n")
                         break
                     caches, cache_key = {}, None
                 before = float(data.time)
                 row = dict(interval_index=tick, task_interval_index=task_tick if scoring else None,
                     stage="task" if scoring else "source_preparation", phase="unknown", native_start_s=before, integrated=False)
+                mapped = None
                 try:
                     decisions_guard = manager.evaluate_and_update()
                     if any(not d.maintain for d in decisions_guard.values()):
@@ -555,6 +633,9 @@ def run(c, budget, output, supervisor):
                     sample = _measure(b, model, pre, scene, manager, active_task, groups)
                     pre_goal = target_evidence(pre, qref[qi]) if scoring else dict(
                         root_position=pre.qpos[:3].copy(), target_reference_feasible=False)
+                    if target_learned and task_tick == 0:
+                        target_policy_state = policy_module.observation_state(task, bank, pre_goal,
+                            controller=controller, horizon_s=horizon)
                     error = b._static_source_error(model, data)
                     b.validate_reference_pose(model, data.qpos)
                     if error or np.any(data.qfrc_applied) or np.any(data.xfrc_applied):
@@ -585,40 +666,51 @@ def run(c, budget, output, supervisor):
                                 moving_limb_points=sample["limb_positions"][None], limb_positions=sample["limb_positions"][None])
                             if arrays["root_region_required"][0]:
                                 feedback["rest_region_center"] = arrays["root_region_centers"]
+                            if controller == _stance_api().REACH_MODE:
+                                feedback["selected_source_gap_m"] = np.array([min(s["source_gap_m"][moving]
+                                    for s in (sample, applied, end)) if moving >= 0 else 0.])
                             if control == "positive":
-                                if controller == _brake_api().MODE:
+                                if controller in (_brake_api().MODE, *_stance_api().MODES):
                                     feedback["positive_brake_ready"] = np.array([positive_brake_ready], dtype=bool)
                                 carrier_action = np.asarray(_positive_action(arrays, feedback, controller))
                                 if carrier_action.shape != (1, 26) or not np.isfinite(carrier_action).all():
                                     raise ValueError("Shared positive controller must return the finite task-space 26-carrier ABI")
                                 action = carrier_action[0, :active_actions]
                             elif learned:
+                                policy_state = dict(evidence=evidence, ticks=task_tick,
+                                    commands=command.copy(), reference=qref[qi].copy(), rate=vref[vi].copy(),
+                                    previous_action=previous_action.copy(), forbidden=forbidden.copy(),
+                                    feedforward=policy_feedforward.copy(), plan_valid=policy_plan_valid.copy())
+                                if target_learned:
+                                    policy_state.update(target_policy_state)
                                 observation = policy_module.native_observation(model, pre, scene, profile, manager,
-                                    bank, pose, task, sample, dict(evidence=evidence, ticks=task_tick,
-                                        commands=command.copy(), reference=qref[qi].copy(), rate=vref[vi].copy(),
-                                        previous_action=previous_action.copy(), forbidden=forbidden.copy(),
-                                        feedforward=policy_feedforward.copy(), plan_valid=policy_plan_valid.copy()))
+                                    bank, pose, task, sample, policy_state)
                                 if observation.shape != (636,) or not np.isfinite(observation).all():
                                     raise ValueError("Invalid current physical Native636 observation")
                                 inference_calls += 1
                                 snapshot = dict(interval_index=tick, task_interval_index=task_tick,
                                     inference_index=inference_calls, label="actual_current_physical_PRE_observation636",
                                     observation=observation.copy(), finite=True, action_valid=False)
+                                if target_learned:
+                                    snapshot.update(policy_sampling=c.get("policy_sampling", "mean"),
+                                        policy_sampling_seed=c.get("policy_sampling_seed"), decision_index=inference_calls-1)
                                 observation_records.append(snapshot)
                                 row["policy_inference"] = snapshot
                                 carrier_action = np.asarray(policy(observation[None]))
                                 if (carrier_action.shape != (1, 26) or not np.isfinite(carrier_action).all()
-                                        or np.any(np.abs(carrier_action) > 1.) or np.any(carrier_action[:, 9:] != 0.)):
-                                    raise ValueError("Invalid learned nine-active 26-carrier action; no zero fallback")
-                                action = carrier_action[0, :9].copy()
+                                        or np.any(np.abs(carrier_action) > 1.) or np.any(carrier_action[:, active_actions:] != 0.)):
+                                    raise ValueError("Invalid learned active-action/26-carrier ABI; no zero fallback")
+                                action = carrier_action[0, :active_actions].copy()
                                 snapshot.update(carrier_action=carrier_action[0].copy(), action_valid=True)
                             else:
                                 action = np.zeros(active_actions)
-                        command = integrate_commands(command, action[:9], task)
+                        command = integrate_commands(command, action[:9], task, controller)
                         carrier = max(moving, 0)
                         mapper, options = posture.contact_task_requests, {}
-                        if controller == _brake_api().MODE:
-                            mapper = _brake_api().brake_requests
+                        if controller in (_brake_api().MODE, *_stance_api().MODES):
+                            mapper = _stance_api().stance_requests if controller in _stance_api().MODES else _brake_api().brake_requests
+                            if controller == _stance_api().REACH_MODE:
+                                mapper = _stance_api().reach_requests
                             options = dict(root_position=pre.qpos[:3], root_rotation=np.asarray(pre.xmat[root_body]).reshape(3, 3), brake=action[9])
                         mapped = mapper(q0, qref[qi], command, carrier, hands, normals, feet, shoes,
                             arrays["target_positions"][0] if moving >= 0 else hands[0],
@@ -646,7 +738,8 @@ def run(c, budget, output, supervisor):
                             if name == "low" and moving >= 0 and scoring:
                                 mask[moving] = False
                             try:
-                                caches[name], plans[name] = _allocation(b, model, pre, scene, manager, sample, mask, np.concatenate((hands, feet)))
+                                options = dict(patch_center=True) if controller in _stance_api().MODES and scoring else {}
+                                caches[name], plans[name] = _allocation(b, model, pre, scene, manager, sample, mask, np.concatenate((hands, feet)), **options)
                             except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
                                 caches[name], plans[name] = None, dict(error=str(exc), infeasibility_certified=False)
                             allocations.append(dict(interval_index=tick, endpoint=name, valid=caches[name] is not None, plan=plans[name]))
@@ -655,13 +748,20 @@ def run(c, budget, output, supervisor):
                     if (fraction > 0 and caches["high"] is None) or (fraction < 1 and caches["low"] is None):
                         raise ValueError("Physical/control failure: support allocation unresolved, not an infeasibility certificate")
                     ff = (fraction * caches["high"] if fraction > 0 else np.zeros(25)) + ((1 - fraction) * caches["low"] if fraction < 1 else 0.)
+                    if scoring:
+                        # The GPU observation exposes allocation, not sole impedance.
+                        policy_feedforward = np.asarray(ff).copy()
+                        policy_plan_valid = np.array([caches[name] is not None for name in ("low", "high")])
+                    if controller in _stance_api().MODES:
+                        enabled = scoring and action[9] > .5
+                        correction, sole = _stance_support_torque(b, model, pre, sample, feet, shoes, moving, enabled)
+                        row.update(sole)
+                        if enabled:
+                            ff = ff+correction
                     if not scoring:
                         blend = min(tick * DT / .2, 1.)
                         blend = blend * blend * (3 - 2 * blend)
                         ff = (1 - blend) * preload + blend * ff
-                    else:
-                        policy_feedforward = np.asarray(ff).copy()
-                        policy_plan_valid = np.array([caches[name] is not None for name in ("low", "high")])
                     control_request = b.compute_pose_control(model, data, dict(zip(names, qref[qi])), kp=kp, kd=kd,
                         target_velocity=dict(zip(names, reference_velocity_scale * vref[vi])), feedforward=dict(zip(names, ff)))
                     row.update(pre_qpos=pre.qpos.copy(), pre_qvel=pre.qvel.copy(), commands=command.copy(), action=action.copy(),
@@ -690,13 +790,20 @@ def run(c, budget, output, supervisor):
                     end.update(target_evidence(endpoint, qref[qi]) if scoring else dict(
                         root_position=endpoint.qpos[:3].copy(), target_reference_feasible=False))
                     row.update(applied=applied, endpoint=end, endpoint_qpos=endpoint.qpos.copy(), endpoint_qvel=endpoint.qvel.copy())
+                    if controller in _stance_api().MODES and tick % 10 == 0:
+                        row["stance_diagnostics"] = _stance_diagnostics(b, model, endpoint, qref[qi], vref[vi],
+                            mapped.target_reference if mapped is not None else qref[qi])
+                        row["stance_diagnostics"]["applied_qacc"] = data.qacc.copy()
                     state = update_evidence(task if scoring else {k: v for k, v in prep_task.items() if k != "edge_probe"},
                         evidence if scoring else preparation,
                         applied, end, _stable(data.qvel) and _stable(endpoint.qvel))
                     state["selected_load_N"] = max(s["resultant_N"][moving] for s in (applied, end)) if moving >= 0 else 0.
                     if scoring:
+                        if target_learned:
+                            target_policy_state = policy_module.advance_observation_state(target_policy_state,
+                                task, applied, end, state, layout.HOLD_ORDER)
                         evidence = state
-                        if controller == _brake_api().MODE and control == "positive":
+                        if controller in (_brake_api().MODE, *_stance_api().MODES) and control == "positive":
                             positive_brake_ready = positive_brake_ready or bool(state["target_reference_feasible"]
                                 and state["ready"] and state["source_window_s"] >= .5)
                     else:
@@ -730,6 +837,16 @@ def run(c, budget, output, supervisor):
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError, b.AttachmentStateError) as exc:
                     status, reason = "PHYSICAL_FAILURE", str(exc)
                     row["stop_reason"] = reason
+                    if controller in _stance_api().MODES:
+                        row["stance_diagnostics"] = dict(applied_qacc=data.qacc.copy(),
+                            applied_qfrc_bias=data.qfrc_bias.copy(), applied_qfrc_passive=data.qfrc_passive.copy(),
+                            applied_qfrc_constraint=data.qfrc_constraint.copy())
+                        try:
+                            endpoint = b.fresh_data(model, data)
+                            row["stance_diagnostics"].update(_stance_diagnostics(b, model, endpoint, qref[qi], vref[vi],
+                                mapped.target_reference if mapped is not None else qref[qi]))
+                        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as diagnostic_error:
+                            row["stance_diagnostic_error"] = str(diagnostic_error)
                     if row["integrated"] and "endpoint" not in row:
                         try:
                             manager.evaluate_and_update(applied_data=data)
@@ -770,7 +887,9 @@ def run(c, budget, output, supervisor):
     report = dict(complete=True, status=status, stop_reason=reason or ("task_not_met_at_horizon" if not qualified else ""),
         physical_valid=status in ("HORIZON", "TASK_SUCCESS"), task_success=qualified, success=qualified,
         task_id=bound["task_id"], task=task, candidate=candidate, start_id=pose["id"],
-        control=control, inference_label="frozen_new636_numpy_closed_loop" if learned else
+        control=control, inference_label="frozen_reach20_numpy_closed_loop" if target_learned and controller == _stance_api().REACH_MODE else
+            "frozen_target10_numpy_closed_loop" if target_learned else
+            "frozen_new636_numpy_closed_loop" if learned else
             "independent_positive_reference" if control == "positive" else "zero_reference",
         learned_inference=bool(inference_calls), policy_inference_calls=inference_calls,
         policy_decisions=decisions, episodes=1,
@@ -803,16 +922,33 @@ def run(c, budget, output, supervisor):
         edge_probe=bank.get("edge_probe"), edge_window_s=max(0, edge_ticks - 1) * DT,
         edge_qualified=bool(is_edge and qualified), allocations=allocations,
         actual_counters=deepcopy(budget.actual))
-    if controller == _brake_api().MODE:
-        report["controller"] = _brake_api().controller_contract(report["controller"])
+    if controller in (_brake_api().MODE, *_stance_api().MODES):
+        extension = _stance_api() if controller in _stance_api().MODES else _brake_api()
+        options = dict(mode=controller) if controller in _stance_api().MODES else {}
+        report["controller"] = extension.controller_contract(report["controller"], **options)
         report["positive_brake_ready"] = positive_brake_ready
+    if controller in _stance_api().MODES and status == "PHYSICAL_FAILURE":
+        report["last_fault"] = row
     if learned:
         report.update(policy_source=policy.metadata["source_checkpoint"],
             policy_target_qualification=policy.metadata["target_qualification"],
             policy_observations=observation_records,
             policy_observation_label="actual_current_physical_PRE_observation636_not_replay",
             policy_statistics="frozen_no_adaptation", policy_period_s=DT * DECISION_INTERVALS,
-            policy_preparation_inference_calls=0, learned_diagnostic=True,
+            policy_preparation_inference_calls=0, learned_diagnostic=not target_learned,
             backend_conformance="not_claimed; requires_actual_matched_Native_and_GPU_runs_current_source_epoch")
+        if target_learned:
+            report.update(policy_abi=policy.metadata.get("abi", policy_module.ABI), policy_export_job=c["trace_job"],
+                policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"),
+                policy_rng=policy.metadata.get("native_rng"),
+                policy_distribution=policy.metadata.get("distribution"), stats_adaptation=False, optimizer_updates=0)
+    if effective_options is not None:
+        adopted = "contact_adoption" in bank or "contact_adoption" in bank.get("edge_source_bank", {})
+        report.update(effective_options=effective_options, diagnostic_only=not adopted,
+            physical_scope="contact_physical" if adopted else "contact_diagnostic_only",
+            training_gate=False, full_task_qualified=False,
+            contact_impratio=effective_options["native_impratio"])
+    if controller == _stance_api().REACH_MODE:
+        report.update(task_horizon_s=20., task_budget_contract="contact_task_reach20_v1")
     _write(output / "qualification.json", report)
     return _json(report)

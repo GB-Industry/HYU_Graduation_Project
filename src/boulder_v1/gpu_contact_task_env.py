@@ -16,11 +16,11 @@ import jax.numpy as jp
 import mujoco
 import numpy as np
 
-from . import contact_task_layout
+from . import contact_task_layout, contact_task_contact, contact_task_reward
 from .contact_geometry import canonical_geometry
 from .contact_task import LIMBS, OPERATIONS, FEATURE_NAMES, bind_task, task_arrays, task_features
 from .contact_task_posture import contact_task_endpoint, contact_task_requests
-from . import contact_task_brake
+from . import contact_task_brake, contact_task_stance
 from .gpu_env import GpuClimbingEnv, Measurements, State, ROM_EPS
 from .gpu_support import allocate, point_jacobians
 from .static_state import initialize_static_reference, _unexpected_loaded_contacts
@@ -42,7 +42,11 @@ class GpuContactTaskEnv(GpuClimbingEnv):
     """Constant per-world tasks; no stance chain, phase reset or scripted motion.
 
     task_space accepts nine actor channels; task_space_brake adds raw channel 9
-    for reference braking. motor_rates explicitly accepts 26:
+    for reference braking; task_space_stance keeps virtual-body goal tracking
+    and uses raw channel 9 only for loaded-support sole impedance.
+    task_space_target retains stance mechanics but channel 7 is an absolute
+    support-fraction target (1-a7)/2, symmetrically slewed at .5/s; zero is .5.
+    motor_rates explicitly accepts 26:
     0:25 are direct hinge rate requests; 25 is hand grip OR foot support intent,
     never a posture/plan channel. Both retain the original .25 action scale.
     """
@@ -52,7 +56,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
                  train_only=False):
         if (type(nworld) is not int or not 1 <= nworld <= 4096 or type(seed) is not int
                 or type(train_only) is not bool or split not in ("all", "train", "heldout", "validation", "test")
-                or controller not in ("task_space", "task_space_brake", "motor_rates")
+                 or controller not in ("task_space", "task_space_brake", *contact_task_stance.MODES, "motor_rates")
                 or type(decimation) is not int or not 1 <= decimation <= 10
                 or type(horizon_s) not in (int, float) or not math.isfinite(horizon_s)
                 or not .5 <= horizon_s < 60.
@@ -60,15 +64,26 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             raise ValueError("Require bounded worlds, task controller, split and an integral horizon in [.5,60)")
         if not isinstance(bank, (dict, str, Path)):
             raise ValueError("Require a contact_task_bank_v1 dictionary or path")
+        if controller == contact_task_stance.REACH_MODE and horizon_s != 20.:
+            raise ValueError("Reach20 requires the explicit 20s environment budget")
         if type(tasks) is not list or len(tasks) not in (1, nworld):
             raise ValueError("Supply one task or exactly one task per world")
         if factory is not None and not callable(factory):
             raise ValueError("factory must be callable")
         document = json.loads(Path(bank).read_text()) if isinstance(bank, (str, Path)) else bank
         self.bank = json.loads(json.dumps(document, allow_nan=False))
+        contact_variant = "contact_variant" in self.bank
+        diagnostic = contact_variant and "contact_adoption" not in self.bank
+        if contact_variant:
+            contact_task_contact.preflight(self.bank)
+            if train_only and diagnostic:
+                raise ValueError("Contact diagnostics cannot construct a training environment")
+            factory = partial(contact_task_contact.make_fixture, self.bank)
         self.tasks = tasks
         self.split, self.seed, self.train_only = split, seed, train_only
         self.controller = controller
+        self.reward_scale = (contact_task_reward.SCALE
+            if "contact_adoption" in self.bank and controller in contact_task_stance.MODES else 1.)
         self.action_abi, self.action_size = contact_task_brake.action_contract(controller)
         self.active_actions = self.action_size
         self.horizon_s, self.horizon_ticks = float(horizon_s), round(horizon_s/self.dt)
@@ -84,6 +99,15 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             collision_mode="native", warm_start=False, support_bank=False)
         if self.observation_size != 500 or len(self.holds) != 8 or self.native.opt.timestep != self.dt:
             raise ValueError("Require the original (32,31,25) H8 / base500 ABI")
+        if contact_variant:
+            if self.identity["xml"] != self.bank["fixture_metadata"]["mjcf_xml"]:
+                raise ValueError("GPU reconstruction did not retain exact diagnostic XML")
+            self.identity["effective_options"] = contact_task_contact.effective_options(self.bank, self.native, self.model)
+            self.identity.update(diagnostic_only=diagnostic,
+                physical_scope="contact_diagnostic_only" if diagnostic else "contact_physical", training_gate=False)
+        elif "contact_adoption" in self.bank.get("edge_source_bank", {}):
+            self.identity["effective_options"] = contact_task_contact.effective_options(
+                self.bank["edge_source_bank"], self.native, self.model)
         self._base_observation_layout = dict(self.observation_layout)
         self.observation_layout = {"contact_task": [0, 64], **{
             name: [a+64, b+64] for name, (a, b) in self._base_observation_layout.items()}}
@@ -136,8 +160,10 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             preparation="1250_actual_all4_native_intervals_cold_reference_retained",
             writes_physical_root_pose=False, applies_root_wrench=False, attaches_feet=False,
             injects_planned_reactions=False, inherits_source_qualification=False)
-        if controller == contact_task_brake.MODE:
-            descriptor = contact_task_brake.controller_contract(descriptor)
+        if controller in (contact_task_brake.MODE, *contact_task_stance.MODES):
+            extension = contact_task_stance if controller in contact_task_stance.MODES else contact_task_brake
+            options = dict(mode=controller) if controller in contact_task_stance.MODES else {}
+            descriptor = extension.controller_contract(descriptor, **options)
         model_abi = {k: int(getattr(self.native, k)) for k in ("nq", "nv", "nu", "neq")}
         family = dict(model_abi=model_abi, physical_profile=self.identity["profile"],
             hold_slots=8, source_supports=4, prospective_targets=4,
@@ -188,20 +214,14 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             terminal="fixed_horizon_or_explicit_event_or_actual_transfer_qualified_no_phase_resets",
             failures={"12": "unresolved_allocation_not_infeasibility_certificate",
                 "13": "invalid_required_support_or_nonfinite_motor_measurement", "14": "task_not_met_at_horizon"},
-            reward_spec=dict(id="contact_task_reward_v2", failure_cost=100., effort_penalty=False,
-                event_mode=dict(context="completion_mode=event", terminal_success_bonus=20.,
-                    time_cost_per_s=.5, living_ready_goal_qualified_reward=False,
-                    force_reach_geometry_progress="unchanged"),
-                root_region_progress_per_m=10., reach_progress_per_m=30.,
-                geometry_progress="previous_measured_distance_minus_current_initialized_at_reset",
-                reach_geometry="actual_joint_xanchor_to_target_wrist_or_foot_END_necessary_lengths_only_not_success",
-                hand_reach_interval_m=[.04, .58],
-                foot_outer_reach_m=.42+math.hypot(.4, .02)+math.hypot(.09, .025)),
+            reward_spec=contact_task_reward.spec(controller, "contact_adoption" in self.bank),
             metric_support_order=list(LIMBS), landmarks=list(LANDMARKS),
             reset_sampling="per_world_PRNG_only_reset_worlds_advance_training_pool_if_train_only")
         self.contracts["actual_identity"] = dict(model_xml_sha256=self.identity["model_xml_sha256"],
             geometry_id=geometry_id(self.scene.to_dict()), bank_sha256=hashlib.sha256(
                 json.dumps(self.bank, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+        if "contact_adoption" in self.bank or "contact_adoption" in self.bank.get("edge_source_bank", {}):
+            self.contracts["contact_numerics"] = contact_task_contact.contact_numerics()
         self.identity.update(contact_task_abi=self.action_abi, observation_version=OBSERVATION_VERSION,
             contact_task_controller=descriptor,
             source_preload_scope=self.contracts["source_preload_scope"])
@@ -404,8 +424,16 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             "target_distance_m", "applied_target_distance_m", "target_necessary_bound_m", "edge_window_s", "edge_window_max_s",
             "edge_min_sole_load_N", "edge_fraction_min", "edge_centroid_min")}
         m.update(reward_root_region_progress=jp.zeros(n), reward_reach_progress=jp.zeros(n))
-        if self.controller == contact_task_brake.MODE:
+        if self.reward_scale != 1.:
+            m["raw_episode_return"] = jp.zeros(n)
+        if self.train_only:
+            m["terminal_failure_counts"] = jp.zeros((n, 15), jp.int32)
+        if self.controller in (contact_task_brake.MODE, *contact_task_stance.MODES):
             m["positive_brake_ready"] = jp.zeros(n, bool)
+        if self.controller in contact_task_stance.MODES:
+            m.update(self._stance_metrics(endpoint, self._bank_qpos[indices, 7:], jp.zeros((n, 25))))
+            m.update(sole_impedance_torque_Nm=jp.zeros((n, 25)), sole_impedance_enabled=jp.zeros((n, 2), bool),
+                sole_impedance_force_world_N=jp.zeros((n, 2, 3)), sole_impedance_moment_world_Nm=jp.zeros((n, 2, 3)))
         for name in ("intervals", "source_ticks", "task_ticks", "separation_samples", "landing_samples", "phase", "edge_samples"):
             m[name] = jp.zeros(n, jp.int32)
         for name in ("source_separated", "task_qualified", "target_acquired", "target_necessary_feasible", "pending_release",
@@ -467,6 +495,14 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             endpoint.site_xpos[:, self.effectors]), axis=1)
         return dict(actor_bounds_min_world_m=jp.minimum(low, jp.min(points, axis=1)),
             actor_bounds_max_world_m=jp.maximum(high, jp.max(points, axis=1)), landmarks_world_m=points)
+
+    def _stance_metrics(self, endpoint, reference, rate):
+        return dict(actual_forward_qacc=endpoint.qacc,
+            foot_geom_centers_world_m=endpoint.geom_xpos[:, self.effector_geoms[2:]],
+            foot_geom_rotations=endpoint.geom_xmat[:, self.effector_geoms[2:]],
+            reference=reference, reference_rate=rate,
+            tracking_error_rad=reference-endpoint.qpos[:, 7:],
+            tracking_rate_error_rad_s=rate-endpoint.qvel[:, 6:])
 
     def _make_state(self, indices, keys, episodes, *, prepared):
         cold = self._bank_qpos[indices]
@@ -545,8 +581,14 @@ class GpuContactTaskEnv(GpuClimbingEnv):
 
     def _reset_done(self, s):
         mask = s.done & ~s.operational_abort
-        return jax.lax.cond(jp.any(mask), lambda _: self._select(mask, s,
+        after = jax.lax.cond(jp.any(mask), lambda _: self._select(mask, s,
             self._sample_reset(s.key, s.episode+1)), lambda _: s, None)
+        if self.train_only:
+            # Preserve the actual terminal failure before episode metrics reset.
+            counts = s.metrics["terminal_failure_counts"]+jax.nn.one_hot(s.failure, 15, dtype=jp.int32)*(
+                mask & (s.failure > 0))[:, None]
+            after = after._replace(metrics=dict(after.metrics, terminal_failure_counts=counts))
+        return after
 
     def _select(self, mask, original, replacement):
         # Warp pools are shared scratch; never tree-select the data owner.
@@ -592,6 +634,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             # Explicit, observable fallback: an actual admissible contact mean,
             # never a hold center. Inactive blocks use finite cold FK only.
             measured = jp.where(pressure[:, :, None], cop, mean)
+            if self.controller in contact_task_stance.MODES and not self._preparing:
+                measured = mean
             geometry_feet = (count > 0.) & jp.isfinite(count) & jp.all(jp.isfinite(measured), axis=2)
             bodies = jp.concatenate((self.effector_bodies[2:], self.effector_bodies[:2]))
             body_jac = point_jacobians(self.dof_ancestors[None], pre.cdof, pre.xipos,
@@ -660,7 +704,38 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         velocity_scale = self.bank["controller"]["reference_velocity_scale"]
         control = jp.clip((self.kp*(ref-s.data.qpos[:, 7:])
             + self.kd*(velocity_scale*rate-s.data.qvel[:, 6:])+self._feedforward(s))/self.gear, -1., 1.)
+        if self.controller in contact_task_stance.MODES and not self._preparing:
+            correction = m["sole_impedance_torque_Nm"]
+            control = jp.clip((self.kp*(ref-s.data.qpos[:, 7:])
+                + self.kd*(velocity_scale*rate-s.data.qvel[:, 6:])+self._feedforward(s)+correction)/self.gear, -1., 1.)
+            valid &= jp.all(jp.isfinite(correction), axis=1)
         return control, f, valid
+
+    def _stance_support_torque(self, s, pre, sample):
+        """World END impedance mapped to the original 25 motor DOFs, never root."""
+        bodies = self.effector_bodies[2:]
+        ancestors = self.dof_ancestors[None, bodies]
+        points = pre.site_xpos[:, self.effectors[2:]]
+        jv = point_jacobians(ancestors, pre.cdof, points, pre.subtree_com[:, self.body_root_ids[bodies]])
+        jr = jp.swapaxes(pre.cdof[:, None, :, :3]*ancestors[..., None], -1, -2)
+        velocity = jp.einsum("nfid,nd->nfi", jv, pre.qvel)
+        omega = jp.einsum("nfid,nd->nfi", jr, pre.qvel)
+        contacts = jp.concatenate((sample.hand_hold, jp.argmax(sample.foot_force, axis=2)), axis=1)
+        support = self._support_parts(sample, contacts, s.stamina, self._gap(pre, contacts))[:, 2:]
+        mask = (support & self._sample_valid(sample)[:, None] & s.admitted[:, None]
+            & jp.isfinite(sample.sole_normal_load) & (sample.sole_normal_load > 5.)
+            & (s.moving[:, None] != jp.arange(2)+2) & (s.metrics["raw_action"][:, 9:10] > .5)
+            & ~s.done[:, None] & ~s.operational_abort[:, None] & (not self._preparing))
+        force, moment = contact_task_stance.support_wrench(points, self.cold_frames["foot_points"][s.start_index],
+            pre.geom_xmat[:, self.effector_geoms[2:]], self.cold_frames["foot_rotations"][s.start_index],
+            velocity, omega, mask, xp=jp)
+        # Include root velocity in damping, but discard ALL root Jacobian columns
+        # when mapping the requested wrench to actual motor torque.
+        motor_jv = jp.where(mask[..., None, None], jv[..., 6:], 0.)
+        motor_jr = jp.where(mask[..., None, None], jr[..., 6:], 0.)
+        torque = jp.einsum("nfid,nfi->nd", motor_jv, force)+jp.einsum("nfid,nfi->nd", motor_jr, moment)
+        return torque, dict(sole_impedance_torque_Nm=torque, sole_impedance_enabled=mask,
+            sole_impedance_force_world_N=force, sole_impedance_moment_world_Nm=moment)
 
     def _reference_action(self, action):
         return action*self.action_scale
@@ -677,11 +752,14 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             op = self.task_data["operation_codes"]
             can_grip = ((op == OPERATIONS.index("release")) | (op == OPERATIONS.index("transfer"))) & (s.moving < 2) & (s.moving >= 0)
             command = s.commands
-            if self.controller in ("task_space", contact_task_brake.MODE):
+            if self.controller in ("task_space", contact_task_brake.MODE, *contact_task_stance.MODES):
                 rates = jp.asarray([.025, .015, .02, .1, .35, .015, .015, -.5, 0.])
                 command = jp.clip(command+self.dt*raw[:, :9]*rates,
                     jp.asarray([-.1, -.05, -.08, -.2, 0., 0., -.04, 0., -1.]),
                     jp.asarray([.1, .05, .08, .2, 1., .03, .04, 1., 1.]))
+                if self.controller in (contact_task_stance.TARGET_MODE, contact_task_stance.REACH_MODE):
+                    command = command.at[:, 7].set(contact_task_stance.integrate_support_target(
+                        s.commands[:, 7], raw[:, 7], self.dt, xp=jp))
                 command = command.at[:, 8].set(jp.where(can_grip, raw[:, 8], 0.))
                 rest = s.moving < 0
                 command = command.at[:, 4:7].set(jp.where(rest[:, None], 0., command[:, 4:7]))
@@ -692,8 +770,10 @@ class GpuContactTaskEnv(GpuClimbingEnv):
                 moving = jp.maximum(s.moving, 0)
                 mapper = contact_task_requests
                 options = {}
-                if self.controller == contact_task_brake.MODE:
-                    mapper = contact_task_brake.brake_requests
+                if self.controller in (contact_task_brake.MODE, *contact_task_stance.MODES):
+                    mapper = contact_task_stance.stance_requests if self.controller in contact_task_stance.MODES else contact_task_brake.brake_requests
+                    if self.controller == contact_task_stance.REACH_MODE:
+                        mapper = contact_task_stance.reach_requests
                     pre = self.forward(s.data)
                     options = dict(root_position=pre.qpos[:, :3], root_rotation=pre.xmat[:, self.root_body], brake=raw[:, 9])
                 result = mapper(self._bank_qpos[indices], s.reference, command, moving,
@@ -718,6 +798,11 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             s = self._refresh_feedforward(s, command[:, 8])
             decoded = jp.concatenate((requests, command[:, 8:9]), axis=1)
         s = s._replace(metrics=dict(s.metrics, feedforward_Nm=self._feedforward(s)))
+        if self.controller in contact_task_stance.MODES and not self._preparing:
+            pre = self.forward(s.data)
+            sample = self.measure(pre, s.assigned, s.goals, s.moving)
+            _, sole = self._stance_support_torque(s, pre, sample)
+            s = s._replace(metrics=dict(s.metrics, **sole))
         return GpuClimbingEnv._native(self, s, decoded)
 
     def _native_transition(self, previous, current, pre, applied, endpoint, end):
@@ -820,6 +905,8 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         velocity_scale = self.bank["controller"]["reference_velocity_scale"]
         requested = (self.kp*(current.reference-previous.data.qpos[:, 7:])
             + self.kd*(velocity_scale*current.rate-previous.data.qvel[:, 6:])+old["feedforward_Nm"])
+        if self.controller in contact_task_stance.MODES and not self._preparing:
+            requested = requested+old["sole_impedance_torque_Nm"]
         saturation = jp.abs(requested) >= self.gear
         work = current.work-previous.work
         ids = jp.concatenate((end.hand_hold, jp.argmax(end.foot_force, axis=2)), axis=1)
@@ -858,9 +945,11 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             phase_applied_edge_available_s=old["phase_applied_edge_available_s"]+dt*p[:, :, None]*applied.foot_patch[:, None, :, 7],
             motor_torque_squared_Nm2_s=old["motor_torque_squared_Nm2_s"]+dt*jp.square(torque),
             motor_saturation_s=old["motor_saturation_s"]+dt*saturation)
-        if self.controller == contact_task_brake.MODE:
+        if self.controller in (contact_task_brake.MODE, *contact_task_stance.MODES):
             m["positive_brake_ready"] = old["positive_brake_ready"] | (
                 feasible & ready & (jp.maximum(source_ticks-1, 0)*dt >= .5) & (not self._preparing))
+        if self.controller in contact_task_stance.MODES:
+            m.update(self._stance_metrics(endpoint, current.reference, current.rate))
         for epoch, sample, gap in zip(("applied", "endpoint"), (applied, end), gaps):
             m[epoch+"_assembled_contacts"] = sample.assembled_contacts
             m[epoch+"_sole_normal_load_N"] = sample.sole_normal_load
@@ -908,6 +997,9 @@ class GpuContactTaskEnv(GpuClimbingEnv):
         reward = jp.where(current.operational_abort & (failure == 0), 0., jp.nan_to_num(reward, nan=-100., posinf=-100., neginf=-100.))
         if self._preparing:
             reward = jp.zeros(n)
+        if self.reward_scale != 1.:
+            m["raw_episode_return"] = old["raw_episode_return"]+reward
+            reward = reward*self.reward_scale
         m["episode_return"] = old["episode_return"]+reward
         sep = previous.separated | (selected & separated[:, None])
         # Base owns the real equality release/capture and motor integrator. Its

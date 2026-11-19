@@ -15,6 +15,7 @@ from PIL import ImageFont
 
 from scripts import contact_task_video as video
 from scripts import stage1_video as v
+from scripts import contact_task_worker as worker
 from tests.test_evaluation_camera import fixture
 from tests.test_stage1_video import FakeData, FakeModel, FakeRenderer
 
@@ -59,6 +60,7 @@ class ContactVideoTests(unittest.TestCase):
         self.trace_id, self.bank_id, self.prior_id = "b"*32, "c"*32, "d"*32
         self.producers = {}
         self.supervisor = SimpleNamespace(directory=self.account, get=lambda identity: self.producers[identity], integrity=Mock())
+        self.enterContext(patch.object(worker, "_producer", side_effect=lambda s, identity, modes, names=(): self.producers[identity]))
         self.task = dict(schema="contact_task_v1", id="contact-1", operation="transfer", moving_limb="LEFT_HAND",
             target_hold="H1", source_contacts={limb: "H1" for limb in ("LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT")})
         self.ec = dict(operation="evaluate", mode="gpu_eval", bank_job=self.bank_id, seed=7,
@@ -113,7 +115,8 @@ class ContactVideoTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {"PIL": pil}))
         original = builtins.__import__
         def guarded(name, *args, **kwargs):
-            if name.split(".")[0] in ("boulder_v1", "jax", "torch", "warp", "OpenGL") or name.endswith("_worker") or name.endswith("_policy"):
+            if (name.split(".")[0] in ("boulder_v1", "jax", "torch", "warp", "OpenGL")
+                    or name.endswith("_worker") and name != "scripts.contact_task_worker" or name.endswith("_policy")):
                 raise AssertionError("No backend/worker/policy import: " + name)
             return original(name, *args, **kwargs)
         self.enterContext(patch.object(builtins, "__import__", side_effect=guarded))
@@ -157,6 +160,19 @@ class ContactVideoTests(unittest.TestCase):
             physical_valid=True, task_success=arm != "zero", operational_abort=False) for i in range(2)]
         self.evaluation["arms"][arm] = dict(metrics=rows, status=dict(complete=True, actual_inner_steps=steps,
             horizon_executed=steps*.02 == horizon, cooperative_headroom_stop=False))
+
+    def test_gaussian_profile_is_literal_labeled_and_cannot_be_reinterpreted_as_mean(self):
+        self.ec.update(policy_sampling="frozen_gaussian", policy_sampling_seed=0)
+        self.c.update(policy_sampling="frozen_gaussian", policy_sampling_seed=0)
+        self.evaluation.update(policy_sampling="frozen_gaussian", policy_sampling_seed=0)
+        self.write_inputs()
+        panels = video._panels(self.c, self.ec, self.evaluation, self.bank,
+            self.account/self.trace_id/"traces.npz", self.budget)[0]
+        self.assertEqual(panels[-1]["title"], "PPO GAUSSIAN seed=0")
+        for change in (dict(policy_sampling="mean"), dict(policy_sampling_seed=1)):
+            with self.assertRaisesRegex(ValueError, "sampling profile"):
+                video._panels(self.c | change, self.ec, self.evaluation, self.bank,
+                    self.account/self.trace_id/"traces.npz", self.budget)
 
     def seal(self, identity, config):
         directory = self.account/identity
