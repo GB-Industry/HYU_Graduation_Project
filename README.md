@@ -4,6 +4,21 @@
 
 ## Macro 2 Status
 
+### Track A Learned Transfer
+
+The [fresh Track A campaign report](docs/verification/track-a-transfer-results.md)
+records NN32 mean release **0/6**, independent positive release **6/6 GPU and 3/3
+Native**, and state-independent randomized intent **3/6** on matched states. The
+first Gaussian-seed evaluation encountered a genuine mandatory ownership-monitoring
+hard stop before publishing results. Learned stochastic causality, corrected-encoder
+Native actor portability, and Reach20 training remain incomplete, not qualified.
+
+The independent account is permanently halted after **5490.361621571705 charged
+seconds**, including a conservative 3600-second terminal charge. All historical
+evidence and 701 new-account files are hash-pinned; no old account reopened and no
+expensive execution followed the halt. Offline fixes and 186 CPU/fake tests do not
+authorize resumption or establish learned hand transfer, held-out layouts or videos.
+
 ### Task-Driven Support Redesign
 
 The [task-driven support result](docs/verification/macro2-task-driven-support-results.md)

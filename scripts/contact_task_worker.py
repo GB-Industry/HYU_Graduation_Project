@@ -31,7 +31,8 @@ AUTHORITIES = {"macro2-task-driven-support-v1": "scripts.contact_task_worker",
     "macro2-autonomous-task-support-v2": "scripts.autonomous_contact_task_worker",
     "macro2-stable-contact-support-v3": "scripts.stable_contact_task_worker",
     "macro2-research-mode-v1": "scripts.contact_task_worker",
-    "macro2-research-mode-v2": "scripts.contact_task_worker"}
+    "macro2-research-mode-v2": "scripts.contact_task_worker",
+    "macro2-research-mode-v3": "scripts.contact_task_worker"}
 REQUIREMENTS = ("pyproject.toml", "requirements.txt", "requirements-gpu.in", "requirements-gpu.lock",
     "requirements-ppo.in", "requirements-ppo.lock")
 CONTACT_POLICY = dict(schema="contact_task_contact_policy_v1", native_support_force_tolerance_N=1e-6,
@@ -67,6 +68,10 @@ def _phase(budget, name):
 
 def _request_guard(c):
     _policy_sampling(c)
+    _policy_sampling_std_scale(c)
+    if "release_random_control" in c:
+        from scripts.track_a_science import random_control_request
+        random_control_request(c)
     if c.get("controller") == "task_space_reach":
         _task_horizon(c)
     if c.get("perturb", False) is not False:
@@ -80,9 +85,9 @@ def _request_guard(c):
 def _policy_sampling(c):
     """Opt-in inference settings, deliberately absent from physics/learner bindings."""
     mode, seed = c.get("policy_sampling", "mean"), c.get("policy_sampling_seed")
-    if not {"policy_sampling", "policy_sampling_seed"} & c.keys():
+    if not {"policy_sampling", "policy_sampling_seed", "policy_sampling_std_scale"} & c.keys():
         return mode, seed
-    if (mode not in ("mean", "frozen_gaussian") or "policy_sampling" not in c
+    if (mode not in ("mean", "frozen_gaussian") or "policy_sampling_seed" in c and "policy_sampling" not in c
             or "policy_sampling_seed" in c and (type(seed) is not int or not 0 <= seed <= 0xffffffff)
             or mode == "frozen_gaussian" and seed is None):
         raise ValueError("Require policy_sampling=mean|frozen_gaussian and an explicit uint32 Gaussian sampling seed")
@@ -96,6 +101,15 @@ def _policy_sampling(c):
     return mode, seed
 
 
+def _policy_sampling_std_scale(c):
+    """A separate inference profile; keep the historical (mode, seed) API intact."""
+    scale = c.get("policy_sampling_std_scale", 1.)
+    if (type(scale) is not float or not np.isfinite(scale) or not .25 <= scale <= 2.
+            or c.get("policy_sampling", "mean") == "mean" and scale != 1.):
+        raise ValueError("policy_sampling_std_scale requires a finite float in [0.25,2.0]; mean requires 1.0")
+    return scale
+
+
 def _task_horizon(c):
     """Only the explicit adopted Reach20 protocol extends the 12s NN task budget."""
     if c.get("controller") == "task_space_reach":
@@ -105,17 +119,28 @@ def _task_horizon(c):
     return HORIZON
 
 
-def _frozen_policy(b, learner, cfg, seed, nworld):
+def _frozen_policy(b, learner, cfg, seed, nworld, std_scale=1., *, state_independent=False):
     """One explicit PRNG clock per decision, independent world substreams, no dead draws."""
     raw = np.asarray(learner.params["log_std"])
     if raw.shape != (26,) or not np.isfinite(raw).all():
         raise ValueError("Require finite actual learned log_std[26]")
     key = b.jax.random.PRNGKey(seed)
-    sample = b.jax.jit(b.jax.vmap(lambda obs, k: b.g.infer(learner, obs, config=cfg, key=k)))
+    _policy_sampling_std_scale(dict(policy_sampling="frozen_gaussian", policy_sampling_std_scale=std_scale))
+    def draw(obs, k):
+        if std_scale == 1. and not state_independent:
+            return b.g.infer(learner, obs, config=cfg, key=k)
+        if state_independent:
+            mean, log_std = b.jp.zeros((26,), b.jp.float32), b.jp.clip(learner.params["log_std"], -7., .5)
+        else:
+            mean, log_std, _ = b.g.actor_critic(learner.params, b.g.normalize(learner.stats, obs), cfg.actor_mean_bound)
+        action = b.jp.tanh(mean+b.jp.exp(log_std)*std_scale*b.jax.random.normal(k, mean.shape))
+        return action.at[cfg.active_actions:].set(0.)
+    sample = b.jax.jit(b.jax.vmap(draw))
     metadata = dict(policy_sampling="frozen_gaussian", policy_sampling_seed=seed,
         rng="jax_split_per_decision_fold_in_world", policy_period_s=POLICY_DT,
         decision_calls=0, world_actor_calls=[0]*nworld, sampled_world_actions=0,
         learned_log_std=raw.tolist(), log_std_clip=[-7., .5], actor_mean_bound=cfg.actor_mean_bound,
+        policy_sampling_std_scale=std_scale, state_independent=state_independent,
         active_actions=cfg.active_actions, stats_adaptation=False, optimizer_updates=0,
         initial_prng_key=np.asarray(key).tolist(), final_prng_key=np.asarray(key).tolist())
 
@@ -129,8 +154,9 @@ def _frozen_policy(b, learner, cfg, seed, nworld):
             action = action.at[live].set(sample(state.obs[live], keys))
             metadata["decision_calls"] += 1
             metadata["sampled_world_actions"] += len(live)
-            for world in live:
-                metadata["world_actor_calls"][int(world)] += 1
+            if not state_independent:
+                for world in live:
+                    metadata["world_actor_calls"][int(world)] += 1
             metadata["final_prng_key"] = np.asarray(key).tolist()
         return action
 
@@ -151,8 +177,14 @@ def _own_jobs(supervisor):
 
 def _research_authority(supervisor):
     return ((getattr(supervisor, "authorization_id", None), getattr(supervisor, "rules", {}).get("schema")) in
-        (("macro2-research-mode-v1", "research_local_v1"), ("macro2-research-mode-v2", "research_local_v2"))
+        (("macro2-research-mode-v1", "research_local_v1"), ("macro2-research-mode-v2", "research_local_v2"),
+         ("macro2-research-mode-v3", "research_local_v3"))
         and getattr(supervisor, "worker_module", None) == "scripts.contact_task_worker")
+
+
+def _science_authority(supervisor):
+    return (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v3"
+        and _research_authority(supervisor))
 
 
 @cache
@@ -293,9 +325,10 @@ def _contact_parent(supervisor):
 
 def load_bank(c, supervisor, *, validated=False):
     job = _producer(supervisor, c.get("bank_job"), ("pose_opt", "gpu_validate"))
+    imported = _science_authority(supervisor) and job["config"].get("operation") == "import"
     is_validation = job["config"].get("operation") == "validate" and job["config"]["mode"] == "gpu_validate"
     is_edge_validation = job["config"].get("operation") == "edge_gpu" and job["config"]["mode"] == "gpu_validate"
-    if (validated and not is_validation or not (is_validation or is_edge_validation)
+    if (validated and not is_validation or not (is_validation or is_edge_validation or imported)
             and (job["config"]["mode"] != "pose_opt" or job["config"].get("operation") not in ("author", "edge_author", "adopt_contact"))):
         raise ValueError("Require sealed contact-task author/validation producer, not an old bank")
     name = "validated-bank.json" if is_validation or is_edge_validation else "bank.json"
@@ -303,20 +336,25 @@ def load_bank(c, supervisor, *, validated=False):
     bank = _read(Path(job["output"])/name)
     if "contact_adoption" in bank:
         contact = _pure().contact
-        if (c.get("phase") != contact.PHYSICAL_PHASE or job["config"].get("phase") != contact.PHYSICAL_PHASE
+        if (c.get("phase") != contact.PHYSICAL_PHASE or not imported and job["config"].get("phase") != contact.PHYSICAL_PHASE
                 or c.get("operation") not in ("native", "validate", "train", "evaluate", "export", "edge_author")
                 or c.get("operation") == "export" and (c.get("controller") not in (_pure().stance.TARGET_MODE, _pure().stance.REACH_MODE)
                     or c.get("native_control") != "closed_loop" or c.get("mode") != "pose_opt")
-                or not is_validation and job["config"].get("operation") != "adopt_contact"):
+                or not is_validation and not imported and job["config"].get("operation") != "adopt_contact"):
             raise ValueError("Adopted banks require explicit contact_physical author/qualification lineage")
         contact.preflight(bank)
         author = job if not is_validation else _producer(supervisor, job["config"].get("bank_job"),
             ("pose_opt",), ("bank.json", "model.xml"))
-        from scripts.contact_task_adoption import authored
-        expected = authored(author["config"], supervisor)
+        science_import = _science_authority(supervisor) and author["config"].get("operation") == "import"
+        if science_import:
+            from scripts.track_a_science import imported_bank
+            expected = imported_bank(author["id"], supervisor)
+        else:
+            from scripts.contact_task_adoption import authored
+            expected = authored(author["config"], supervisor)
         if _digest(contact.authored_bank(bank)) != _digest(expected):
             raise ValueError("Adopted bank differs from exact same-account evidence rederivation")
-        if (author["config"].get("operation") != "adopt_contact"
+        if (author["config"].get("operation") != ("import" if science_import else "adopt_contact")
                 or author["config"] != supervisor.validate_config(author["config"])
                 or author.get("authorization_sha256") != supervisor._authorization_sha256
                 or _digest(_read(Path(author["output"])/"bank.json")) != _digest(expected)
@@ -526,7 +564,10 @@ def _preflight(c, bank, budget, research=False):
     limit = 4 if operation == "validate" else 2
     if len(catalog) > limit:
         raise ValueError(f"Full-source task coverage exceeds {limit} unique tasks for {operation}")
-    arms = 2 if operation == "validate" else 4 if c.get("prior_job") is not None else 3
+    random_control = c.get("release_random_control", False)
+    if random_control and not _science_authority(getattr(budget, "supervisor", None)):
+        raise ValueError("Randomized evaluation control requires explicit V3 authority")
+    arms = (2 if operation == "validate" else 4 if c.get("prior_job") is not None else 3)+int(random_control)
     passes = arms*len(catalog)
     if passes > (32 if operation == "validate" else 8):
         raise ValueError("Task catalog exceeds frozen arm/batch pass bound")
@@ -587,6 +628,9 @@ def _checkpoint(c, supervisor, contract=None):
         return None
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Require a bounded checkpoint name")
+    if _science_authority(supervisor) and supervisor.get(identity)["config"].get("operation") == "import":
+        from scripts.track_a_science import imported_checkpoint
+        return imported_checkpoint(c, supervisor, contract)
     if (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
             and supervisor.get(identity)["config"].get("operation") == "initialize_reach"):
         from scripts.research_reach import initialized_checkpoint
@@ -680,8 +724,9 @@ def _prior_checkpoint(c, supervisor, bank, spec):
     reach_initializer = c.get("controller") == "task_space_reach" and job["config"].get("operation") == "initialize_reach"
     packet_ref = packet = None
     source_identity = identity
+    science_import = _science_authority(supervisor) and job["config"].get("operation") == "import"
     if job["config"]["mode"] == "pose_opt" and not reach_initializer and not (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
-            and job["config"].get("operation") == "import_checkpoint"):
+            and job["config"].get("operation") == "import_checkpoint") and not science_import:
         _producer(supervisor, identity, ("pose_opt",), ("frozen-prior.json", "frozen-prior.npz"))
         if job["config"].get("operation") != "export":
             raise ValueError("A prior packet must be a sealed contact-task export")
@@ -698,10 +743,14 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         packet_ref = dict(job=identity, artifact="frozen-prior.json", sha256=_sha(directory/"frozen-prior.json"))
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Frozen prior training source requires a bounded checkpoint name")
-    imported = (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+    science_import = _science_authority(supervisor) and supervisor.get(source_identity)["config"].get("operation") == "import"
+    imported = science_import or (getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
         and supervisor.get(source_identity)["config"].get("operation") == "import_checkpoint")
     if imported:
-        from scripts.research_import import imported_checkpoint
+        if science_import:
+            from scripts.track_a_science import imported_checkpoint
+        else:
+            from scripts.research_import import imported_checkpoint
         checkpoint = imported_checkpoint(c | dict(checkpoint_job=source_identity, checkpoint=name), supervisor)
         path, manifest = checkpoint
         source_job = supervisor.get(source_identity)
@@ -715,7 +764,7 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         path = Path(source_job["output"])/name
         manifest = _read(path/"manifest.json")
     width = manifest.get("contracts", {}).get("observation", {}).get("size")
-    if (manifest.get("schema") != "boulder_gpu_learner_v1" or source_job["config"].get("operation") != ("initialize_reach" if reach_initializer else "import_checkpoint" if imported else "train")
+    if (manifest.get("schema") != "boulder_gpu_learner_v1" or source_job["config"].get("operation") != ("import" if science_import else "initialize_reach" if reach_initializer else "import_checkpoint" if imported else "train")
             or manifest.get("state_sha256") != _sha(path/"state.npz")):
         raise ValueError("Prior checkpoint source/schema/state receipt mismatch")
     if packet is not None and (packet.get("observation") != manifest["contracts"]["observation"]
@@ -755,8 +804,14 @@ def _prior_checkpoint(c, supervisor, bank, spec):
         raise ValueError("Frozen prior packet differs from its authenticated source")
     if imported or reach_initializer:
         _admission(c, bank, supervisor, spec)
+    historical = {}
+    if science_import:
+        source = _read(Path(source_job["output"])/"provenance.json")["source"]
+        historical = dict(historical_policy_role=source["role"], untrained_semantics=source["role"] != "train",
+            fresh_RL_training=False, inherited_qualification=False, historical_training_exposure=source)
     return dict(checkpoint=checkpoint, packet_ref=packet_ref, comparison=dict(status="AVAILABLE", fabricated_zero=False,
         source_checkpoint=dict(job=source_identity, checkpoint=name), state_sha256=manifest["state_sha256"],
+        **historical,
         **(dict(untrained_semantics=True, policy_role="untrained_Reach20_initializer", inherited_qualification=False)
             if reach_initializer else {}),
         **(dict(inference_only=True, task_training_exposure_claimed=False, archived_source_seals=seals,
@@ -807,6 +862,9 @@ def export_prior(c, budget, output, supervisor):
 
 def _admission(c, bank, supervisor, spec):
     job = _producer(supervisor, c["bank_job"], ("gpu_validate",), ("validated-bank.json", "qualification.json"))
+    if _science_authority(supervisor):
+        from scripts.track_a_science import implementation_sources
+        implementation_sources(job)
     report = _read(Path(job["output"])/"qualification.json")
     if (job["config"].get("operation") != "validate" or bank.get("task_qualification") != report
             or report.get("binding") != spec or _spec(job["config"], bank)[1] != spec
@@ -830,6 +888,9 @@ def _native_admission(c, bank, spec, supervisor, budget):
     """Every current source/task needs a sealed independent Native positive proof."""
     from scripts.stage1_campaign import HardViolation
     current_sources = _physical_sources()
+    if _science_authority(supervisor):
+        from scripts.track_a_science import implementation_sources
+        current_sources = implementation_sources()
     horizon = _task_horizon(c)
     if spec["physical_signature_sha256"] != _physical_signature(bank, horizon_s=horizon):
         raise ValueError("Native admission requires fresh GPU qualification for the current physical protocol")
@@ -1214,6 +1275,7 @@ def evaluate(b, env, initial, policy, budget):
     def snapshot(current):
         values = {name: getattr(current.data, name) for name in FIELDS}
         values.update(done=current.done, failure=current.failure)
+        values.update(policy_observation=current.obs)
         values.update({name: current.metrics[name] for name in GEOMETRY})
         values.update({"metric_"+name: value for name, value in current.metrics.items()})
         for name, value in values.items():
@@ -1235,14 +1297,19 @@ def evaluate(b, env, initial, policy, budget):
                 raise ValueError("Inactive carrier channels must be exactly zero")
         _quota_room(budget, env.nworld)
         budget.charge("policy_decisions", env.nworld)
+        applied_action = b.jp.where(state.done[:, None], 0., held)
+        saved.setdefault("actual_carrier_action", []).append(np.asarray(applied_action).copy())
         before = time.monotonic()
-        state = advance(state, held)
+        state = advance(state, applied_action)
         b.jax.block_until_ready(state)
         last = time.monotonic()-before
         completed += 1
         if bool(np.any(np.asarray(state.operational_abort))):
             raise RuntimeError("Operational simulation overflow; never physical qualification")
         snapshot(state)
+    # Actions at index i act on observation/state i over [time_i,time_i+1).
+    # The final state has no outgoing interval, represented by an exact zero.
+    saved.setdefault("actual_carrier_action", []).append(np.zeros((env.nworld, 26), np.float32))
     trace = {name: np.stack(values) for name, values in saved.items()}
     for name, value in tuple(trace.items()):
         if name.startswith("metric_") and value.dtype.kind in "fc" and not np.isfinite(value).all():
@@ -1293,8 +1360,10 @@ def _trials(b, env, c, spec, budget, policies):
                     **{key: spec[key] for key in ("layout_geometry_id", "physical_signature_sha256", "model_xml_sha256")}))
             if "task_horizon_s" in spec:
                 row["match_signature"].update(task_horizon_s=spec["task_horizon_s"], task_budget_contract=spec["task_budget_contract"])
-            if arm in ("ppo", "frozen_prior"):
-                row.update(policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"))
+            if arm in ("ppo", "frozen_prior", "random"):
+                row.update(policy_sampling="frozen_gaussian" if arm == "random" else c.get("policy_sampling", "mean"),
+                    policy_sampling_seed=c.get("policy_sampling_seed", c["seed"] if arm == "random" else None),
+                    policy_sampling_std_scale=_policy_sampling_std_scale(c), state_independent=arm == "random")
         trials[arm], traces[arm] = dict(metrics=rows, status=status), trace
         if status["cooperative_headroom_stop"]:
             break
@@ -1406,13 +1475,17 @@ class _TrainingCarrier:
 
 
 def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
+    if checkpoint is not None and contract["environment"].get("backend_contract") != _backend_contract():
+        raise ValueError("Actual learner restore requires the exact live GPU backend package contract")
     cfg = b.g.PPOConfig(**_ppo_profile(contract["action"]["active_actions"]))
     if checkpoint is None:
         return b.g.init_learner(OBSERVATION_SIZE, seed=c["seed"], config=cfg), cfg, dict(
             teacher_free=True, stage=FAMILY, qualification_history=[], trained_geometry_ids=[], jobs=[])
     if checkpoint[1]["contracts"] != contract:
         raise ValueError("Resume requires exact NN family/physics/profile/layout-registry contracts")
-    imported = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
+    science_import = (supervisor is not None and _science_authority(supervisor)
+        and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "import")
+    imported = science_import or (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
         and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") == "import_checkpoint")
     explicit_initializer = (supervisor is not None and getattr(supervisor, "authorization_id", None) == "macro2-research-mode-v2"
         and supervisor.get(checkpoint[0].parent.name)["config"].get("operation") in ("initialize_brake", "initialize_stance", "initialize_value", "initialize_target", "initialize_reach"))
@@ -1421,9 +1494,13 @@ def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
         if verified != checkpoint:
             raise ValueError("Explicit initializer changed before exact learner restore")
     if imported:
-        from scripts.research_import import imported_checkpoint
-        verified = imported_checkpoint(c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name),
-            supervisor, contract, purpose=c.get("operation", "evaluate"))
+        request = c | dict(checkpoint_job=checkpoint[0].parent.name, checkpoint=checkpoint[0].name)
+        if science_import:
+            from scripts.track_a_science import imported_checkpoint
+            verified = imported_checkpoint(request, supervisor, contract)
+        else:
+            from scripts.research_import import imported_checkpoint
+            verified = imported_checkpoint(request, supervisor, contract, purpose=c.get("operation", "evaluate"))
         if verified != checkpoint:
             raise ValueError("Imported initializer changed before exact learner restore")
     learner, restored, manifest = b.g.load_checkpoint(checkpoint[0], expected_contracts=contract)
@@ -1433,7 +1510,7 @@ def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
     history = deepcopy(manifest["curriculum"])
     if imported and c.get("operation") == "train":
         history.update(jobs=[], qualification_history=[], data_initializer=dict(
-            schema="research_data_initializer_v2", import_job=checkpoint[0].parent.name,
+            schema="track_a_data_initializer_v3" if science_import else "research_data_initializer_v2", import_job=checkpoint[0].parent.name,
             original_manifest=deepcopy(manifest), provenance=_read(checkpoint[0].parent/"provenance.json")))
     return learner, restored, history
 
@@ -1441,10 +1518,6 @@ def _load_learner(b, c, contract, checkpoint, *, supervisor=None):
 def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract, native_witnesses, competence):
     _phase(budget, "compile")
     learner, cfg, history = _load_learner(b, c, contract, checkpoint, supervisor=getattr(budget, "supervisor", None))
-    history["qualification_history"].append(dict(bank_job=c["bank_job"], binding=spec,
-        qualification_sha256=_digest(qualification), native_witnesses=deepcopy(native_witnesses),
-        layout_family_admission=deepcopy(competence)))
-    history["jobs"] = list(dict.fromkeys([*history["jobs"], budget.job["id"]]))
     rollout = _TrainingCarrier(b, env)
     kernels = b.g.training_kernels(rollout, c["horizon"], cfg)
     state, completed, attempted, last, reason = env.reset(), 0, 0, 0., None
@@ -1478,12 +1551,17 @@ def _train(b, env, c, spec, qualification, checkpoint, budget, output, contract,
                 break
             state, learner = next_state, proposal
             completed += 1
+            if completed == 1:
+                history["qualification_history"].append(dict(bank_job=c["bank_job"], binding=spec,
+                    qualification_sha256=_digest(qualification), native_witnesses=deepcopy(native_witnesses),
+                    layout_family_admission=deepcopy(competence)))
+                history["jobs"] = list(dict.fromkeys([*history["jobs"], budget.job["id"]]))
             history["trained_geometry_ids"] = sorted(set(history["trained_geometry_ids"]) | {spec["layout_geometry_id"]})
             stream.write(json.dumps(dict(cycle=cycle, metrics={key: np.asarray(value).tolist()
                 if value is not None else None for key, value in metric.items()},
                 task_rows=env.metric_summary(state), physical_policy_qualification=False), allow_nan=False)+"\n")
             stream.flush()
-            if completed % 16 == 0:
+            if completed % 4 == 0:
                 save()
     failures = np.asarray(state.metrics["terminal_failure_counts"]) if "terminal_failure_counts" in state.metrics else None
     return dict(complete=True, status="SCIENTIFIC_FAILURE" if reason else
@@ -1589,8 +1667,13 @@ def _gpu(c, budget, output, supervisor):
     qualification = None if c["operation"] == "validate" else _admission(c, bank, supervisor, spec)
     checkpoint = _checkpoint(c, supervisor)
     if "policy_sampling" in c and c.get("controller") in ("task_space_target", "task_space_reach") and checkpoint is not None:
-        from scripts.contact_task_target_policy import _source_seals
-        _source_seals(_producer(supervisor, c["checkpoint_job"], ("gpu_train", "pose_opt")))
+        producer = _producer(supervisor, c["checkpoint_job"], ("gpu_train", "pose_opt"))
+        if _science_authority(supervisor):
+            from scripts.track_a_science import implementation_sources
+            implementation_sources(producer)
+        else:
+            from scripts.contact_task_target_policy import _source_seals
+            _source_seals(producer)
     _policy_guard(c, bank, spec, checkpoint, supervisor)
     native_witnesses = competence = None
     if c["operation"] == "train" or "contact_adoption" in bank and c["operation"] == "evaluate":
@@ -1644,16 +1727,20 @@ def _gpu(c, budget, output, supervisor):
         if c["operation"] == "evaluate":
             learner, cfg, _ = _load_learner(b, c, contract, checkpoint, supervisor=supervisor)
             sampling, sampling_seed = _policy_sampling(c)
-            policies["ppo"] = (_frozen_policy(b, learner, cfg, sampling_seed, env.nworld) if sampling == "frozen_gaussian"
+            std_scale = _policy_sampling_std_scale(c)
+            policies["ppo"] = (_frozen_policy(b, learner, cfg, sampling_seed, env.nworld, std_scale) if sampling == "frozen_gaussian"
                 else b.jax.jit(lambda state: b.g.infer(learner, state.obs, config=cfg)))
             if prior["checkpoint"] is not None:
                 prior_learner, prior_cfg, _ = _load_learner(b, c, contract, prior["checkpoint"], supervisor=supervisor)
-                policies["frozen_prior"] = (_frozen_policy(b, prior_learner, prior_cfg, sampling_seed, env.nworld)
+                policies["frozen_prior"] = (_frozen_policy(b, prior_learner, prior_cfg, sampling_seed, env.nworld, std_scale)
                     if sampling == "frozen_gaussian" else
                     b.jax.jit(lambda state: b.g.infer(prior_learner, state.obs, config=prior_cfg)))
                 if prior["packet_ref"] is None:
                     prior["packet_ref"] = _prior_packet(c, budget, output, prior["checkpoint"], spec)
                     prior["comparison"]["video_requires_separate_pose_opt_packet"] = True
+            if c.get("release_random_control") is True:
+                policies["random"] = _frozen_policy(b, learner, cfg,
+                    sampling_seed if sampling_seed is not None else c["seed"], env.nworld, std_scale, state_independent=True)
         trials, traces = _trials(b, env, c | dict(task_list=batch), spec, budget, policies)
         if "frozen_prior" in trials:
             for row in trials["frozen_prior"]["metrics"]:
@@ -1694,6 +1781,8 @@ def _gpu(c, budget, output, supervisor):
     # source batch, not a success-filtered subset.
     arms, trace_output = {}, {}
     arm_names = ("zero", "positive", "ppo", "frozen_prior") if prior["checkpoint"] is not None else ("zero", "positive", "ppo")
+    if c.get("release_random_control") is True:
+        arm_names += ("random",)
     cooperative = len(recorded) != len(batches) or any(trial["status"]["cooperative_headroom_stop"]
         for _, trials, _ in recorded for trial in trials.values())
     catalog_complete = len(recorded) == len(batches) and all(set(trials) == set(arm_names)
@@ -1733,8 +1822,10 @@ def _gpu(c, budget, output, supervisor):
             "PHYSICAL_TERMINAL_SUCCESS" if terminal_success else "PHYSICAL_TERMINAL_FAILURE")
         arms[arm] = dict(metrics=rows, status=dict(complete=True, status=ending, actual_inner_steps=steps,
             horizon_executed=steps == round(horizon/INNER_DT), cooperative_headroom_stop=arm_cooperative))
-        if arm in ("ppo", "frozen_prior"):
-            arms[arm].update(policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"))
+        if arm in ("ppo", "frozen_prior", "random"):
+            arms[arm].update(policy_sampling="frozen_gaussian" if arm == "random" else c.get("policy_sampling", "mean"),
+                policy_sampling_seed=c.get("policy_sampling_seed", c["seed"] if arm == "random" else None),
+                policy_sampling_std_scale=_policy_sampling_std_scale(c), state_independent=arm == "random")
         if aligned:
             arms[arm]["terminal_freeze_alignment"] = dict(schema="contact_task_terminal_freeze_alignment_v1",
                 display_only=True, method="repeat_actual_final_terminal_state", inner_period_s=INNER_DT,
@@ -1786,6 +1877,14 @@ def _gpu(c, budget, output, supervisor):
         quality_scope="matched_success_only_physical_integrals_no_naturalness_score")
     if "task_horizon_s" in spec:
         report["binding"].update(task_horizon_s=spec["task_horizon_s"], task_budget_contract=spec["task_budget_contract"])
+    if "policy_sampling_std_scale" in c:
+        report["policy_sampling_std_scale"] = _policy_sampling_std_scale(c)
+    if c.get("release_random_control") is True:
+        report.update(release_random_control=True, randomized_control=dict(arm="random", learned_features=False,
+            latent_mean="zero", variance_source_state_sha256=checkpoint[1]["state_sha256"],
+            action="tanh(policy_sampling_std_scale*exp(clipped_learned_log_std)*z)", frozen_arm_passes=len(arm_names)))
+    if _science_authority(supervisor) and supervisor.get(c["checkpoint_job"])["config"].get("operation") == "import":
+        report["frozen_import_provenance"] = _read(checkpoint[0].parent/"provenance.json")
     if "research_scope" in spec:
         report.update(research_scope=spec["research_scope"], scope_digest=spec["scope_digest"], whole_family_qualified=False)
     trace_output.update({f"batch_{index}_{arm}_{name}": value for index, (_, _, traces) in enumerate(recorded)
@@ -1809,10 +1908,23 @@ def _run_guard(c, budget, output, supervisor):
             or c["quota_version"] != QUOTA_VERSION):
         raise ValueError("Require current proven contact-task job/config/output/frozen quota")
     authority = getattr(supervisor, "authorization_id", None)
-    if (not isinstance(authority, str) or authority not in AUTHORITIES
-            or getattr(supervisor, "worker_module", None) != AUTHORITIES[authority]):
+    worker = AUTHORITIES.get(authority) if isinstance(authority, str) else None
+    if authority == "macro2-research-mode-v3":
+        worker = "scripts.contact_task_worker"
+    if worker is None or getattr(supervisor, "worker_module", None) != worker:
         raise ValueError("Historical supervisors may never execute contact-task jobs")
     supervisor.integrity(budget.job)
+    if authority == "macro2-research-mode-v3":
+        from scripts import track_a_science as science
+        science.authority(supervisor)
+        science.implementation_sources(budget.job)
+        if c != supervisor.validate_config(c):
+            raise ValueError("Require exact normalized current V3 science config")
+        if operation == "import":
+            science.import_request(c)
+            return operation
+    elif "release_random_control" in c or "policy_sampling_std_scale" in c:
+        raise ValueError("Extended frozen inference profiles require explicit V3 authority")
     if operation in ("legacy_probe", "import", "legacy_video"):
         if c.get("task_list") is not None:
             raise ValueError("Legacy comparisons/recording imports require absent contact tasks; no 459/718-to-636 conversion")
@@ -1830,6 +1942,9 @@ def run(c, budget, output, supervisor):
     """Host hook. STOP, deadlines and ownership errors always propagate."""
     output = Path(output)
     operation = _run_guard(c, budget, output, supervisor)
+    if operation == "import" and _science_authority(supervisor):
+        from scripts.track_a_science import import_data
+        return import_data(c, budget, output, supervisor)
     if operation == "import_checkpoint":
         from scripts.research_import import import_checkpoint
         return import_checkpoint(c, budget, output, supervisor)

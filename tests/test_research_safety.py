@@ -40,7 +40,7 @@ class ResearchSafetyTests(unittest.TestCase):
         self.channels.append(reader)
         return reader
 
-    def tree(self, job):
+    def tree(self, job, **_):
         return dict(id=job["id"], pid=job["pid"], process_start=job["process_start"], boot_id=job["boot_id"],
             rss_bytes=1024, cpu_s=1., ownership_complete=True, complete=False,
             processes=[dict(pid=job["pid"], process_start=job["process_start"], role="member",
@@ -173,6 +173,93 @@ class ResearchSafetyTests(unittest.TestCase):
         self.assertEqual(len(unsafe["owned"]), 601)
         self.assertEqual(unsafe["good_sequence"], healthy["good_sequence"])
 
+    def test_blocked_executable_metadata_does_not_block_mandatory_census(self):
+        entered, unblock = self.ctx.Event(), self.ctx.Event()
+        job = dict(self.job, pid=os.getpid(), process_start=safety.monitor.process_start(os.getpid()),
+                   owner_pid=900005, owner_start=1.)
+
+        def blocked(path):
+            entered.set()
+            unblock.wait(10)
+            raise OSError("Optional metadata unavailable")
+
+        with patch.object(safety.monitor.Path, "iterdir", return_value=[Path(f"/proc/{os.getpid()}")]), \
+             patch.object(safety.monitor.os, "readlink", side_effect=blocked):
+            diagnostic = self.ctx.Process(target=safety.monitor.snapshot, args=(dict(job),))
+            diagnostic.start()
+            self.addCleanup(self.reap, diagnostic)
+            self.assertTrue(entered.wait(2), "D did not enter its optional blocked syscall")
+            begin = time.monotonic()
+            with patch.object(safety, "memory_snapshot", return_value=dict(available_bytes=16*safety.GIB)):
+                record = safety.sample(job, self.rules, lambda job: dict(devices=[self.device]))
+            self.assertTrue(record["mandatory_valid"], record)
+            self.assertLess(time.monotonic()-begin, 1)
+            self.assertTrue(diagnostic.is_alive(), "Optional read must still be blocked")
+            self.assertIn(dict(pid=job["pid"], process_start=job["process_start"], role="member"), record["owned"])
+            self.assertEqual([p["phase"] for p in record["phase_evidence"]], ["cpu", "memory", "gpu", "complete"])
+            self.assertTrue(all(p["begin_ns"] <= p["end_ns"] for p in record["phase_evidence"]))
+
+    def test_long_observation_keeps_begin_and_phase_evidence_without_renewal(self):
+        good = self.sample()
+        now, marks = [good["sample_end_ns"]+1], []
+        self.job["_phase"] = lambda record: marks.append(copy.deepcopy(record))
+
+        def stalled(job):
+            now[0] += 24_413_599_432
+            return dict(devices=[self.device])
+
+        with patch.object(safety, "clock_ns", side_effect=lambda: now[0]):
+            record = self.sample(query=stalled)
+        self.assertFalse(record["mandatory_valid"])
+        self.assertEqual(record["good_sequence"], good["good_sequence"])
+        self.assertEqual(record["last_good_sample_begin_ns"], good["sample_begin_ns"])
+        self.assertEqual(record["sample_end_ns"]-record["sample_begin_ns"], 24_413_599_432)
+        self.assertEqual(marks[-1]["phase"], "gpu")
+        self.assertFalse(marks[-1]["mandatory_valid"])
+        self.assertEqual(record["phase_evidence"][-1]["end_ns"]-record["phase_evidence"][-1]["begin_ns"], 24_413_599_432)
+        self.assertLessEqual(len(record["phase_evidence"]), 6)
+
+    def test_v3_foreign_compute_is_hard_but_exited_pid_is_not_foreign(self):
+        rules = self.rules | dict(exclusive_gpu_compute=True)
+        compute = dict(processes=[dict(pid=900002, process_start=101.)], tree=self.tree(self.job))
+        for gone in (False, True):
+            with self.subTest(gone=gone), patch.object(safety.monitor, "snapshot", side_effect=self.tree), \
+                 patch.object(safety, "memory_snapshot", return_value=dict(available_bytes=16*safety.GIB)), \
+                 patch.object(safety, "query_gpu_compute", return_value=compute), \
+                 patch.object(safety.monitor, "identity_gone", return_value=gone):
+                record = safety.sample(self.job, rules, lambda job: dict(devices=[self.device]))
+            self.assertEqual(record["unsafe_resources"], not gone)
+            self.assertEqual(record["mandatory_valid"], gone)
+
+    def test_v3_known_unsafe_device_does_not_wait_for_compute_query(self):
+        with patch.object(safety.monitor, "snapshot", side_effect=self.tree), \
+             patch.object(safety, "memory_snapshot", return_value=dict(available_bytes=16*safety.GIB)), \
+             patch.object(safety, "query_gpu_compute", side_effect=AssertionError("Must not delay known unsafe hardware")) as query:
+            record = safety.sample(self.job, self.rules | dict(exclusive_gpu_compute=True),
+                lambda job: dict(devices=[self.device | dict(temperature_c=83)]))
+        self.assertTrue(record["unsafe_resources"])
+        query.assert_not_called()
+
+    def test_compute_query_rechecks_new_owned_helpers_and_preserves_live_query_rss(self):
+        uuid = "GPU-12345678-1234-1234-1234-123456789abc"
+        self.job["_gpu_uuid"] = uuid
+        query = Mock(pid=900003, returncode=0, stdout=Mock())
+        query.poll.return_value = 0
+        query.communicate.return_value = ("900002, " + uuid + "\n", None)
+        before = self.tree(self.job) | dict(rss_bytes=2048)
+        after = self.tree(self.job)
+        after["processes"].append(dict(pid=900002, process_start=101., role="member"))
+        with patch.object(safety.subprocess, "Popen", return_value=query), \
+             patch.object(safety.monitor, "snapshot", side_effect=[before, after]) as census, \
+             patch.object(safety.monitor, "process_start", return_value=101.), \
+             patch.object(safety.monitor, "identity_gone", return_value=False):
+            result = safety.query_gpu_compute(self.job)
+        self.assertEqual(result["processes"], [dict(pid=900002, process_start=101.)])
+        self.assertEqual(result["tree"]["rss_bytes"], 2048)
+        self.assertIn(900002, {r["pid"] for r in result["tree"]["processes"]})
+        self.assertEqual(census.call_count, 2)
+        self.assertTrue(all(call.kwargs == dict(metadata=False) for call in census.call_args_list))
+
     def test_failed_loops_do_not_renew_good_sequence_or_begin(self):
         healthy = self.sample()
 
@@ -223,6 +310,14 @@ class ResearchSafetyTests(unittest.TestCase):
 
         self.assertFalse(self.sample(job, changed_identity)["mandatory_valid"])
         self.assertEqual(job["_good_sequence"], record["good_sequence"])
+
+    def test_v3_ram_authority_is_an_explicit_identity_schema_pair(self):
+        job = self.job | dict(authorization_id="macro2-research-mode-v3")
+        rules = self.rules | dict(schema="research_local_v3", authorization_id=job["authorization_id"])
+        safety._validate(job, rules)
+        for changes in (dict(schema="research_local_v1"), dict(authorization_id="macro2-research-mode-v2")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                safety._validate(job, rules | changes)
 
     def test_gpu_query_absolute_cached_bounded_and_live_query_accounted(self):
         query = Mock(pid=900002, returncode=0, stdout=Mock())
@@ -419,12 +514,35 @@ class ResearchSafetyTests(unittest.TestCase):
         sampler.join(3)
         self.assertEqual(sampler.exitcode, 0)
 
+    def test_diagnostics_imports_sampler_orphan_identities_before_provenance(self):
+        samples, control, progress, events = [self.channel() for _ in range(4)]
+        record = self.sample()
+        orphan = dict(pid=900002, process_start=101., role="member", exe="/usr/bin/sleep",
+                      cwd=str(safety.monitor.ROOT), cmdline=["sleep", "60"])
+        record["owned"].append({k: orphan[k] for k in ("pid", "process_start", "role")})
+        record["publish_ns"] = safety.clock_ns()
+        samples.write(record)
+        control.write(self.control())
+
+        def census(job):
+            self.assertEqual(job["_known"]["900002"], 101.)
+            control.write(self.control(state="STOP"))
+            return self.tree(job) | dict(processes=[orphan])
+
+        with patch.object(safety.monitor, "snapshot", side_effect=census), \
+             patch.object(safety.monitor, "provenance", return_value="recoverable_untrusted") as provenance, \
+             patch.object(safety.monitor, "atomic_json"), patch.object(safety.monitor, "_log"), \
+             patch.object(safety.time, "sleep"):
+            safety.run_diagnostics(samples.fd, control.fd, progress.fd, events.fd, self.job, self.rules)
+        self.assertEqual(provenance.call_args.args[0], orphan)
+        self.assertEqual(events.read()["events"][0]["class"], "recoverable_untrusted")
+
     def test_stop_signals_cached_members_before_any_census_or_file_read(self):
         order = []
         job = dict(self.job, _known={"900002": 101.}, _aux={"900003": 102.}, diag_pid=900004)
         records = [dict(pid=900004, process_start=103., role="aux")]
 
-        def census(job):
+        def census(job, **_):
             self.assertEqual({pid for pid, _ in order}, {900001, 900002, 900003})
             return dict(self.tree(job), processes=[])
 

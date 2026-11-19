@@ -1240,6 +1240,8 @@ class WorkerTests(unittest.TestCase):
         self.budget.job["output"] = str(output)
         with patch.object(w, "_gpu", return_value=dict(status="fake")) as gpu:
             for identity, module in w.AUTHORITIES.items():
+                if identity == "macro2-research-mode-v3":
+                    continue  # Strict V3 proof is covered by test_track_a_science.
                 with self.subTest(identity=identity):
                     self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
                     self.assertEqual(w.run(self.c, self.budget, output, self.supervisor), dict(status="fake"))
@@ -1251,7 +1253,7 @@ class WorkerTests(unittest.TestCase):
                     self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
                     with self.assertRaisesRegex(ValueError, "Historical supervisors"):
                         w.run(self.c, self.budget, output, self.supervisor)
-            self.assertEqual(gpu.call_count, len(w.AUTHORITIES))
+            self.assertEqual(gpu.call_count, len(w.AUTHORITIES)-1)
         from scripts import contact_task_campaign as campaign
         authorization = self.root/"new-authority.json"
         w._write(authorization, dict(authorization_id=autonomous.AUTH_ID, worker_module=autonomous.WORKER_MODULE,
@@ -1357,6 +1359,8 @@ class WorkerTests(unittest.TestCase):
         output.mkdir()
         self.budget.job["output"] = str(output)
         for identity, module in w.AUTHORITIES.items():
+            if identity == "macro2-research-mode-v3":
+                continue  # This fixture has no V3 authorization/schema proof.
             self.supervisor.authorization_id, self.supervisor.worker_module = identity, module
             for source in (dict(prior_job="prior", prior_checkpoint="checkpoint"),
                     dict(checkpoint_job="actor", checkpoint="checkpoint")):
@@ -1603,7 +1607,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["RL_transitions"], 17*6*64)
         self.assertEqual(self.budget.actual["policy_decisions"], 17*6*64)
         self.assertEqual(self.budget.actual["optimizer_updates"], 68)
-        self.assertEqual(saved, ["checkpoint-0000000016", "checkpoint-0000000017"])
+        self.assertEqual(saved, [f"checkpoint-{i:010d}" for i in (4, 8, 12, 16, 17)])
         self.assertFalse(result["teacher_targets"])
         self.assertEqual(result["BC_attempts"], 0)
         self.assertEqual(len(calls), 17)

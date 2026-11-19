@@ -1,0 +1,25 @@
+{
+  "schema": "track_a_transfer_campaign_v1",
+  "base_commit": "273ec7d999bda995b35e5162944402327fe5c28f",
+  "grant": "This instruction authorizes one fresh Track A local Research Mode campaign:\n\n- Up to 48 aggregate active hours of supervised expensive execution.\n- Automatic continuation between normally completed checkpointed jobs.\n- One GPU training worker when exclusive GPU access is available.\n- Trusted compiler and runtime helpers monitored under Research Mode.\n- Hardware-aware CPU/GPU memory and temperature limits.\n- Native physical experiments charged to the same account.\n- No paid compute.\n- No push or merge.\n- No historical evidence modification.\n\nTrack A and Track B must not run GPU-intensive jobs concurrently on the same device.\n\nDo not consume all 48 hours merely to maximize transitions.\n\nUse independent evaluations to guide training and stop scientifically unproductive repetitions.",
+  "verified_capacity": {
+    "at_utc": "2026-11-19T06:33:36Z",
+    "gpu_uuid": "GPU-da1a0131-df5a-2381-624e-f2a2d82653ab",
+    "gpu_name": "NVIDIA GeForce GTX 1660",
+    "gpu_total_MiB": 6144,
+    "gpu_used_MiB": 1077,
+    "gpu_free_MiB": 4670,
+    "gpu_temperature_C": 36,
+    "memory_total_bytes": 67369472000,
+    "memory_available_bytes": 33408974848,
+    "disk_available_bytes": 309809860608,
+    "live_compute_processes": [],
+    "hardware_readiness_passed": false,
+    "track_b": "Current hl-adaptive authority permits zero GPU workers; its account is halted. Shared UUID lock plus live compute census additionally enforce Track A exclusion."
+  },
+  "release_seeds": [1103, 2207, 3301, 4409, 5501],
+  "variance_scales": [0.5, 1.0, 1.5],
+  "native_sampling_seeds": [1103, 2207, 3301],
+  "historical_records_immutable": true,
+  "teacher_free": true
+}

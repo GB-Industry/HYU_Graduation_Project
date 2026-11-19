@@ -36,6 +36,8 @@ class Supervisor(base.Supervisor):
     authorization_id = AUTH_ID
     canonical_authorization, canonical_directory, worker_script = AUTH, RUNS, SCRIPT
     policy = POLICY
+    execution_fds = ()  # Subclasses may keep a pre-acquired execution lock in W/G.
+    gpu_device = "0"
 
     def halt_reason(self):
         later = sorted((self.directory / "hard-events").glob("*.json"))
@@ -283,17 +285,17 @@ class Supervisor(base.Supervisor):
 
         try:
             self.integrity(job)
-            job.update(nonce=uuid.uuid4().hex, authorization_id=AUTH_ID,
+            job.update(nonce=uuid.uuid4().hex, authorization_id=self.authorization_id,
                 owner_pid=os.getpid(), owner_start=monitor.process_start(os.getpid()),
                 temp_dir=tempfile.mkdtemp(prefix="m2-", dir="/tmp/opencode"))
             env = dict(os.environ, **{monitor.TOKEN: identity}, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1",
                 OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", XLA_PYTHON_CLIENT_PREALLOCATE="false")
             python = base.NATIVE if job["config"]["mode"] in ("native_qual", "video_export") else base.RUNTIME
             log = (output / "worker.log").open("x")
-            worker = subprocess.Popen([str(python), "-B", str(SCRIPT), "--worker", str(output / "request.json"),
+            worker = subprocess.Popen([str(python), "-B", str(self.worker_script), "--worker", str(output / "request.json"),
                 "--sample-fd", str(sample_ro), "--control-fd", str(control_ro), "--progress-fd", str(progress_writer.fd)],
                 cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                pass_fds=(sample_ro, control_ro, progress_writer.fd))
+                pass_fds=(sample_ro, control_ro, progress_writer.fd, *self.execution_fds))
             job.update(state="running", pid=worker.pid, process_start=monitor.process_start(worker.pid))
             if not valid_start(job["process_start"]):
                 raise base.JobFailure("Gated worker start identity unavailable")
@@ -308,12 +310,12 @@ class Supervisor(base.Supervisor):
             control_job = {k: job[k] for k in (*safety.IDENTITY, "deadline_ns", "output", "runtime_cap_s", "started_clock", "config", "temp_dir")}
             args = [str(base.RUNTIME), "-B", "-m", "scripts.research_safety"]
             shared = ["--job-json", json.dumps(control_job), "--rules-json", json.dumps(
-                {k: self.rules[k] for k in (*POLICY, "authorization_id", "gpu_monitor")})]
+                {k: self.rules[k] for k in (*self.policy, "authorization_id", "gpu_monitor")})]
             guard_env = dict(env)
             guard_env.pop(monitor.TOKEN, None)
             guardian = subprocess.Popen([*args, "sampler", "--sample-fd", str(sample_writer.fd),
                 "--control-fd", str(control_ro), *shared], cwd=ROOT, env=guard_env, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(sample_writer.fd, control_ro))
+                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(sample_writer.fd, control_ro, *self.execution_fds))
             job.update(guardian_pid=guardian.pid, guardian_start=monitor.process_start(guardian.pid))
             command.update(guardian_pid=job["guardian_pid"], guardian_start=job["guardian_start"])
             logger = subprocess.Popen([*args, "diagnostics", "--sample-fd", str(sample_ro), "--control-fd", str(control_ro),
@@ -525,7 +527,7 @@ class WorkerBudget(base.WorkerBudget):
         while True:
             try:
                 live, observation = self.control.read(), self.samples.read()
-                if (live["id"] != job["id"] or live["authorization_id"] != AUTH_ID or live["pid"] != os.getpid()
+                if (live["id"] != job["id"] or live["authorization_id"] != supervisor.authorization_id or live["pid"] != os.getpid()
                         or live["process_start"] != monitor.process_start(os.getpid()) or live["boot_id"] != job["boot_id"]
                         or live["owner_pid"] != os.getppid() or not monitor.alive(live["owner_pid"], live["owner_start"])):
                     raise base.JobFailure("V2 worker ownership proof mismatch")
@@ -593,15 +595,15 @@ class WorkerBudget(base.WorkerBudget):
                 pass
 
 
-def dispatch(args):
-    supervisor = Supervisor()
+def dispatch(args, *, supervisor_type=Supervisor, budget_type=WorkerBudget):
+    supervisor = supervisor_type()
     job = monitor.read_json(args.worker)
     output, budget = Path(job["output"]), None
     try:
-        budget = WorkerBudget(job, supervisor, args.sample_fd, args.control_fd, args.progress_fd)
+        budget = budget_type(job, supervisor, args.sample_fd, args.control_fd, args.progress_fd)
         supervisor._active_budget = budget
         gpu = job["config"]["mode"] in ("gpu_validate", "gpu_train", "gpu_eval")
-        os.environ.update(MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl", CUDA_VISIBLE_DEVICES="0" if gpu else "",
+        os.environ.update(MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl", CUDA_VISIBLE_DEVICES=supervisor.gpu_device if gpu else "",
             JAX_PLATFORMS="cuda" if gpu else "cpu", WARP_CACHE_PATH=str(output/"warp-cache"),
             JAX_COMPILATION_CACHE_DIR=str(output/"jax-cache"), TMPDIR=budget.live["temp_dir"],
             JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES="xla_gpu_per_fusion_autotune_cache_dir")

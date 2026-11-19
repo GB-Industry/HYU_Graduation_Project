@@ -102,6 +102,9 @@ def _source_seals(job):
 
 
 def _infer(values, metadata):
+    if metadata.get("policy_sampling", "mean") not in ("mean", "frozen_gaussian"):
+        raise ValueError("Unknown target policy sampling")
+    std_scale = w._policy_sampling_std_scale(metadata)
     gaussian = metadata.get("policy_sampling", "mean") == "frozen_gaussian"
     if set(values) != set(GAUSSIAN_ARRAY_SHAPES if gaussian else ARRAY_SHAPES):
         raise ValueError("Target distribution array inventory mismatch")
@@ -134,7 +137,7 @@ def _infer(values, metadata):
     def infer(observations):
         if gaussian:
             mean, log_std = distribution(observations)
-            latent = mean+np.exp(log_std)*rng.standard_normal(mean.shape, dtype=np.float32)
+            latent = mean+np.exp(log_std)*np.float32(std_scale)*rng.standard_normal(mean.shape, dtype=np.float32)
             action = np.tanh(latent).astype(np.float32)
         else:
             hidden = np.asarray(observations, np.float32)
@@ -157,7 +160,7 @@ def _infer(values, metadata):
     return infer
 
 
-def from_numeric_checkpoint(path, *, pins, policy_sampling="mean", policy_sampling_seed=None):
+def from_numeric_checkpoint(path, *, pins, policy_sampling="mean", policy_sampling_seed=None, policy_sampling_std_scale=1.):
     path = Path(path)
     for name in ("manifest.json", "state.npz"):
         file = path/name
@@ -174,7 +177,8 @@ def from_numeric_checkpoint(path, *, pins, policy_sampling="mean", policy_sampli
         raise ValueError("Unknown target policy sampling")
     if policy_sampling == "frozen_gaussian":
         mapping["log_std"] = 8
-    metadata = dict(policy_sampling=policy_sampling, policy_sampling_seed=policy_sampling_seed)
+    metadata = dict(policy_sampling=policy_sampling, policy_sampling_seed=policy_sampling_seed,
+        policy_sampling_std_scale=policy_sampling_std_scale)
     with np.load(path/"state.npz", allow_pickle=False) as archive:
         infer = _infer({name: archive[f"leaf_{i:04d}"] for name, i in mapping.items()}, metadata)
         arrays = infer.arrays
@@ -187,6 +191,7 @@ def from_numeric_checkpoint(path, *, pins, policy_sampling="mean", policy_sampli
 
 def _request(c, *, native=False):
     w._policy_sampling(c)
+    w._policy_sampling_std_scale(c)
     reach = c.get("controller") == w._pure().stance.REACH_MODE
     horizon = w._task_horizon(c)
     if (c.get("controller") not in (MODE, w._pure().stance.REACH_MODE) or c.get("phase") != "contact_physical"
@@ -226,7 +231,37 @@ def _prove(c, budget, supervisor, bank=None):
     name = c["checkpoint"]
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Require bounded explicit target checkpoint")
+    science = None
+    if w._science_authority(supervisor):
+        from scripts import track_a_science as science
+        science.authority(supervisor)
+        if supervisor.get(c["checkpoint_job"])["config"].get("operation") == "import":
+            path, manifest = science.imported_checkpoint(c, supervisor, portable=True)
+            producer = w._producer(supervisor, c["checkpoint_job"], ("pose_opt",), ("provenance.json",))
+            provenance = w._read(path.parent/"provenance.json")
+            source = provenance["source"]
+            if source["role"] != "train":
+                raise ValueError("Portable source requires actual historical teacher-free RL, never untrained initializer promotion")
+            pins = {n: producer["details"]["files"][name+"/"+n] for n in ("manifest.json", "state.npz")}
+            infer, arrays, restored = from_numeric_checkpoint(path, pins=pins,
+                policy_sampling=w._policy_sampling(c)[0], policy_sampling_seed=w._policy_sampling(c)[1],
+                policy_sampling_std_scale=w._policy_sampling_std_scale(c))
+            if restored != manifest or manifest["contracts"]["environment"]["physical_profile"] != bank["physical_parameters"]:
+                raise ValueError("Imported portable source differs from current physical profile")
+            proof = dict(scientific_authorization_id=science.AUTH_ID,
+                source_checkpoint=dict(job=producer["id"], checkpoint=name,
+                    manifest_sha256=pins["manifest.json"], state_sha256=pins["state.npz"]),
+                original_source_checkpoint=dict(job=source["job"], checkpoint=source["checkpoint"],
+                    manifest_sha256=source["files"][name+"/manifest.json"], state_sha256=source["files"][name+"/state.npz"]),
+                frozen_import_provenance=dict(job=producer["id"], sha256=w._sha(path.parent/"provenance.json"),
+                    old_producer_promoted=False, fresh_RL_training=False, inherited_qualification=False),
+                historical_training_exposure=deepcopy(source), source_seals=source["sources"],
+                archived_qualification_bindings=[], target_qualification=target, current_native_witnesses=witnesses,
+                implementation_sources=science.implementation_sources(producer))
+            return infer, arrays, manifest, proof, path
     producer = w._producer(supervisor, c["checkpoint_job"], ("gpu_train",), (name+"/manifest.json", name+"/state.npz"))
+    if science is not None:
+        science.implementation_sources(producer)
     pc = producer["config"]
     mode, horizon = c["controller"], w._task_horizon(c)
     if pc.get("operation") != "train" or pc.get("controller") != mode or pc.get("phase") != "contact_physical":
@@ -236,7 +271,7 @@ def _prove(c, budget, supervisor, bank=None):
     pins = {n: producer["details"]["files"][name+"/"+n] for n in ("manifest.json", "state.npz")}
     sampling, sampling_seed = w._policy_sampling(c)
     infer, arrays, manifest = from_numeric_checkpoint(path, pins=pins,
-        policy_sampling=sampling, policy_sampling_seed=sampling_seed)
+        policy_sampling=sampling, policy_sampling_seed=sampling_seed, policy_sampling_std_scale=w._policy_sampling_std_scale(c))
     if manifest["contracts"]["action"]["interface"] != mode or manifest["contracts"]["environment"]["horizon_s"] != horizon:
         raise ValueError("Portable request differs from exact controller/task budget")
     history, contracts = manifest["curriculum"], manifest["contracts"]
@@ -316,6 +351,8 @@ def _prove(c, budget, supervisor, bank=None):
         archived_qualification_bindings=archived, target_qualification=target, current_native_witnesses=witnesses,
         implementation_sources={**w._physical_sources(), "scripts/contact_task_target_policy.py": w._sha(Path(__file__)),
             "scripts/contact_task_policy.py": w._sha(ROOT/"scripts/contact_task_policy.py")})
+    if science is not None:
+        proof.update(scientific_authorization_id=science.AUTH_ID, implementation_sources=science.implementation_sources())
     return infer, arrays, manifest, proof, path
 
 
@@ -370,6 +407,8 @@ def _cpu_restore(path, manifest, arrays):
 
 def export(c, budget, output, supervisor):
     from scripts.research_import import _authority, ZERO
+    if w._science_authority(supervisor):
+        from scripts.track_a_science import authority as _authority
     _authority(supervisor)
     _request(c)
     job, output = budget.job, Path(output)
@@ -402,14 +441,20 @@ def export(c, budget, output, supervisor):
         supported_native_tasks=["hand_transfer"] if reach else ["rest", "hand_prepare", "hand_unload", "hand_release"], frame_replay=False)
     if reach:
         packet.update(task_horizon_s=20., task_budget_contract="contact_task_reach20_v1")
+    if "policy_sampling_std_scale" in c:
+        packet["policy_sampling_std_scale"] = w._policy_sampling_std_scale(c)
     if gaussian:
         packet.update(distribution=deepcopy(DISTRIBUTION), native_rng="numpy_PCG64_standard_normal_float32",
             learned_log_std=arrays["log_std"].tolist())
+        if "policy_sampling_std_scale" in c:
+            packet["distribution"].update(policy_sampling_std_scale=w._policy_sampling_std_scale(c),
+                action="tanh(bounded_latent_mean+policy_sampling_std_scale*exp(clipped_learned_log_std)*standard_normal)")
     w._write(output/FILES[1], packet)
     return dict(complete=True, status="TARGET_POLICY_EXPORTED", portable_policy={n: w._sha(output/n) for n in FILES},
         source_checkpoint=proof["source_checkpoint"], actor_calls=4 if gaussian else 2,
         actor_observations=(4 if gaussian else 2)*parity["observations"],
         policy_sampling=sampling, policy_sampling_seed=sampling_seed,
+        policy_sampling_std_scale=w._policy_sampling_std_scale(c),
         stats_adaptation=False, optimizer_updates=0, physics_steps=0, BC_attempts=0, physical_conformance=False)
 
 
@@ -428,9 +473,15 @@ def load_np(path, pins):
     old = current | REVIEWED_NATIVE_TARGET_BRIDGES | {"scripts/contact_task_target_policy.py": MEAN_ADAPTER_SOURCE}
     gaussian = packet.get("schema") in (GAUSSIAN_SCHEMA, REACH_GAUSSIAN_SCHEMA)
     sources = packet.get("implementation_sources")
+    scientific = "scientific_authorization_id" in packet
+    if scientific:
+        from scripts import track_a_science as science
+        if packet["scientific_authorization_id"] != science.AUTH_ID:
+            raise ValueError("Invalid portable scientific authority")
+        current = science.implementation_sources()
     if (packet.get("schema") not in ((REACH_SCHEMA, REACH_GAUSSIAN_SCHEMA) if reach else (SCHEMA, GAUSSIAN_SCHEMA))
             or packet.get("abi") != contract["action"]["id"]
-            or sources != current and not (not gaussian and sources == old)
+            or sources != current and not (not scientific and not gaussian and sources == old)
             or packet["source_manifest"].get("arrays") != numeric.numeric_inventory()
             or packet.get("portable_policy_sha256") != w._sha(path)
             or packet.get("arrays") != {k: list(v) for k, v in (GAUSSIAN_ARRAY_SHAPES if gaussian else ARRAY_SHAPES).items()}
@@ -441,7 +492,11 @@ def load_np(path, pins):
         raise ValueError("Target portable ABI/source/frozen metadata mismatch")
     if reach and (packet.get("task_horizon_s") != 20. or packet.get("task_budget_contract") != "contact_task_reach20_v1"):
         raise ValueError("Reach20 portable task budget mismatch")
-    if gaussian and (packet.get("policy_sampling") != "frozen_gaussian" or packet.get("distribution") != DISTRIBUTION
+    distribution = deepcopy(DISTRIBUTION)
+    if "policy_sampling_std_scale" in packet:
+        distribution.update(policy_sampling_std_scale=w._policy_sampling_std_scale(packet),
+            action="tanh(bounded_latent_mean+policy_sampling_std_scale*exp(clipped_learned_log_std)*standard_normal)")
+    if gaussian and (packet.get("policy_sampling") != "frozen_gaussian" or packet.get("distribution") != distribution
             or packet.get("native_rng") != "numpy_PCG64_standard_normal_float32"
             or packet.get("cpu_parity", {}).get("distribution_parameters", {}).get("reference") != "actual_CPU_g.actor_critic_normalize"):
         raise ValueError("Target Gaussian distribution/parity metadata mismatch")
@@ -461,12 +516,16 @@ def load_np(path, pins):
 def native_policy(c, budget, supervisor, bank):
     _request(c, native=True)
     from scripts.research_import import _authority
+    if w._science_authority(supervisor):
+        from scripts.track_a_science import authority as _authority
     _authority(supervisor)
     _, arrays, manifest, proof, _ = _prove(c, budget, supervisor, bank)
     job = w._producer(supervisor, c["trace_job"], ("pose_opt",), FILES)
     _request(job["config"])
     infer = load_np(Path(job["output"])/FILES[0], job["details"]["files"])
     if (w._policy_sampling(job["config"]) != w._policy_sampling(c)
+            or w._policy_sampling_std_scale(job["config"]) != w._policy_sampling_std_scale(c)
+            or w._policy_sampling_std_scale(infer.metadata) != w._policy_sampling_std_scale(c)
             or (infer.metadata.get("policy_sampling", "mean"), infer.metadata.get("policy_sampling_seed")) != w._policy_sampling(c)
             or infer.metadata.get("source_manifest") != manifest or any(infer.metadata.get(k) != v for k, v in proof.items())
             or any(job["sources"].get(k) != v for k, v in proof["implementation_sources"].items())

@@ -24,7 +24,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
+import stat
 import subprocess
 import time
 
@@ -50,6 +52,91 @@ class BusyError(RuntimeError):
 
 class ChannelOverflowError(ValueError):
     """Telemetry is incomplete, not a process-count permission violation."""
+
+
+def gpu_uuid_key(value):
+    if not isinstance(value, str) or re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value) is None:
+        raise ValueError("Require a full physical GPU UUID")
+    return "GPU-" + value[4:].lower()
+
+
+class SharedExecutionLock:
+    """Cross-worktree Track A/B API, acquired OUTSIDE the active safety loop.
+
+    acquire(uuid) takes nonblocking flock on /tmp/macro2-execution-GPU-UUID.lock.
+    Every track must use this exact API/path, including for CPU Native/rendering
+    if sharing exclusive execution. Never unlink the file or use worktree locks.
+    Pass fd to W/G (not arbitrary helpers); release(containment_verified=True)
+    ONLY after verified owned containment. There is intentionally no destructor
+    or context-manager unlock. Inherited G keeps the lock after launcher death.
+    This is advisory, not a security boundary against hostile same-UID writers.
+    """
+    @classmethod
+    def acquire(cls, gpu_uuid):
+        parent = Path("/tmp")
+        info = parent.lstat()
+        if (parent != parent.resolve() or not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or not info.st_mode & stat.S_ISVTX):
+            raise ValueError("Require canonical root-owned sticky /tmp")
+        lock = cls()
+        lock.path = parent / ("macro2-execution-" + gpu_uuid_key(gpu_uuid) + ".lock")
+        lock.fd = os.open(lock.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+        try:
+            lock._check()
+            try:
+                fcntl.flock(lock.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BusyError("GPU execution is already owned by another track/job") from None
+            lock._check()
+            return lock
+        except BaseException:
+            os.close(lock.fd)
+            lock.fd = -1
+            raise
+
+    def _check(self):
+        opened, named = os.fstat(self.fd), self.path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid() or opened.st_nlink != 1
+                or stat.S_IMODE(opened.st_mode) != 0o600
+                or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+                or not stat.S_ISREG(named.st_mode)):
+            raise ValueError("Unsafe/replaced shared GPU lock inode or permissions")
+
+    def release(self, *, containment_verified):
+        if containment_verified is not True:
+            raise RuntimeError("Keep execution lock until containment is verified")
+        self._check()
+        os.close(self.fd)  # Inherited holders must also have exited; never unlink.
+        self.fd = -1
+
+
+def compute_query_args(gpu_uuid):
+    return ["/usr/bin/nvidia-smi", "--id=" + gpu_uuid_key(gpu_uuid),
+            "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits"]
+
+
+def parse_compute_processes(stdout, gpu_uuid):
+    """Strict total-device compute enumeration; exited PID races are not owners."""
+    expected, records = gpu_uuid_key(gpu_uuid), []
+    for line in stdout.splitlines():
+        pid, uuid = [part.strip() for part in line.split(",")]
+        if not pid.isdecimal() or int(pid) <= 0 or gpu_uuid_key(uuid) != expected:
+            raise ValueError("Incomplete/wrong-device GPU compute census")
+        pid = int(pid)
+        try:
+            start = monitor.process_start(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if not monitor.identity_gone(pid, start):
+            records.append(dict(pid=pid, process_start=start))
+    return records
+
+
+def idle_gpu(gpu_uuid):
+    """Prelaunch refusal, not a workload. Caller already holds shared lock."""
+    query = subprocess.run(compute_query_args(gpu_uuid), capture_output=True, text=True, check=True, timeout=2)
+    if parse_compute_processes(query.stdout, gpu_uuid):
+        raise BusyError("Live GPU compute exists outside the new job")
 
 
 def readonly_fd(fd):
@@ -145,8 +232,10 @@ def _identity(job):
 
 
 def _validate(job, rules):
+    schema_valid = rules.get("schema") == "research_local_v2" or (
+        rules.get("schema") == "research_local_v3" and rules.get("authorization_id") == "macro2-research-mode-v3")
     if (not all(isinstance(job[k], str) and job[k] for k in IDENTITY[:4])
-            or job["authorization_id"] != rules["authorization_id"] or rules.get("schema") != "research_local_v2"
+            or job["authorization_id"] != rules["authorization_id"] or not schema_valid
             or job["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
         raise ValueError("Invalid RAM authority/boot binding")
     for pid, start in (("pid", "process_start"), ("owner_pid", "owner_start")):
@@ -204,7 +293,7 @@ def query_gpu(job):
                              text=True, start_new_session=True)
     try:
         job.setdefault("_aux", {})[str(query.pid)] = monitor.process_start(query.pid)
-        tree = monitor.snapshot(job)
+        tree = monitor.snapshot(job, metadata=False)
         if job.get("_discovery"):
             job["_discovery"](tree)
         if tree["rss_bytes"] > 8 * GIB:
@@ -228,6 +317,39 @@ def query_gpu(job):
             query.stdout.close()
 
 
+def query_gpu_compute(job):
+    """Mandatory V3 exclusivity check, with the live query included in RAM."""
+    deadline = clock_ns() + 2_000_000_000
+    query = subprocess.Popen(compute_query_args(job["_gpu_uuid"]), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        job.setdefault("_aux", {})[str(query.pid)] = monitor.process_start(query.pid)
+        tree = monitor.snapshot(job, metadata=False)
+        if job.get("_discovery"):
+            job["_discovery"](tree)
+        if tree["rss_bytes"] > 8 * GIB:
+            return dict(processes=[], tree=tree)
+        stdout, _ = query.communicate(timeout=max(.001, (deadline-clock_ns())/1e9))
+        if query.returncode or clock_ns() > deadline:
+            raise RuntimeError("Failed/late GPU compute census")
+        processes = parse_compute_processes(stdout, job["_gpu_uuid"])
+        # Own helpers can start while the query runs; classify against a fresh
+        # numeric census, retaining the query's earlier live-RSS bracket.
+        after = monitor.snapshot(job, metadata=False)
+        after["rss_bytes"] = max(tree["rss_bytes"], after["rss_bytes"])
+        after["ownership_complete"] &= tree["ownership_complete"]
+        if job.get("_discovery"):
+            job["_discovery"](after)
+        return dict(processes=processes, tree=after)
+    finally:
+        if query.poll() is None:
+            query.kill()
+        try:
+            query.wait(timeout=.2)
+        finally:
+            query.stdout.close()
+
+
 def sample(job, rules, gpu_query=None):
     """One mandatory observation. Failure/loop ticks NEVER renew last-good time.
 
@@ -241,18 +363,30 @@ def sample(job, rules, gpu_query=None):
         guardian_pid=job.get("guardian_pid"), guardian_start=job.get("guardian_start"),
         diag_pid=job.get("diag_pid", 0), diag_start=job.get("diag_start", 0),
         good_sequence=job.get("_good_sequence", 0), last_good_sample_begin_ns=job.get("_last_good_ns", 0),
-        mandatory_valid=False, census_complete=False, owned=[], phase="cpu", unsafe_resources=False)
+        mandatory_valid=False, census_complete=False, owned=[], phase="cpu", phase_evidence=[], unsafe_resources=False)
+
+    def phase(name):
+        now = clock_ns()
+        if record["phase_evidence"]:
+            record["phase_evidence"][-1]["end_ns"] = now
+        record["phase"] = name
+        record["phase_evidence"].append(dict(phase=name, begin_ns=now))
+        if job.get("_phase"):
+            job["_phase"](record)
+
     try:
         if job["authorization_id"] != rules["authorization_id"]:
             raise ValueError("Authority mismatch")
-        tree = monitor.snapshot(job)
+        phase("cpu")
+        tree = monitor.snapshot(job, metadata=False)
         _census(record, tree, job)
+        phase("memory")
         memory = memory_snapshot()
         record["memory"] = memory
         if tree["rss_bytes"] > 8 * GIB or memory["available_bytes"] < 8 * GIB:
             record["unsafe_resources"] = True
             return record
-        record["phase"] = "gpu"
+        phase("gpu")
         if job.get("_discovery"):
             job["_discovery"](tree)
         job["_gpu_uuid"] = rules.get("gpu_monitor", {}).get("gpu_uuid")
@@ -273,6 +407,19 @@ def sample(job, rules, gpu_query=None):
                     or len(d["ecc_uncorrected"]) != 2
                     or any(v is not None and (type(v) is not int or v < 0) for v in d["ecc_uncorrected"])):
                 raise ValueError("Incomplete device sample")
+        if record["unsafe_resources"]:
+            return record  # Never delay a known unsafe state for another query.
+        if rules.get("exclusive_gpu_compute") is True:
+            phase("gpu_compute")
+            compute = query_gpu_compute(job)
+            _census(record, compute["tree"], job)
+            record["census_complete"] &= tree["ownership_complete"] and during["ownership_complete"]
+            record["rss_bytes"] = max(tree["rss_bytes"], during["rss_bytes"], compute["tree"]["rss_bytes"])
+            identities = {(r["pid"], r["process_start"]) for r in compute["tree"]["processes"] if r["role"] == "member"}
+            gpu["compute_processes"] = compute["processes"]
+            gpu["foreign_compute"] = [r for r in compute["processes"] if (r["pid"], r["process_start"]) not in identities
+                                      and not monitor.identity_gone(r["pid"], r["process_start"])]
+            record["unsafe_resources"] = bool(gpu["foreign_compute"]) or record["rss_bytes"] > 8 * GIB
         if (any(record[k] != job[k] for k in IDENTITY) or not record["census_complete"]
                 or not gpu["devices"] or not math.isfinite(record["rss_bytes"])
                 or record["rss_bytes"] < 0 or not math.isfinite(memory["available_bytes"]) or clock_ns() - begin >= LEASE_NS):
@@ -285,10 +432,11 @@ def sample(job, rules, gpu_query=None):
                 temperature_c=max(peaks["temperature_c"], *(d["temperature_c"] for d in gpu["devices"])),
                 minimum_available_bytes=min(peaks["minimum_available_bytes"], memory["available_bytes"]))
             record["peaks"] = dict(peaks)
+            phase("complete")
             job["_good_sequence"] = record["good_sequence"] = record["good_sequence"] + 1
             job["_last_good_ns"] = record["last_good_sample_begin_ns"] = begin
             job["_failures"] = 0
-            record.update(mandatory_valid=True, phase="complete")
+            record["mandatory_valid"] = True
     except Exception as exc:
         record.update(failure=type(exc).__name__ + ": " + str(exc), telemetry_overflow=isinstance(exc, ChannelOverflowError))
     finally:
@@ -300,7 +448,10 @@ def sample(job, rules, gpu_query=None):
             for pid, start in job.get(cache, {}).items():
                 owned.setdefault((int(pid), start), dict(pid=int(pid), process_start=start, role=role))
         record["owned"] = list(owned.values())
-        record.update(sample_end_ns=clock_ns(), failure_count=job.get("_failures", 0), loop_tick_ns=clock_ns())
+        end = clock_ns()
+        if record["phase_evidence"]:
+            record["phase_evidence"][-1]["end_ns"] = end
+        record.update(sample_end_ns=end, failure_count=job.get("_failures", 0), loop_tick_ns=end)
     return record
 
 
@@ -343,9 +494,9 @@ def stop_owned(job, records, timeout_s=10):
             for pid, start in targets:
                 if pid not in protected:
                     monitor._signal(pid, start, sig)
-            tree = monitor.snapshot(job)
+            tree = monitor.snapshot(job, metadata=False)
             targets.update((r["pid"], r["process_start"]) for r in tree["processes"] if r["role"] in ("member", "aux"))
-            live = [(p, s) for p, s in targets if p not in protected and monitor.alive(p, s)]
+            live = [(p, s) for p, s in targets if p not in protected and not monitor.identity_gone(p, s)]
             if not live and tree["ownership_complete"]:
                 return True, dict(verified=True, census=tree)
             if clock_ns() >= end:
@@ -399,10 +550,20 @@ def run_sampler(sample_rw_fd, control_ro_fd, job, rules):
         last = value
 
     def discovery(tree):
-        value = dict(last, mandatory_valid=False, phase="gpu", loop_tick_ns=clock_ns(),
+        value = dict(last, mandatory_valid=False, phase=last.get("phase", "gpu"), loop_tick_ns=clock_ns(),
                      unsafe_resources=tree["rss_bytes"] > 8 * GIB)
         _census(value, tree, job)
         publish(value)
+
+    def phase(value):
+        pending = dict(last, **value) | dict(mandatory_valid=False, loop_tick_ns=clock_ns())
+        owned = {(r["pid"], r["process_start"]): r for r in last.get("owned", [])}
+        owned.update({(r["pid"], r["process_start"]): r for r in value["owned"]})
+        pending["owned"] = list(owned.values())
+        try:
+            publish(pending)
+        except BusyError:
+            pass  # Phase evidence cannot renew or invalidate an observation.
 
     def finish(classification=None, hard=False, observation=None):
         records = (observation or last).get("owned", [])
@@ -451,6 +612,7 @@ def run_sampler(sample_rw_fd, control_ro_fd, job, rules):
         return admitted and boundary-last_good >= LEASE_NS
 
     job["_discovery"] = discovery
+    job["_phase"] = phase
     try:
         while True:
             try:
@@ -539,6 +701,9 @@ def run_diagnostics(sample_ro_fd, control_ro_fd, progress_ro_fd, diag_event_rw_f
                     time.sleep(.1)
                     continue
                 job.update(guardian_pid=record["guardian_pid"], guardian_start=record["guardian_start"])
+                for r in record["owned"]:
+                    if r["role"] in ("member", "aux"):
+                        job.setdefault("_known" if r["role"] == "member" else "_aux", {})[str(r["pid"])] = r["process_start"]
                 tree = monitor.snapshot(job)
                 diagnostic = dict(record, diagnostic_processes=tree["processes"], diagnostic_observed_ns=clock_ns())
                 live_members = {(r["pid"], r["process_start"]) for r in tree["processes"] if r["role"] == "member"}

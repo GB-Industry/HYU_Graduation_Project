@@ -416,6 +416,37 @@ class ResearchMonitorTests(unittest.TestCase):
         self.assertEqual(tree["rss_bytes"], 1024)
         self.assertEqual(job["_known"], {"900001": 100.})
 
+    def test_numeric_census_preserves_detached_token_lost_and_unreadable_owned(self):
+        records = {900001: self.record(), 900002: self.record(900002, ppid=1, sid=900002, pgid=900002, token=self.job["id"])}
+        job = dict(self.job, owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
+        with patch.object(monitor.Path, "iterdir", side_effect=lambda: [Path(str(p)) for p in records]), \
+             patch.object(monitor, "_record", side_effect=lambda pid, **_: records.get(pid)), \
+             patch.object(monitor, "alive", side_effect=lambda pid, start: pid in records), \
+             patch.object(monitor, "identity_gone", side_effect=lambda pid, start=None: pid not in (900001, 900002)):
+            first = monitor.snapshot(job, metadata=False)
+            self.assertTrue(first["ownership_complete"])
+            records[900002].update(token=None, exe=None, cmdline=None, cwd=None)
+            again = monitor.snapshot(job, metadata=False)
+            self.assertTrue(again["complete"])
+            self.assertIn(900002, {r["pid"] for r in again["processes"]})
+            records.pop(900002)
+            missing = monitor.snapshot(job, metadata=False)
+            self.assertFalse(missing["ownership_complete"])
+            self.assertEqual(job["_known"]["900002"], 100.)
+            self.assertEqual(missing["ownership_gaps"]["identities"], [900002])
+
+    def test_numeric_record_never_reads_optional_metadata_but_retains_token(self):
+        with patch.object(monitor.os, "readlink", side_effect=AssertionError("Optional link query forbidden")), \
+             patch.object(monitor.Path, "read_bytes", return_value=(monitor.TOKEN+"=orphan-token\0").encode()) as reads:
+            record = monitor._record(os.getpid(), metadata=False)
+        self.assertEqual(record["token"], "orphan-token")
+        self.assertTrue(record["token_readable"])
+        self.assertEqual(reads.call_count, 1)
+        self.assertTrue(reads.call_args is not None)
+        self.assertEqual([record[k] for k in ("exe", "cwd", "cmdline")], [None, None, None])
+        with patch.object(monitor, "_fields", side_effect=PermissionError("Unreadable stat")):
+            self.assertFalse(monitor.identity_gone(os.getpid(), 1.))
+
     def test_watch_worker_exit_with_protected_metadata_gaps_is_normal(self):
         self.job.update(owner_pid=10, owner_start=100., guardian_pid=11, guardian_start=100.)
         monitor.atomic_json(self.owned, self.job)

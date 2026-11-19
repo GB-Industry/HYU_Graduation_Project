@@ -86,7 +86,18 @@ def alive(pid, start):
         return False
 
 
-def _record(pid):
+def identity_gone(pid, start=None):
+    """Positive lifetime-end proof; unreadable stat is NOT proof of containment."""
+    try:
+        fields = _fields(pid)
+        return fields[0] in ("Z", "X") or (start is not None and int(fields[19]) / HZ != start)
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, ValueError, IndexError, TypeError):
+        return False
+
+
+def _record(pid, *, metadata=True):
     try:
         fields = _fields(pid)
         if fields[0] in ("Z", "X"):
@@ -96,9 +107,10 @@ def _record(pid):
                       rss_bytes=max(0, int(fields[21])) * os.sysconf("SC_PAGE_SIZE"),
                       cpu_s=(int(fields[11]) + int(fields[12])) / HZ,
                       threads=int(fields[17]), exe=None, cmdline=None, cwd=None, token=None)
-        for key, query in (("exe", lambda: os.readlink(f"/proc/{pid}/exe")),
+        queries = (("exe", lambda: os.readlink(f"/proc/{pid}/exe")),
                 ("cmdline", lambda: Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").rstrip("\0").split("\0")),
-                ("cwd", lambda: os.readlink(f"/proc/{pid}/cwd"))):
+                ("cwd", lambda: os.readlink(f"/proc/{pid}/cwd")))
+        for key, query in queries if metadata else ():
             try:
                 record[key] = query()
             except OSError:
@@ -107,22 +119,37 @@ def _record(pid):
             environment = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
             record["token"] = next((v[len(TOKEN) + 1:].decode(errors="replace")
                                     for v in environment if v.startswith((TOKEN + "=").encode())), None)
+            record["token_readable"] = True
         except OSError:
-            pass
+            record["token_readable"] = False
         return record if alive(pid, record["process_start"]) else None
     except (OSError, ValueError, IndexError):
         return None
 
 
-def snapshot(job) -> dict:
+def snapshot(job, *, metadata=True) -> dict:
     """Live sampled records, aggregate RSS/CPU, complete flag; retains ownership.
 
     _known contains only previously verified live worker members. resource.json
     persists those records so a parent can clean reparented/token-lost helpers.
     Owner/guardian and explicitly registered query/tracer trees count toward RAM.
+    metadata=False never reads exe/cwd/cmdline. Token discovery remains mandatory:
+    unreadable stat or potentially owned same-user tokens make it incomplete.
     """
-    records = {int(p.name): r for p in Path("/proc").iterdir()
-               if p.name.isdigit() and (r := _record(int(p.name))) is not None}
+    records, unreadable = {}, []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        pid = int(p.name)
+        record = _record(pid) if metadata else _record(pid, metadata=False)
+        if record is not None:
+            records[pid] = record
+        elif not metadata and not identity_gone(pid):
+            try:
+                if p.stat().st_uid == os.getuid():
+                    unreadable.append(pid)
+            except FileNotFoundError:
+                pass
     known = job.get("_known", {})
     members = {pid for pid, r in records.items() if known.get(str(pid)) == r["process_start"]}
     worker = records.get(job["pid"])
@@ -148,8 +175,9 @@ def snapshot(job) -> dict:
                     auxiliary.add(p)
     members.difference_update(protected)
     auxiliary.difference_update(members | protected.keys())
+    live = alive if metadata else lambda pid, start: not identity_gone(pid, start)
     missing = {int(p): start for p, start in {**known, **job.get("_aux", {})}.items()
-               if int(p) not in records and alive(int(p), start)}
+               if int(p) not in records and live(int(p), start)}
     expected = [(job["pid"], job["process_start"])] + [
         (job[k], job[s]) for k, s in (("owner_pid", "owner_start"), ("guardian_pid", "guardian_start")) if k in job]
     job["_known"] = {**{str(p): start for p, start in missing.items() if str(p) in known},
@@ -158,13 +186,25 @@ def snapshot(job) -> dict:
                    **{str(p): records[p]["process_start"] for p in auxiliary}}
     selected = [dict(records[p], role=protected.get(p, "member" if p in members else "aux"))
                 for p in sorted(members | auxiliary | protected.keys())]
-    ownership_complete = not missing and all(p in records or not alive(p, start) for p, start in expected)
+    token_gaps = []
+    if not metadata:
+        for pid, r in records.items():
+            if (pid in members | auxiliary | protected.keys() or r.get("token_readable", True)
+                    or r["process_start"] < job["process_start"] or identity_gone(pid, r["process_start"])):
+                continue
+            try:
+                if Path(f"/proc/{pid}").stat().st_uid == os.getuid():
+                    token_gaps.append(pid)
+            except FileNotFoundError:
+                pass
+    ownership_complete = not (missing or unreadable or token_gaps) and all(p in records or not live(p, start) for p, start in expected)
     return dict(id=job["id"], pid=job["pid"], process_start=job["process_start"], boot_id=job["boot_id"],
                 at_clock=clock(), processes=selected, rss_bytes=sum(r["rss_bytes"] for r in selected),
                 cpu_s=sum(r["cpu_s"] for r in selected),
                 ownership_complete=ownership_complete,
-                complete=ownership_complete and all(r["role"] in ("owner", "guardian") or
-                    (r["exe"] and r["cmdline"] and r["cwd"]) for r in selected))
+                complete=ownership_complete and (not metadata or all(r["role"] in ("owner", "guardian") or
+                    (r["exe"] and r["cmdline"] and r["cwd"]) for r in selected)),
+                ownership_gaps=dict(identities=sorted(missing), stat=unreadable, token=token_gaps))
 
 
 def provenance(record, job):
