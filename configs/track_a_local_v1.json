@@ -1,0 +1,23 @@
+{
+  "schema": "track_a_local_research_grant_v1",
+  "base_commit": "ef54396",
+  "worktree": "/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural",
+  "output_root": "outputs/track-a-local-v1",
+  "aggregate_active_seconds": 172800,
+  "authorization": "This instruction authorizes new Track A local research runs using the Lightweight Runner, independent of historical stopped campaigns.\n\n- Up to 48 aggregate active hours of expensive execution.\n- Normal checkpoint-based continuation without repeated approval.\n- One active GPU training worker.\n- Normal CUDA/JAX compiler and rendering subprocesses permitted.\n- Basic hardware and resource safeguards.\n- Bounded recovery from ordinary job failures.\n- No paid cloud compute.\n- No push or merge.\n- No alteration of historical sealed evidence.\n\nUse a simple run log for consumed execution time.\n\nDo not recreate a complex immutable quota system.\n\nDo not exhaust the allowance merely to maximize PPO transitions.\n\nIf evidence demonstrates persistent scientific stagnation, investigate and revise the experiment.\n\nWork autonomously through implementation, real execution, evaluation and improvement.",
+  "limits": {
+    "worker_rss_bytes": 8589934592,
+    "minimum_available_memory_bytes": 8589934592,
+    "maximum_total_gpu_used_bytes": 5368709120,
+    "minimum_gpu_free_bytes": 1073741824,
+    "maximum_gpu_temperature_c": 83,
+    "minimum_disk_free_bytes": 5368709120,
+    "max_retries": 2
+  },
+  "frozen_release_state_sha256": "86b9d99a35c39a56b2690fc20d380487b311e7b1ae144407e248a2deceaa97df",
+  "release_sampling_seeds": [1103, 2207, 3301, 4409, 5501],
+  "stage2_contract": "Actual source gap >0.2mm, selected load/resultant <=1N, no selected equality/rows or collision contact, legitimate remaining supports and >=0.5s stable task window; original ROM, actuator, friction, slip and lifecycle guards remain.",
+  "heldout_layouts": "No new held-out layout is exposed before policy selection. Previously inspected anchor/lateral/validation layouts are development geometry. Different starts are not unseen layouts.",
+  "teacher_free": true,
+  "historical_accounts_remain_stopped": true
+}

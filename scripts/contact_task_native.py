@@ -1,9 +1,10 @@
-"""H8 contact-task Native reference owner. Import is stdlib/NumPy only.
+"""H8 Native physics, shared by supervised and independent local execution.
 
-The launcher installs its existing integration fence OUTSIDE run(). Exactly one
-nonrefundable episode is charged before backend/model setup. No legacy actor,
-root correction, fabricated support forces or scripted trajectory is used.
+Import is stdlib/NumPy only. The historical run() retains its launcher's external
+integration counter. run_physical() counts direct integrations locally, without
+an account, integration fence, root correction or injected support reactions.
 """
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache
 import hashlib
@@ -419,6 +420,28 @@ def _write(path, value):
         stream.write(json.dumps(_json(value), indent=2, allow_nan=False) + "\n")
 
 
+def _compact_sample(row):
+    """Keep raw-interval metrics, not repeated rendering/contact-point geometry."""
+    omitted = {"pre_qpos", "pre_qvel", "actual_qpos", "actual_qvel", "endpoint_qpos", "endpoint_qvel",
+        "reference", "reference_rate", "motor_limits_Nm", "stance_diagnostics"}
+    result = {k: v for k, v in row.items() if k not in omitted}
+    for epoch in ("applied", "endpoint"):
+        if epoch not in row:
+            continue
+        sample = row[epoch]
+        result[epoch] = {k: v for k, v in sample.items() if k not in
+            ("native_contacts", "limb_positions", "root_rotation", "hold_gaps_m", "hold_contact_counts", "feet")}
+        result[epoch]["feet"] = {}
+        for limb, foot in sample.get("feet", {}).items():
+            summary = {k: v for k, v in foot.items() if k != "sensor"}
+            sensor = foot.get("sensor")
+            if sensor is not None:
+                summary["sensor"] = {k: getattr(sensor, k) for k in ("measurement_valid", "supporting",
+                    "slipping", "normal_force", "tangential_speed", "friction_utilization", "support_regions")}
+            result[epoch]["feet"][limb] = summary
+    return result
+
+
 def edge_author(c, budget, output, supervisor):
     if c.get("operation") != "edge_author" or c.get("mode") != "pose_opt":
         raise ValueError("Edge authoring requires current POSE_OPT edge_author job")
@@ -502,15 +525,125 @@ def run(c, budget, output, supervisor):
         else:
             from scripts import contact_task_policy as policy_module
         policy = policy_module.native_policy(c, budget, supervisor, bank)
+    return _run_physical(bank, task, output, candidate=candidate, controller=controller,
+        horizon_s=horizon, policy=policy, policy_module=policy_module, control=control,
+        policy_info=getattr(policy, "metadata", None), runtime_s=job["runtime_cap_s"],
+        budget=budget, legacy_config=c, physical_signature=physical_signature)
+
+
+def run_physical(bank, task, output, *, candidate=0, controller="task_space_target",
+                 horizon_s=12., policy=None, policy_module=None, policy_info=None,
+                 control="positive", policy_sampling=None, policy_sampling_seed=None,
+                 policy_sampling_std_scale=None, seed=0, cancel_check=None, runtime_s=1800.):
+    """One cold Native episode, with local counters and no supervisor admission.
+
+    A supplied actor always selects learned control. Independent random control
+    is tanh(std_scale * standard_normal), with zero latent means and no actor or
+    sensor feedback. Rich state/contact snapshots are saved every 20ms; motor,
+    action and evidence metrics (including failed intervals) stay on the 2ms clock.
+    The caller owns execution exclusivity and supplies an existing output directory.
+    Supplied actors are already configured; explicit sampling settings must agree
+    with their metadata, rather than silently relabeling or resampling an actor.
+    """
+    info = deepcopy(policy_info if policy_info is not None else getattr(policy, "metadata", {}))
+    if policy_sampling is None:
+        policy_sampling = info.get("policy_sampling", "mean")
+    if policy_sampling == "gaussian":
+        policy_sampling = "frozen_gaussian"
+    if policy_sampling_seed is None:
+        policy_sampling_seed = info.get("policy_sampling_seed")
+    if policy_sampling_std_scale is None:
+        policy_sampling_std_scale = info.get("policy_sampling_std_scale", 1.)
+    if policy is not None:
+        if not callable(policy):
+            raise ValueError("Require a callable Native policy")
+        control = "closed_loop"
+        settings = dict(policy_sampling=policy_sampling, policy_sampling_seed=policy_sampling_seed,
+            policy_sampling_std_scale=policy_sampling_std_scale)
+        if any(k in info and info[k] != v for k, v in settings.items()):
+            raise ValueError("Sampling settings differ from the supplied actor metadata")
+        info.update(settings)
+        if controller not in (_stance_api().TARGET_MODE, _stance_api().REACH_MODE):
+            raise ValueError("Local learned Native requires the explicit target10/26 controller")
+        if policy_module is None:
+            from scripts import contact_task_target_policy as policy_module
+    elif control not in ("zero", "positive", "random"):
+        raise ValueError("Require a policy or independent zero/positive/random control")
+    if controller == "motor_rates":
+        raise ValueError("Require Native task-space control")
+    if controller == _stance_api().REACH_MODE and horizon_s != 20.:
+        raise ValueError("Reach20 requires horizon_s=20.0")
+    if (type(horizon_s) not in (int, float) or not math.isfinite(horizon_s)
+            or horizon_s <= 0 or not math.isclose(horizon_s / DT, round(horizon_s / DT), abs_tol=1e-9, rel_tol=0)):
+        raise ValueError("Require a positive finite horizon on the 2ms clock")
+    if type(runtime_s) not in (int, float) or not math.isfinite(runtime_s) or runtime_s <= 0:
+        raise ValueError("Require a positive finite local runtime_s")
+    if cancel_check is not None and not callable(cancel_check):
+        raise ValueError("cancel_check must be callable")
+    if (policy_sampling not in ("mean", "gaussian", "frozen_gaussian")
+            or type(seed) is not int or not 0 <= seed <= 0xffffffff
+            or policy_sampling_seed is not None and (type(policy_sampling_seed) is not int
+                or not 0 <= policy_sampling_seed <= 0xffffffff)
+            or type(policy_sampling_std_scale) not in (int, float)
+            or not math.isfinite(policy_sampling_std_scale) or not .25 <= policy_sampling_std_scale <= 2.
+            or policy is not None and (policy_sampling == "frozen_gaussian" and policy_sampling_seed is None
+                or policy_sampling == "mean" and policy_sampling_std_scale != 1.)):
+        raise ValueError("Invalid local sampling profile/uint32 seed/std scale")
+    return _run_physical(bank, task, output, candidate=candidate, controller=controller,
+        horizon_s=horizon_s, policy=policy, policy_module=policy_module, policy_info=info,
+        control=control, runtime_s=runtime_s, cancel_check=cancel_check, seed=seed,
+        random_std_scale=float(policy_sampling_std_scale))
+
+
+def _run_physical(bank, task, output, *, candidate, controller, horizon_s, policy,
+                  policy_module, policy_info, control, runtime_s, cancel_check=None,
+                  seed=0, random_std_scale=1., budget=None, legacy_config=None,
+                  physical_signature=None):
+    """The single numerical owner; optional budget hooks belong to old run only."""
+    api, layout, posture, _ = _api()
+    task = api.validate_task(task)
+    bound = api.bind_task(task, bank["fixture_metadata"]["scene"])
+    for key, expected in (("model_sha256", bank["model_xml_sha256"]),
+                          ("profile_sha256", bank["fixture_metadata"]["profile_sha256"])):
+        if bound["context"].get(key, expected) != expected:
+            raise ValueError("Task context differs from actual bank XML/profile")
+    arrays = api.task_arrays([task], bank["fixture_metadata"]["scene"], layout.HOLD_ORDER)
+    if type(candidate) is not int or not 0 <= candidate < len(bank["starts"]):
+        raise ValueError("Invalid Native cold bank candidate")
+    pose = bank["starts"][candidate]
+    if pose["contacts"] != task["source_contacts"]:
+        raise ValueError("Task source IDs differ from the actual cold candidate")
+    if bank["controller"] != layout.contract()["controller"]:
+        raise ValueError("Require original gains, .25 action, .8 feet prior and 50-interval allocation")
+    reference_velocity_scale = bank["controller"]["reference_velocity_scale"]
+    _, active_actions = _brake_api().action_contract(controller)
+    horizon, learned, is_edge = horizon_s, policy is not None, "edge_probe" in bank
+    if is_edge and task["operation"] != "rest":
+        raise ValueError("Edge Native requires an all-four rest task")
+    target_learned = learned and controller in (_stance_api().TARGET_MODE, _stance_api().REACH_MODE)
+    if target_learned and task["moving_limb"] in LIMBS[2:]:
+        raise ValueError("Foot-moving Native636 observation clocks are not implemented")
+    info = deepcopy(policy_info if policy_info is not None else getattr(policy, "metadata", {}))
+    c = legacy_config or info
+    from scripts.local_endpoint_intents import STAGED, precision_targets, staged_descriptor
+    staged = budget is None and learned and info.get("abi") == STAGED
+    if staged and (controller != _stance_api().REACH_MODE or task["operation"] != "transfer"
+            or info.get("contracts", {}).get("environment", {}).get("controller", {}).get("endpoint_targets") != staged_descriptor()):
+        raise ValueError("Require the exact staged Reach20 endpoint-intent contract")
+    if physical_signature is None:
+        physical_signature = api._digest(dict(model_xml_sha256=bank["model_xml_sha256"],
+            physical_parameters=bank["physical_parameters"], controller=bank["controller"],
+            edge_probe=bank.get("edge_probe"), clocks=[horizon, .02, DT, DT * DECISION_INTERVALS]))
+    random_rng = np.random.Generator(np.random.PCG64(seed)) if control == "random" else None
     output = Path(output)
     if output != output.resolve() or not output.is_dir() or (output / "qualification.json").exists():
         raise ValueError("Require the current unsealed Native output directory")
-    budget.check()
-    budget.charge("episodes")
+    if budget is not None:
+        budget.check()
+        budget.charge("episodes")
     started = time.monotonic()
-    # Model setup, admission, all scratch solves and every integration are inside
-    # the already-installed budget guard; this owner never installs another fence.
-    with budget.native_guard():
+    # Only the historical wrapper enters its already-installed external guard.
+    with budget.native_guard() if budget is not None else nullcontext():
         b = _backend()
         factory = b.make_contact_fixture if "contact_variant" in bank else b.make_edge_fixture if is_edge else b.make_fixture
         model, data, scene, profile, _, metadata = factory(bank, profile=None)
@@ -589,7 +722,7 @@ def run(c, budget, output, supervisor):
         source_ids = arrays["source_ids"][0]
         preparation, evidence, records, allocations = {}, {}, [], []
         status, reason, integrated, decisions, edge_ticks = "RUNNING", "", 0, 0, 0
-        inference_calls, observation_records = 0, []
+        inference_calls, observation_records, distribution_diagnostic_calls = 0, [], 0
         positive_brake_ready = False
         previous_action = np.zeros(26)
         policy_feedforward, policy_plan_valid = fixed.copy(), np.zeros(2, bool)
@@ -601,9 +734,16 @@ def run(c, budget, output, supervisor):
             stream.write(metadata["mjcf_xml"])
         with (output / "native-samples.jsonl").open("x") as stream:
             for tick in range(PREPARATION_INTERVALS + round(horizon / DT)):
-                budget.check()
-                if time.monotonic() - started >= min(job["runtime_cap_s"], 1800) - 5:
-                    raise RuntimeError("Native time cap including cleanup reserve reached")
+                if budget is not None:
+                    budget.check()
+                    if time.monotonic() - started >= min(runtime_s, 1800) - 5:
+                        raise RuntimeError("Native time cap including cleanup reserve reached")
+                elif cancel_check is not None and cancel_check():
+                    status, reason = "CANCELLED", "Local cancellation requested"
+                    break
+                elif time.monotonic() - started >= runtime_s:
+                    status, reason = "RUNTIME_LIMIT", "Local Native runtime_s reached"
+                    break
                 task_tick = tick - PREPARATION_INTERVALS
                 scoring = task_tick >= 0
                 active_task = measure_task if scoring else prep_task
@@ -612,7 +752,8 @@ def run(c, budget, output, supervisor):
                         status, reason = "PHYSICAL_FAILURE", "Source preparation lacks uninterrupted all-four .5s stability"
                         if controller in _stance_api().MODES:
                             row = dict(interval_index=tick, task_interval_index=task_tick, stage="task",
-                                native_start_s=float(data.time), integrated=False, stop_reason=reason)
+                                native_start_s=float(data.time), integrated=False, stop_reason=reason,
+                                ctrl=data.ctrl.copy(), eq_active=data.eq_active.copy())
                             try:
                                 row["stance_diagnostics"] = _stance_diagnostics(b, model, b.fresh_data(model, data),
                                     qref[qi], vref[vi], qref[qi])
@@ -623,7 +764,8 @@ def run(c, budget, output, supervisor):
                     caches, cache_key = {}, None
                 before = float(data.time)
                 row = dict(interval_index=tick, task_interval_index=task_tick if scoring else None,
-                    stage="task" if scoring else "source_preparation", phase="unknown", native_start_s=before, integrated=False)
+                    stage="task" if scoring else "source_preparation", phase="unknown", native_start_s=before, integrated=False,
+                    ctrl=data.ctrl.copy(), eq_active=data.eq_active.copy())
                 mapped = None
                 try:
                     decisions_guard = manager.evaluate_and_update()
@@ -647,7 +789,8 @@ def run(c, budget, output, supervisor):
                         raise ValueError("Forbidden per-limb source recontact")
                     if scoring:
                         if task_tick % DECISION_INTERVALS == 0:
-                            budget.charge("policy_decisions")
+                            if budget is not None:
+                                budget.charge("policy_decisions")
                             decisions += 1
                             feedback = dict(commands=command[None], cold_root_position=q0[None, :3],
                                 root_position=pre.qpos[None, :3], reference_rate_max=np.array([np.max(np.abs(vref[vi]))]),
@@ -697,14 +840,37 @@ def run(c, budget, output, supervisor):
                                 observation_records.append(snapshot)
                                 row["policy_inference"] = snapshot
                                 carrier_action = np.asarray(policy(observation[None]))
+                                if budget is None:
+                                    parameters = getattr(policy, "last_distribution", None)
+                                    if parameters is None and callable(getattr(policy, "distribution", None)):
+                                        mean, log_std = policy.distribution(observation[None])
+                                        parameters = dict(bounded_latent_mean=mean, clipped_log_std=log_std)
+                                        distribution_diagnostic_calls += 1
+                                    if parameters is not None:
+                                        mean, log_std = (np.asarray(parameters[k]) for k in ("bounded_latent_mean", "clipped_log_std"))
+                                        if (mean.shape != (1, 26) or log_std.shape != (1, 26)
+                                                or not np.isfinite(mean).all() or not np.isfinite(log_std).all()):
+                                            raise ValueError("Invalid same-input target distribution parameters")
+                                        snapshot.update(bounded_latent_mean=mean[0].copy(), clipped_log_std=log_std[0].copy(),
+                                            distribution_input="same_actual_PRE_observation_as_action",
+                                            learned_log_std=info.get("learned_log_std"),
+                                            policy_sampling_std_scale=info.get("policy_sampling_std_scale", 1.))
                                 if (carrier_action.shape != (1, 26) or not np.isfinite(carrier_action).all()
                                         or np.any(np.abs(carrier_action) > 1.) or np.any(carrier_action[:, active_actions:] != 0.)):
                                     raise ValueError("Invalid learned active-action/26-carrier ABI; no zero fallback")
                                 action = carrier_action[0, :active_actions].copy()
                                 snapshot.update(carrier_action=carrier_action[0].copy(), action_valid=True)
+                            elif control == "random":
+                                action = np.tanh(np.float32(random_std_scale) * random_rng.standard_normal(
+                                    active_actions, dtype=np.float32)).astype(np.float32)
                             else:
                                 action = np.zeros(active_actions)
+                        previous_command = command
                         command = integrate_commands(command, action[:9], task, controller)
+                        if staged and evidence.get("released", False):
+                            limit = DT*np.array([.35, .015, .015])
+                            command[4:7] = previous_command[4:7]+np.clip(
+                                precision_targets(action, np)-previous_command[4:7], -limit, limit)
                         carrier = max(moving, 0)
                         mapper, options = posture.contact_task_requests, {}
                         if controller in (_brake_api().MODE, *_stance_api().MODES):
@@ -766,7 +932,8 @@ def run(c, budget, output, supervisor):
                         target_velocity=dict(zip(names, reference_velocity_scale * vref[vi])), feedforward=dict(zip(names, ff)))
                     row.update(pre_qpos=pre.qpos.copy(), pre_qvel=pre.qvel.copy(), commands=command.copy(), action=action.copy(),
                         reference=qref[qi].copy(), reference_rate=vref[vi].copy(), motor_feedforward_Nm=ff.copy(),
-                        requested_torque_Nm=control_request.desired_Nm, motor_limits_Nm=limits.copy(), pre_goal=pre_goal)
+                        requested_torque_Nm=control_request.desired_Nm, motor_limits_Nm=limits.copy(), pre_goal=pre_goal,
+                        ctrl=data.ctrl.copy(), eq_active=data.eq_active.copy())
                     b.mujoco.mj_step(model, data)
                     integrated += 1
                     row["integrated"] = True
@@ -777,7 +944,8 @@ def run(c, budget, output, supervisor):
                     # Motor/state evidence survives a later contact-sensor failure.
                     row.update(actual_qpos=data.qpos.copy(), actual_qvel=data.qvel.copy(),
                         motor_applied_torque_Nm=torque, work_J=torque * (data.qpos[qi] - pre.qpos[qi]),
-                        jerk_rad_s3=jerk, saturation=np.abs(control_request.desired_Nm) >= limits)
+                        jerk_rad_s3=jerk, saturation=np.abs(control_request.desired_Nm) >= limits,
+                        native_end_s=float(data.time))
                     if abs(data.time - before - DT) > 1e-12 or tuple(w.number for w in data.warning) != warnings:
                         raise ValueError("Native clock or numerical warning changed")
                     manager.completed_native_step(before, applied_data=data)
@@ -853,14 +1021,24 @@ def run(c, budget, output, supervisor):
                         except (ValueError, FloatingPointError, b.AttachmentStateError) as guard_error:
                             row["grasp_guard_error"] = str(guard_error)
                 if row["integrated"]:
-                    records.append(row)
-                stream.write(json.dumps(_json(row), allow_nan=False) + "\n")
+                    records.append(row if budget is not None else {k: row[k] for k in
+                        ("phase", "motor_applied_torque_Nm", "work_J", "jerk_rad_s3", "saturation",
+                         "active_support_count", "applied_support_count") if k in row})
+                logged = row
+                if budget is None:
+                    row["visual_state_sample"] = bool(tick % 10 == 0 or status != "RUNNING"
+                        or tick + 1 == PREPARATION_INTERVALS + round(horizon / DT))
+                    if not row["visual_state_sample"]:
+                        logged = _compact_sample(row)
+                stream.write(json.dumps(_json(logged), allow_nan=False,
+                    separators=(",", ":") if budget is None else None) + "\n")
                 if status != "RUNNING":
                     break
             else:
                 status = "HORIZON"
-    budget.check()
-    actual_intervals = budget.actual["native_intervals"]
+    if budget is not None:
+        budget.check()
+    actual_intervals = budget.actual["native_intervals"] if budget is not None else integrated
     if status in ("HORIZON", "TASK_SUCCESS") and actual_intervals != integrated:
         status, reason = "PHYSICAL_FAILURE", "Native integration count differs from the authoritative guard counter"
     qualified = bool((status == "HORIZON" or status == "TASK_SUCCESS" and task["context"].get("completion_mode") == "event")
@@ -890,7 +1068,8 @@ def run(c, budget, output, supervisor):
         control=control, inference_label="frozen_reach20_numpy_closed_loop" if target_learned and controller == _stance_api().REACH_MODE else
             "frozen_target10_numpy_closed_loop" if target_learned else
             "frozen_new636_numpy_closed_loop" if learned else
-            "independent_positive_reference" if control == "positive" else "zero_reference",
+            "independent_positive_reference" if control == "positive" else
+            "independent_zero_mean_numpy_random" if control == "random" else "zero_reference",
         learned_inference=bool(inference_calls), policy_inference_calls=inference_calls,
         policy_decisions=decisions, episodes=1,
         integrated_intervals=integrated, native_intervals=actual_intervals,
@@ -910,7 +1089,8 @@ def run(c, budget, output, supervisor):
             unknown=max(0, actual_intervals - sum("active_support_count" in r for r in records)),
             applied_three=sum(r.get("applied_support_count") == 3 for r in records),
             applied_unknown=max(0, actual_intervals - sum("applied_support_count" in r for r in records)),
-            denominator="authoritative_native_guard_counter_including_unmeasured_exposure"),
+            denominator="authoritative_native_guard_counter_including_unmeasured_exposure" if budget is not None
+                else "local_direct_mj_step_counter_including_unmeasured_exposure"),
         controller=dict(action_scale=.25, effective_rate_rad_s=.125, rate_limit_rad_s=.5,
             acceleration_limit_rad_s2=2., gain_scale=1., reference_tau_s=1.5, allocation_period_intervals=50,
             reference_velocity_scale=reference_velocity_scale,
@@ -921,27 +1101,49 @@ def run(c, budget, output, supervisor):
         profile_sha256=bank["fixture_metadata"]["profile_sha256"],
         edge_probe=bank.get("edge_probe"), edge_window_s=max(0, edge_ticks - 1) * DT,
         edge_qualified=bool(is_edge and qualified), allocations=allocations,
-        actual_counters=deepcopy(budget.actual))
+        actual_counters=deepcopy(budget.actual) if budget is not None else dict(episodes=1,
+            native_intervals=integrated, policy_decisions=decisions, actor_calls=inference_calls,
+            training_transitions=0, evaluation_transitions=math.ceil(max(0, integrated - PREPARATION_INTERVALS) / DECISION_INTERVALS),
+            optimizer_updates=0))
     if controller in (_brake_api().MODE, *_stance_api().MODES):
         extension = _stance_api() if controller in _stance_api().MODES else _brake_api()
         options = dict(mode=controller) if controller in _stance_api().MODES else {}
         report["controller"] = extension.controller_contract(report["controller"], **options)
+        if staged:
+            report["controller"]["endpoint_targets"] = staged_descriptor()
         report["positive_brake_ready"] = positive_brake_ready
     if controller in _stance_api().MODES and status == "PHYSICAL_FAILURE":
         report["last_fault"] = row
     if learned:
-        report.update(policy_source=policy.metadata["source_checkpoint"],
-            policy_target_qualification=policy.metadata["target_qualification"],
+        report.update(policy_source=info.get("source_checkpoint"),
+            policy_target_qualification=info.get("target_qualification"),
             policy_observations=observation_records,
             policy_observation_label="actual_current_physical_PRE_observation636_not_replay",
             policy_statistics="frozen_no_adaptation", policy_period_s=DT * DECISION_INTERVALS,
             policy_preparation_inference_calls=0, learned_diagnostic=not target_learned,
             backend_conformance="not_claimed; requires_actual_matched_Native_and_GPU_runs_current_source_epoch")
         if target_learned:
-            report.update(policy_abi=policy.metadata.get("abi", policy_module.ABI), policy_export_job=c["trace_job"],
+            report.update(policy_abi=info.get("abi", policy_module.ABI), policy_export_job=c.get("trace_job"),
                 policy_sampling=c.get("policy_sampling", "mean"), policy_sampling_seed=c.get("policy_sampling_seed"),
-                policy_rng=policy.metadata.get("native_rng"),
-                policy_distribution=policy.metadata.get("distribution"), stats_adaptation=False, optimizer_updates=0)
+                policy_rng=info.get("native_rng"),
+                policy_distribution=info.get("distribution"), stats_adaptation=False, optimizer_updates=0)
+    if budget is None:
+        report.update(execution="local_supervisor_free", policy_info=info,
+            integration_counter="local_direct_mj_step", actor_calls=inference_calls,
+            training_transitions=0, evaluation_transitions=report["actual_counters"]["evaluation_transitions"],
+            runtime_s=runtime_s, elapsed_s=time.monotonic() - started,
+            visual_state_period_s=.02, raw_metrics_period_s=DT, all_failed_episodes_retained=True,
+            distribution_diagnostic_calls=distribution_diagnostic_calls,
+            physical_signature_scope="model_profile_controller_clocks_without_source_epoch_admission",
+            transition_semantics="task_decision_windows_with_integrated_exposure_including_terminal_partial_windows",
+            backend_conformance="not_claimed; requires_actual_matched_Native_and_GPU_runs_at_identical_horizons",
+            action_channels=dict(selected_support=7, selected_hand_grip=8),
+            terminal_state=dict(native_s=float(data.time), qpos=data.qpos.copy(), qvel=data.qvel.copy(),
+                ctrl=data.ctrl.copy(), eq_active=data.eq_active.copy()))
+        if control == "random":
+            report["random_control"] = dict(seed=seed, std_scale=random_std_scale, latent_mean="exact_zero",
+                learned_feedback=False, rng="numpy_PCG64_standard_normal_float32",
+                action="tanh(std_scale*standard_normal)", active_actions=active_actions, carrier_size=26)
     if effective_options is not None:
         adopted = "contact_adoption" in bank or "contact_adoption" in bank.get("edge_source_bank", {})
         report.update(effective_options=effective_options, diagnostic_only=not adopted,

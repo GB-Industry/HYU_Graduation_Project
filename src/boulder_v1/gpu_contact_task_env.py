@@ -740,6 +740,12 @@ class GpuContactTaskEnv(GpuClimbingEnv):
     def _reference_action(self, action):
         return action*self.action_scale
 
+    def integrate_commands(self, command, raw, state):
+        rates = jp.asarray([.025, .015, .02, .1, .35, .015, .015, -.5, 0.])
+        return jp.clip(command+self.dt*raw[:, :9]*rates,
+            jp.asarray([-.1, -.05, -.08, -.2, 0., 0., -.04, 0., -1.]),
+            jp.asarray([.1, .05, .08, .2, 1., .03, .04, 1., 1.]))
+
     def _native(self, s, action):
         if self._preparing:
             decoded = jp.zeros((self.nworld, 26))
@@ -753,10 +759,7 @@ class GpuContactTaskEnv(GpuClimbingEnv):
             can_grip = ((op == OPERATIONS.index("release")) | (op == OPERATIONS.index("transfer"))) & (s.moving < 2) & (s.moving >= 0)
             command = s.commands
             if self.controller in ("task_space", contact_task_brake.MODE, *contact_task_stance.MODES):
-                rates = jp.asarray([.025, .015, .02, .1, .35, .015, .015, -.5, 0.])
-                command = jp.clip(command+self.dt*raw[:, :9]*rates,
-                    jp.asarray([-.1, -.05, -.08, -.2, 0., 0., -.04, 0., -1.]),
-                    jp.asarray([.1, .05, .08, .2, 1., .03, .04, 1., 1.]))
+                command = self.integrate_commands(command, raw, s)
                 if self.controller in (contact_task_stance.TARGET_MODE, contact_task_stance.REACH_MODE):
                     command = command.at[:, 7].set(contact_task_stance.integrate_support_target(
                         s.commands[:, 7], raw[:, 7], self.dt, xp=jp))

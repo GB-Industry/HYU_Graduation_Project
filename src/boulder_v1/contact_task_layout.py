@@ -29,6 +29,11 @@ SOURCE_HOLD_ORDER = ("left_hand", "left_foot", "right_hand", "right_foot")
 TARGET_HOLD_ORDER = ("left_reach_target", "reach_target", "foot_target", "right_foot_target")
 HOLD_ORDER = SOURCE_HOLD_ORDER + TARGET_HOLD_ORDER
 TARGETS = dict(zip(LIMBS, TARGET_HOLD_ORDER))
+LOCAL_HELDOUT = "local_reach_destination_holdout_v1"
+LOCAL_HELDOUT_DEFINITION = dict(id=LOCAL_HELDOUT, partition="test", hand_span_scale=1.,
+    hand_height_shift_m=0., hand_height_delta_m=0., foot_span_scale=1., foot_height_delta_m=0.,
+    root_height_shift_m=0., hand_target_outward_m=.052, hand_target_up_m=.055,
+    task_groups=["B_hand"])
 
 
 def contract():
@@ -92,7 +97,8 @@ def layout_candidate(base_scene, layout_id="movement_anchor"):
     their front normal/depth is not counted twice. Foot boxes retain 15 degrees.
     """
     rules = contract()
-    definition = next((r for r in rules["layouts"] if r["id"] == layout_id), None)
+    definition = (LOCAL_HELDOUT_DEFINITION if layout_id == LOCAL_HELDOUT else
+        next((r for r in rules["layouts"] if r["id"] == layout_id), None))
     if definition is None:
         raise ValueError("Unknown fixed contact-task layout")
     if (geometry_id(base_scene) != rules["foundation"]["geometry_id"]
@@ -106,7 +112,7 @@ def layout_candidate(base_scene, layout_id="movement_anchor"):
     for limb in LIMBS:
         row = rows[scene["start_configuration"][limb]]
         sign = -1 if limb.startswith("LEFT") else 1
-        if layout_id != "movement_anchor":
+        if layout_id not in ("movement_anchor", LOCAL_HELDOUT):
             position = list(row["position"])
             if limb.endswith("HAND"):
                 position[0] = hand_mid + definition["hand_span_scale"] * (position[0] - hand_mid)
@@ -153,7 +159,7 @@ def layout_candidate(base_scene, layout_id="movement_anchor"):
     return dict(id=layout_id, partition=definition["partition"], geometry_id=identity, scene=scene,
         layout_metadata=dict(geometry_id=identity, source_hold_ids=list(SOURCE_HOLD_ORDER),
             target_hold_ids=list(TARGET_HOLD_ORDER), actual_regions=deepcopy(scene["contact_regions"]),
-            walls=deepcopy(scene["walls"]), source_four_preserved=layout_id == "movement_anchor",
+            walls=deepcopy(scene["walls"]), source_four_preserved=layout_id in ("movement_anchor", LOCAL_HELDOUT),
             initial_shoe_lateral_envelope_separation_m=separation,
             initial_target_shoe_lateral_separation_m=target_separation,
             target_initial_shoe_lateral_clearances_m=clearances,
@@ -239,7 +245,7 @@ def make_fixture(bank, profile=None):
                 nominal.append(start)
         if len(nominal) != 1 or nominal[0]["qpos"] != metadata["seed_qpos"]:
             raise ValueError("Require exactly one admitted nominal source matching seed_qpos")
-        if layout["id"] == "movement_anchor" and metadata["seed_qpos"] != source["fixture_metadata"]["seed_qpos"]:
+        if layout["id"] in ("movement_anchor", LOCAL_HELDOUT) and metadata["seed_qpos"] != source["fixture_metadata"]["seed_qpos"]:
             raise ValueError("Anchor must preserve the exact pinned cold nominal source")
         nominal_root = np.asarray(source["fixture_metadata"]["seed_qpos"][:3]) + [
             0., 0., candidate["layout_metadata"]["root_height_shift_m"]]
@@ -265,7 +271,8 @@ def _tasks(scene, layout, model_sha256, profile_sha256):
     """
     result = []
     rules = contract()
-    definition = next(r for r in rules["layouts"] if r["id"] == layout["id"])
+    definition = (LOCAL_HELDOUT_DEFINITION if layout["id"] == LOCAL_HELDOUT else
+        next(r for r in rules["layouts"] if r["id"] == layout["id"]))
     for family in rules["tasks"]:
         if family["id"] not in definition["task_groups"]:
             continue

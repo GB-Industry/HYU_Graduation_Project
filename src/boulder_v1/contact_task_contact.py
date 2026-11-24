@@ -98,10 +98,10 @@ def authored_bank(bank):
 
 def transfer_bank(parent, *, parent_job, parent_bank_sha256, diagnostic, references):
     """Bounded semantic calibration transfer, never inherited dynamic admission."""
-    if (parent.get("layout", {}).get("id") not in ("hand_lateral", "validation_support")
+    if (parent.get("layout", {}).get("id") not in ("hand_lateral", "validation_support", layout.LOCAL_HELDOUT)
             or not isinstance(parent_job, str) or len(parent_job) != 32
             or any(c not in "0123456789abcdef" for c in parent_job)):
-        raise ValueError("Calibration transfer is confined to registered train/validation hand layouts")
+        raise ValueError("Calibration transfer is confined to declared hand layouts")
     calibration = adopt_bank(diagnostic, references)
     child = derive_bank(parent, 100, parent_job=PARENT_JOB, parent_bank_sha256=parent_bank_sha256)
     child["contact_variant"].update(parent_job=parent_job, diagnostic_only=False, phase=PHYSICAL_PHASE)

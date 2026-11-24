@@ -4,6 +4,16 @@
 
 ## Macro 2 Status
 
+### Track A Lightweight Runner
+
+The [local research campaign](docs/verification/track-a-lightweight-learning-results.md)
+replaced the active custom Supervisor path with a lightweight runner and verified
+real GPU checkpoint recovery. Frozen NN32 release reached **29/30 GPU vs 10/30
+matched random**, and **9/9 corrected Native Gaussian**. Teacher-free PPO produced
+complete Reach20 transfers, including **5/18 on a new destination vs 0/18 matched
+random**. Native learned transfer remains **0/6**; movement is not integration-ready.
+Historical stopped campaigns were not reopened.
+
 ### Track A Learned Transfer
 
 The [fresh Track A campaign report](docs/verification/track-a-transfer-results.md)

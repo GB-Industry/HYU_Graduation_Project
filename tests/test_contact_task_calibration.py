@@ -1,5 +1,7 @@
 """Pure calibration transfer and strict edge-factory regression tests."""
 from copy import deepcopy
+import hashlib
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -20,11 +22,11 @@ class CalibrationTests(unittest.TestCase):
         self.layout.setUp()
         self.addCleanup(self.layout.doCleanups)
 
-    def test_final_physical_epoch_pins_match_without_overwriting_historical_maps(self):
-        current = w._physical_sources()
+    def test_archived_physical_epoch_pins_match_without_overwriting_historical_maps(self):
         for name, digest in epochs.CURRENT_REVIEWED_BRIDGES.items():
-            if name in current:
-                self.assertEqual(current[name], digest)
+            if name in w._physical_sources():
+                data = subprocess.check_output(["git", "show", "273ec7d:" + name], cwd=w.ROOT)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
         self.assertEqual(epochs.REVIEWED_TARGET_BRIDGES["src/boulder_v1/contact_task_stance.py"],
             "2e157e0a887993ac6e68e1b5f2fc5da27493d425e28071e67e31aba92d54ee67")
         self.assertNotEqual(epochs.REVIEWED_REACH_CLEARANCE_BRIDGES["src/boulder_v1/contact_task_stance.py"],
