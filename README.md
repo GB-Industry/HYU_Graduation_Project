@@ -4,6 +4,16 @@
 
 ## Macro 2 Status
 
+### Track A Cloud Readiness
+
+The [cloud readiness report](docs/verification/track-a-cloud-readiness.md) and
+[deployment runbook](deploy/track_a/README.md) describe the pinned, relocatable
+Track A package. CUDA 12 install and real packed Reach20 PPO passed locally.
+Blackwell hardware validation is pending; no instance was rented. Short Native
+support passed on two procedural layouts and toe-on was physically qualified.
+Diverse transfer and inside/outside edging remain unqualified. Reverse-state
+and categorical-grip PPO have bounded local pilots, not learning-curve wins.
+
 ### Track A Lightweight Runner
 
 The [local research campaign](docs/verification/track-a-lightweight-learning-results.md)

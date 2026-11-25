@@ -142,7 +142,7 @@ class LocalTrainingRunnerTests(unittest.TestCase):
         recovered = [row for row in self.ledger_end_rows() if row["status"] == "recovered"]
         self.assertEqual(len(recovered), 2)
         self.assertGreaterEqual(result["charged_total_s"], 30)
-        self.assertLess(result["charged_total_s"], 33)
+        self.assertAlmostEqual(result["charged_total_s"], sum(r["active_s"] for r in recovered) + result["active_s"])
         self.run_job("pass")
         self.assertEqual(len([r for r in self.ledger_end_rows() if r["status"] == "recovered"]), 2)
 
@@ -246,11 +246,11 @@ class LocalTrainingRunnerTests(unittest.TestCase):
         for text in ("N/A, 1024, 42", "1, nan, 42", "-1, 1024, 42", "1,2,3\n4,5,6"):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 runner.parse_gpu(text)
-        with patch.object(runner, "_capture", return_value="5120, 1024, 82"), \
+        with patch.object(runner, "_capture", return_value="5120, 1024, 82, 6144, 50"), \
                 patch.object(runner.shutil, "disk_usage", return_value=type("Disk", (), {"free": 5 * runner.GIB})()), \
                 patch.object(Path, "read_text", return_value="MemAvailable: 8388608 kB\n"):
             self.assertEqual(self.real_resources(self.root, 8 * runner.GIB)["unsafe"], [])
-            runner._capture.return_value = "5121, 1023, 83"
+            runner._capture.return_value = "5121, 1023, 83, 6144, 50"
             sample = self.real_resources(self.root, 8 * runner.GIB + 1)
             self.assertEqual(set(sample["unsafe"]),
                 {"rss_bytes", "gpu_used_bytes", "gpu_free_bytes", "gpu_temperature_c"})
@@ -280,7 +280,7 @@ class LocalTrainingRunnerTests(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module]
-                self.assertTrue(all(name.split(".")[0] in sys.stdlib_module_names for name in names))
+                self.assertTrue(all(name.split(".")[0] in sys.stdlib_module_names or name == "scripts.pack_track_a" for name in names))
         self.assertNotIn("Supervisor", source)
         self.assertNotIn("process_limit", source)
         live, rss = runner._tree(os.getpgrp(), set(), set())

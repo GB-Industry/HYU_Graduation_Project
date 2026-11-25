@@ -1,0 +1,11 @@
+{
+  "experiment": "frozen_staged20_anchor",
+  "readiness": "hardware_smoke_required",
+  "worker": {
+    "operation": "evaluate", "reach": true, "seed": 0, "nworld": 6,
+    "bank": "outputs/macro2-research-mode-v2/cd859f6df1bc4e8dbe2f6d046daa54b7/bank.json",
+    "checkpoint": "outputs/track-a-local-v1/20261124T100754Z-2c0bc45705d0/checkpoint-0000000020",
+    "checkpoint_state_sha256": "79e27813192bdd9785c20ed9e4e39da27ceef83d6c46310a63cec5dbe97d79b9",
+    "profiles": [{"label": "gaussian-9929", "mode": "gaussian", "seed": 9929}, {"label": "random-9929", "mode": "random", "seed": 9929}, {"label": "mean", "mode": "mean"}]
+  }
+}

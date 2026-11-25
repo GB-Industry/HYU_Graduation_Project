@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -534,7 +535,8 @@ def run(c, budget, output, supervisor):
 def run_physical(bank, task, output, *, candidate=0, controller="task_space_target",
                  horizon_s=12., policy=None, policy_module=None, policy_info=None,
                  control="positive", policy_sampling=None, policy_sampling_seed=None,
-                 policy_sampling_std_scale=None, seed=0, cancel_check=None, runtime_s=1800.):
+                 policy_sampling_std_scale=None, seed=0, cancel_check=None, runtime_s=1800.,
+                 rest_start=None, sole_observer=None):
     """One cold Native episode, with local counters and no supervisor admission.
 
     A supplied actor always selects learned control. Independent random control
@@ -542,6 +544,8 @@ def run_physical(bank, task, output, *, candidate=0, controller="task_space_targ
     sensor feedback. Rich state/contact snapshots are saved every 20ms; motor,
     action and evidence metrics (including failed intervals) stay on the 2ms clock.
     The caller owns execution exclusivity and supplies an existing output directory.
+    Local zero-control rest probes can supply an authored cold start and a read-only
+    observer of the two actual sole solves; neither changes the compiled fixture.
     Supplied actors are already configured; explicit sampling settings must agree
     with their metadata, rather than silently relabeling or resampling an actor.
     """
@@ -569,6 +573,11 @@ def run_physical(bank, task, output, *, candidate=0, controller="task_space_targ
             from scripts import contact_task_target_policy as policy_module
     elif control not in ("zero", "positive", "random"):
         raise ValueError("Require a policy or independent zero/positive/random control")
+    if (rest_start is not None or sole_observer is not None) and (
+            control != "zero" or task.get("operation") != "rest" or controller != "task_space"
+            or rest_start is not None and "edge_probe" in bank
+            or sole_observer is not None and not callable(sole_observer)):
+        raise ValueError("Cold rest probe hooks require zero-control task_space rest and no edge-bank start override")
     if controller == "motor_rates":
         raise ValueError("Require Native task-space control")
     if controller == _stance_api().REACH_MODE and horizon_s != 20.:
@@ -592,13 +601,13 @@ def run_physical(bank, task, output, *, candidate=0, controller="task_space_targ
     return _run_physical(bank, task, output, candidate=candidate, controller=controller,
         horizon_s=horizon_s, policy=policy, policy_module=policy_module, policy_info=info,
         control=control, runtime_s=runtime_s, cancel_check=cancel_check, seed=seed,
-        random_std_scale=float(policy_sampling_std_scale))
+        random_std_scale=float(policy_sampling_std_scale), rest_start=rest_start, sole_observer=sole_observer)
 
 
 def _run_physical(bank, task, output, *, candidate, controller, horizon_s, policy,
                   policy_module, policy_info, control, runtime_s, cancel_check=None,
                   seed=0, random_std_scale=1., budget=None, legacy_config=None,
-                  physical_signature=None):
+                  physical_signature=None, rest_start=None, sole_observer=None):
     """The single numerical owner; optional budget hooks belong to old run only."""
     api, layout, posture, _ = _api()
     task = api.validate_task(task)
@@ -610,7 +619,7 @@ def _run_physical(bank, task, output, *, candidate, controller, horizon_s, polic
     arrays = api.task_arrays([task], bank["fixture_metadata"]["scene"], layout.HOLD_ORDER)
     if type(candidate) is not int or not 0 <= candidate < len(bank["starts"]):
         raise ValueError("Invalid Native cold bank candidate")
-    pose = bank["starts"][candidate]
+    pose = bank["starts"][candidate] if rest_start is None else rest_start
     if pose["contacts"] != task["source_contacts"]:
         raise ValueError("Task source IDs differ from the actual cold candidate")
     if bank["controller"] != layout.contract()["controller"]:
@@ -692,6 +701,10 @@ def _run_physical(bank, task, output, *, candidate, controller, horizon_s, polic
             kind = name.removeprefix("left_").removeprefix("right_").split("_")[0]
             kp[name], kd[name] = b.IMPEDANCE_GAINS[kind]
         moving = int(arrays["moving_codes"][0])
+        capture_region = (scene.region(task["target_hold"]) if budget is None and
+                          os.environ.get("TRACK_A_CAPTURE_DIAGNOSTICS") == "1" and
+                          task["operation"] == "transfer" and 0 <= moving < 2 else None)
+        capture_limb = b.Limb(LIMBS[moving]) if capture_region is not None else None
         target_rotation = np.asarray(b.canonical_geometry(scene.region(task["target_hold"])).foot_frame.rotation) if moving >= 0 else np.eye(3)
         root_body = model.body("climber_root").id
 
@@ -887,7 +900,22 @@ def _run_physical(bank, task, output, *, candidate, controller, horizon_s, polic
                         previous_action = np.clip(np.r_[mapped.motor_requests, command[8]], -1., 1.)
                         knot = b.direct_motor_knot(model, qref, vref, np.r_[ACTION_SCALE * mapped.motor_requests, 0.], dt=DT)
                         qref, vref = np.asarray(knot.q_ref), np.asarray(knot.qd_ref)
-                        changed = grip_lifecycle(manager, scene, task, command[8], evidence.get("released", False), sample["target_distance_m"])
+                        separated_pre = evidence.get("released", False)
+                        if capture_region is not None:
+                            attached = manager.is_attached(capture_limb)
+                            distance = sample["target_distance_m"]
+                            row["capture_pre"] = dict(**manager._capture_measurement(
+                                capture_limb, capture_region, pre, kinetic=False),
+                                controller_distance_m=distance, grip=float(command[8]),
+                                separated=separated_pre, attached=attached,
+                                attempted=bool(command[8] > .5 and separated_pre and distance <= .001 and not attached))
+                        changed = grip_lifecycle(manager, scene, task, command[8], separated_pre, sample["target_distance_m"])
+                        if capture_region is not None and row["capture_pre"]["attempted"]:
+                            row["capture_pre"]["accepted"] = changed
+                            if changed:
+                                row["capture_pre"]["initial_reaction_N"] = manager.capture_events[-1]["initial_reaction_N"]
+                            else:
+                                row["capture_pre"]["rejection"] = manager.last_capture_failure.get(capture_limb)
                         if changed:
                             pre = b.fresh_data(model, data)
                             sample = _measure(b, model, pre, scene, manager, active_task, groups)
@@ -958,6 +986,11 @@ def _run_physical(bank, task, output, *, candidate, controller, horizon_s, polic
                     end.update(target_evidence(endpoint, qref[qi]) if scoring else dict(
                         root_position=endpoint.qpos[:3].copy(), target_reference_feasible=False))
                     row.update(applied=applied, endpoint=end, endpoint_qpos=endpoint.qpos.copy(), endpoint_qvel=endpoint.qvel.copy())
+                    if scoring and capture_region is not None:
+                        row["capture_endpoint"] = manager._capture_measurement(capture_limb, capture_region, endpoint, kinetic=False)
+                    if sole_observer is not None:
+                        applied["sole_probe"] = sole_observer(model, data, applied)
+                        end["sole_probe"] = sole_observer(model, endpoint, end)
                     if controller in _stance_api().MODES and tick % 10 == 0:
                         row["stance_diagnostics"] = _stance_diagnostics(b, model, endpoint, qref[qi], vref[vi],
                             mapped.target_reference if mapped is not None else qref[qi])

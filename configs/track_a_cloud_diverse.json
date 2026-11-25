@@ -1,0 +1,8 @@
+{
+  "experiment": "D_grouped_layout_training",
+  "readiness": "blocked",
+  "blocker": "Need multiple diverse geometries with GPU source preparation and independently feasible transfers; Native rest alone does not admit training.",
+  "layout_config": "configs/track_a_diverse_layouts_v1.json",
+  "grouping": "One fixed GPU model per block with goal slots and cold-start resets; carry learner between compatible qualified geometry groups.",
+  "heldout_policy": "Do not use test families or final heldout scores for checkpoint selection."
+}

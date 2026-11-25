@@ -1,0 +1,21 @@
+{
+  "schema": "track_a_diverse_layouts_v1",
+  "seed": 60319,
+  "samples_per_family": 1,
+  "start_offsets_m": [0.0, 0.02],
+  "dynamic_horizon_s": 0.6,
+  "dynamic_cases": 2,
+  "runtime_s": 180,
+  "families": [
+    {"id": "narrow", "split": "train", "ranges": {"hand_span": [0.83, 0.89], "foot_span": [0.80, 0.87], "hand_raise": [0.04, 0.07]}},
+    {"id": "wide", "split": "train", "ranges": {"hand_span": [1.16, 1.22], "foot_span": [1.16, 1.23], "hand_raise": [0.06, 0.09], "hand_dst_side": [0.13, 0.17]}},
+    {"id": "high_low", "split": "train", "ranges": {"hand_raise": [0.05, 0.09], "hand_step": [0.14, 0.19], "hand_dst_up": [0.09, 0.13]}},
+    {"id": "stagger", "split": "train", "ranges": {"foot_step": [0.05, 0.08], "foot_stagger": [0.017, 0.029], "foot_dst_up": [0.10, 0.14]}},
+    {"id": "asymmetric", "split": "validation", "ranges": {"hand_span": [1.03, 1.11], "hand_raise": [0.12, 0.16], "hand_step": [0.07, 0.11], "foot_step": [0.08, 0.11], "foot_bias": [0.15, 0.20]}},
+    {"id": "slab", "split": "validation", "ranges": {"wall_angle_deg": [-10, -7], "foot_pitch_delta_deg": [-5, -3], "hand_dst_up": [0.10, 0.14]}},
+    {"id": "highsteps", "split": "test", "ranges": {"hand_raise": [0.10, 0.14], "foot_raise": [0.12, 0.16], "foot_step": [0.09, 0.12], "foot_dst_up": [0.13, 0.17]}},
+    {"id": "side_positions", "split": "test", "ranges": {"hand_bias": [0.17, 0.23], "foot_bias": [-0.22, -0.16], "hand_yaw_deg": [9, 14], "hand_dst_side": [0.17, 0.21], "hand_dst_up": [0.01, 0.045]}},
+    {"id": "overhang", "split": "test", "ranges": {"wall_angle_deg": [9, 13], "hand_raise": [0.08, 0.12], "hand_yaw_deg": [4, 8], "foot_pitch_delta_deg": [2, 4]}},
+    {"id": "crossbody", "split": "test", "ranges": {"hand_dst_across": [0.44, 0.48], "foot_dst_across": [0.36, 0.40], "hand_dst_up": [0.10, 0.14], "foot_dst_up": [0.12, 0.15]}}
+  ]
+}

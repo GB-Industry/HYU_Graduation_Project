@@ -463,7 +463,7 @@ def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, e
     return manifest
 
 
-def load_checkpoint(directory, *, expected_contracts):
+def load_checkpoint(directory, *, expected_contracts, template_factory=None):
     directory = Path(directory).absolute()
     if directory != directory.resolve() or any((directory / name).is_symlink() for name in ("manifest.json", "state.npz")):
         raise ValueError("Require canonical checkpoint files")
@@ -479,6 +479,8 @@ def load_checkpoint(directory, *, expected_contracts):
             or (config.mode == "bc_initialized" and not expected_contracts.get("demonstrations"))):
         raise ValueError("Missing checkpoint baseline/demonstration contract")
     template = init_learner(expected_contracts["observation"]["size"], config=config)
+    if template_factory is not None:
+        template = template_factory(template, config)
     leaves, tree = jax.tree.flatten(template)
     expected = {f"leaf_{i:04d}": dict(shape=list(x.shape), dtype=str(x.dtype)) for i, x in enumerate(leaves)}
     if manifest.get("arrays") != expected:

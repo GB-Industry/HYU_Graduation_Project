@@ -1,0 +1,19 @@
+-r requirements-common.in
+jax[cuda13]==0.8.2
+ml-dtypes==0.6.0
+trimesh==5.2.0
+# Keep device compiler/driver JIT on the CUDA 13.0 generation (R580).
+nvidia-cuda-nvcc<13.1
+nvidia-cuda-runtime<13.1
+nvidia-cuda-nvrtc<13.1
+nvidia-cuda-cupti<13.1
+nvidia-nvjitlink<13.1
+nvidia-cuda-crt<13.1
+nvidia-nvvm<13.1
+nvidia-cuda-cccl<13.1
+nvidia-cublas==13.1.0.3
+nvidia-cufft==12.0.0.61
+nvidia-cusolver==12.0.4.66
+nvidia-cusparse==12.6.3.3
+# NVIDIA's versioned cuDNN matrix lists CUDA 13.0 support on R580.
+nvidia-cudnn-cu13==9.17.1.4

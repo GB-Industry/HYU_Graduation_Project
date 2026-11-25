@@ -1,0 +1,14 @@
+{
+  "experiment": "A_teacher_free_forward",
+  "readiness": "hardware_smoke_required",
+  "milestone_transitions": [100000, 500000, 1000000, 5000000, 20000000],
+  "worker": {
+    "operation": "train", "reach": true, "seed": 0, "nworld": 128, "updates": 13,
+    "rollout_horizon": 64, "checkpoint_every": 2,
+    "bank": "outputs/macro2-research-mode-v2/cd859f6df1bc4e8dbe2f6d046daa54b7/bank.json",
+    "checkpoint": "outputs/track-a-local-v1/20261124T100754Z-2c0bc45705d0/checkpoint-0000000020",
+    "checkpoint_state_sha256": "79e27813192bdd9785c20ed9e4e39da27ceef83d6c46310a63cec5dbe97d79b9",
+    "evaluation_profiles": [{"label": "anchor-validation-24001", "mode": "gaussian", "seed": 24001}]
+  },
+  "benchmark": {"worlds": [128, 256, 512, 1024, 2048, 4096], "updates": 3, "rollout_horizon": 32, "total_active_s": 10800}
+}

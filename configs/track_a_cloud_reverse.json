@@ -1,0 +1,12 @@
+{
+  "experiment": "B_positive_state_initialized_reverse_pilot",
+  "readiness": "bounded_pilot",
+  "worker": {
+    "operation": "train", "reach": true, "seed": 0, "nworld": 2,
+    "updates": 2, "rollout_horizon": 32, "checkpoint_every": 1,
+    "reverse_stage": 0, "reverse_probability": 0.75,
+    "bank": "outputs/macro2-research-mode-v2/cd859f6df1bc4e8dbe2f6d046daa54b7/bank.json",
+    "checkpoint": "outputs/macro2-research-mode-v2/2755c3f2b5ea4994926d178eeefccdcf/checkpoint-0000000000",
+    "checkpoint_state_sha256": "c8460a1de900a771688d3240330b2d22369aec1299d251e2861c46fe3e7a59a6"
+  }
+}

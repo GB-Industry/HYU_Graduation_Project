@@ -102,10 +102,20 @@ def run(c, output):
     staged_precision = bool(c.get("staged_precision", saved_action == "local_reach_staged_precision_v1"))
     precision = bool(c.get("precision_targets", saved_action == "local_reach_precision_targets_v2")) or staged_precision
     endpoint_targets = bool(c.get("endpoint_targets", saved_action == "local_reach_endpoint_targets_v1")) or precision
+    profile_run = bool(c.get("profile", False))
+    timings = {}
+    hybrid = None
+    if c.get("hybrid_grip") or (manifest and manifest["contracts"].get("policy_distribution")):
+        from boulder_v1 import hybrid_contact_policy as hybrid
     if endpoint_targets and not c.get("reach"):
         raise ValueError("Endpoint action profiles are Reach20-only")
 
     class ReachRewardEnv(GpuContactTaskEnv):
+        def _prepare_starts(self):
+            start = time.monotonic()
+            super()._prepare_starts()
+            timings["source_preparation_including_compile_s"] = time.monotonic()-start
+
         def _metrics(self, endpoint, indices):
             metrics = super()._metrics(endpoint, indices)
             if acquisition_bonus:
@@ -155,12 +165,26 @@ def run(c, output):
                     raw_episode_return=metrics["raw_episode_return"]+bonus)
             return after._replace(reward=after.reward+added, metrics=metrics)
 
-    env = ReachRewardEnv(nworld=int(c.get("nworld", 6)), bank=bank, tasks=[request_task], split="all",
-        seed=int(c.get("seed", 0)), controller=controller, horizon_s=horizon_s,
+    geometry_kwargs = dict(nworld=int(c.get("nworld", 6)), bank=bank, tasks=[request_task], split="all",
         train_only=c["operation"] in ("train", "readiness"))
+    if "diverse_intent" in bank:
+        from boulder_v1.diverse_layouts import gpu_group_kwargs
+        if bank["diverse_intent"]["knobs"]["wall_angle_deg"] != 0.:
+            raise ValueError("Inclined GPU layouts need a wall-normal-aware safety guard")
+        if geometry_kwargs["train_only"]:
+            raise ValueError("Diverse training requires independent task qualification; this path is evaluation-only")
+        goals = [t["id"] for t in bank["tasks"] if t["moving_limb"] in ("LEFT_HAND", "RIGHT_HAND")]
+        geometry_kwargs = gpu_group_kwargs(bank, nworld=geometry_kwargs["nworld"], task_ids=c.get("task_ids",goals))
+    setup_at = time.monotonic()
+    env = ReachRewardEnv(**geometry_kwargs, seed=int(c.get("seed", 0)), controller=controller, horizon_s=horizon_s)
     env.validate_preparation()
+    timings["environment_total_s"] = time.monotonic()-setup_at
     counts["source_preparation_intervals"] = env.contracts["GPU_source_preparation_intervals"]
-    contract = numeric.binding(env)
+    # The diverse factory validates its own procedural geometry, not the legacy registry.
+    contract = numeric.binding(env, bank_model_abi=dict(nq=32, nv=31, nu=25, neq=8)
+        if "diverse_intent" in bank else None)
+    if hybrid:
+        contract["policy_distribution"] = hybrid.POLICY_ID
     original_action = contract["action"].copy()
     original_controller = contract["environment"]["controller"].copy()
     if endpoint_targets:
@@ -187,7 +211,11 @@ def run(c, output):
     if checkpoint:
         if c.get("checkpoint_state_sha256") and sha(checkpoint/"state.npz") != c["checkpoint_state_sha256"]:
             raise ValueError("Explicit checkpoint pin mismatch")
-        learner, cfg, restored = g.load_checkpoint(checkpoint, expected_contracts=manifest["contracts"])
+        use_hybrid_template = manifest["contracts"].get("policy_distribution") is not None
+        if use_hybrid_template and manifest["contracts"]["policy_distribution"] != hybrid.POLICY_ID:
+            raise ValueError("Unknown policy distribution ABI")
+        learner, cfg, restored = g.load_checkpoint(checkpoint, expected_contracts=manifest["contracts"],
+            template_factory=hybrid.initialize if use_hybrid_template else None)
         if restored != manifest or any(int(getattr(learner, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples")):
             raise ValueError("Checkpoint restore or zero-BC provenance mismatch")
         for key in ("model_abi", "observation", "action", "profile"):
@@ -217,6 +245,9 @@ def run(c, output):
         cfg = replace(cfg, learning_rate=float(c["learning_rate"]))
     if c.get("gamma") is not None:
         cfg = replace(cfg, gamma=float(c["gamma"]))
+    if hybrid and "grip" not in learner.params:
+        learner = hybrid.initialize(learner, cfg)
+        log("hybrid_grip_initialization", distribution=hybrid.POLICY_ID, optimizer_reset=True)
     if c.get("initialize_endpoint_actor"):
         if not endpoint_targets or not c.get("reach"):
             raise ValueError("Explicit endpoint initialization is Reach20 only")
@@ -263,6 +294,14 @@ def run(c, output):
         return action, key, mean, log_std
 
     positive = jax.jit(numeric._positive(type("Arrays", (), dict(jp=jp)), env, initial))
+    if hybrid:
+        @jax.jit
+        def hybrid_sample(policy, observations, key):
+            return hybrid.infer(policy, observations, config=cfg, key=key)
+
+        @jax.jit
+        def hybrid_mean(policy, observations):
+            return hybrid.infer(policy, observations, config=cfg)
 
     def evaluate(profile, policy=learner):
         state, key, held, saved = initial, jax.random.PRNGKey(int(profile.get("seed", 0))), jp.zeros((env.nworld, 26)), {}
@@ -282,8 +321,16 @@ def run(c, output):
                 if mode == "zero":
                     held = jp.zeros((env.nworld, 26))
                 elif mode == "positive":
+                    if endpoint_targets:
+                        raise ValueError("Run independent positive on the original rate controller, not the endpoint action map")
                     held = positive(state)
+                elif mode in ("hybrid", "hybrid_mean") and "grip" in policy.params:
+                    key, draw = jax.random.split(key)
+                    held = hybrid_sample(policy, state.obs, draw) if mode == "hybrid" else hybrid_mean(policy, state.obs)
+                    calls += int(np.sum(~np.asarray(state.done)))
                 else:
+                    if "grip" in policy.params:
+                        raise ValueError("A hybrid checkpoint requires an explicit hybrid evaluation profile")
                     held, key, _, _ = actor(state, policy.params, policy.stats, key,
                         dict(mean=0, gaussian=1, random=2, random_fixed=3)[mode], float(profile.get("scale", 1.)),
                         int(profile.get("ablation", 0)))
@@ -319,21 +366,75 @@ def run(c, output):
         for profile in c.get("pretraining_profiles", []):
             evaluate(profile)
         carrier = numeric._TrainingCarrier(type("Arrays", (), dict(jp=jp, jax=jax)), env)
+        reverse_stage = c.get("reverse_stage")
+        if reverse_stage is not None:
+            if endpoint_targets:
+                raise ValueError("Reverse pilot starts with the original rate-controller contract")
+            from scripts.local_curriculum_states import collect as collect_states
+            reset_bank, reset_report = collect_states(env, seed=int(c.get("seed", 0)), stopping=lambda: stopping[0])
+            if not bool(np.any(np.asarray(reset_bank.available[reverse_stage]))):
+                raise RuntimeError("No valid snapshot for requested reverse stage")
+            atomic_json(output/"curriculum.json", reset_report)
+            probability = float(c.get("reverse_probability", .75))
+            carrier.reset_done = lambda state: reset_bank.reset_done(env, state, stage=reverse_stage, probability=probability)
+            cold = env.reset()
+            state, accepted = reset_bank.restore(env, cold, jp.ones(env.nworld, bool), stage=reverse_stage, probability=1.)
+            log("reverse_reset_probe", collected=reset_report, accepted=accepted)
+            if not bool(np.any(np.asarray(accepted))):
+                raise RuntimeError("No reconstructed reverse starts passed the guard")
+        else:
+            state = env.reset()
         horizon = int(c.get("rollout_horizon", 64))
-        collect, update = g.training_kernels(carrier, horizon, cfg)
-        state = env.reset()
-        initial_action = g.infer(learner, state.obs, config=cfg)
+        algo = hybrid or g
+        collect, update = algo.training_kernels(carrier, horizon, cfg)
+        if profile_run:
+            infer = jax.jit(lambda policy, obs: algo.infer(policy, obs, config=cfg))
+            start = time.monotonic()
+            infer = infer.lower(learner, state.obs).compile()
+            timings["actor_compile_s"] = time.monotonic()-start
+            jax.block_until_ready(infer(learner, state.obs))
+            start = time.monotonic()
+            for _ in range(32):
+                jax.block_until_ready(infer(learner, state.obs))
+            timings["actor_warm_s_per_batch"] = (time.monotonic()-start)/32
+            start = time.monotonic()
+            inner = advance.lower(state, jp.zeros((env.nworld, 26))).compile()
+            timings["evaluation_step_compile_s"] = time.monotonic()-start
+            probe = state
+            idle = jp.zeros((env.nworld, 26))
+            jax.block_until_ready(inner(probe, idle))
+            start = time.monotonic()
+            for _ in range(64):
+                probe = inner(probe, idle)
+                jax.block_until_ready(probe)
+            timings["warm_zero_step_s"] = time.monotonic()-start
+            timings["warm_zero_physics_intervals"] = int(np.asarray(probe.ticks-state.ticks).sum())
+            # Bounded host-synchronization comparison, independent of physics and PPO.
+            start = time.monotonic()
+            for _ in range(32):
+                np.asarray(infer(learner, state.obs))
+            timings["actor_warm_s_per_host_transfer"] = (time.monotonic()-start)/32
+            start = time.monotonic()
+            collect = collect.lower(state, learner).compile()
+            timings["rollout_compile_s"] = time.monotonic()-start
+            timings["cycles"] = []
+        initial_action = algo.infer(learner, state.obs, config=cfg)
         jax.block_until_ready(initial_action)
         counts["actor_calls"] += env.nworld
         log("inference", finite=bool(np.isfinite(np.asarray(initial_action)).all()))
         history = dict(teacher_free=True, stage=numeric.FAMILY, jobs=[], qualification_history=[],
             trained_geometry_ids=[bank["layout"]["geometry_id"]], local_initialization=initial_identity)
+        if reverse_stage is not None:
+            history.update(positive_state_initialization=True, reverse_stage=reverse_stage,
+                teacher_action_labels=0, full_task_holdout_starts="cold_only")
 
         def save():
             nonlocal final_checkpoint
             name = f"checkpoint-{int(learner.rollouts):010d}"
             if not (output/name).exists():
+                save_at = time.monotonic()
                 g.save_checkpoint(output/name, learner, config=cfg, contracts=contract, curriculum=history, external_cost_totals=counts)
+                timings.setdefault("checkpoint_save_s", []).append(time.monotonic()-save_at)
             final_checkpoint = str(output/name)
             atomic_json(output/"latest.json", dict(checkpoint=final_checkpoint, state_sha256=sha(output/name/"state.npz"), counts=counts))
             log("checkpoint", path=final_checkpoint)
@@ -343,17 +444,24 @@ def run(c, output):
                 break
             before = time.monotonic()
             learner = learner._replace(stats=g.update_stats(learner.stats, state.obs))
+            rollout_at = time.monotonic()
             state, learner, rollout = collect(state, learner)
             jax.block_until_ready(rollout)
+            rollout_s = time.monotonic()-rollout_at
             if bool(np.any(np.asarray(rollout.operational_abort))):
                 raise RuntimeError("Operational rollout overflow; not trainable physical failure")
             samples = horizon*env.nworld
             counts["training_interactions"] += samples
             counts["actor_calls"] += samples
-            batch = g.rollout_batch(rollout, learner.stats, cfg)
+            batch_at = time.monotonic()
+            batch = algo.rollout_batch(rollout, learner.stats, cfg)
+            if profile_run:
+                jax.block_until_ready(batch)
+            batch_s = time.monotonic()-batch_at
             learner = learner._replace(rollouts=learner.rollouts+1,
                 environment_transitions=learner.environment_transitions+samples,
                 simulated_seconds=learner.simulated_seconds+jp.sum(rollout.duration))
+            adam_s, adam_compile_s = 0., 0.
             for epoch in range(cfg.epochs):
                 key, draw = jax.random.split(learner.key)
                 learner = learner._replace(key=key)
@@ -361,8 +469,14 @@ def run(c, output):
                 for index in range(cfg.minibatches):
                     ids = permutation[index*(samples//cfg.minibatches):(index+1)*(samples//cfg.minibatches)]
                     mini = jax.tree.map(lambda v: v[ids], batch)
+                    if profile_run and cycle == epoch == index == 0:
+                        adam_at = time.monotonic()
+                        update = update.lower(learner, mini, batch).compile()
+                        adam_compile_s = time.monotonic()-adam_at
+                    adam_at = time.monotonic()
                     learner, metrics = update(learner, mini, batch)
                     jax.block_until_ready(metrics)
+                    adam_s += time.monotonic()-adam_at
                     counts["optimizer_attempts"] += 1
                     counts["optimizer_accepted"] += int(metrics["accepted"])
                     counts["optimizer_rejected"] += int(not metrics["accepted"])
@@ -373,6 +487,10 @@ def run(c, output):
                 success_episodes=int(jp.sum(rollout.success & rollout.reset_mask)),
                 failure_episodes=int(jp.sum((rollout.failure != 0) & rollout.reset_mask)),
                 mean_reward=jp.mean(rollout.reward), optimizer_metrics=metrics, task_rows=env.metric_summary(state))
+            if profile_run:
+                timings["cycles"].append(dict(transitions=samples, physics_intervals=int(round(float(jp.sum(rollout.duration))/.002)),
+                    rollout_s=rollout_s, advantages_s=batch_s, optimizer_s=adam_s,
+                    optimizer_compile_s=adam_compile_s, total_s=time.monotonic()-before))
             if (cycle+1) % int(c.get("checkpoint_every", 4)) == 0 or stopping[0]:
                 save()
             if c.get("crash_after_updates") == cycle+1:
@@ -389,7 +507,9 @@ def run(c, output):
         for profile in c.get("evaluation_profiles", []):
             if stopping[0]:
                 break
+            evaluate_at = time.monotonic()
             evaluate(profile, learner)
+            timings.setdefault("evaluations_s", []).append(time.monotonic()-evaluate_at)
     else:
         for profile in c["profiles"]:
             if stopping[0]:
@@ -400,7 +520,7 @@ def run(c, output):
         config=asdict(cfg), contracts=contract, elapsed_s=time.monotonic()-started,
         cumulative_learner_counters={k: int(getattr(learner, k)) for k in baseline_counters},
         fresh_learner_counter_deltas={k: int(getattr(learner, k))-value for k, value in baseline_counters.items()})
-    atomic_json(output/"result.json", plain(result))
+    atomic_json(output/"result.json", plain(result | {"timings": timings}))
     events.close()
     return result
 

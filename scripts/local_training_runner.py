@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -33,7 +34,10 @@ import uuid
 import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
-GPU = "GPU-da1a0131-df5a-2381-624e-f2a2d82653ab"
+LOCAL_GPU = "GPU-da1a0131-df5a-2381-624e-f2a2d82653ab"
+GPU = os.environ.get("TRACK_A_GPU_UUID", LOCAL_GPU)
+if re.fullmatch(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", GPU) is None:
+    raise ValueError("TRACK_A_GPU_UUID must be a full device UUID")
 GPU_LOCK = Path("/tmp/macro2-execution-" + GPU + ".lock")
 GIB = 1024 ** 3
 GRANT_S = 48 * 3600
@@ -90,22 +94,60 @@ def resources(root, rss=0):
             line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines()
         )["MemAvailable"].split()[0]) * 1024),
         "disk": lambda: dict(disk_free_bytes=shutil.disk_usage(root).free),
-        "gpu": lambda: parse_gpu(_capture(["nvidia-smi", "-i", GPU,
-            "--query-gpu=memory.used,memory.free,temperature.gpu", "--format=csv,noheader,nounits"])),
+        "gpu": lambda: gpu_sample(),
     }
     for name, probe in probes.items():
         try:
             sample.update(probe())
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             sample["unavailable"].append(name + ": " + str(exc))
-    for key, limit, low in (("rss_bytes", 8 * GIB, False),
+    if GPU != LOCAL_GPU and "mem_available_bytes" in sample:
+        sample["mem_available_bytes"] = cgroup_memory_headroom(sample["mem_available_bytes"])
+    cap = min(5 * GIB, sample.get("gpu_total_bytes", 6 * GIB)-GIB) if GPU == LOCAL_GPU else (
+        sample.get("gpu_total_bytes", GIB)-max(GIB, sample.get("gpu_total_bytes", GIB)*.15))
+    for key, limit, low in (("rss_bytes", (8 if GPU == LOCAL_GPU else 48) * GIB, False),
             ("mem_available_bytes", 8 * GIB, True), ("disk_free_bytes", 5 * GIB, True),
-            ("gpu_used_bytes", 5 * GIB, False), ("gpu_free_bytes", GIB, True)):
+            ("gpu_used_bytes", cap, False), ("gpu_free_bytes", GIB, True)):
         if key in sample and (sample[key] < limit if low else sample[key] > limit):
             sample["unsafe"].append(key)
     if sample.get("gpu_temperature_c", 0) >= 83:
         sample["unsafe"].append("gpu_temperature_c")
     return sample
+
+
+def cgroup_memory_headroom(available):
+    """Respect any visible cgroup-v2 limit, including tighter ancestors."""
+    mount = Path("/sys/fs/cgroup")
+    try:
+        group = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                     if line.startswith("0::"))
+        path = mount / group.lstrip("/")
+        if not path.is_dir():
+            path = mount  # Common when the container mounts its own scope as root.
+        for scope in (path, *path.parents):
+            if not scope.is_relative_to(mount):
+                break
+            limit = scope / "memory.max"
+            if limit.is_file():
+                value = limit.read_text().strip()
+                if value != "max":
+                    used = int((scope / "memory.current").read_text())
+                    available = min(available, max(0, int(value)-used))
+    except (OSError, ValueError, StopIteration):
+        pass  # Retain the ordinary host-room and process-tree RSS guards.
+    return available
+
+
+def gpu_sample():
+    used, free, temperature, total, utilization = _capture(["nvidia-smi", "-i", GPU,
+        "--query-gpu=memory.used,memory.free,temperature.gpu,memory.total,utilization.gpu",
+        "--format=csv,noheader,nounits"]).split(",")
+    sample = parse_gpu(",".join((used, free, temperature)))
+    total, utilization = float(total), float(utilization)
+    if not (math.isfinite(total) and (total*1024**2 >= sample["gpu_used_bytes"] + sample["gpu_free_bytes"])
+            and 0 <= utilization <= 100):
+        raise ValueError("Invalid capacity/utilization")
+    return sample | dict(gpu_total_bytes=total*1024**2, gpu_utilization_percent=utilization)
 
 
 def _foreign_compute():
@@ -226,6 +268,9 @@ def _cleanup(proc, known, baseline, scope=None):
 
 
 def _source(repo):
+    if (repo / "track_a_package_manifest.json").is_file():
+        from scripts.pack_track_a import verify_package
+        return verify_package(repo)["source"]
     paths = [p for directory in ("scripts", "src", "tests", "configs")
              for p in (repo / directory).rglob("*")
              if p.is_file() and p.suffix in (".py", ".json", ".toml", ".yaml", ".yml")]

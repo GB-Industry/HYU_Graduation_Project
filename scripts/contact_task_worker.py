@@ -584,13 +584,15 @@ def _ppo_profile(active):
         minibatches=2, actor_mean_bound=2., active_actions=active)
 
 
-def binding(env):
+def binding(env, *, bank_model_abi=None):
     abi, active = _pure().brake.action_contract(env.controller)
     horizon = _task_horizon(dict(controller=env.controller, phase="contact_physical", horizon_s=env.horizon_s))
+    if bank_model_abi is None:
+        bank_model_abi = _bank_identity(env.bank, dict(layout_id=env.bank["layout"]["id"]))
     if (env.observation_size != OBSERVATION_SIZE or env.active_actions != active or env.action_size != active
             or len(env.holds) != 8 or env.contracts["abi"] != abi
             or env.contracts["observation_version"] != OBSERVATION
-            or env.contracts["model_abi"] != _bank_identity(env.bank, dict(layout_id=env.bank["layout"]["id"]))
+            or env.contracts["model_abi"] != bank_model_abi
             or env.identity["model_xml_sha256"] != env.bank["model_xml_sha256"]
             or env.decision_dt != INNER_DT or env.dt != PHYSICS_DT or env.horizon_s != horizon):
         raise ValueError("Require exact original-physics H8/636 contact-task ABI")

@@ -1,0 +1,13 @@
+{
+  "experiment": "C_categorical_grip_pilot",
+  "readiness": "bounded_pilot",
+  "worker": {
+    "operation": "train", "reach": true, "seed": 0, "nworld": 2,
+    "updates": 2, "rollout_horizon": 32, "checkpoint_every": 1,
+    "hybrid_grip": true,
+    "bank": "outputs/macro2-research-mode-v2/cd859f6df1bc4e8dbe2f6d046daa54b7/bank.json",
+    "checkpoint": "outputs/track-a-local-v1/20261124T100754Z-2c0bc45705d0/checkpoint-0000000020",
+    "checkpoint_state_sha256": "79e27813192bdd9785c20ed9e4e39da27ceef83d6c46310a63cec5dbe97d79b9",
+    "evaluation_profiles": [{"label": "hybrid-cold-24001", "mode": "hybrid", "seed": 24001}]
+  }
+}

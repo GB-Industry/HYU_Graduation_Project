@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from types import SimpleNamespace as S
 import unittest
 from unittest.mock import Mock, patch
@@ -89,7 +90,7 @@ class LocalGpuWorkerTests(unittest.TestCase):
         state = S(done=np.zeros(2, bool), operational_abort=np.zeros(2, bool))
         counts = dict(training_interactions=37, evaluation_interactions=0, actor_calls=0,
             optimizer_attempts=11, optimizer_accepted=9, optimizer_rejected=2)
-        policy = S(params=object(), stats=object())
+        policy = S(params={}, stats=object())
         stepped, decisions = [], []
 
         def advance(current, action):
@@ -104,7 +105,7 @@ class LocalGpuWorkerTests(unittest.TestCase):
             return np.full((2, 26), len(decisions), float), key, None, None
 
         identity = dict(path="/synthetic/initializer", state_sha256="initial-sha", teacher_free=True)
-        namespace = dict(learner=policy, initial=state, jp=np, np=np,
+        namespace = dict(learner=policy, initial=state, jp=np, np=np, endpoint_targets=False,
             jax=S(random=S(PRNGKey=lambda seed: seed), block_until_ready=lambda value: value),
             traces_to_keep=set(), c={}, horizon_s=20., stopping=[stopping], actor=actor, advance=advance,
             positive=Mock(return_value=np.ones((2, 26))), counts=counts, final_checkpoint=final_checkpoint,
@@ -123,7 +124,7 @@ class LocalGpuWorkerTests(unittest.TestCase):
         factory.body.insert(1, deepcopy(definition(RUN, "save")))
         namespace = dict(learner=S(rollouts=7), output=Path("/synthetic/run"),
             g=S(save_checkpoint=Mock()), cfg=object(), contract={"fake": "contract"},
-            history={"teacher_free": True}, counts={"training_interactions": 128},
+             history={"teacher_free": True}, counts={"training_interactions": 128}, time=time, timings={},
             atomic_json=Mock(), sha=Mock(return_value="saved-sha"), log=Mock())
         make, namespace = extracted(factory, **namespace)
         save, identity = make()
