@@ -14,6 +14,8 @@ python="$TRACK_A_VENV/bin/python"
 unset PYTHONPATH PYTHONHOME LD_LIBRARY_PATH JAX_SKIP_CUDA_CONSTRAINTS_CHECK CUDA_FORCE_PTX_JIT
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 export CUDA_VISIBLE_DEVICES="$TRACK_A_GPU_UUID" JAX_PLATFORMS=cuda XLA_PYTHON_CLIENT_PREALLOCATE=false
+# Default matmul precision on the RTX 5090 rejected the strict Reach20 mapper.
+export JAX_DEFAULT_MATMUL_PRECISION=highest
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 "$python" -I -B "$repo/scripts/pack_track_a.py" verify "$repo"
 "$python" -I -B "$repo/deploy/track_a/preflight.py" "$TRACK_A_CUDA" --metadata-only

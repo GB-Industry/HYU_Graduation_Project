@@ -140,6 +140,14 @@ done
 
 ## Tmux, bounded runs and checkpoint retrieval
 
+The [first RTX 5090 run](../../docs/verification/track-a-first-5090.md) found
+that default JAX matmul precision caused the strict Reach20 reference mapper
+to reject finite actions. The launcher now sets
+`JAX_DEFAULT_MATMUL_PRECISION=highest`, the setting that passed actual physics,
+PPO, and fresh-process restore on the tested CUDA 12 deployment. A generic GPU
+kernel smoke or completed Adam step is not enough: inspect first-step failures
+and physics intervals per PPO transition before scaling.
+
 Set `CONFIG` to an included `configs/track_a_cloud*.json` appropriate to the
 intended phase, and choose a new operational root (separate from the package).
 The launcher re-verifies package hashes and dependency metadata, sets the CUDA

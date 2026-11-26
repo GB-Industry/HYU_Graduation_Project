@@ -13,9 +13,14 @@ def measurement(run):
     timing = receipt["timings"]
     cycles = timing["cycles"][1:] or timing["cycles"]
     transitions = sum(c["transitions"] for c in cycles)
+    intervals = sum(c["physics_intervals"] for c in cycles)
     rollout = sum(c["rollout_s"] for c in cycles)
     total = sum(c["total_s"] for c in cycles)
-    return dict(physics_intervals_per_rollout_s=sum(c["physics_intervals"] for c in cycles)/rollout,
+    if intervals <= transitions:
+        return dict(stop="Degenerate rollout: at most one physics interval per transition",
+                    completed_cycles=len(timing["cycles"]), timing=timing)
+    return dict(physics_intervals_per_rollout_s=intervals/rollout,
+        physics_intervals_per_transition=intervals/transitions,
         ppo_transitions_per_rollout_s=transitions/rollout, ppo_transitions_per_update_s=transitions/total,
         whole_job_transitions_per_s=receipt["counts"]["training_interactions"]/receipt["elapsed_s"],
         warm_zero_physics_intervals_per_s=timing["warm_zero_physics_intervals"]/timing["warm_zero_step_s"],
@@ -85,6 +90,11 @@ def main():
         row = dict(nworld=count, receipt=result)
         if result["status"] == "succeeded":
             row.update(measurement(run))
+            if "stop" in row:
+                summaries.append(row)
+                atomic_json(run/"scaling.json", summaries)
+                print(json.dumps(row), flush=True)
+                break
             with (root/"runs.jsonl").open() as stream:
                 samples = [s for line in stream if (s := json.loads(line)).get("run") == run.name and s["event"] == "sample"]
             if samples:
@@ -116,7 +126,7 @@ def main():
         print(json.dumps(row), flush=True)
         if "stop" in row:
             break
-    return int(not summaries or not any(s["receipt"]["status"] == "succeeded" for s in summaries))
+    return int(not any("ppo_transitions_per_update_s" in s for s in summaries))
 
 
 if __name__ == "__main__":

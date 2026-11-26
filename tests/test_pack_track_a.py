@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import pack_track_a as pack
+from scripts import run_track_a_cloud
 
 
 class PackageTests(unittest.TestCase):
@@ -190,6 +191,23 @@ class PackageTests(unittest.TestCase):
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_scaling_does_not_report_first_step_failure_rate_as_throughput(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temporary:
+            path = Path(temporary)
+            result = path / "result.json"
+            cycles = [dict(transitions=192, physics_intervals=192, rollout_s=10., total_s=12.)]
+            report = dict(counts=dict(training_interactions=192), elapsed_s=20.,
+                          timings=dict(cycles=cycles, warm_zero_physics_intervals=640, warm_zero_step_s=2.))
+            result.write_text(json.dumps(report))
+            measured = run_track_a_cloud.measurement(path)
+            self.assertIn("stop", measured)
+            self.assertNotIn("ppo_transitions_per_update_s", measured)
+            cycles[0]["physics_intervals"] = 19000
+            result.write_text(json.dumps(report))
+            measured = run_track_a_cloud.measurement(path)
+            self.assertEqual(measured["ppo_transitions_per_update_s"], 16.)
+            self.assertEqual(measured["physics_intervals_per_transition"], 19000/192)
+
     def test_launcher_verifies_before_shared_environment_or_driver(self):
         launcher = pack.ROOT / pack.DEPLOY / "launch.sh"
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temporary:
@@ -197,6 +215,7 @@ class DeploymentTests(unittest.TestCase):
             python = home / "bin" / "python"
             python.parent.mkdir()
             python.write_text("#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\n"
+                              "[[ $JAX_DEFAULT_MATMUL_PRECISION == highest ]] || exit 42\n"
                               "if [[ $* == *' verify '* ]]; then exit \"$VERIFY_STATUS\"; fi\n")
             python.chmod(0o700)
             calls = home / "calls"
