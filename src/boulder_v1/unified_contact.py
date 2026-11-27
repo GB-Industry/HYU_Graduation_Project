@@ -1,0 +1,177 @@
+"""Shared contracts and grip law for the opt-in Native and MJX-Warp owners."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import math
+from typing import NamedTuple
+import xml.etree.ElementTree as ET
+
+import mujoco
+import numpy as np
+
+from .contact_geometry import canonical_geometry
+from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
+from .schema import Affordance, ClimberProfile, Limb
+from .unified_body import BODY_PROFILES, DIRECTIONAL_CAPTURE_SITES, BodyProfile, Variant, build_unified_mjcf
+from .unified_layouts import UnifiedLayout, build_layout_mjcf
+
+
+class ContactSample(NamedTuple):
+    """Limb x hold measurements, optionally with a leading world axis.
+
+    Frame rows are normal (toward limb), tangent1, tangent2. Force is on
+    the limb. Points are force-weighted; local positions use collider axes
+    in metres. Slip is the maximum measured contact-point tangential speed.
+    Region loads are overlapping toe, heel, medial and lateral bands, in N.
+    A zero count means no measured point; zero vectors are not actual frames.
+    """
+
+    point_world: object
+    normal_world: object
+    frame_world: object
+    force_world: object
+    normal_N: object
+    tangent_N: object
+    slip_mps: object
+    local_pos: object
+    count: object
+    regions_N: object
+
+
+@dataclass(frozen=True)
+class GripRules:
+    approach_speed_mps: float = .05
+    approach_cos: float = math.cos(math.pi / 6)
+    max_penetration_m: float = .001
+    cone_min_load: float = 30.
+    directional_patience_s: float = .020
+    cooldown_s: float = .30
+    fatigue_rate: float = .01
+    recovery_rate: float = .05
+
+
+@dataclass(frozen=True)
+class ContactModel:
+    native: mujoco.MjModel
+    xml: str
+    layout: UnifiedLayout
+    variant: Variant
+    profile: BodyProfile | ClimberProfile
+    rules: GripRules
+    hold_ids: tuple[str, ...]
+    limb_geoms: np.ndarray
+    limb_bodies: np.ndarray
+    limb_sites: np.ndarray
+    capture_sites: np.ndarray
+    hold_geoms: np.ndarray
+    hold_sites: np.ndarray
+    eq_lookup: np.ndarray
+    eq_hands: np.ndarray
+    eq_holds: np.ndarray
+    eq_bodies: np.ndarray
+    stepable: np.ndarray
+    foot_normals: np.ndarray
+    pull_local: np.ndarray
+    cone_cos: np.ndarray
+    capacity: np.ndarray
+    source: np.ndarray
+    destinations: np.ndarray
+
+    @property
+    def model_sha256(self) -> str:
+        return hashlib.sha256(self.xml.encode()).hexdigest()
+
+
+def build_contact_model(layout, variant=Variant.TRACK_A, profile=None, *, timestep=.002):
+    """Compile an explicit version and bind every runtime index by name."""
+    variant = Variant(variant)
+    if timestep not in (.001, .002):
+        raise ValueError("unified experiments support 1 ms and 2 ms timesteps")
+    if profile is None:
+        profile = ClimberProfile("baseline") if variant is Variant.TRACK_A else BODY_PROFILES["baseline"]
+    xml = build_layout_mjcf(layout, lambda scene: build_unified_mjcf(scene, variant, profile))
+    if variant is Variant.DIRECTIONAL or timestep != .002:
+        tree = ET.fromstring(xml)
+        tree.find("option").set("timestep", str(timestep))
+        if variant is Variant.DIRECTIONAL:
+            for link in tree.findall("./equality/connect"):
+                hand = link.attrib.pop("site1").removesuffix("_grasp_site").removesuffix("_hand_site")
+                hold = link.attrib.pop("site2").removeprefix("site_")
+                link.attrib.update(body1=f"{hand}_hand", body2=f"contact_{hold}", anchor="0 0 0")
+        xml = ET.tostring(tree, encoding="unicode")
+    m = mujoco.MjModel.from_xml_string(xml)
+    if (m.opt.cone != mujoco.mjtCone.mjCONE_PYRAMIDAL or m.eq_active0.any()
+            or not np.all(m.eq_type == mujoco.mjtEq.mjEQ_CONNECT)
+            or not np.all(m.actuator_dyntype == mujoco.mjtDyn.mjDYN_NONE)
+            or not np.isin(m.geom_condim, (1, 3)).all() or not np.isin(m.pair_dim, (1, 3)).all()):
+        raise ValueError("unsupported compiled contact or actuator representation")
+    limbs, regions = tuple(Limb), layout.scene.contact_regions
+    holds = tuple(r.id for r in regions)
+    hold_geoms = np.array([m.geom(f"geom_{h}").id for h in holds])
+    eff = np.array([m.geom(f"{limb.value.lower()}_geom").id for limb in limbs])
+    sites = np.array([m.site(END_EFFECTOR_SITES[l]).id for l in limbs])
+    capture = np.array([m.site(DIRECTIONAL_CAPTURE_SITES[l]).id for l in limbs[:2]]) \
+        if variant is Variant.DIRECTIONAL else sites[:2]
+    eq = np.full((2, len(holds)), -1)
+    hs = np.full((4, len(holds)), -1)
+    pull = np.zeros((len(holds), 3))
+    cosine = np.full(len(holds), -1.)
+    for h, region in enumerate(regions):
+        if Affordance.GRASP in region.affordances:
+            if variant is Variant.DIRECTIONAL:
+                axis, cone = layout.pull_local[region.id]
+                norm = np.linalg.norm(axis)
+                if not math.isfinite(norm) or norm <= 0. or not 0. < cone <= 180.:
+                    raise ValueError(f"invalid pull cone for {region.id}")
+                pull[h], cosine[h] = np.asarray(axis) / norm, math.cos(math.radians(cone))
+            for i, limb in enumerate(limbs[:2]):
+                eq[i, h] = m.equality(get_grasp_equality_name(limb, region.id)).id
+                hs[i, h] = m.site(f"site_{region.id}").id
+        if Affordance.STEP in region.affordances:
+            hs[2:, h] = m.site(f"site_step_{region.id}").id
+    hi, ho = np.nonzero(eq >= 0)
+    order = np.argsort(eq[hi, ho])
+    hi, ho = hi[order], ho[order]
+    if not np.array_equal(eq[hi, ho], np.arange(m.neq)) or m.neq == 0:
+        raise ValueError("expected only predeclared hand point links")
+    eq_bodies = np.stack((m.geom_bodyid[eff[hi]], m.geom_bodyid[hold_geoms[ho]]), axis=-1)
+    if variant is Variant.DIRECTIONAL and not np.array_equal(eq_bodies, np.stack((m.eq_obj1id, m.eq_obj2id), -1)):
+        raise ValueError("body connects must list the hand first and the hold second")
+    rules = GripRules(fatigue_rate=profile.grip_fatigue_rate, recovery_rate=profile.grip_recovery_rate)
+    return ContactModel(m, xml, layout, variant, profile, rules, holds, eff, m.geom_bodyid[eff], sites,
+                        capture, hold_geoms, hs, eq, hi, ho, eq_bodies, hs[2] >= 0,
+                        np.array([canonical_geometry(r).foot_surface_frame.normal for r in regions]),
+                        pull, cosine, np.array([r.grip_quality * profile.grip_capacity for r in regions]),
+                        np.array([holds.index(layout.scene.start_configuration[l]) if l in layout.scene.start_configuration
+                                  else -1 for l in limbs]), np.array([holds.index(layout.destinations[l]) for l in limbs]))
+
+
+def grip_update(xp, rules, dt, stamina, violation_s, cooldown_s, active, base_N,
+                equality_N, load_world, pull_world, cone_cos, valid):
+    """One applied interval. Both magnitude and equality cap are immediate guards.
+
+    Only directional overload is debounced. The caller combines applied and
+    endpoint decisions without advancing clocks or fatigue twice. Net load is
+    hand-on-hold, not the connect reaction on the hand.
+    """
+    mag = xp.linalg.norm(load_world, axis=-1)
+    dot = xp.sum(load_world * pull_world, axis=-1)
+    demand = xp.maximum(equality_N, mag)
+    finite = xp.isfinite(demand) & xp.isfinite(dot) & xp.isfinite(base_N) & (base_N > 0.)
+    ratio = xp.where(active & finite, demand / xp.maximum(base_N, 1e-6), 0.)
+    spent = xp.maximum(0., stamina - dt * rules.fatigue_rate * xp.square(ratio))
+    recovered = stamina - (1. - stamina) * xp.expm1(-dt * rules.recovery_rate)
+    next_stamina = xp.where(active, spent, recovered)
+    direction = active & (mag > rules.cone_min_load) & (dot < cone_cos * mag) & (cone_cos > -1.)
+    clock = xp.where(direction, violation_s + dt, 0.)
+    reason = xp.where(~active, 0, xp.where(~valid | ~finite, 2,
+                      xp.where(demand > base_N * next_stamina, 3,
+                               xp.where(direction & (clock >= rules.directional_patience_s - 1e-8), 4, 0))))
+    cooldown = xp.where(reason > 0, rules.cooldown_s, xp.maximum(0., cooldown_s - dt))
+    return next_stamina, xp.where(reason > 0, 0., clock), cooldown, reason, dot
+
+
+def decode_continuous(xp, request):
+    """Neutral band keeps the sampled state; nonfinite input is handled by the owner."""
+    return xp.where(request < -.5, -1, xp.where(request > .5, 1, 0))
