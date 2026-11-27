@@ -56,11 +56,15 @@ def task(operation="release", limb="LEFT_HAND"):
 
 
 def run(c, output):
+    os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
     import jax
+    jax.config.update("jax_default_matmul_precision", os.environ["JAX_DEFAULT_MATMUL_PRECISION"])
     import jax.numpy as jp
     import numpy as np
+    from boulder_v1 import gpu_fast_rollout as fast
     from boulder_v1 import gpu_learning as g
     from boulder_v1.gpu_contact_task_env import GpuContactTaskEnv
+    from boulder_v1.tensorboard_logger import TensorBoardLogger
     from scripts import contact_task_worker as numeric
 
     stopping = [False]
@@ -71,6 +75,7 @@ def run(c, output):
         source_preparation_intervals=0, BC_samples=0)
     started = time.monotonic()
     events = (output/"events.jsonl").open("x")
+    tb = TensorBoardLogger(output/"tb")
 
     def log(event, **values):
         row = plain(dict(event=event, elapsed_s=time.monotonic()-started, **values))
@@ -103,7 +108,11 @@ def run(c, output):
     precision = bool(c.get("precision_targets", saved_action == "local_reach_precision_targets_v2")) or staged_precision
     endpoint_targets = bool(c.get("endpoint_targets", saved_action == "local_reach_endpoint_targets_v1")) or precision
     profile_run = bool(c.get("profile", False))
-    timings = {}
+    rollout_backend = c.get("rollout_backend", "optimized")
+    if rollout_backend not in ("optimized", "reference"):
+        raise ValueError("Unsupported rollout_backend: "+str(rollout_backend))
+    timings = dict(rollout_backend=rollout_backend,
+        matmul_precision=os.environ.get("JAX_DEFAULT_MATMUL_PRECISION", "highest"))
     hybrid = None
     if c.get("hybrid_grip") or (manifest and manifest["contracts"].get("policy_distribution")):
         from boulder_v1 import hybrid_contact_policy as hybrid
@@ -178,6 +187,8 @@ def run(c, output):
     setup_at = time.monotonic()
     env = ReachRewardEnv(**geometry_kwargs, seed=int(c.get("seed", 0)), controller=controller, horizon_s=horizon_s)
     env.validate_preparation()
+    env._fast_reach_reward_config = dict(gain=gain, near_gain=near_gain, distance_cost=distance_cost,
+        near_scale=near_scale, acquisition_bonus=acquisition_bonus)
     timings["environment_total_s"] = time.monotonic()-setup_at
     counts["source_preparation_intervals"] = env.contracts["GPU_source_preparation_intervals"]
     # The diverse factory validates its own procedural geometry, not the legacy registry.
@@ -267,6 +278,9 @@ def run(c, output):
             endpoint_head_reset=bool(c.get("initialize_endpoint_actor")))
     baseline_counters = {k: int(getattr(learner, k)) for k in ("step", "accepted", "rejected", "environment_transitions")}
     traces_to_keep = set(c.get("save_trace_labels", []))
+    compact_pools = c.get("compact_pools")
+    if rollout_backend == "optimized" and (compact_pools or (compact_pools is None and env.nworld >= 32)):
+        fast.resize_warp_pools(env)
     initial = numeric._initial(type("Arrays", (), dict(jp=jp, jax=jax)), env, int(c.get("seed", 0)))
     initial_hash = hashlib.sha256()
     for leaf in (initial.data.qpos, initial.data.qvel, initial.data.eq_active, initial.obs):
@@ -275,6 +289,9 @@ def run(c, output):
     @jax.jit
     def advance(state, action):
         return env._select(state.done, env.step(state, action[:, :10]), state)
+
+    if rollout_backend == "optimized":
+        advance = fast.build_fast_advance(env)
 
     @jax.jit
     def actor(state, params, stats, key, mode, scale, ablation):
@@ -361,10 +378,46 @@ def run(c, output):
             failures=[r["failure"] for r in rows], distances_m=[r["target_distance_m"] for r in rows])
         return report
 
+    def record_eval_tb(report):
+        rows = report["rows"]
+        label = report["profile"]["label"]
+        denom = max(len(rows), 1)
+        dists = [float(r["target_distance_m"]) for r in rows]
+        tb.log_scalars(counts["training_interactions"], {
+            f"eval/{label}/task_success_rate": sum(float(r["task_success"]) for r in rows)/denom,
+            f"eval/{label}/physical_valid_fraction": sum(float(r["physical_valid"]) for r in rows)/denom,
+            f"eval/{label}/mean_target_distance_m": sum(dists)/denom,
+            f"eval/{label}/min_target_distance_m": min(dists) if dists else 0.,
+            f"eval/{label}/mean_valid_support_fraction": sum(float(r["valid_support_fraction"]) for r in rows)/denom,
+            f"eval/{label}/mean_stabilization_window_s": sum(float(r["task_window_s"]) for r in rows)/denom,
+        })
+        tb.flush()
+
+    def summarize_physical(state_now, rollout_now):
+        m = state_now.metrics
+        dur = jp.maximum(m["duration_s"], env.dt)
+        phys = (((state_now.failure == 0) | (state_now.failure == 14)) & ~state_now.operational_abort
+            & (m["valid_support_s"] >= m["duration_s"]-1e-5))
+        resets = int(jp.sum(rollout_now.reset_mask))
+        succ_ep = int(jp.sum(rollout_now.success & rollout_now.reset_mask))
+        fail_ep = int(jp.sum((rollout_now.failure != 0) & rollout_now.reset_mask))
+        return plain(dict(
+            transfer_success_rate=float(succ_ep/max(resets, 1)) if resets else float(jp.mean(state_now.success)),
+            episode_resets=resets, episode_successes=succ_ep, episode_failures=fail_ep,
+            release_fraction=float(jp.mean(m["source_separated"])),
+            reach_min_distance_m=float(jp.min(m["target_distance_m"])),
+            reach_mean_distance_m=float(jp.mean(m["target_distance_m"])),
+            reach_within_10mm_fraction=float(jp.mean(m["target_distance_m"] <= .01)),
+            attachment_fraction=float(jp.mean(m["target_acquired"])),
+            mean_stabilization_window_s=float(jp.mean(m["task_window_s"])),
+            physical_valid_fraction=float(jp.mean(phys)),
+            mean_valid_support_fraction=float(jp.mean(m["valid_support_s"]/dur)),
+        ))
+
     final_checkpoint = None
     if c["operation"] in ("train", "readiness"):
         for profile in c.get("pretraining_profiles", []):
-            evaluate(profile)
+            record_eval_tb(evaluate(profile))
         carrier = numeric._TrainingCarrier(type("Arrays", (), dict(jp=jp, jax=jax)), env)
         reverse_stage = c.get("reverse_stage")
         if reverse_stage is not None:
@@ -384,9 +437,17 @@ def run(c, output):
                 raise RuntimeError("No reconstructed reverse starts passed the guard")
         else:
             state = env.reset()
+        if rollout_backend == "optimized":
+            carrier = fast.optimize_carrier(carrier, env, compact_pools=False)
         horizon = int(c.get("rollout_horizon", 64))
+        batch_transitions = horizon*env.nworld
+        max_transitions = c.get("max_transitions")
+        num_updates = (-(-int(max_transitions)//batch_transitions)
+            if max_transitions is not None and "updates" not in c else int(c.get("updates", 1)))
         algo = hybrid or g
         collect, update = algo.training_kernels(carrier, horizon, cfg)
+        epoch_updater = (fast.make_ppo_epoch_updater(algo, cfg, batch_transitions)
+            if rollout_backend == "optimized" else None)
         if profile_run:
             infer = jax.jit(lambda policy, obs: algo.infer(policy, obs, config=cfg))
             start = time.monotonic()
@@ -439,7 +500,7 @@ def run(c, output):
             atomic_json(output/"latest.json", dict(checkpoint=final_checkpoint, state_sha256=sha(output/name/"state.npz"), counts=counts))
             log("checkpoint", path=final_checkpoint)
 
-        for cycle in range(int(c.get("updates", 1))):
+        for cycle in range(num_updates):
             if stopping[0]:
                 break
             before = time.monotonic()
@@ -462,41 +523,97 @@ def run(c, output):
                 environment_transitions=learner.environment_transitions+samples,
                 simulated_seconds=learner.simulated_seconds+jp.sum(rollout.duration))
             adam_s, adam_compile_s = 0., 0.
-            for epoch in range(cfg.epochs):
-                key, draw = jax.random.split(learner.key)
-                learner = learner._replace(key=key)
-                permutation = jax.random.permutation(draw, samples)
-                for index in range(cfg.minibatches):
-                    ids = permutation[index*(samples//cfg.minibatches):(index+1)*(samples//cfg.minibatches)]
-                    mini = jax.tree.map(lambda v: v[ids], batch)
-                    if profile_run and cycle == epoch == index == 0:
-                        adam_at = time.monotonic()
-                        update = update.lower(learner, mini, batch).compile()
-                        adam_compile_s = time.monotonic()-adam_at
+            cycle_attempts, cycle_accepted = 0, 0
+            if epoch_updater is not None:
+                if profile_run and cycle == 0:
                     adam_at = time.monotonic()
-                    learner, metrics = update(learner, mini, batch)
-                    jax.block_until_ready(metrics)
-                    adam_s += time.monotonic()-adam_at
-                    counts["optimizer_attempts"] += 1
-                    counts["optimizer_accepted"] += int(metrics["accepted"])
-                    counts["optimizer_rejected"] += int(not metrics["accepted"])
-                    if not bool(metrics["proposal_finite"]):
-                        save()
-                        raise RuntimeError("Nonfinite optimizer proposal; retained transactional checkpoint")
-            log("ppo_update", cycle=cycle, seconds=time.monotonic()-before,
-                success_episodes=int(jp.sum(rollout.success & rollout.reset_mask)),
-                failure_episodes=int(jp.sum((rollout.failure != 0) & rollout.reset_mask)),
-                mean_reward=jp.mean(rollout.reward), optimizer_metrics=metrics, task_rows=env.metric_summary(state))
+                    epoch_updater = epoch_updater.lower(learner, batch).compile()
+                    adam_compile_s = time.monotonic()-adam_at
+                adam_at = time.monotonic()
+                learner, summary = epoch_updater(learner, batch)
+                jax.block_until_ready(summary)
+                adam_s = time.monotonic()-adam_at
+                attempts = int(summary["attempts"])
+                accepted_n = int(summary["accepted_count"])
+                rejected_n = int(summary["rejected_count"])
+                cycle_attempts += attempts
+                cycle_accepted += accepted_n
+                counts["optimizer_attempts"] += attempts
+                counts["optimizer_accepted"] += accepted_n
+                counts["optimizer_rejected"] += rejected_n
+                metrics = {k: v for k, v in summary.items()
+                    if k not in ("attempts", "accepted_count", "rejected_count", "all_finite")}
+                if not bool(summary["all_finite"]):
+                    save()
+                    raise RuntimeError("Nonfinite optimizer proposal; retained transactional checkpoint")
+            else:
+                for epoch in range(cfg.epochs):
+                    key, draw = jax.random.split(learner.key)
+                    learner = learner._replace(key=key)
+                    permutation = jax.random.permutation(draw, samples)
+                    for index in range(cfg.minibatches):
+                        ids = permutation[index*(samples//cfg.minibatches):(index+1)*(samples//cfg.minibatches)]
+                        mini = jax.tree.map(lambda v: v[ids], batch)
+                        if profile_run and cycle == epoch == index == 0:
+                            adam_at = time.monotonic()
+                            update = update.lower(learner, mini, batch).compile()
+                            adam_compile_s = time.monotonic()-adam_at
+                        adam_at = time.monotonic()
+                        learner, metrics = update(learner, mini, batch)
+                        jax.block_until_ready(metrics)
+                        adam_s += time.monotonic()-adam_at
+                        cycle_attempts += 1
+                        acc_flag = int(metrics["accepted"])
+                        cycle_accepted += acc_flag
+                        counts["optimizer_attempts"] += 1
+                        counts["optimizer_accepted"] += acc_flag
+                        counts["optimizer_rejected"] += int(not acc_flag)
+                        if not bool(metrics["proposal_finite"]):
+                            save()
+                            raise RuntimeError("Nonfinite optimizer proposal; retained transactional checkpoint")
+            cycle_s = max(time.monotonic()-before, 1e-9)
+            sim_s = float(jp.sum(rollout.duration))
+            intervals = sim_s/float(env.dt)
+            task_summary = summarize_physical(state, rollout)
+            throughput_summary = dict(
+                ppo_transitions_per_s=float(samples)/cycle_s,
+                rollout_transitions_per_s=float(samples)/max(rollout_s, 1e-9),
+                world_physics_intervals_per_s=intervals/cycle_s,
+                simulated_s_per_wall_s=sim_s/cycle_s,
+                physics_intervals_per_transition=intervals/float(samples),
+            )
+            learner_scalars = dict(
+                mean_reward=float(jp.mean(rollout.reward)),
+                policy_loss=float(metrics["policy_loss"]),
+                value_loss=float(metrics["value_loss"]),
+                kl=float(metrics["proposal_kl"]),
+                grad_norm=float(metrics["gradient_norm"]),
+                accepted_fraction=float(cycle_accepted)/max(cycle_attempts, 1),
+            )
+            tb_scalars = {}
+            tb_scalars.update({f"physical/{k}": float(v) for k, v in task_summary.items() if isinstance(v, (int, float))})
+            tb_scalars.update({f"throughput/{k}": float(v) for k, v in throughput_summary.items()})
+            tb_scalars.update({f"learner/{k}": float(v) for k, v in learner_scalars.items()})
+            tb.log_scalars(counts["training_interactions"], tb_scalars)
+            tb.flush()
+            task_rows = (env.metric_summary(state)
+                if (env.nworld <= 12 or rollout_backend == "reference" or c.get("log_full_task_rows")) else None)
+            log("ppo_update", cycle=cycle, seconds=cycle_s,
+                success_episodes=task_summary["episode_successes"],
+                failure_episodes=task_summary["episode_failures"],
+                mean_reward=learner_scalars["mean_reward"], optimizer_metrics=metrics,
+                task_summary=task_summary, throughput_summary=throughput_summary, task_rows=task_rows)
             if profile_run:
-                timings["cycles"].append(dict(transitions=samples, physics_intervals=int(round(float(jp.sum(rollout.duration))/.002)),
+                timings["cycles"].append(dict(transitions=samples, physics_intervals=int(round(intervals)),
                     rollout_s=rollout_s, advantages_s=batch_s, optimizer_s=adam_s,
-                    optimizer_compile_s=adam_compile_s, total_s=time.monotonic()-before))
+                    optimizer_compile_s=adam_compile_s, total_s=cycle_s))
             if (cycle+1) % int(c.get("checkpoint_every", 4)) == 0 or stopping[0]:
                 save()
             if c.get("crash_after_updates") == cycle+1:
                 save()
                 child = __import__("subprocess").Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
                 log("planned_crash", child_pid=child.pid)
+                tb.flush()
                 events.flush()
                 os._exit(23)
         save()
@@ -508,19 +625,21 @@ def run(c, output):
             if stopping[0]:
                 break
             evaluate_at = time.monotonic()
-            evaluate(profile, learner)
+            record_eval_tb(evaluate(profile, learner))
             timings.setdefault("evaluations_s", []).append(time.monotonic()-evaluate_at)
     else:
         for profile in c["profiles"]:
             if stopping[0]:
                 break
-            evaluate(profile)
+            record_eval_tb(evaluate(profile))
     result = dict(complete=not stopping[0], status="interrupted_checkpointed" if stopping[0] else "completed",
         counts=counts, final_checkpoint=final_checkpoint, initial_checkpoint=initial_identity,
+        rollout_backend=rollout_backend,
         config=asdict(cfg), contracts=contract, elapsed_s=time.monotonic()-started,
         cumulative_learner_counters={k: int(getattr(learner, k)) for k in baseline_counters},
         fresh_learner_counter_deltas={k: int(getattr(learner, k))-value for k, value in baseline_counters.items()})
     atomic_json(output/"result.json", plain(result | {"timings": timings}))
+    tb.close()
     events.close()
     return result
 

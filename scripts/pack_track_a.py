@@ -84,7 +84,9 @@ EVALUATIONS = {
                          tuple(f"{m}-{s}" for m in ("gaussian", "random") for s in TEST_SEEDS)),
 }
 STATIC_SOURCE = frozenset({
-    DRIVER, "scripts/pack_track_a.py", "scripts/local_gpu_worker.py", "scripts/local_training_runner.py",
+    DRIVER, "scripts/pack_track_a.py", "scripts/train_track_a.py", "scripts/profile_track_a_rollout.py",
+    "scripts/benchmark_track_a_scaling.py", "scripts/verify_track_a_semantics.py",
+    "scripts/validate_track_a_learning.py", "scripts/local_gpu_worker.py", "scripts/local_training_runner.py",
     "scripts/local_endpoint_intents.py", "scripts/local_native_worker.py", "scripts/local_trace_video.py",
     "scripts/local_policy_parity.py", "scripts/contact_task_worker.py", "scripts/contact_task_native.py",
     "scripts/local_layout_worker.py", "scripts/local_curriculum_states.py", "scripts/local_capture_diagnostics.py",

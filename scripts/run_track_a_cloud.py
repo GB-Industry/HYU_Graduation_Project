@@ -37,6 +37,8 @@ def main():
     parser.add_argument("--worlds", type=int, nargs="+")
     parser.add_argument("--benchmark-evaluate", action="store_true",
                         help="Also time one small frozen eval per completed continuous-policy shape")
+    parser.add_argument("--rollout-backend", choices=("optimized", "reference"),
+                        help="Override rollout engine backend (defaults to config or optimized)")
     args = parser.parse_args()
     root = args.root.resolve()
     if (REPO/"track_a_package_manifest.json").exists():
@@ -50,6 +52,10 @@ def main():
     if doc.get("readiness") == "blocked":
         parser.error(doc["blocker"])
     config = dict(doc["worker"])
+    if args.rollout_backend is not None:
+        config["rollout_backend"] = args.rollout_backend
+    else:
+        config.setdefault("rollout_backend", "optimized")
     if args.resume:
         if config["operation"] != "train" or args.benchmark:
             parser.error("Continuation requires a single training configuration")
@@ -58,6 +64,7 @@ def main():
     runner = Runner(root=root)
     command = [sys.executable, "-B", "-m", "scripts.local_gpu_worker", "--output", "{output}"]
     env = dict(PYTHONDONTWRITEBYTECODE="1", JAX_PLATFORMS="cuda", XLA_PYTHON_CLIENT_PREALLOCATE="false",
+        JAX_DEFAULT_MATMUL_PRECISION="highest",
         OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
     env.update(WARP_CACHE_PATH=str(root/"warp-cache"), JAX_COMPILATION_CACHE_DIR=str(root/"jax-cache"))
     if not args.benchmark:

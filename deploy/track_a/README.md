@@ -204,6 +204,43 @@ The exclusion above is for caches and incomplete temp files; historical traces
 are absent from the package, but newly requested traces are legitimate outputs
 and may dominate transfer costs.
 
+## Optimized rollout backend and user-operated CLI (v2)
+
+The v1 package and its measurements above stay historical. v2 adds
+`rollout_backend` (worker config / `--rollout-backend`): `optimized` (default,
+`src/boulder_v1/gpu_fast_rollout.py`) and `reference` (the original path, kept
+as fallback). See `docs/verification/track-a-high-throughput-rollout.md` for
+measurements. `nworld >= 32` uses compact Warp pools.
+
+`JAX_DEFAULT_MATMUL_PRECISION=highest` is still required and is set by every
+entry point. The mapper's `ORIENTATION_TOLERANCE` is 8e-6; simulated 10-bit TF32
+rotation products produce errors near 4e-4, so TF32 on SM >= 8.0 fails the
+guard. The GTX 1660 (SM 7.5) has no TF32, which is why the failure was first
+seen on the RTX 5090. Do not lower the precision or loosen the guard.
+
+Operate from an extracted, verified package with a run root outside it
+(`train_track_a.py` refuses an in-package run root):
+
+```bash
+python -B scripts/train_track_a.py presets
+python -B scripts/train_track_a.py start --preset reach20_continuous --worlds 12 \
+  --horizon 32 --updates 40 --tmux --session-name track-a --run-root /workspace/track-a-runs
+python -B scripts/train_track_a.py status --run-root /workspace/track-a-runs
+python -B scripts/train_track_a.py stop   --run-root /workspace/track-a-runs   # SIGUSR1, checkpointed
+python -B scripts/train_track_a.py start --preset reach20_continuous --updates 2 \
+  --resume CHECKPOINT_DIR --run-root /workspace/track-a-runs
+python -B scripts/train_track_a.py eval   --run-root /workspace/track-a-runs --save-traces
+python -B scripts/train_track_a.py render --run-root /workspace/track-a-runs   # 3 MP4s + contact sheet
+tensorboard --logdir /workspace/track-a-runs   # physical/*, throughput/*, learner/*, eval/*
+```
+
+Future RTX 5090 re-benchmark (not executed; needs separate spend approval):
+first a 6-world smoke, requiring about 99 physics intervals per warm
+transition (one interval per transition means the precision failure). Then
+scale worlds (12, 48, 128, 256, 512, ...) only while sampled VRAM stays under
+78% and warm PPO throughput keeps improving. Report warm, job-inclusive and
+physically valid throughput separately.
+
 ## Vast planning and teardown (not executed)
 
 [Vast pricing](https://docs.vast.ai/guides/instances/pricing.md) is marketplace

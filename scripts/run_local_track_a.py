@@ -26,7 +26,8 @@ def run(args):
     index_path = RUNS/"index.json"
     index = json.loads(index_path.read_text()) if index_path.exists() else {}
     environment = dict(PYTHONDONTWRITEBYTECODE="1", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
-        XLA_PYTHON_CLIENT_PREALLOCATE="false", JAX_PLATFORMS="cuda", MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl",
+        XLA_PYTHON_CLIENT_PREALLOCATE="false", JAX_PLATFORMS="cuda", JAX_DEFAULT_MATMUL_PRECISION="highest",
+        MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl",
         WARP_CACHE_PATH=str(RUNS/"warp-cache"), JAX_COMPILATION_CACHE_DIR=str(RUNS/"jax-cache"))
 
     def job(label, c, cap=3600, interrupt=None, native=False, retries=0, module=None):
