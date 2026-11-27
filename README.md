@@ -4,6 +4,10 @@
 
 ## Macro 2 Status
 
+### Track A High-Throughput Rollout
+
+The [rollout optimization report](docs/verification/track-a-high-throughput-rollout.md) measures a 13.7x matched warm speedup at 12 worlds and up to 377.8 warm PPO transitions/s at 512 worlds on the GTX 1660, with unchanged physics and highest matmul precision. No 5090 re-run or cloud rental occurred. See the [runbook](deploy/track_a/README.md).
+
 ### Track A Cloud Readiness
 
 The [cloud readiness report](docs/verification/track-a-cloud-readiness.md) and
