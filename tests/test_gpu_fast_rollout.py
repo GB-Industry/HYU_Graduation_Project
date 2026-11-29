@@ -100,6 +100,18 @@ class CpuFastRolloutUnitTests(unittest.TestCase):
             np.testing.assert_allclose(b_force[i], r_force, rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(b_res[i], r_res, rtol=1e-9, atol=1e-9)
 
+        # Two additional actuators with their own slabs, as on the unified rig.
+        extended = (root, bias, nominal, foot_rot, friction, hand_cap,
+                    np.pad(motor_rows, ((0, 0), (0, 2), (0, 0))),
+                    np.pad(motor_bias, ((0, 0), (0, 2))),
+                    np.pad(motor_limits, ((0, 0), (0, 2)), constant_values=20.), active, enabled)
+        rolled = jax.jit(lambda *a: fast.allocate_batch_fast(*a, roll_motors=True, unroll_block=1))(*extended)
+        self.assertEqual(rolled[0].shape, (B, 27))
+        np.testing.assert_allclose(rolled[0][:, :25], b_torque, atol=1e-5)
+        np.testing.assert_array_equal(rolled[0][:, 25:], 0.)
+        np.testing.assert_array_equal(rolled[1], b_valid)
+        np.testing.assert_allclose(rolled[2], b_force, atol=1e-5)
+
     def test_reach_requests_fast_matches_reference(self):
         from tests.test_contact_task_posture import NAMES, arguments, fixture, root_rotation, rot
 

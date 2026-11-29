@@ -1,5 +1,7 @@
 # Unified body/contact research qualification v1
 
+Follow-up: [unified attachment learning v1](unified-learning-readiness.md) adds opt-in B/C near-touch PPO and frozen evaluation. This report remains the historical physical qualification and does not describe the newer attachment presets.
+
 **Decision:** Keep the current Track A default and its existing training workflow. Use `directional-v1` for mechanics experiments and `body-v1` as the body-only control, not for large-scale training. The new model passes scoped resting and foot-unloading tests on Native and CUDA. It does not pass the hand-release/transfer, foot-transfer, or perturbation gates. No PPO pilot, optimizer resume, integrated training preset, or deployment package was produced. This is not a claim of physical impossibility: the tested controller was a bounded local pose-reference controller, not the complete Track A H8 controller or an optimal feedback controller.
 
 [Comparative source audit](unified-source-audit.md) | [Numerical runs](unified-contact-results.json) | [Inspected three-view frames](unified-contact-frames.png)

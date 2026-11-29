@@ -167,6 +167,8 @@ def _sweep_one_fp64(
     motor_inv_n2,
     active,
     mask,
+    *,
+    roll_motors=False,
 ):
     prev_f = f
     # k = 0: affine root balance subspace
@@ -213,20 +215,30 @@ def _sweep_one_fp64(
     change = jp.maximum(change, jp.max(jp.abs(c_dis_new - c_dis)))
     f = cand_4.reshape(12)
 
-    # k = 17..41: 25 motor torque slab projections (straight-line unrolled in registers)
-    c_mot_list = [c_mot[m] for m in range(25)]
-    c_mot_new = []
-    for m_idx in range(25):
+    # Motor torque slabs, unrolled for the compiled actuator count.
+    def slab(m_idx, f, change):
         row = motor_rows_m[m_idx]
-        c_old = c_mot_list[m_idx]
+        c_old = c_mot[m_idx]
         t_m = f + c_old
         val = jp.dot(row, t_m)
         desired = jp.clip(val, motor_lo[m_idx], motor_hi[m_idx])
         cand_m = t_m + ((desired - val) * motor_inv_n2[m_idx]) * row
         c_new = t_m - cand_m
         change = jp.maximum(change, jp.max(jp.abs(c_new - c_old)))
-        c_mot_new.append(c_new)
-        f = cand_m
+        return cand_m, change, c_new
+
+    if roll_motors:
+        def motor(m_idx, state):
+            prev, ch, corrections = state
+            force, ch, c_new = slab(m_idx, prev, ch)
+            return force, ch, corrections.at[m_idx].set(c_new)
+        f, change, c_mot_new = jax.lax.fori_loop(0, motor_rows_m.shape[0], motor, (f, change, c_mot))
+    else:
+        corrections = []
+        for m_idx in range(motor_rows_m.shape[0]):
+            f, change, c_new = slab(m_idx, f, change)
+            corrections.append(c_new)
+        c_mot_new = jp.stack(corrections, axis=0)
 
     admitted, _, _ = _assess_one_fp64(
         f,
@@ -248,7 +260,7 @@ def _sweep_one_fp64(
         jp.stack(c_feet_new, axis=0),
         c_hand_new,
         c_dis_new,
-        jp.stack(c_mot_new, axis=0),
+        c_mot_new,
         done,
     )
 
@@ -269,6 +281,7 @@ def allocate_batch_fast(
     max_iterations: int = 2000,
     unroll_block: int = 4,
     disabled_valid: bool = True,
+    roll_motors: bool = False,
 ):
     """Batched FP64 Dykstra allocator across leading dimension B via vmap + straight-line sweeps."""
     with enable_x64():
@@ -332,7 +345,7 @@ def allocate_batch_fast(
         c_feet0 = jp.zeros((batch_size, 5, 2, 3), jp.float64)
         c_hand0 = jp.zeros((batch_size, 2, 3), jp.float64)
         c_dis0 = jp.zeros((batch_size, 4, 3), jp.float64)
-        c_mot0 = jp.zeros((batch_size, 25, 12), jp.float64)
+        c_mot0 = jp.zeros_like(motor_rows)
         iters0 = jp.zeros((batch_size,), jp.int32)
 
         def cond(carry):
@@ -343,7 +356,8 @@ def allocate_batch_fast(
             iters, f, c_aff, c_feet, c_hand, c_dis, c_mot, done = carry
             for _ in range(unroll_block):
                 lane_active = (iters < max_iterations) & ~done
-                f_n, ca_n, cf_n, ch_n, cd_n, cm_n, sweep_done = jax.vmap(_sweep_one_fp64)(
+                f_n, ca_n, cf_n, ch_n, cd_n, cm_n, sweep_done = jax.vmap(
+                    lambda *args: _sweep_one_fp64(*args, roll_motors=roll_motors))(
                     f,
                     c_aff,
                     c_feet,

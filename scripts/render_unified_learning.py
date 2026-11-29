@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Render measured unified-learning endpoint states without replaying physics.
+
+    uv run --no-project --with 'mujoco>=3.2,<4' --with pillow python -B \
+        scripts/render_unified_learning.py --source RUN --output DISPLAY_DIR
+
+Requires the system OSMesa library. Action and metrics are not used to drive
+the display; the pose, clock, equality data and flags come from the same row.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+VIEWS = (("Behind climber", 90., -5.), ("Rear oblique", 145., -15.), ("Side", 5., -10.))
+WIDTH, HEIGHT = 400, 300
+ANCHOR_COLORS = ((.18, .92, 1., 1.), (1., .50, .20, 1.))
+
+
+def _load_trace(np, model, path):
+    with np.load(path, allow_pickle=False) as archive:
+        names = ("qpos", "time", "anchors", "eq_active")
+        missing = [name for name in names if name not in archive.files]
+        if missing:
+            raise ValueError(f"{path}: missing {', '.join(missing)}")
+        qpos, times, anchors, active = (archive[name] for name in names)
+
+    count = times.size
+    if count == 0:
+        raise ValueError(f"{path}: no recorded endpoints")
+    for name, array, shape in (
+        ("qpos", qpos, (count, model.nq)), ("time", times, (count,)),
+        ("anchors", anchors, (count, model.neq, 11)),
+        ("eq_active", active, (count, model.neq)),
+    ):
+        kinds = "bfiu" if name == "eq_active" else "fiu"
+        if array.shape != shape or array.dtype.kind not in kinds or not np.isfinite(array).all():
+            raise ValueError(f"{path}: {name} must contain finite values with shape {shape}")
+    if not ((active == 0) | (active == 1)).all():
+        raise ValueError(f"{path}: eq_active must contain only 0/1 flags")
+    return qpos, times, anchors, active
+
+
+def _connect_points(mj, model, data):
+    for eq in data.eq_active.nonzero()[0]:
+        if model.eq_type[eq] != mj.mjtEq.mjEQ_CONNECT:
+            continue
+        one, two = model.eq_obj1id[eq], model.eq_obj2id[eq]
+        if model.eq_objtype[eq] == mj.mjtObj.mjOBJ_SITE:
+            yield data.site_xpos[one], data.site_xpos[two]
+        else:
+            local = model.eq_data[eq]
+            yield (data.xpos[one] + data.xmat[one].reshape(3, 3) @ local[:3],
+                   data.xpos[two] + data.xmat[two].reshape(3, 3) @ local[3:6])
+
+
+def _draw_connects(mj, np, scene, pairs):
+    # The connector shows the residual. Neither point is averaged or snapped.
+    identity = np.eye(3).ravel()
+    for one, two in pairs:
+        if np.linalg.norm(two - one) > 1e-9:
+            geom = scene.geoms[scene.ngeom]
+            shape = mj.mjtGeom.mjGEOM_CAPSULE
+            mj.mjv_initGeom(geom, shape, [0.] * 3, one, identity, [.94, .92, .78, 1.])
+            mj.mjv_connector(geom, shape, .0025, one, two)
+            scene.ngeom += 1
+        for point, color in zip((one, two), ANCHOR_COLORS):
+            mj.mjv_initGeom(scene.geoms[scene.ngeom], mj.mjtGeom.mjGEOM_SPHERE,
+                            [.009] * 3, point, identity, color)
+            scene.ngeom += 1
+
+
+def render_run(source: str | Path, output: str | Path) -> Path:
+    """Write contact-sheet.png in output (or at an explicit PNG path)."""
+    source, output = Path(source).resolve(), Path(output).absolute()
+    sheet_path = output if output.suffix.lower() == ".png" and not output.is_dir() else output / "contact-sheet.png"
+    if sheet_path.exists() or sheet_path.is_symlink():
+        raise FileExistsError(sheet_path)
+
+    # A CLI may already have imported MuJoCo with a different GL backend.
+    backend = {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"}
+    loaded_mj = sys.modules.get("mujoco")
+    loaded_gl = sys.modules.get("OpenGL.platform")
+    mj_backend = getattr(getattr(loaded_mj, "GLContext", None), "__module__", None)
+    gl_backend = type(getattr(loaded_gl, "PLATFORM", None)).__module__
+    if ((loaded_mj is not None and mj_backend != "mujoco.osmesa")
+            or (loaded_gl is not None and gl_backend != "OpenGL.platform.osmesa")):
+        subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--source", str(source),
+                        "--output", str(sheet_path)], env={**os.environ, **backend},
+                       stdout=subprocess.DEVNULL, check=True)
+        return sheet_path
+
+    os.environ.update(backend)
+    import mujoco as mj
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    model = mj.MjModel.from_xml_path(str(source / "model.xml"))
+    qpos, times, anchors, active = _load_trace(np, model, source / "unified-trace.npz")
+    data = mj.MjData(model)
+    indices = np.linspace(0, len(times) - 1, min(6, len(times)), dtype=int)
+
+    def set_endpoint(i):
+        data.qpos[:] = qpos[i]
+        data.time = float(times[i])
+        model.eq_data[:] = anchors[i]
+        data.eq_active[:] = active[i]
+        mj.mj_kinematics(model, data)
+        mj.mj_camlight(model, data)
+
+    # Keep one camera framing across rows, including a displaced final pose.
+    # The canonical hold geoms are named geom_<hold_id>; exclude the wall/floor.
+    moving_roots = model.body_rootid[model.jnt_bodyid]
+    framed = np.isin(model.body_rootid[model.geom_bodyid], moving_roots)
+    framed |= np.array([model.geom(g).name.startswith("geom_") for g in range(model.ngeom)], dtype=bool)
+    framed &= model.geom_rgba[:, 3] > 0
+    radii = model.geom_rbound[framed, None]
+    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    for i in indices:
+        set_endpoint(i)
+        if radii.size:
+            points = data.geom_xpos[framed]
+            lo, hi = np.minimum(lo, (points - radii).min(axis=0)), np.maximum(hi, (points + radii).max(axis=0))
+        for one, two in _connect_points(mj, model, data):
+            lo, hi = np.minimum(lo, np.minimum(one, two) - .009), np.maximum(hi, np.maximum(one, two) + .009)
+
+    camera = mj.MjvCamera()
+    if np.isfinite(lo).all():
+        camera.lookat[:] = (lo + hi) / 2
+        radius = np.linalg.norm(hi - lo) / 2
+        camera.distance = max(2.7, 1.1 * radius / np.sin(np.deg2rad(model.vis.global_.fovy / 2)))
+    else:
+        mj.mjv_defaultFreeCamera(model, camera)
+    options = mj.MjvOption()
+    options.sitegroup[:] = 0
+    model.vis.global_.offwidth, model.vis.global_.offheight = WIDTH, HEIGHT
+
+    header, caption = 47, 25
+    sheet = Image.new("RGB", (WIDTH * len(VIEWS), header + len(indices) * (HEIGHT + caption)), (23, 27, 34))
+    draw = ImageDraw.Draw(sheet)
+    ink = (238, 242, 245)
+    draw.text((10, 4), "Saved endpoints | active connect anchors: cyan = object 1, orange = object 2",
+              fill=ink)
+    for col, (view, _, _) in enumerate(VIEWS):
+        draw.text((col * WIDTH + 10, 26), view, fill=ink)
+
+    with mj.Renderer(model, height=HEIGHT, width=WIDTH, max_geom=max(1000, model.ngeom + 3 * model.neq + 64)) as renderer:
+        for row, i in enumerate(indices):
+            set_endpoint(i)
+            pairs = tuple(_connect_points(mj, model, data))
+            y = header + row * (HEIGHT + caption)
+            label = f"Endpoint {i} / {len(times) - 1} | t={times[i]:.9g} s | active equality flags={data.eq_active.sum()}"
+            if pairs:
+                gap = max(np.linalg.norm(two - one) for one, two in pairs)
+                label += f" | max connect gap={1000 * gap:.4g} mm"
+            draw.text((10, y + 4), label, fill=ink)
+            for col, (_, camera.azimuth, camera.elevation) in enumerate(VIEWS):
+                renderer.update_scene(data, camera=camera, scene_option=options)
+                _draw_connects(mj, np, renderer.scene, pairs)
+                sheet.paste(Image.fromarray(renderer.render()), (col * WIDTH, y + caption))
+
+    sheet_path.parent.mkdir(parents=True, exist_ok=True)
+    with sheet_path.open("xb") as stream:
+        sheet.save(stream, format="PNG", optimize=True)
+    return sheet_path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    print(render_run(args.source, args.output))
+
+
+if __name__ == "__main__":
+    main()

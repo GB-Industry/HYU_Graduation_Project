@@ -38,6 +38,11 @@ REACH20_00_SHA = "c8460a1de900a771688d3240330b2d22369aec1299d251e2861c46fe3e7a59
 NN32_CKPT = "outputs/macro2-research-mode-v2/9b0307fc56c54b3aafb95a1c0d154d72/checkpoint-0000000032"
 NN32_SHA = "86b9d99a35c39a56b2690fc20d380487b311e7b1ae144407e248a2deceaa97df"
 
+UNIFIED_TRAIN_LAYOUTS = ("compact_anchor", "wide")
+UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, "asymmetric_high_step")
+UNIFIED_LIMBS = ("LEFT_HAND", "RIGHT_HAND")
+UNIFIED_TRACE = "unified-trace.npz"
+
 
 @dataclass(frozen=True)
 class PresetSpec:
@@ -152,6 +157,32 @@ PRESETS = {
     ),
 }
 
+for _name, _variant in (
+    ("unified_attach_a_v1", "track-a-v1"),
+    ("unified_attach_b_v1", "body-v1"),
+    ("unified_attach_c_v1", "directional-v1"),
+):
+    PRESETS[_name] = PresetSpec(
+        name=_name,
+        description=f"Experimental unified attachment PPO from scratch ({_variant}, nworld=12, H=16).",
+        worker=dict(
+            operation="train",
+            task="attachment",
+            unified_variant=_variant,
+            unified_layout="compact_anchor",
+            limb="LEFT_HAND",
+            seed=0,
+            nworld=12,
+            updates=4,
+            rollout_horizon=16,
+            checkpoint_every=2,
+            rollout_backend="optimized",
+            save_all_traces=False,
+            save_trace_labels=[],
+            evaluation_profiles=[],
+        ),
+    )
+
 
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
@@ -187,10 +218,32 @@ def _worker_env(run_root: Path) -> dict[str, str]:
     )
 
 
+def _unified_task_config(args, source: dict) -> dict:
+    limb = getattr(args, "limb", None)
+    if not source.get("unified_variant"):
+        if args.unified_layout is not None or limb is not None:
+            raise ValueError("--unified-layout and --limb require a unified attachment run")
+        return {}
+    if args.bank is not None:
+        raise ValueError("--bank is not supported for unified attachment")
+    if args.rollout_backend == "reference":
+        raise ValueError("Unified attachment requires the optimized rollout backend")
+    return dict(
+        task=source["task"],
+        unified_variant=source["unified_variant"],
+        unified_layout=args.unified_layout or source["unified_layout"],
+        limb=limb or source["limb"],
+    )
+
+
 def build_worker_config(args) -> dict:
     spec = PRESETS[args.preset]
     cfg = json.loads(json.dumps(spec.worker))
-    cfg["bank"] = str(_resolve_repo_path(args.bank or cfg["bank"], BANKS))
+    unified = _unified_task_config(args, cfg)
+    if unified:
+        cfg.update(unified)
+    else:
+        cfg["bank"] = str(_resolve_repo_path(args.bank or cfg["bank"], BANKS))
     if cfg.get("checkpoint"):
         cfg["checkpoint"] = str(_resolve_repo_path(cfg["checkpoint"]))
     if args.resume:
@@ -479,7 +532,6 @@ def cmd_eval(args) -> int:
     run_root = Path(args.run_root).resolve()
     _check_packaged_run_root(run_root)
     eval_root = run_root / "evals"
-    eval_root.mkdir(parents=True, exist_ok=True)
     if args.checkpoint:
         ckpt = Path(args.checkpoint).resolve()
     else:
@@ -490,7 +542,17 @@ def cmd_eval(args) -> int:
     state_npz = ckpt / "state.npz"
     if not state_npz.is_file():
         raise FileNotFoundError(f"Checkpoint missing state.npz: {ckpt}")
-    bank_path = _resolve_repo_path(args.bank, BANKS)
+
+    meta_path = run_root / "session_meta.json"
+    source = json.loads(meta_path.read_text()).get("worker", {}) if meta_path.exists() else {}
+    run_meta = ckpt.parent / "run.json"
+    if run_meta.exists():
+        # A run root can be reused; prefer the configuration recorded with this checkpoint.
+        source = json.loads(run_meta.read_text()).get("config", source)
+    unified = _unified_task_config(args, source)
+    if unified and args.release:
+        raise ValueError("--release is not supported for unified attachment")
+
     profiles = [
         {"label": f"{args.mode}-{seed}", "mode": args.mode, "seed": int(seed)}
         for seed in args.seeds
@@ -499,23 +561,29 @@ def cmd_eval(args) -> int:
     ]
     cfg = dict(
         operation="evaluate",
-        reach=not args.release,
         seed=0,
-        nworld=int(args.worlds),
         rollout_backend=args.rollout_backend,
-        bank=str(bank_path),
         checkpoint=str(ckpt),
         checkpoint_state_sha256=_sha256(state_npz),
         profiles=profiles,
         save_all_traces=bool(args.save_traces),
-        save_trace_labels=[] if args.save_traces else [],
+        save_trace_labels=[],
     )
+    if unified:
+        cfg.update(unified, seed=source["seed"], nworld=source["nworld"] if args.worlds is None else args.worlds)
+    else:
+        cfg.update(reach=not args.release, nworld=6 if args.worlds is None else args.worlds,
+                   bank=str(_resolve_repo_path(args.bank if args.bank is not None else "anchor", BANKS)))
+    eval_root.mkdir(parents=True, exist_ok=True)
     receipt = _execute_runner_job(eval_root, cfg, float(args.runtime_s))
     out = dict(receipt=receipt)
     if receipt["status"] == "succeeded":
         rdir = Path(receipt["run_dir"])
         out["result"] = json.loads((rdir / "result.json").read_text())
-        out["traces"] = [str(p) for p in sorted(rdir.glob("*-traces.npz"))]
+        traces = list(rdir.glob("*-traces.npz"))
+        if unified and (rdir / UNIFIED_TRACE).is_file():
+            traces.append(rdir / UNIFIED_TRACE)
+        out["traces"] = [str(p) for p in sorted(traces)]
     print(json.dumps(out, indent=2))
     return 0 if receipt["status"] == "succeeded" else 1
 
@@ -532,6 +600,24 @@ def _find_render_python() -> str:
 
 
 def cmd_render(args) -> int:
+    if args.unified:
+        if not args.run_root or args.trace or args.model_xml:
+            raise ValueError("Unified rendering takes --run-root, not --trace or --model-xml")
+        run_root = args.run_root.resolve()
+        source = run_root
+        if not (source / UNIFIED_TRACE).is_file():
+            trace = max((p for p in run_root.rglob(UNIFIED_TRACE) if p.is_file()),
+                        key=lambda p: p.stat().st_mtime, default=None)
+            if trace is None:
+                raise FileNotFoundError(f"No {UNIFIED_TRACE} found under {run_root}")
+            source = trace.parent
+        output = args.output.resolve() if args.output else source / "renders" / "unified"
+        from scripts.render_unified_learning import render_run
+
+        sheet = render_run(source, output)
+        print(json.dumps(dict(source=str(source), contact_sheet=str(sheet)), indent=2))
+        return 0
+
     if args.trace:
         trace_path = Path(args.trace).resolve()
     else:
@@ -586,6 +672,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--run-root", type=Path, default=ROOT / "outputs/track-a-runs/default")
     p_start.add_argument("--bank", type=str)
     p_start.add_argument("--resume", type=Path)
+    p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS, help="Layout for a unified attachment preset.")
+    p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
     p_start.add_argument("--transitions", type=int)
     p_start.add_argument("--updates", type=int)
@@ -615,8 +703,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev = sub.add_parser("eval", help="Evaluate latest or explicit checkpoint (optionally saving traces).")
     p_ev.add_argument("--run-root", type=Path, default=ROOT / "outputs/track-a-runs/default")
     p_ev.add_argument("--checkpoint", type=Path)
-    p_ev.add_argument("--bank", type=str, default="anchor")
-    p_ev.add_argument("--worlds", type=int, default=6)
+    p_ev.add_argument("--bank", type=str, help="Legacy bank path or alias (default: anchor).")
+    p_ev.add_argument("--worlds", type=int, help="World count (default: 6 for legacy, training world count for unified).")
+    p_ev.add_argument("--unified-layout", choices=UNIFIED_EVAL_LAYOUTS, help="Override the recorded unified attachment layout.")
     p_ev.add_argument("--mode", choices=("gaussian", "mean", "random", "hybrid", "hybrid_mean", "zero", "positive"), default="gaussian")
     p_ev.add_argument("--seeds", type=int, nargs="+", default=[9929])
     p_ev.add_argument("--release", action="store_true")
@@ -626,6 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.set_defaults(func=cmd_eval)
 
     p_ren = sub.add_parser("render", help="Render 3-view MP4s and contact-sheet PNG from evaluation traces.")
+    p_ren.add_argument("--unified", action="store_true", help="Render a unified contact sheet from --run-root.")
     p_ren.add_argument("--trace", type=Path)
     p_ren.add_argument("--run-root", type=Path)
     p_ren.add_argument("--model-xml", type=Path)

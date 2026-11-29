@@ -56,6 +56,10 @@ def task(operation="release", limb="LEFT_HAND"):
 
 
 def run(c, output):
+    if "unified_variant" in c:
+        from scripts.unified_learning_worker import run as run_unified
+        return run_unified(c, output)
+
     os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
     import jax
     jax.config.update("jax_default_matmul_precision", os.environ["JAX_DEFAULT_MATMUL_PRECISION"])
