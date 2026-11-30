@@ -71,6 +71,58 @@ class TrainTrackACliTests(unittest.TestCase):
                                  (12, 16, 4, 2))
                 self.assertTrue({"bank", "checkpoint", "checkpoint_state_sha256"}.isdisjoint(cfg))
                 self.assertNotIn("progressive_reach", cfg)
+                self.assertNotIn("whole_body", cfg)
+
+    def test_stance_presets_and_training_partition(self):
+        parser = cli.build_parser()
+        for suffix, variant in (("b", "body-v1"), ("c", "directional-v1")):
+            with self.subTest(variant=variant):
+                start = ["start", "--preset", f"unified_stance_{suffix}_v1"]
+                cfg = cli.build_worker_config(parser.parse_args(start))
+                self.assertEqual(cfg["unified_variant"], variant)
+                self.assertEqual(cfg["whole_body"], dict(task="shift", side="right", controller="residual"))
+                self.assertTrue({"limb", "checkpoint", "progressive_reach"}.isdisjoint(cfg))
+                custom = cli.build_worker_config(parser.parse_args(start + [
+                    "--unified-layout", "wide", "--stance-task", "edge", "--stance-side", "left",
+                    "--stance-controller", "locked", "--stance-schedule", "coherent",
+                ]))
+                self.assertEqual(custom["unified_layout"], "wide")
+                self.assertEqual(custom["whole_body"], dict(task="edge", side="left", controller="locked", schedule="coherent"))
+                with patch("sys.stderr"), self.assertRaises(SystemExit):
+                    parser.parse_args(start + ["--unified-layout", "slab"])
+
+        with self.assertRaisesRegex(ValueError, "require a unified_stance"):
+            cli.build_worker_config(parser.parse_args(["start", "--stance-side", "left"]))
+
+    def test_stance_checkpoint_metadata_and_witness_on_dev_layouts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            ckpt = Path(tmp)
+            (ckpt / "state.npz").write_bytes(b"stance")
+            condition = dict(task="unload", side="left", controller="residual")
+            worker = dict(variant="body-v1", layout="wide", whole_body=condition, seed=9, nworld=4)
+            (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+            parser = cli.build_parser()
+            cfg = cli.build_worker_config(parser.parse_args([
+                "start", "--preset", "unified_stance_b_v1", "--resume", tmp,
+            ]))
+            self.assertEqual((cfg["unified_layout"], cfg["whole_body"], cfg["seed"], cfg["nworld"]),
+                             ("wide", condition, 9, 4))
+
+            for mode, layout in (("positive", "slab"), ("neutral", "overhang")):
+                command = ["eval", "--run-root", tmp, "--checkpoint", tmp, "--mode", mode,
+                           "--unified-layout", layout]
+                self.assertEqual(cli.main(command), 1)
+                evaluated = dispatch.call_args.args[1]
+                self.assertEqual(evaluated["whole_body"], condition)
+                self.assertEqual(evaluated["unified_layout"], layout)
+                self.assertEqual(evaluated["profiles"], [dict(label=mode, mode=mode)])
+            with self.assertRaisesRegex(ValueError, "attachment partition"):
+                cli.main(["eval", "--run-root", tmp, "--initial-policy", "--preset", "unified_attach_b_v1",
+                          "--unified-layout", "slab"])
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(command[:-1] + ["cross_body"])
 
     def test_progressive_reach_presets_and_geometry_flags(self):
         parser = cli.build_parser()

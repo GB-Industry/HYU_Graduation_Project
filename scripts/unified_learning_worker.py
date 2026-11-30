@@ -1,4 +1,4 @@
-"""One unified contact variant per local GPU job, with no demonstrations.
+"""One unified attachment or stance condition per local GPU job, with no demonstrations.
 
 Frozen jobs run the policy mean and may add seeded Gaussian and matched-std
 random passes. Checkpoints resume on fresh admitted physics state.
@@ -42,13 +42,14 @@ _EARLY_DECISIONS = (1, 2, 4)
 _SATURATION_THRESHOLD = .95
 _FAILURE_OVERFLOW = 32
 _EVAL_MODES = ("mean", "gaussian", "random")
+_WITNESS_MODES = ("positive", "neutral")
 
 
 def _profiles(c):
     profiles = c.get("profiles", [])
     if not isinstance(profiles, list):
         raise ValueError("profiles must be a list of frozen evaluation profiles")
-    means, samples = [], []
+    means, others = [], []
     for profile in profiles:
         if not isinstance(profile, dict):
             raise ValueError("Each evaluation profile must be an object")
@@ -59,12 +60,16 @@ def _profiles(c):
             means.append(dict(label=label, mode=mode))
         elif mode in ("gaussian", "random"):
             seed = _integer(profile.get("seed"), "sampled evaluation seed", 0, 2**32 - 1)
-            samples.append(dict(label=label, mode=mode, seed=seed))
+            others.append(dict(label=label, mode=mode, seed=seed))
+        elif "whole_body" in c and mode in _WITNESS_MODES:
+            others.append(dict(label=label, mode=mode))
         else:
             raise ValueError("Unified evaluation supports only mean, seeded gaussian and seeded random policies")
-    result = (means or [dict(label="mean", mode="mean")]) + samples
+    if not means and not any(p["mode"] in _WITNESS_MODES for p in others):
+        means = [dict(label="mean", mode="mean")]
+    result = means + others
     if len(means) > 1 or len({p["label"] for p in result}) != len(result):
-        raise ValueError("Require one mean evaluation and unique profile labels")
+        raise ValueError("Require at most one mean evaluation and unique profile labels")
     return result
 
 
@@ -73,14 +78,17 @@ def frozen_contract(saved, live):
     def policy_abi(contract):
         out = {**contract, "model_abi": dict(contract["model_abi"]),
                "environment": dict(contract["environment"]), "unified_worker": dict(contract["unified_worker"])}
+        worker_geometry = ("layout", "model_sha256")
+        if "whole_body" in out["unified_worker"]:
+            worker_geometry += ("nworld", "seed")
         for section, fields in (("model_abi", ("xml_sha256",)),
                                 ("environment", ("layout", "seed_sha256", "contact", "reach")),
-                                ("unified_worker", ("layout", "model_sha256"))):
+                                ("unified_worker", worker_geometry)):
             for field in fields:
                 out[section].pop(field, None)
         return out
     if policy_abi(saved) != policy_abi(live):
-        raise ValueError("Frozen unified evaluation requires matching body, limb, task and policy ABI")
+        raise ValueError("Frozen unified evaluation requires matching body, limb or stance condition, and policy ABI")
     return saved
 
 
@@ -91,12 +99,14 @@ def initialization_contract(saved, live):
         if not {"nq", "nv", "nu", "names"} <= model.keys():
             raise ValueError("Policy initialization requires an explicit model joint ABI")
         env = contract["environment"]
-        return (contract["action"], contract["observation"], model, contract["profile"],
-                env["variant"], env["moving"])
+        worker = contract.get("unified_worker", {})
+        condition = ((worker["variant"], worker["whole_body"]) if "whole_body" in worker
+                     else (env["variant"], env["moving"]))
+        return (contract["action"], contract["observation"], model, contract["profile"], condition)
 
     if policy_abi(saved) != policy_abi(live):
         raise ValueError("Policy initialization requires identical action, observation and model joint ABI "
-                         "for the same body and limb (stage 0 cannot initialize progressive reach)")
+                         "for the same body and limb or stance condition (stage 0 cannot initialize progressive reach)")
     return saved
 
 
@@ -127,7 +137,7 @@ def _evaluation_action(jax, jp, g, policy, obs, cfg, mode, key):
         return g.infer(policy, obs, config=cfg, key=key if mode == "gaussian" else None)
     # Match policy_action's latent Gaussian scale, draw shape and inactive mask.
     std = jp.exp(jp.clip(policy.params["log_std"], -7., .5))
-    action = jp.tanh(std * jax.random.normal(key, (obs.shape[0], g.ACTION_SIZE)))
+    action = jp.tanh(std * jax.random.normal(key, (obs.shape[0], *std.shape)))
     return action.at[:, cfg.active_actions:].set(0.)
 
 
@@ -160,10 +170,13 @@ def run(c, output):
         raise ValueError("Unified learning requires operation=train or evaluate")
     if c.get("rollout_backend", "optimized") != "optimized":
         raise ValueError("Unified learning requires the optimized rollout backend")
-    from scripts.train_track_a import UNIFIED_EVAL_LAYOUTS, UNIFIED_TRAIN_LAYOUTS
-    layouts = UNIFIED_TRAIN_LAYOUTS if operation == "train" else UNIFIED_EVAL_LAYOUTS
-    if c.get("unified_layout", "compact_anchor") not in layouts:
-        raise ValueError("Layout is outside this job's attachment partition")
+    from scripts.train_track_a import normalize_whole_body, validate_unified_layout
+    stance = "whole_body" in c
+    if stance:
+        if "progressive_reach" in c:
+            raise ValueError("whole_body and progressive_reach are mutually exclusive")
+        c = dict(c, whole_body=normalize_whole_body(c["whole_body"]))
+    validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, whole_body=stance)
     checkpoint, pin, checkpoint_mode = _policy_source(c, operation)
     profiles = _profiles(c) if operation == "evaluate" else []
     nworld = _integer(c.get("nworld", 6), "nworld", 1, 4096)
@@ -195,7 +208,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     from boulder_v1.unified_body import Variant
     from boulder_v1.unified_contact import build_contact_model
     from boulder_v1.unified_layouts import make_unified_layout
-    from boulder_v1.unified_learning_env import UnifiedLearningEnv
+    from scripts.train_track_a import WHOLE_BODY_TASK
 
     jax.config.update("jax_default_matmul_precision", precision)
     started = time.monotonic()
@@ -218,22 +231,37 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     log("gpu_initialized", devices=[str(d) for d in jax.devices()])
     variant = Variant(c["unified_variant"])
     layout = make_unified_layout(c.get("unified_layout", "compact_anchor"))
-    limb = Limb(c.get("limb", "LEFT_HAND"))
+    stance = c.get("whole_body")
     reach = None
-    if "progressive_reach" in c:
-        from boulder_v1.progressive_curriculum import ReachConfig
-        reach = ReachConfig.parse(c["progressive_reach"], variant=variant.value, layout=layout.name, moving=limb.value)
-    curriculum = {"progressive_reach": reach.as_dict()} if reach is not None else {}
-    cm = build_contact_model(layout, variant)
-    moving = tuple(Limb).index(limb)
-    env = (UnifiedLearningEnv(cm, nworld, moving=moving, reach=reach) if reach is not None
-           else UnifiedLearningEnv(cm, nworld, moving=moving))
+    if stance is not None:
+        from boulder_v1.whole_body_env import WholeBodyEnv
+
+        cm = build_contact_model(layout, variant)
+        env = WholeBodyEnv(cm, nworld, **stance)
+        curriculum = {"whole_body": stance}
+        condition = dict(whole_body=stance, seed=seed, nworld=nworld)
+        expected_actions = g.WHOLE_BODY_ACTION_SIZE, g.WHOLE_BODY_ACTION_SIZE
+        if env.contracts["environment"].get("task") != WHOLE_BODY_TASK:
+            raise ValueError("Invalid whole-body stance task contract")
+    else:
+        from boulder_v1.unified_learning_env import UnifiedLearningEnv
+
+        limb = Limb(c.get("limb", "LEFT_HAND"))
+        if "progressive_reach" in c:
+            from boulder_v1.progressive_curriculum import ReachConfig
+            reach = ReachConfig.parse(c["progressive_reach"], variant=variant.value, layout=layout.name, moving=limb.value)
+        curriculum = {"progressive_reach": reach.as_dict()} if reach is not None else {}
+        cm = build_contact_model(layout, variant)
+        env = UnifiedLearningEnv(cm, nworld, moving=tuple(Limb).index(limb),
+                                 **({"reach": reach} if reach is not None else {}))
+        condition = dict(limb=limb.value)
+        expected_actions = g.ACTION_SIZE, 10
     physics_dt = float(cm.native.opt.timestep)
     decision_dt = float(env.decision_dt)
     horizon_steps = _integer(env.horizon_steps, "environment horizon_steps")
     observation_size = _integer(env.observation_size, "observation size")
     names = tuple(env.metric_names)
-    if (env.action_size != g.ACTION_SIZE or env.active_actions != 10
+    if ((env.action_size, env.active_actions) != expected_actions
             or env.contracts["observation"]["size"] != observation_size
             or not math.isfinite(physics_dt) or physics_dt <= 0
             or not math.isfinite(decision_dt) or decision_dt <= 0
@@ -241,7 +269,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             or len(set(names)) != len(names)):
         raise ValueError("Invalid unified learning ABI")
     decision_intervals = round(decision_dt / physics_dt)
-    identity = dict(variant=variant.value, layout=layout.name, limb=limb.value,
+    identity = dict(variant=variant.value, layout=layout.name, **condition,
                     model_sha256=cm.model_sha256, decision_dt=decision_dt, horizon_steps=horizon_steps,
                     active_actions=env.active_actions, metric_names=list(names), matmul_precision=precision)
     # Preserve the historical pre-admission contract, including the declared 0
@@ -254,14 +282,14 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             initialization_contract(saved, contracts)  # Reject cross-ABI transfer before running physics.
     preparation_at = time.monotonic()
     log("physical_preparation_started", **identity)
-    initial = env.initial()  # Runs the carrier's positive gate on the actual model.
+    initial = env.initial()  # Admit the prepared reset on the actual model.
     positive = np.asarray(env.positive_action)
-    if positive.shape != (g.ACTION_SIZE,) or not np.isfinite(positive).all() or np.any(abs(positive) > 1.):
+    if positive.shape != (env.action_size,) or not np.isfinite(positive).all() or np.any(abs(positive) > 1.):
         raise ValueError("Invalid normalized positive action from the unified carrier")
     source_cost = env.contracts.get("GPU_source_preparation_intervals")
     if source_cost is not None:
         counts["source_preparation_intervals"] = _integer(source_cost, "source preparation intervals", 0)
-    if reach is not None:
+    if reach is not None or stance is not None:
         # Admission may finalize start-bank metadata. The work performed to
         # admit it is an external cost, not part of the checkpoint condition.
         admitted = dict(env.contracts, unified_worker=identity)
@@ -291,11 +319,15 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     if not bool(finite_state(initial)) or bool(jp.any(initial.done | initial.operational_abort)):
         raise RuntimeError("Unified initial state is nonfinite, terminal, or operationally aborted")
     (output / "model.xml").write_bytes(cm.xml.encode("utf-8"))
-    preparation = dict(positive_gate="passed", positive_action=positive.tolist(),
-                       seconds=time.monotonic() - preparation_at)
-    touch_semantics = ("actual assembled palm/hold contact and non-separating relative normal velocity"
-                       if variant == Variant.DIRECTIONAL else
-                       "near-gap palm-site and collider proximity (up to 1 mm); physical touch not required")
+    preparation = dict(positive_action=positive.tolist(), seconds=time.monotonic() - preparation_at)
+    if stance is None:
+        preparation["positive_gate"] = "passed"
+        touch_semantics = ("actual assembled palm/hold contact and non-separating relative normal velocity"
+                           if variant == Variant.DIRECTIONAL else
+                           "near-gap palm-site and collider proximity (up to 1 mm); physical touch not required")
+    else:
+        preparation["initial_state_admitted"] = True
+        touch_semantics = "not applicable to whole-body stance"
     atomic_json(output / "environment.json", dict(contracts=contracts, preparation=preparation, nworld=nworld,
                                                   capture_touch_semantics=touch_semantics))
     log("physical_preparation", **preparation)
@@ -306,6 +338,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     fresh_cfg = dict(learning_rate=.0002, initial_std=.5, entropy_coefficient=.005,
                      gamma=.995, gae_lambda=.975, epochs=2, minibatches=2,
                      discount_dt=decision_dt, active_actions=env.active_actions) | overrides
+    if stance is not None:
+        fresh_cfg["action_size"] = env.action_size
     if checkpoint is not None:
         expected = contracts
         if operation == "evaluate":
@@ -316,6 +350,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         if manifest["state_sha256"] != pin:
             raise ValueError("Explicit checkpoint pin mismatch")
         if (saved_cfg.mode != "scratch" or saved_cfg.active_actions != env.active_actions
+                or restored.params["log_std"].shape != (env.action_size,)
                 or any(int(getattr(restored, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))):
             raise ValueError("Checkpoint is not unified scratch PPO")
         initial_identity.update(path=str(checkpoint.absolute()), state_sha256=pin)
@@ -343,7 +378,12 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         learner = g.init_learner(observation_size, seed=seed, config=cfg)
         if operation == "evaluate":
             initial_identity.update(mode="seeded_initial_policy", seed=seed)
-        log("learner_initialized", seed=seed, config=asdict(cfg))
+
+    config_report = asdict(cfg)
+    if stance is not None:
+        config_report["action_size"] = env.action_size
+    if checkpoint is None:
+        log("learner_initialized", seed=seed, config=config_report)
 
     def counters(policy):
         return {k: int(getattr(policy, k)) for k in ("step", "accepted", "rejected", "rollouts", "environment_transitions")}
@@ -525,12 +565,19 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         save()
 
     else:
+        modes = _EVAL_MODES + (_WITNESS_MODES if stance is not None else ())
+
         @jax.jit
         def advance(state, policy, key, mode):
             key, draw = jax.random.split(key)
             # Switch the policy action, not the physics graph, across profiles.
-            action = jax.lax.switch(mode, tuple(
-                lambda m=m: _evaluation_action(jax, jp, g, policy, state.obs, cfg, m, draw) for m in _EVAL_MODES))
+            actions = tuple(lambda m=m: _evaluation_action(jax, jp, g, policy, state.obs, cfg, m, draw)
+                            for m in _EVAL_MODES)
+            if stance is not None:
+                actions += (lambda: jp.broadcast_to(jp.asarray(positive, dtype=policy.params["log_std"].dtype),
+                                                    (nworld, env.action_size)),
+                            lambda: jp.zeros((nworld, env.action_size), dtype=policy.params["log_std"].dtype))
+            action = jax.lax.switch(mode, actions)
             after = env.step(state, jp.where(state.done[:, None], 0., action))
             saturated = ((~state.done[:, None]) & (jp.abs(action[:, :env.active_actions]) >= _SATURATION_THRESHOLD)).sum()
             return after, key, finite(action) & finite_state(after), saturated
@@ -538,7 +585,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         def frame(state):
             d = state.dynamics.data
             fields = dict(qpos=d.qpos, time=d.time, anchors=state.dynamics.anchors, eq_active=d.eq_active)
-            if hasattr(env, "target_id"):
+            if stance is not None:
+                fields.update(env.trace_fields(state))
+            elif hasattr(env, "target_id"):
                 # Unified observations contain the measured limb force vectors
                 # in world coordinates, scaled by 850 N. No render-time solves.
                 fields["force_world_N"] = 850. * state.obs[:, -24:-12].reshape(nworld, 4, 3)
@@ -552,10 +601,10 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             if stopping():
                 break
             mode = profile["mode"]
-            mode_index = _EVAL_MODES.index(mode)
+            mode_index = modes.index(mode)
             key = jax.random.PRNGKey(profile.get("seed", 0))
             state = initial
-            trace = [frame(state)] if c.get("save_all_traces") or mode == "mean" else []
+            trace = [frame(state)] if c.get("save_all_traces") or mode in ("mean", *_WITNESS_MODES) else []
             active = np.ones(nworld, dtype=bool)
             successes = np.zeros(nworld, dtype=bool)
             failures = np.zeros(nworld, dtype=np.asarray(state.failure).dtype)
@@ -573,7 +622,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                 state, key, valid, saturated = advance(state, learner, key, mode_index)
                 calls = int(active.sum())
                 counts["evaluation_interactions"] += calls
-                counts["actor_calls"] += calls
+                if mode not in _WITNESS_MODES:
+                    counts["actor_calls"] += calls
                 reward, elapsed, done, success, failure, terminal, aborts, physical, valid, saturated = jax.device_get((
                     state.reward, state.elapsed, state.done, state.success, state.failure, state.terminated,
                     state.operational_abort, state.episode_metrics, valid, saturated))
@@ -633,7 +683,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             report = dict(profile=profile, checkpoint=initial_identity, stats_adaptation=False, optimizer_updates=0,
                           complete=not bool(active.any()), summary=summary, episode_metrics=means, rows=rows,
                           completed_episode_metrics=completed_means, throughput_summary=throughput)
-            if mode != "mean":
+            if mode in ("gaussian", "random"):
                 report["latent_std"] = latent_std
             if trace:
                 world = int(np.flatnonzero(successes)[0]) if successes.any() else 0
@@ -654,7 +704,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             log("evaluation", label=profile["label"], complete=report["complete"], **summary)
         def save_trace(folder, world, trace):
             arrays = {k: np.stack([snapshot[k][world] for snapshot in trace]) for k in trace[0]}
-            if hasattr(env, "target_id"):
+            if stance is None and hasattr(env, "target_id"):
                 arrays["target_geom"] = np.asarray(cm.native.geom(int(cm.hold_geoms[env.target_id])).name)
             with (folder / "unified-trace.npz").open("xb") as stream:
                 np.savez_compressed(stream, **arrays)
@@ -677,7 +727,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     elapsed_s = time.monotonic() - started
     result = dict(complete=not interrupted, status=("interrupted_checkpointed" if final_checkpoint else "interrupted")
                   if interrupted else "completed", counts=counts, final_checkpoint=final_checkpoint,
-                  initial_checkpoint=initial_identity, rollout_backend="unified_mjx_warp", config=asdict(cfg),
+                  initial_checkpoint=initial_identity, rollout_backend="unified_mjx_warp", config=config_report,
                   contracts=contracts, capture_touch_semantics=touch_semantics,
                   elapsed_s=elapsed_s, planned_updates=planned_updates,
                   throughput_summary=dict(**_job_rates(counts, elapsed_s), **warm_rates()),

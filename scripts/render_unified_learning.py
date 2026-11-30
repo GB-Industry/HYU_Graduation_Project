@@ -128,16 +128,21 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     model = mj.MjModel.from_xml_path(str(source / "model.xml"))
     qpos, times, anchors, active = _load_trace(np, model, source / "unified-trace.npz")
     data = mj.MjData(model)
-    forces = slip = None
+    forces = slip = root = com = bands = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
         with np.load(source / "unified-trace.npz", allow_pickle=False) as trace:
             forces = trace.get("force_world_N")
             slip = trace.get("peak_support_slip_mps")
+            root = trace.get("root_displacement_m")
+            com = trace.get("com_displacement_m")
+            bands = trace.get("foot_bands_N")
             if target_geom is None and "target_geom" in trace:
                 target_geom = str(trace["target_geom"].item())
-        for name, values, shape in (("forces", forces, (len(times), 4, 3)), ("slip", slip, (len(times),))):
+        for name, values, shape in (("forces", forces, (len(times), 4, 3)), ("slip", slip, (len(times),)),
+                                    ("pelvis motion", root, (len(times), 3)), ("COM motion", com, (len(times), 3)),
+                                    ("foot bands", bands, (len(times), 2, 4))):
             if values is not None and (values.shape != shape or not np.isfinite(values).all()):
                 raise ValueError(f"Invalid recorded {name}")
         schedule = playback_indices(times, speed, fps)
@@ -216,7 +221,12 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                             f"{x:.1f}" for x in np.linalg.norm(forces[i], axis=1))
                         peak = "slip not recorded" if slip is None else f"support peak so far: {1000*slip[i]:.2f} mm/s"
                         draw.text((10, 23), f"{load} | {peak}", fill=ink)
-                        draw.text((10, 39), f"Target: {target_geom or 'not recorded'} | cyan/orange: active anchors | recorded states, held between samples", fill=ink)
+                        details = f"Target: {target_geom or 'not recorded'} | cyan/orange: active anchors | recorded states, held between samples"
+                        if root is not None and com is not None and bands is not None:
+                            edge = "/".join(f"{x:.0f}" for x in bands[i, :, [0, 2, 3]].T.ravel())
+                            details = (f"Pelvis dx {1000*root[i,0]:+.1f} mm | COM shift {1000*np.linalg.norm(com[i]):.1f} mm"
+                                       f" | Toe/inside/outside LF then RF (N): {edge} | saved endpoints")
+                        draw.text((10, 39), details, fill=ink)
                         for col, (view, _, _) in enumerate(VIEWS):
                             draw.text((col * WIDTH + 10, 56), view, fill=ink)
                         panels(renderer, image, header)

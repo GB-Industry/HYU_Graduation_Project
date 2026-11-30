@@ -24,6 +24,7 @@ os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
 import jax
 # JAX 0.8.2 discovers CUDA plugins even with JAX_PLATFORMS=cpu. Prevent
 # registration/device probes as well as selecting the CPU for all math fixtures.
+from unittest import TestCase
 from unittest.mock import patch
 from jax._src import xla_bridge
 patch.object(xla_bridge, 'discover_pjrt_plugins', return_value=None).start()
@@ -73,10 +74,10 @@ def batch_for(learner, observations=None):
 def same_tree(a,b):
     for x,y in zip(jax.tree.leaves(a),jax.tree.leaves(b),strict=True):
         np.testing.assert_array_equal(np.asarray(x),np.asarray(y))
-def demonstrations():
+def demonstrations(contracts=contracts, action_size=26):
     data=root/'demonstrations.npz'
     np.savez(data,observations=np.asarray([[0.,0.,0.],[2.,2.,2.],[100.,100.,100.]],np.float32),
-        actions=np.zeros((3,26),np.float32),episode_id=np.asarray([0,0,1],np.int32))
+        actions=np.zeros((3,action_size),np.float32),episode_id=np.asarray([0,0,1],np.int32))
     report=dict(schema='boulder_gpu_demonstration_validation_v1',accepted=True,
         data_sha256=g._sha(data),contracts=contracts,episodes={str(i):dict(physical_success=True,
         action_alignment_verified=True,no_scripted_attachments=True) for i in (0,1)})
@@ -268,8 +269,63 @@ class LearningMathTests(unittest.TestCase):
             else: raise AssertionError('Missing budget admitted')
             """)
 
+    def test_whole_body_scratch_uses_all_30_coordinates_in_rollout_and_ppo(self):
+        self.cpu("""
+            from dataclasses import replace
+            assert g.ACTION_SIZE == g.PPOConfig().action_size == g.PPOConfig().active_actions == 26
+            for kwargs in ({'action_size':30}, {'active_actions':30}, {'action_size':30.},
+                           {'action_size':27}, {'action_size':True},
+                           {'action_size':30,'active_actions':31},
+                           {'action_size':30,'active_actions':30,'mode':'bc_initialized'},
+                           {'action_size':30,'active_actions':30,'mode':'residual'}):
+                with TestCase().assertRaises(ValueError):
+                    g.PPOConfig(**kwargs)
+
+            class WholeBodyEnv(MathEnv):
+                action_size=30
+                def step(self, state, action):
+                    assert action.shape == (2,30)
+                    return super().step(state,action)._replace(reward=action[:,-1])
+
+            cfg=g.PPOConfig(action_size=30,active_actions=30,epochs=1,minibatches=1)
+            env=WholeBodyEnv(); state=env.reset(); budget=Budget()
+            learner=g.init_learner(3,config=cfg)
+            assert learner.params['actor']['w'].shape == (128,30)
+            a,latent,log_prob,_,mean,log_std=g.policy_action(learner,state.obs,key=learner.key)
+            assert a.shape == latent.shape == mean.shape == log_std.shape == (2,30)
+            assert np.all(np.asarray(a[:,26:]) != 0.)
+            np.testing.assert_allclose(log_prob,g.tanh_log_prob(latent,mean,log_std,30))
+            assert np.all(np.asarray(log_prob != g.tanh_log_prob(latent,mean,log_std,26)))
+            np.testing.assert_array_equal(g.infer(learner,state.obs,key=learner.key,config=cfg),a)
+            g.evaluate(env,state,learner,2,config=cfg)
+
+            for wrong_env, wrong_learner, wrong_cfg in ((env,learner,g.PPOConfig()),
+                    (MathEnv(),learner,cfg),(env,g.init_learner(3),cfg)):
+                with TestCase().assertRaisesRegex(ValueError,'[Aa]ction'):
+                    g.train(wrong_env,state,updates=1,horizon=2,budget=budget,
+                        learner=wrong_learner,config=wrong_cfg)
+            assert not budget.calls
+
+            _,_,rollout=g.collect_rollout(env,state,learner,2,cfg)
+            assert rollout.latent.shape == rollout.mean.shape == rollout.log_std.shape == (2,2,30)
+            np.testing.assert_allclose(rollout.reward,jp.tanh(rollout.latent[...,-1]),atol=1e-7)
+            batch=g.rollout_batch(rollout,learner.stats,cfg)
+            grad=jax.tree.map(jp.zeros_like,learner.params)
+            grad['actor']['b']=grad['actor']['b'].at[-1].set(1.)
+            rejected,proposal=g.transactional_update(learner,grad,batch,replace(cfg,learning_rate=1.))
+            assert not bool(proposal['accepted']) and float(proposal['proposal_kl']) > cfg.max_kl
+            same_tree(rejected.params,learner.params); same_tree(rejected.opt_state,learner.opt_state)
+
+            _,trained,metrics=g.train(env,state,updates=1,horizon=2,budget=budget,learner=learner,config=cfg)
+            assert len(budget.calls)==int(metrics['optimizer_accepted'])==1
+            assert trained.params['actor']['b'][-1] != learner.params['actor']['b'][-1]
+            entropy=30*(np.log(cfg.initial_std)+.5*np.log(2.*np.pi*np.e))
+            np.testing.assert_allclose(metrics['diagnostic_latent_entropy'],entropy,rtol=1e-6)
+            """)
+
     def test_checkpoint_restore_exact_optimizer_rng_stats_costs_and_inference(self):
         self.cpu("""
+            from dataclasses import asdict
             config=g.PPOConfig(learning_rate=1e-6)
             learner=g.init_learner(3,seed=71,config=config)
             learner=learner._replace(stats=g.update_stats(learner.stats,jp.arange(12,dtype=jp.float32).reshape((4,3))))
@@ -278,6 +334,8 @@ class LearningMathTests(unittest.TestCase):
             path=root/'checkpoint-1'
             manifest=g.save_checkpoint(path,learner,config=config,contracts=contracts,
                 curriculum={'stage':'stance'},external_cost_totals={'active_seconds':17,'usd':0})
+            assert 'action_size' not in manifest['config'] and manifest['config']==asdict(config)
+            assert manifest['contracts']==contracts
             restored,restored_config,receipt=g.load_checkpoint(path,expected_contracts=contracts)
             same_tree(learner,restored); assert restored_config==config
             assert receipt['curriculum']=={'stage':'stance'} and receipt['external_cost_totals']['active_seconds']==17
@@ -291,6 +349,38 @@ class LearningMathTests(unittest.TestCase):
             try: g.save_checkpoint(path,learner,config=config,contracts=contracts)
             except FileExistsError: pass
             else: raise AssertionError('Checkpoint overwritten')
+            """)
+
+    def test_whole_body_checkpoint_binds_config_contract_and_template_width(self):
+        self.cpu("""
+            cfg=g.PPOConfig(action_size=30,active_actions=30)
+            wide=contracts|{'action':{'id':'whole_body_joint_grip_support_v1','size':30}}
+            learner=g.init_learner(3,seed=19,config=cfg)
+            path=root/'checkpoint-30'
+            manifest=g.save_checkpoint(path,learner,config=cfg,contracts=wide)
+            assert manifest['config']['action_size']==30 and manifest['contracts']==wide
+            def template_factory(template,config):
+                assert config.action_size==30 and template.params['log_std'].shape==(30,)
+                return template
+            restored,restored_cfg,receipt=g.load_checkpoint(path,expected_contracts=wide,
+                template_factory=template_factory)
+            assert restored_cfg==cfg and restored_cfg.action_size==30 and receipt==manifest
+            same_tree(restored,learner)
+            with TestCase().assertRaisesRegex(ValueError,'Learner action width'):
+                g.load_checkpoint(path,expected_contracts=wide,template_factory=lambda *_:g.init_learner(3))
+            with TestCase().assertRaisesRegex(ValueError,'mismatch'):
+                g.load_checkpoint(path,expected_contracts=contracts)
+            with TestCase().assertRaisesRegex(ValueError,'explicit .*contracts'):
+                g.save_checkpoint(root/'bad-contract',learner,config=cfg,contracts=contracts)
+            with TestCase().assertRaisesRegex(ValueError,'Learner action width'):
+                g.save_checkpoint(root/'bad-learner',g.init_learner(3),config=cfg,contracts=wide)
+
+            # A historical config cannot be used to interpret an explicitly 30-wide contract.
+            manifest['config'].pop('action_size')
+            manifest['config']['active_actions']=26
+            (path/'manifest.json').write_text(json.dumps(manifest))
+            with TestCase().assertRaisesRegex(ValueError,'explicit .*contracts'):
+                g.load_checkpoint(path,expected_contracts=wide)
             """)
 
     def test_checkpoint_hash_abi_and_incomplete_commit_fail_closed(self):
@@ -358,6 +448,17 @@ class LearningMathTests(unittest.TestCase):
             except ValueError: pass
             else: raise AssertionError('BC exporter identity missing')
             assert len(budget.calls)==1
+            """)
+
+    def test_demonstration_exporter_remains_26_wide(self):
+        self.cpu("""
+            wide=contracts|{'action':{'id':'whole_body_joint_grip_support_v1','size':30}}
+            path,_,_,_=demonstrations(wide,30)
+            with TestCase().assertRaisesRegex(ValueError,'explicit .*contracts'):
+                g.load_demonstrations(path,expected_contracts=wide)
+            path,_,_,_=demonstrations(action_size=30)
+            with TestCase().assertRaisesRegex(ValueError,'misaligned demonstration arrays'):
+                g.load_demonstrations(path,expected_contracts=contracts)
             """)
 
 

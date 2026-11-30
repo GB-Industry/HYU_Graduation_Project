@@ -41,6 +41,11 @@ NN32_SHA = "86b9d99a35c39a56b2690fc20d380487b311e7b1ae144407e248a2deceaa97df"
 
 UNIFIED_TRAIN_LAYOUTS = ("compact_anchor", "wide")
 UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, "asymmetric_high_step")
+WHOLE_BODY_DEV_LAYOUTS = ("asymmetric_high_step", "slab", "overhang")
+WHOLE_BODY_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, *WHOLE_BODY_DEV_LAYOUTS)
+WHOLE_BODY_TASK = "whole_body_stance_v1"
+WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold"), side=("right", "left"),
+                          controller=("residual", "locked"), schedule=("standard", "coherent"))
 UNIFIED_LIMBS = ("LEFT_HAND", "RIGHT_HAND")
 UNIFIED_TRACE = "unified-trace.npz"
 
@@ -194,6 +199,39 @@ for _suffix in ("a", "b", "c"):
     )
 
 
+def normalize_whole_body(raw: dict) -> dict:
+    if not isinstance(raw, dict) or raw.keys() - WHOLE_BODY_CHOICES.keys():
+        raise ValueError("whole_body contains an unknown stance setting")
+    result = {key: raw.get(key, choices[0]) for key, choices in WHOLE_BODY_CHOICES.items()
+              if key != "schedule" or key in raw}
+    for key, choices in WHOLE_BODY_CHOICES.items():
+        if key not in result:
+            continue
+        if result[key] not in choices:
+            raise ValueError(f"Invalid whole_body.{key}: {result[key]!r}; expected one of {choices}")
+    return result
+
+
+for _suffix in ("b", "c"):
+    _name = f"unified_stance_{_suffix}_v1"
+    _stance = dict(PRESETS[f"unified_attach_{_suffix}_v1"].worker, task=WHOLE_BODY_TASK, initial_std=.18,
+                   whole_body=normalize_whole_body({}))
+    _stance.pop("limb")
+    PRESETS[_name] = PresetSpec(
+        name=_name,
+        description=f"Opt-in whole-body stance PPO from scratch ({_stance['unified_variant']}).",
+        worker=_stance,
+    )
+
+
+def validate_unified_layout(layout: str, operation: str, *, whole_body: bool) -> None:
+    layouts = UNIFIED_TRAIN_LAYOUTS if operation == "train" else (
+        WHOLE_BODY_EVAL_LAYOUTS if whole_body else UNIFIED_EVAL_LAYOUTS)
+    if layout not in layouts:
+        partition = "whole-body stance" if whole_body else "attachment"
+        raise ValueError(f"Layout {layout!r} is outside this job's {partition} partition: {layouts}")
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -230,20 +268,30 @@ def _worker_env(run_root: Path) -> dict[str, str]:
 
 def _unified_task_config(args, source: dict) -> dict:
     limb = getattr(args, "limb", None)
+    stance = "whole_body" in source
+    stance_overrides = {key: value for key in WHOLE_BODY_CHOICES
+                        if (value := getattr(args, f"stance_{key}", None)) is not None}
+    if stance_overrides and not stance:
+        raise ValueError("--stance-* options require a unified_stance preset or checkpoint")
     if not source.get("unified_variant"):
         if args.unified_layout is not None or limb is not None:
-            raise ValueError("--unified-layout and --limb require a unified attachment run")
+            raise ValueError("--unified-layout and --limb require a unified run")
         return {}
     if args.bank is not None:
-        raise ValueError("--bank is not supported for unified attachment")
+        raise ValueError("--bank is not supported for unified runs")
     if args.rollout_backend == "reference":
-        raise ValueError("Unified attachment requires the optimized rollout backend")
-    return dict(
-        task=source["task"],
-        unified_variant=source["unified_variant"],
-        unified_layout=args.unified_layout or source["unified_layout"],
-        limb=limb or source["limb"],
-    )
+        raise ValueError("Unified runs require the optimized rollout backend")
+    layout = args.unified_layout or source["unified_layout"]
+    validate_unified_layout(layout, "train" if args.command == "start" else "evaluate", whole_body=stance)
+    cfg = dict(task=WHOLE_BODY_TASK if stance else source["task"],
+               unified_variant=source["unified_variant"], unified_layout=layout)
+    if stance:
+        if limb is not None:
+            raise ValueError("--limb is not supported for whole-body stance; use --stance-side")
+        cfg["whole_body"] = normalize_whole_body(source["whole_body"]) | stance_overrides
+    else:
+        cfg["limb"] = limb or source["limb"]
+    return cfg
 
 
 def _recorded_config(path: Path, key: str) -> dict:
@@ -251,17 +299,25 @@ def _recorded_config(path: Path, key: str) -> dict:
 
 
 def _checkpoint_source(ckpt: Path, fallback: dict) -> dict:
-    source = _recorded_config(ckpt.parent / "run.json", "config")
+    recorded_run = _recorded_config(ckpt.parent / "run.json", "config")
+    source = recorded_run or fallback.copy()
     manifest_path = ckpt / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
-    if not source:
-        source = fallback.copy()
-        worker = manifest.get("contracts", {}).get("unified_worker")
-        if worker:
-            # A copied checkpoint may no longer have its original Runner metadata.
-            source.update(task="attachment", unified_variant=worker["variant"],
-                          unified_layout=worker["layout"], limb=worker["limb"])
-            source.pop("progressive_reach", None)
+    worker = manifest.get("contracts", {}).get("unified_worker")
+    if worker and "whole_body" in worker:
+        # Use the admitted condition even when the checkpoint was copied or the run root reused.
+        source.update(task=WHOLE_BODY_TASK, unified_variant=worker["variant"], unified_layout=worker["layout"],
+                      whole_body=worker["whole_body"])
+        for key in ("seed", "nworld"):
+            if key in worker:
+                source[key] = worker[key]
+        source.pop("limb", None)
+        source.pop("progressive_reach", None)
+    elif worker and not recorded_run:
+        source.update(task="attachment", unified_variant=worker["variant"],
+                      unified_layout=worker["layout"], limb=worker["limb"])
+        source.pop("whole_body", None)
+        source.pop("progressive_reach", None)
     curriculum = manifest.get("curriculum")
     if isinstance(curriculum, dict) and "progressive_reach" in curriculum:
         recorded = source.get("progressive_reach", {})
@@ -311,6 +367,12 @@ def build_worker_config(args) -> dict:
         cfg.update(_checkpoint_pin(ckpt))
         if args.resume and cfg.get("unified_variant"):
             saved = _checkpoint_source(ckpt, source)
+            if "whole_body" in source or "whole_body" in saved:
+                if ("whole_body" not in source or "whole_body" not in saved
+                        or saved.get("unified_variant", source["unified_variant"]) != source["unified_variant"]):
+                    raise ValueError("Use the matching unified_stance preset to resume a whole-body checkpoint")
+                source["whole_body"] = saved["whole_body"]
+                cfg["nworld"] = saved.get("nworld", cfg["nworld"])
             for key in ("unified_layout", "limb", "seed"):
                 if key in saved:
                     source[key] = saved[key]
@@ -639,12 +701,14 @@ def cmd_eval(args) -> int:
         source = _checkpoint_source(ckpt, _recorded_config(run_root / "session_meta.json", "worker"))
     unified = _unified_task_config(args, source)
     if unified and args.release:
-        raise ValueError("--release is not supported for unified attachment")
+        raise ValueError("--release is not supported for unified runs")
+    if args.mode == "neutral" and "whole_body" not in unified:
+        raise ValueError("Neutral witness playback requires a unified_stance preset or checkpoint")
 
     profiles = [
         {"label": f"{args.mode}-{seed}", "mode": args.mode, "seed": int(seed)}
         for seed in args.seeds
-    ] if args.mode not in ("mean", "hybrid_mean", "zero", "positive") else [
+    ] if args.mode not in ("mean", "hybrid_mean", "zero", "positive", "neutral") else [
         {"label": args.mode, "mode": args.mode}
     ]
     labels = {profile["label"] for profile in profiles}
@@ -782,6 +846,12 @@ def _add_progressive_reach_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--promotion-report", type=Path, help="Path to an external stage-promotion report.")
 
 
+def _add_whole_body_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("whole-body stance (unified_stance presets)")
+    for key, choices in WHOLE_BODY_CHOICES.items():
+        group.add_argument(f"--stance-{key}", choices=choices)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -796,7 +866,7 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint = p_start.add_mutually_exclusive_group()
     checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
     checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
-    p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS, help="Layout for a unified attachment preset.")
+    p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS, help="Training layout for a unified preset.")
     p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
     p_start.add_argument("--transitions", type=int)
@@ -809,6 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--tmux", action="store_true")
     p_start.add_argument("--session-name", type=str)
     _add_progressive_reach_args(p_start)
+    _add_whole_body_args(p_start)
     p_start.set_defaults(func=cmd_start)
 
     p_exec = sub.add_parser("_exec", help=argparse.SUPPRESS)
@@ -836,8 +907,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--seed", type=int, help="Override the policy initialization seed with --initial-policy.")
     p_ev.add_argument("--bank", type=str, help="Legacy bank path or alias (default: anchor).")
     p_ev.add_argument("--worlds", type=int, help="World count (default: 6 for legacy, training world count for unified).")
-    p_ev.add_argument("--unified-layout", choices=UNIFIED_EVAL_LAYOUTS, help="Override the recorded unified attachment layout.")
-    p_ev.add_argument("--mode", choices=("gaussian", "mean", "random", "hybrid", "hybrid_mean", "zero", "positive"), default="gaussian")
+    p_ev.add_argument("--unified-layout", choices=WHOLE_BODY_EVAL_LAYOUTS,
+                      help="Override the recorded layout; slab and overhang are stance-only development layouts.")
+    p_ev.add_argument("--mode", choices=("gaussian", "mean", "random", "hybrid", "hybrid_mean", "zero", "positive", "neutral"),
+                      default="gaussian")
     p_ev.add_argument("--seeds", type=int, nargs="+", default=[9929])
     p_ev.add_argument("--random-seed", type=int, action="append", default=[],
                       help="Add a seeded zero-mean random baseline with matched policy std; repeat to add more.")
@@ -846,6 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--save-traces", action="store_true")
     p_ev.add_argument("--runtime-s", type=float, default=900.0)
     _add_progressive_reach_args(p_ev)
+    _add_whole_body_args(p_ev)
     p_ev.set_defaults(func=cmd_eval)
 
     p_ren = sub.add_parser("render", help="Render 3-view MP4s and contact-sheet PNG from evaluation traces.")

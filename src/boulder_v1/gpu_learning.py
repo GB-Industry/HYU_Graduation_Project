@@ -3,7 +3,7 @@
 Dispatch and financial authorization belong to the grant-bound supervisor.
 smoke_update is for an already proven local smoke worker.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 import hashlib
 import json
 import math
@@ -18,6 +18,7 @@ import numpy as np
 import optax
 
 ACTION_SIZE = 26
+WHOLE_BODY_ACTION_SIZE = 30  # 27 joint coordinates, two grips, and support bias.
 CHECKPOINT_SCHEMA = "boulder_gpu_learner_v1"
 DEMONSTRATION_SCHEMA = "boulder_gpu_demonstrations_v1"
 MODES = ("scratch", "bc_initialized", "residual")
@@ -40,14 +41,20 @@ class PPOConfig:
     epochs: int = 4
     minibatches: int = 4
     actor_mean_bound: float = 2.  # Zero selects standard unbounded latent mean; tanh still bounds physical actions.
-    active_actions: int = 26
+    active_actions: int = ACTION_SIZE
+    # Keep legacy asdict() consumers working. Valid active_actions uniquely determines the width.
+    action_size: InitVar[int] = ACTION_SIZE
 
-    def __post_init__(self):
+    def __post_init__(self, action_size):
         if self.mode not in MODES:
             raise ValueError("Unknown learner mode")
-        if type(self.active_actions) is not int or not 1 <= self.active_actions <= ACTION_SIZE:
+        if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE):
+            raise ValueError("Unsupported learner action_size")
+        if type(self.active_actions) is not int or not 1 <= self.active_actions <= action_size:
             raise ValueError("Require a bounded number of active policy coordinates")
-        if self.active_actions != ACTION_SIZE and self.mode != "scratch":
+        if action_size == WHOLE_BODY_ACTION_SIZE and (self.mode != "scratch" or self.active_actions != action_size):
+            raise ValueError("Whole-body PPO requires scratch mode with all 30 actions active")
+        if self.active_actions != action_size and self.mode != "scratch":
             raise ValueError("Reduced action likelihoods are currently explicit scratch-policy contracts only")
         for name, value in asdict(self).items():
             if name in ("mode", "epochs", "minibatches"):
@@ -62,6 +69,7 @@ class PPOConfig:
             raise ValueError("Invalid learner settings")
         if any(type(v) is not int or v < 1 for v in (self.epochs, self.minibatches)):
             raise ValueError("Require positive integer epochs/minibatches")
+        object.__setattr__(self, "action_size", action_size)
 
 
 class ObsStats(NamedTuple):
@@ -125,8 +133,8 @@ def init_learner(observation_size, *, seed=0, config=PPOConfig()):
     def layer(key, ni, no, scale=1.):
         return dict(w=jax.random.normal(key, (ni, no)) * (scale / math.sqrt(ni)), b=jp.zeros(no))
     params = dict(hidden=[layer(keys[0], observation_size, 128), layer(keys[1], 128, 128)],
-        actor=layer(keys[2], 128, ACTION_SIZE, .01), critic=layer(keys[3], 128, 1),
-        log_std=jp.full((ACTION_SIZE,), math.log(config.initial_std)))
+        actor=layer(keys[2], 128, config.action_size, .01), critic=layer(keys[3], 128, 1),
+        log_std=jp.full((config.action_size,), math.log(config.initial_std)))
     zero = jp.asarray(0, jp.int32)
     return LearnerState(params, optimizer(config).init(params), keys[4],
         ObsStats(jp.asarray(0., jp.float32), jp.zeros(observation_size), jp.zeros(observation_size)),
@@ -159,32 +167,41 @@ def actor_critic(params, normalized_obs,mean_bound=2.):
     return mean, log_std, value
 
 
-def tanh_log_prob(latent, mean, log_std, active_actions=26):
+def _check_action_width(params, action_size):
+    actor = params["actor"]
+    if (actor["w"].shape[-1] != action_size or actor["b"].shape != (action_size,)
+            or params["log_std"].shape != (action_size,)):
+        raise ValueError("Learner action width does not match config")
+
+
+def tanh_log_prob(latent, mean, log_std, active_actions=None):
     latent,mean,log_std=(v[...,:active_actions] for v in (latent,mean,log_std))
     normal = -.5 * jp.square((latent - mean) * jp.exp(-log_std)) - log_std - .5 * math.log(2 * math.pi)
     log_jacobian = 2. * (math.log(2.) - latent - jax.nn.softplus(-2. * latent))
     return jp.sum(normal - log_jacobian, axis=-1)
 
 
-def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std, active_actions=26):
+def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std, active_actions=None):
     old_mean,old_log_std,new_mean,new_log_std=(v[...,:active_actions] for v in (old_mean,old_log_std,new_mean,new_log_std))
     return jp.sum(new_log_std - old_log_std + .5 * (
         jp.exp(2. * (old_log_std - new_log_std))
         + jp.square(old_mean - new_mean) * jp.exp(-2. * new_log_std) - 1.), axis=-1)
 
 
-def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.,active_actions=26):
+def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.,active_actions=None):
     """Deterministic without key. A residual baseline is an action, not attachments."""
     mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations),mean_bound)
     latent = mean if key is None else mean + jp.exp(log_std) * jax.random.normal(key, mean.shape)
     action = jp.tanh(latent)
-    action = action.at[...,active_actions:].set(0.)
+    if active_actions is not None:
+        action = action.at[...,active_actions:].set(0.)
     if baseline is not None:
         action = jp.clip(jp.asarray(baseline) + residual_scale * action, -1., 1.)
     return action, latent, tanh_log_prob(latent, mean, log_std,active_actions), value, mean, log_std
 
 
 def infer(learner, observations, *, config, baseline=None, key=None):
+    _check_action_width(learner.params, config.action_size)
     if (config.mode == "residual") != (baseline is not None):
         raise ValueError("Inference must match the restored residual/baseline contract")
     base_action = baseline(observations) if callable(baseline) else baseline
@@ -195,6 +212,8 @@ def infer(learner, observations, *, config, baseline=None, key=None):
 def evaluate(env,state,learner,steps,*,config=PPOConfig(),baseline=None):
     """Deterministic device evaluation; completed episodes never resurrect/reset."""
     if type(steps) is not int or steps<1: raise ValueError("Positive evaluation steps required")
+    if getattr(env, "action_size", config.action_size) != config.action_size:
+        raise ValueError("Environment action ABI mismatch")
     def interval(current,_):
         active=~current.done
         action=infer(learner,current.obs,config=config,baseline=baseline)
@@ -228,6 +247,9 @@ def gae(reward, value, next_value, duration, terminated, reset_mask, *,
 
 def collect_rollout(env, state, learner, horizon, config, baseline=None):
     """A device-only scan. elapsed must be this transition's duration, not age."""
+    _check_action_width(learner.params, config.action_size)
+    if getattr(env, "action_size", config.action_size) != config.action_size:
+        raise ValueError("Environment action ABI mismatch")
     def transition(carry, _):
         current, key = carry
         key, action_key = jax.random.split(key)
@@ -256,6 +278,7 @@ def rollout_batch(rollout, stats, config):
 
 
 def ppo_loss(params, batch, config):
+    _check_action_width(params, config.action_size)
     mean, log_std, value = actor_critic(params, batch.obs,config.actor_mean_bound)
     log_prob = tanh_log_prob(batch.latent, mean, log_std,config.active_actions)
     ratio = jp.exp(log_prob - batch.log_prob)
@@ -271,6 +294,7 @@ def ppo_loss(params, batch, config):
 
 def transactional_update(learner, gradients, full_batch, config, *, loss_finite=True):
     """One real Adam proposal. Check all rollout states before committing anything."""
+    _check_action_width(learner.params, config.action_size)
     changes, proposed_opt = optimizer(config).update(gradients, learner.opt_state, learner.params)
     proposed_params = optax.apply_updates(learner.params, changes)
     mean, log_std, value = actor_critic(proposed_params, full_batch.obs,config.actor_mean_bound)
@@ -316,7 +340,7 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
         raise ValueError("Require positive rollout/update counts")
     if not callable(getattr(budget, "charge", None)):
         raise ValueError("An independently granted optimizer budget is required before any rollout")
-    if env.action_size != ACTION_SIZE or state.obs.shape[-1] != env.observation_size:
+    if env.action_size != config.action_size or state.obs.shape[-1] != env.observation_size:
         raise ValueError("Environment observation/action ABI mismatch")
     samples = horizon * state.obs.shape[0]
     if samples % config.minibatches:
@@ -326,6 +350,7 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
     if type(bc_updates) is not int or bc_updates < 0:
         raise ValueError("Invalid explicit BC update count")
     learner = init_learner(env.observation_size, config=config) if learner is None else learner
+    _check_action_width(learner.params, config.action_size)
     initial = learner
     bc_metrics = None
     if config.mode == "bc_initialized":
@@ -396,7 +421,7 @@ def _json_bytes(value):
     return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
 
 
-def _contracts(contracts):
+def _contracts(contracts, *, action_size=ACTION_SIZE):
     required = {"model_abi", "observation", "action", "profile", "environment"}
     if (not isinstance(contracts, dict) or not required <= contracts.keys()
             or not isinstance(contracts["model_abi"], dict) or not contracts["model_abi"]
@@ -407,7 +432,7 @@ def _contracts(contracts):
             or type(contracts["observation"].get("size")) is not int or contracts["observation"]["size"] < 1
             or not isinstance(contracts["action"], dict)
             or not isinstance(contracts["action"].get("id"), str) or not contracts["action"]["id"]
-            or type(contracts["action"].get("size")) is not int or contracts["action"]["size"] != ACTION_SIZE):
+            or type(contracts["action"].get("size")) is not int or contracts["action"]["size"] != action_size):
         raise ValueError("Require explicit model/observation/action/profile/environment contracts")
     _json_bytes(contracts)
     return contracts
@@ -415,7 +440,8 @@ def _contracts(contracts):
 
 def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, external_cost_totals=None):
     """Exclusive directory; manifest is the atomic commit marker. Never pickle."""
-    contracts = _contracts(contracts)
+    contracts = _contracts(contracts, action_size=config.action_size)
+    _check_action_width(learner.params, config.action_size)
     if learner.stats.mean.shape != (contracts["observation"]["size"],):
         raise ValueError("Checkpoint observation contract mismatch")
     if config.mode == "residual" and not contracts.get("baseline"):
@@ -432,7 +458,10 @@ def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, e
     directory = Path(directory).absolute()
     if directory != directory.resolve():
         raise ValueError("Require canonical checkpoint directory")
-    manifest = dict(schema=CHECKPOINT_SCHEMA, config=asdict(config), contracts=contracts,
+    serialized_config = asdict(config)
+    if config.action_size != ACTION_SIZE:
+        serialized_config["action_size"] = config.action_size
+    manifest = dict(schema=CHECKPOINT_SCHEMA, config=serialized_config, contracts=contracts,
         curriculum=curriculum, external_cost_totals=external_cost_totals,
         versions=dict(jax=jax.__version__, optax=optax.__version__),
         arrays={name: dict(shape=list(value.shape), dtype=str(value.dtype)) for name, value in arrays.items()},
@@ -468,19 +497,21 @@ def load_checkpoint(directory, *, expected_contracts, template_factory=None):
     if directory != directory.resolve() or any((directory / name).is_symlink() for name in ("manifest.json", "state.npz")):
         raise ValueError("Require canonical checkpoint files")
     manifest = json.loads((directory / "manifest.json").read_text())
-    if (manifest.get("schema") != CHECKPOINT_SCHEMA or manifest.get("contracts") != _contracts(expected_contracts)
+    if (manifest.get("schema") != CHECKPOINT_SCHEMA or manifest.get("contracts") != expected_contracts
             or manifest.get("versions") != dict(jax=jax.__version__, optax=optax.__version__)
             or manifest.get("dynamics_state_saved") is not False
             or manifest.get("resume_semantics") != "fresh_admitted_episode_resets_not_bit_exact_rollout"
             or manifest.get("state_sha256") != _sha(directory / "state.npz")):
         raise ValueError("Checkpoint hash/version/model/profile/ABI contract mismatch")
     config = PPOConfig(**manifest["config"])
+    _contracts(expected_contracts, action_size=config.action_size)
     if ((config.mode == "residual" and not expected_contracts.get("baseline"))
             or (config.mode == "bc_initialized" and not expected_contracts.get("demonstrations"))):
         raise ValueError("Missing checkpoint baseline/demonstration contract")
     template = init_learner(expected_contracts["observation"]["size"], config=config)
     if template_factory is not None:
         template = template_factory(template, config)
+    _check_action_width(template.params, config.action_size)
     leaves, tree = jax.tree.flatten(template)
     expected = {f"leaf_{i:04d}": dict(shape=list(x.shape), dtype=str(x.dtype)) for i, x in enumerate(leaves)}
     if manifest.get("arrays") != expected:
@@ -508,14 +539,14 @@ class Demonstrations:
 
 
 def load_demonstrations(path, *, expected_contracts):
-    """Accept a validated exporter manifest, never a bare saved trajectory NPZ."""
+    """Accept a validated 26-wide BC exporter manifest, never a bare trajectory NPZ."""
     path = Path(path).absolute()
     if path != path.resolve():
         raise ValueError("Require canonical demonstration manifest")
     manifest = json.loads(path.read_text())
     if (manifest.get("schema") != DEMONSTRATION_SCHEMA or manifest.get("accepted") is not True
             or manifest.get("export_kind") != "validated_control_demonstrations"
-            or manifest.get("contracts") != _contracts(expected_contracts)):
+            or manifest.get("contracts") != _contracts(expected_contracts, action_size=ACTION_SIZE)):
         raise ValueError("Demonstration exporter acceptance/model/ABI contract mismatch")
     files = {}
     for kind in ("data", "validation"):
@@ -567,6 +598,10 @@ def bc_initialize(learner, demonstrations, *, updates, budget, config):
     if (config.mode != "bc_initialized" or not isinstance(demonstrations, Demonstrations)
             or type(updates) is not int or updates < 1 or not callable(getattr(budget, "charge", None))):
         raise ValueError("BC requires explicit mode, validated exporter data and positive attempts")
+    _check_action_width(learner.params, config.action_size)
+    if (demonstrations.train_actions.shape != (len(demonstrations.train_obs), ACTION_SIZE)
+            or demonstrations.validation_actions.shape != (len(demonstrations.validation_obs), ACTION_SIZE)):
+        raise ValueError("BC requires aligned 26-wide demonstration actions")
     obs, actions = jp.asarray(demonstrations.train_obs), jp.asarray(demonstrations.train_actions)
     learner = learner._replace(stats=update_stats(learner.stats, obs))
     normalized = normalize(learner.stats, obs)
