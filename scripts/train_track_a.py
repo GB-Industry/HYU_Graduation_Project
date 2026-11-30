@@ -44,8 +44,9 @@ UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, "asymmetric_high_step")
 WHOLE_BODY_DEV_LAYOUTS = ("asymmetric_high_step", "slab", "overhang")
 WHOLE_BODY_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, *WHOLE_BODY_DEV_LAYOUTS)
 WHOLE_BODY_TASK = "whole_body_stance_v1"
-WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold"), side=("right", "left"),
-                          controller=("residual", "locked"), schedule=("standard", "coherent"))
+WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion"), side=("right", "left"),
+                          controller=("residual", "locked"), schedule=("standard", "coherent", "persistent"),
+                          exploration=("independent", "coordinated"))
 UNIFIED_LIMBS = ("LEFT_HAND", "RIGHT_HAND")
 UNIFIED_TRACE = "unified-trace.npz"
 
@@ -202,13 +203,16 @@ for _suffix in ("a", "b", "c"):
 def normalize_whole_body(raw: dict) -> dict:
     if not isinstance(raw, dict) or raw.keys() - WHOLE_BODY_CHOICES.keys():
         raise ValueError("whole_body contains an unknown stance setting")
+    # Keep opt-in settings absent when unspecified, including in old checkpoint contracts.
     result = {key: raw.get(key, choices[0]) for key, choices in WHOLE_BODY_CHOICES.items()
-              if key != "schedule" or key in raw}
+              if key in raw or key not in ("schedule", "exploration")}
     for key, choices in WHOLE_BODY_CHOICES.items():
         if key not in result:
             continue
         if result[key] not in choices:
             raise ValueError(f"Invalid whole_body.{key}: {result[key]!r}; expected one of {choices}")
+    if result["task"] in ("traverse", "excursion") and result.get("exploration") == "coordinated":
+        raise ValueError("This large-movement task requires independent coordinates")
     return result
 
 
@@ -288,7 +292,7 @@ def _unified_task_config(args, source: dict) -> dict:
     if stance:
         if limb is not None:
             raise ValueError("--limb is not supported for whole-body stance; use --stance-side")
-        cfg["whole_body"] = normalize_whole_body(source["whole_body"]) | stance_overrides
+        cfg["whole_body"] = normalize_whole_body(dict(source["whole_body"], **stance_overrides))
     else:
         cfg["limb"] = limb or source["limb"]
     return cfg
@@ -358,6 +362,24 @@ def _checkpoint_pin(ckpt: Path) -> dict:
 def build_worker_config(args) -> dict:
     spec = PRESETS[args.preset]
     cfg = json.loads(json.dumps(spec.worker))
+    if args.stance_ppo_lr is not None:
+        if "whole_body" not in cfg or not 0. < args.stance_ppo_lr <= .001:
+            raise ValueError("--stance-ppo-lr requires a stance preset and a rate in (0, .001]")
+        cfg["learning_rate"] = args.stance_ppo_lr
+    if args.stance_bc_steps is not None or args.stance_bc_only or args.stance_bc_features is not None:
+        if "whole_body" not in cfg or cfg["operation"] != "train":
+            raise ValueError("--stance-bc-* options require a unified_stance training preset")
+        if args.resume is not None:
+            raise ValueError("--stance-bc-* options are incompatible with --resume")
+        if args.stance_bc_steps is None:
+            raise ValueError("--stance-bc-only requires --stance-bc-steps")
+        if args.stance_bc_steps <= 0:
+            raise ValueError("--stance-bc-steps must be a positive integer")
+        cfg["stance_bc_steps"] = args.stance_bc_steps
+        if args.stance_bc_features is not None:
+            cfg["stance_bc_features"] = args.stance_bc_features
+        if args.stance_bc_only:
+            cfg["stance_bc_only"] = True
     if args.initialize_from is not None and (not cfg.get("unified_variant") or cfg["operation"] != "train"):
         raise ValueError("--initialize-from requires a unified training preset")
     source = cfg.copy()
@@ -846,10 +868,27 @@ def _add_progressive_reach_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--promotion-report", type=Path, help="Path to an external stage-promotion report.")
 
 
-def _add_whole_body_args(parser: argparse.ArgumentParser) -> None:
+def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = False) -> None:
     group = parser.add_argument_group("whole-body stance (unified_stance presets)")
+    help_by_key = {
+        "task": "Stance goal; excursion targets a supported shift of at least 0.10 m.",
+        "schedule": "Standard uses the original cadence and reward (fresh-run default); coherent slows decisions "
+                    "and rewards sustained goals; persistent holds actions longer.",
+        "exploration": "Policy action coordinates: independent (fresh-run default) or coordinated joint directions. "
+                       "Omit on resume or checkpoint evaluation to inherit the recorded setting.",
+    }
     for key, choices in WHOLE_BODY_CHOICES.items():
-        group.add_argument(f"--stance-{key}", choices=choices)
+        group.add_argument(f"--stance-{key}", choices=choices, help=help_by_key.get(key))
+    if training:
+        group.add_argument("--stance-ppo-lr", type=_finite_float,
+                           help="PPO optimizer learning rate (not the cloning rate); omit for checkpoint resume.")
+        group.add_argument("--stance-bc-steps", type=int, metavar="N",
+                           help="Run N behavior-cloning steps before PPO (N must be positive; not with --resume).")
+        group.add_argument("--stance-bc-features", choices=("full", "clock"),
+                           help="Clock-only cloning is an open-loop imitation control, not adaptive feedback.")
+        group.add_argument("--stance-bc-only", action="store_true",
+                           help="Requires --stance-bc-steps. Save the cloned policy without running PPO; "
+                                "to run PPO later, use --resume with the same stance settings and omit both BC flags.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -879,7 +918,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--tmux", action="store_true")
     p_start.add_argument("--session-name", type=str)
     _add_progressive_reach_args(p_start)
-    _add_whole_body_args(p_start)
+    _add_whole_body_args(p_start, training=True)
     p_start.set_defaults(func=cmd_start)
 
     p_exec = sub.add_parser("_exec", help=argparse.SUPPRESS)

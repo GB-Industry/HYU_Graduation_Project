@@ -18,7 +18,10 @@ from boulder_v1.unified_contact import build_contact_model
 from boulder_v1.unified_layouts import make_unified_layout
 from boulder_v1.unified_native import NativeContactEnv, ReleaseReason
 from boulder_v1.unified_preparation import prepare_unified_source
-from qualify_unified_contact import MotorMap
+if __package__:
+    from .qualify_unified_contact import MotorMap
+else:
+    from qualify_unified_contact import MotorMap
 
 
 SETTLE, COMMAND, WINDOW = .6, 3., .5

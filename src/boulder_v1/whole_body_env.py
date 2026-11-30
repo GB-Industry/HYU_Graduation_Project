@@ -11,6 +11,7 @@ from .contact_geometry import canonical_geometry
 from .gpu_env import motor_reference
 from .gpu_fast_rollout import _mask_integration_fields
 from .runtime import IMPEDANCE_GAINS
+from .stance_coordination import coordination_matrix, physical_to_policy
 from .unified_gpu import WarpContactEnv
 from .unified_learning_env import Episode, UnifiedLearningEnv, _lanes
 from .unified_preparation import prepare_unified_source
@@ -18,6 +19,8 @@ from .unified_preparation import prepare_unified_source
 
 TASKS = ("shift", "unload", "edge", "hold")
 SHIFT_M = .015
+BODY_TARGET_M = {"shift": SHIFT_M, "traverse": .05, "excursion": .10}
+LARGE_TASKS = ("traverse", "excursion")
 UNLOAD_FRACTION = .20
 
 
@@ -37,6 +40,7 @@ class WholeBodyEnv:
     """
 
     action_size = active_actions = 30
+    elapsed_clock_index = -31
     horizon_steps = 30
     metric_names = ("root_dx_m", "peak_root_displacement_m", "peak_com_displacement_m",
                     "peak_left_hand_m", "peak_right_hand_m", "peak_left_shoe_m", "peak_right_shoe_m",
@@ -52,17 +56,21 @@ class WholeBodyEnv:
     reset_done = UnifiedLearningEnv.reset_done
     step = UnifiedLearningEnv.step
 
-    def __init__(self, cm, nworld, *, task="shift", side="right", controller="residual", schedule="standard"):
-        if (task not in TASKS or side not in ("left", "right") or controller not in ("residual", "locked")
-                or schedule not in ("standard", "coherent")):
+    def __init__(self, cm, nworld, *, task="shift", side="right", controller="residual", schedule="standard",
+                 exploration="independent"):
+        if (task not in (*TASKS, *LARGE_TASKS) or side not in ("left", "right") or controller not in ("residual", "locked")
+                or schedule not in ("standard", "coherent", "persistent") or exploration not in ("independent", "coordinated")):
             raise ValueError("Invalid whole-body stance condition")
+        if task in LARGE_TASKS and exploration != "independent":
+            raise ValueError("The large-movement witness is outside the coordinated action image; use independent coordinates")
         self.cm, self.n, self.task, self.side, self.controller = cm, nworld, task, side, controller
         self.owner = WarpContactEnv(cm, nworld)
         self.dt = self.owner.dt
-        self.coherent = schedule == "coherent"
-        self.substeps = round((.30 if self.coherent else .10) / self.dt)
+        self.coherent = schedule != "standard"
+        cadence = {"standard": .10, "coherent": .30, "persistent": .60}[schedule]
+        self.substeps = round(cadence / self.dt)
         self.decision_dt = self.substeps * self.dt
-        self.horizon_steps = 10 if self.coherent else 30
+        self.horizon_steps = round((6. if task in LARGE_TASKS else 3.) / cadence)
         self.max_ticks = self.horizon_steps * self.substeps
         self.hold_ticks = round(.50 / self.dt) + 1
         self.foot = int(side == "right")
@@ -77,6 +85,14 @@ class WholeBodyEnv:
         self.ranges, self.gear = jp.asarray(m.jnt_range[j]), jp.asarray(m.actuator_gear[:, 0])
         self.lo, self.hi = jp.asarray(m.actuator_ctrlrange).T
         scale, gains = residual_ranges(self.names)
+        self.movement_goal = BODY_TARGET_M.get(task, SHIFT_M)
+        self.coordinated = exploration == "coordinated"
+        matrix = coordination_matrix(self.names, mode="coordinated" if self.coordinated else "identity")
+        self.action_map = jp.asarray(matrix, dtype=jp.float32)
+        if task in LARGE_TASKS:
+            # Expose the measured motion range, not a root target or an injected force.
+            for name, gain in (("waist_roll", 1.30), ("left_elbow", 1.70), ("right_elbow", 1.70)):
+                scale[self.names.index(name)] *= gain
         self.kp, self.kd = jp.asarray(gains).T
         idx = lambda *words: np.asarray([k for k, n in enumerate(self.names) if any(w in n for w in words)], dtype=int)
         self.arms = idx("shoulder", "elbow", "wrist", "forearm")
@@ -100,12 +116,18 @@ class WholeBodyEnv:
         self.friction = jp.asarray([min(1.8, cm.layout.scene.region(cm.hold_ids[h]).friction) for h in self.targets[2:]])
         self.ledge_up = jp.asarray(cm.foot_normals[self.targets[2:]])
         self.bw = float(m.body_subtreemass[self.root_body] * np.linalg.norm(m.opt.gravity))
-        self.positive_action = jp.zeros(self.action_size)
+        positive = np.zeros(self.action_size)
         if task in ("shift", "edge"):
-            self.positive_action = self.positive_action.at[self.names.index(f"{side}_ankle_roll")].set(-self.sign)
+            positive[self.names.index(f"{side}_ankle_roll")] = -self.sign
         elif task == "unload":
-            self.positive_action = self.positive_action.at[self.names.index(f"{side}_hip_pitch")].set(.75)
-            self.positive_action = self.positive_action.at[self.names.index(f"{side}_knee")].set(.60)
+            positive[self.names.index(f"{side}_hip_pitch")] = .75
+            positive[self.names.index(f"{side}_knee")] = .60
+        elif task in LARGE_TASKS:
+            amp = .75 if task == "traverse" else 1.
+            for name, value in (("waist_roll", -self.sign * 1.10/1.30), (f"{side}_elbow", 1.45/1.70),
+                                (f"{side}_knee", .82), (f"{side}_hip_pitch", .50)):
+                positive[self.names.index(name)] = amp * value
+        self.positive_action = jp.asarray(physical_to_policy(positive, matrix), dtype=jp.float32)
         self.observation_size = m.nq + m.nv + 2*m.nu + 12 + 36 + 8 + 6 + 2 + 2 + 2 + 4 + 2 + 9 + 20
         version = "whole_body_joint_residual_v1" if controller == "residual" else "whole_body_selected_arm_ablation_v1"
         self.contracts = dict(
@@ -119,8 +141,19 @@ class WholeBodyEnv:
                              contact=self.owner.contract["contract_sha256"]), GPU_source_preparation_intervals=0)
         if self.coherent:
             self.contracts["environment"]["reward"] = "sustained_signed_goal_v1"
+        if self.coordinated:
+            self.contracts["action"].update(id="whole_body_coordinated_residual_v1", physical_from_policy=matrix.tolist())
+        if task in LARGE_TASKS:
+            self.contracts["environment"].update(excursion_goal_m=self.movement_goal, episode_seconds=6., witness_ramp_s=2.1)
         self._initial = None
         self._step_jit = jax.jit(self._step)
+
+    def demonstration_action(self, step):
+        """Physically replayed motor witness, never called when sampling a policy."""
+        if self.task not in LARGE_TASKS:
+            return self.positive_action
+        progress = jp.clip(step * self.decision_dt / 2.1, 0., 1.)
+        return self.positive_action * (progress * progress * (3. - 2.*progress))
 
     def _samples(self, s, epoch):
         foot = (slice(None), jp.arange(2, 4), self.targets[2:])
@@ -136,7 +169,8 @@ class WholeBodyEnv:
     def _observe(self, s, ref, rate, epoch, tick, stable):
         d = s.data
         force, load, patches, slip, tang, tilt = self._samples(s, epoch)
-        goal = jp.array([float(self.task == t) for t in TASKS] + [self.sign, SHIFT_M, UNLOAD_FRACTION, .65, .15])
+        goal = jp.array([float(("shift" if self.task in LARGE_TASKS else self.task) == t) for t in TASKS] +
+                        [self.sign, self.movement_goal, UNLOAD_FRACTION, .65, .15])
         l = d.geom_xpos[:, self.cm.limb_geoms]
         frames = d.geom_xmat[:, self.cm.limb_geoms]
         pull = self.cm.pull_local[self.targets[:2]].reshape(6)
@@ -168,8 +202,8 @@ class WholeBodyEnv:
         d, f = s.data, self.foot
         shift = self.sign * (d.qpos[:, 0] - self.root_at_start[:, 0])
         unload = 1. - load[:, f] / jp.maximum(self.load_at_start[:, f], 5.)
-        if self.task == "shift":
-            return shift / SHIFT_M, shift >= SHIFT_M
+        if self.task in BODY_TARGET_M:
+            return shift / self.movement_goal, shift >= self.movement_goal
         if self.task == "unload":
             return unload / UNLOAD_FRACTION, unload >= UNLOAD_FRACTION
         if self.task == "edge":
@@ -186,6 +220,8 @@ class WholeBodyEnv:
         valid = jp.isfinite(action).all(axis=1) & (jp.abs(action) <= 1.).all(axis=1)
         reject = ~valid & ~e.done
         action = jp.where(valid[:, None], action, 0.)
+        if self.coordinated:
+            action = action @ self.action_map.T
         wanted = jp.clip(self.base + action[:, :27]*self.span, self.ranges[:, 0], self.ranges[:, 1])
         intent = action[:, 27:29]
         bias = action[:, 29]

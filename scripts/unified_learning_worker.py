@@ -1,4 +1,4 @@
-"""One unified attachment or stance condition per local GPU job, with no demonstrations.
+"""One unified attachment or stance condition per local GPU job.
 
 Frozen jobs run the policy mean and may add seeded Gaussian and matched-std
 random passes. Checkpoints resume on fresh admitted physics state.
@@ -132,6 +132,17 @@ def _fresh_policy_parameters(g, learner, source, cfg):
     return learner._replace(params=params, opt_state=g.optimizer(cfg).init(params))
 
 
+def _stance_bc_options(c, operation, checkpoint, checkpoint_mode):
+    steps = _integer(c.get("stance_bc_steps", 0), "stance_bc_steps", 0)
+    only = c.get("stance_bc_only", False)
+    if type(only) is not bool or (only and not steps):
+        raise ValueError("stance_bc_only must be a boolean and requires positive stance_bc_steps when true")
+    if steps and (operation != "train" or "whole_body" not in c
+                  or (checkpoint is not None and checkpoint_mode == "resume")):
+        raise ValueError("stance_bc_steps requires whole-body training without an exact resume")
+    return steps, only
+
+
 def _evaluation_action(jax, jp, g, policy, obs, cfg, mode, key):
     if mode != "random":
         return g.infer(policy, obs, config=cfg, key=key if mode == "gaussian" else None)
@@ -178,6 +189,7 @@ def run(c, output):
         c = dict(c, whole_body=normalize_whole_body(c["whole_body"]))
     validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, whole_body=stance)
     checkpoint, pin, checkpoint_mode = _policy_source(c, operation)
+    bc_steps, bc_only = _stance_bc_options(c, operation, checkpoint, checkpoint_mode)
     profiles = _profiles(c) if operation == "evaluate" else []
     nworld = _integer(c.get("nworld", 6), "nworld", 1, 4096)
     seed = _integer(c.get("seed", 0), "seed", 0, 2**32 - 1)
@@ -191,10 +203,11 @@ def run(c, output):
         for sig in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
             stack.callback(signal.signal, sig, signal.signal(sig, request_stop))
         return _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, nworld, seed,
-                        lambda: stop, stack)
+                        lambda: stop, stack, bc_steps=bc_steps, bc_only=bc_only)
 
 
-def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, nworld, seed, stopping, stack):
+def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, nworld, seed, stopping, stack,
+             *, bc_steps=0, bc_only=False):
     precision = os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
     if precision != "highest":
         raise ValueError("Unified PPO requires JAX_DEFAULT_MATMUL_PRECISION=highest")
@@ -214,7 +227,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     started = time.monotonic()
     counts = dict(training_interactions=0, evaluation_interactions=0, optimizer_attempts=0,
                   optimizer_accepted=0, optimizer_rejected=0, native_intervals=0, actor_calls=0,
-                  source_preparation_intervals=0, BC_samples=0)
+                  source_preparation_intervals=0, BC_samples=0, BC_heldout_samples=0,
+                  BC_interactions=0, BC_native_intervals=0, BC_optimizer_attempts=0, BC_optimizer_accepted=0)
     events = stack.enter_context((output / "events.jsonl").open("x"))
     tb = stack.enter_context(TensorBoardLogger(output / "tb"))
 
@@ -335,6 +349,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     overrides = {key: c[key] for key in ("learning_rate", "initial_std", "entropy_coefficient", "gamma",
                  "gae_lambda", "epochs", "minibatches") if c.get(key) is not None}
     initial_identity = dict(path=None, state_sha256=None, teacher_free=True)
+    bc_lineage = []
     fresh_cfg = dict(learning_rate=.0002, initial_std=.5, entropy_coefficient=.005,
                      gamma=.995, gae_lambda=.975, epochs=2, minibatches=2,
                      discount_dt=decision_dt, active_actions=env.active_actions) | overrides
@@ -350,15 +365,24 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         if manifest["state_sha256"] != pin:
             raise ValueError("Explicit checkpoint pin mismatch")
         if (saved_cfg.mode != "scratch" or saved_cfg.active_actions != env.active_actions
-                or restored.params["log_std"].shape != (env.action_size,)
-                or any(int(getattr(restored, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))):
-            raise ValueError("Checkpoint is not unified scratch PPO")
-        initial_identity.update(path=str(checkpoint.absolute()), state_sha256=pin)
+                or restored.params["log_std"].shape != (env.action_size,)):
+            raise ValueError("Checkpoint is not unified PPO")
+        provenance = manifest.get("curriculum") or {}
+        bc_lineage = provenance.get("stance_bc_lineage", [])
+        bc_used = any(int(getattr(restored, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))
+        if (not isinstance(bc_lineage, list) or provenance.get("teacher_free", True) is not (not bc_lineage)
+                or (bc_lineage and stance is None)
+                or bool(bc_lineage) != bc_used):
+            raise ValueError("Checkpoint stance BC lineage is inconsistent")
+        initial_identity.update(path=str(checkpoint.absolute()), state_sha256=pin, teacher_free=not bc_lineage)
         if checkpoint_mode == "initialize":
             cfg = g.PPOConfig(**fresh_cfg)
             if saved_cfg.actor_mean_bound != cfg.actor_mean_bound:
                 raise ValueError("Policy initialization requires matching latent mean semantics")
             learner = _fresh_policy_parameters(g, g.init_learner(observation_size, seed=seed, config=cfg), restored, cfg)
+            if bc_lineage:
+                learner = learner._replace(bc_attempts=restored.bc_attempts, bc_accepted=restored.bc_accepted,
+                                           bc_samples=restored.bc_samples)
             initial_identity.update(mode="parameters_only", seed=seed, transferred=["actor", "hidden", "log_std"],
                                     reset=["critic", "observation_stats", "optimizer", "rng", "counters"])
             log("checkpoint_parameters_initialized", **initial_identity)
@@ -386,7 +410,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         log("learner_initialized", seed=seed, config=config_report)
 
     def counters(policy):
-        return {k: int(getattr(policy, k)) for k in ("step", "accepted", "rejected", "rollouts", "environment_transitions")}
+        return {k: int(getattr(policy, k)) for k in ("step", "accepted", "rejected", "rollouts", "environment_transitions",
+                                                    "bc_attempts", "bc_accepted", "bc_samples")}
 
     baseline = counters(learner)
     final_checkpoint = None
@@ -395,6 +420,51 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     reports = []
     warm_samples = warm_intervals = 0
     warm_rollout_s = warm_update_s = 0.
+    bc_report = None
+
+    if bc_steps:
+        from boulder_v1 import stance_imitation as bc
+
+        features = c.get("stance_bc_features", "full")
+        if features not in ("full", "clock"):
+            raise ValueError("Unknown stance cloning feature scope")
+        clock_index = env.elapsed_clock_index if features == "clock" else None
+        log("stance_bc_started", optimizer_steps=bc_steps, only=bc_only, features=features)
+        try:
+            data, collection = bc.collect(env, initial, physics_dt=physics_dt, finite_state=finite_state,
+                                          counts=counts, stopping=stopping)
+            if collection is not None:
+                counts.update(BC_samples=collection["train_samples"], BC_heldout_samples=collection["heldout_samples"])
+                log("stance_bc_collected", **collection)
+                if not counts["BC_samples"]:
+                    raise RuntimeError("No guard-validated stance demonstration reached .50 s of true skill")
+                artifact = bc.archive(output / "stance-demonstrations.npz", data)
+                candidate, fit = bc.fit(learner, cfg, data, steps=bc_steps, counts=counts, stopping=stopping,
+                                        clock_index=clock_index)
+                if candidate is not None:
+                    learner = candidate
+                    bc_report = dict(collection, **fit, archive=artifact)
+                    bc_lineage = [*bc_lineage, bc_report]
+                    tb.log_scalars(0, dict(_scalars(bc_report, "stance_bc/")))
+                    log("stance_bc_fitted", **bc_report)
+        except (RuntimeError, ValueError) as exc:
+            log("stance_bc_rejected", reason=str(exc))
+            raise
+
+    def save():
+        nonlocal final_checkpoint
+        path = output / f"checkpoint-{int(learner.rollouts):010d}"
+        if final_checkpoint == str(path):
+            return
+        provenance = dict(teacher_free=not bc_lineage, initialization=initial_identity, **curriculum)
+        if bc_lineage:
+            provenance["stance_bc_lineage"] = bc_lineage
+        manifest = g.save_checkpoint(path, learner, config=cfg, contracts=contracts, curriculum=provenance,
+                                     external_cost_totals=counts)
+        final_checkpoint = str(path)
+        atomic_json(output / "latest.json", dict(checkpoint=final_checkpoint,
+                    state_sha256=manifest["state_sha256"], counts=counts))
+        log("checkpoint", path=final_checkpoint, state_sha256=manifest["state_sha256"], teacher_free=not bc_lineage)
 
     def warm_rates():
         if not warm_samples:
@@ -403,7 +473,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                     warm_rollout_transitions_per_s=warm_samples / warm_rollout_s,
                     warm_rollout_native_intervals_per_s=warm_intervals / warm_rollout_s)
 
-    if operation == "train":
+    if operation == "train" and bc_only and bc_report is not None:
+        save()
+    elif operation == "train" and not bc_only and (not bc_steps or bc_report is not None):
         horizon = _integer(c.get("rollout_horizon", horizon_steps), "rollout_horizon")
         every = _integer(c.get("checkpoint_every", 4), "checkpoint_every")
         samples = nworld * horizon
@@ -476,19 +548,6 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         def make_batch(rollout, stats):
             batch = g.rollout_batch(rollout, stats, cfg)
             return batch, finite(batch)
-
-        def save():
-            nonlocal final_checkpoint
-            path = output / f"checkpoint-{int(learner.rollouts):010d}"
-            if final_checkpoint == str(path):
-                return
-            manifest = g.save_checkpoint(path, learner, config=cfg, contracts=contracts,
-                                          curriculum=dict(teacher_free=True, initialization=initial_identity, **curriculum),
-                                         external_cost_totals=counts)
-            final_checkpoint = str(path)
-            atomic_json(output / "latest.json", dict(checkpoint=final_checkpoint,
-                        state_sha256=manifest["state_sha256"], counts=counts))
-            log("checkpoint", path=final_checkpoint, state_sha256=manifest["state_sha256"])
 
         def reject(cycle, reason, aborts=0):
             log("ppo_guard_rejected", cycle=cycle, reason=reason, operational_aborts=aborts)
@@ -564,23 +623,24 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                 save()
         save()
 
-    else:
+    elif operation == "evaluate":
         modes = _EVAL_MODES + (_WITNESS_MODES if stance is not None else ())
 
         @jax.jit
-        def advance(state, policy, key, mode):
+        def advance(state, policy, key, mode, decision):
             key, draw = jax.random.split(key)
             # Switch the policy action, not the physics graph, across profiles.
             actions = tuple(lambda m=m: _evaluation_action(jax, jp, g, policy, state.obs, cfg, m, draw)
                             for m in _EVAL_MODES)
             if stance is not None:
-                actions += (lambda: jp.broadcast_to(jp.asarray(positive, dtype=policy.params["log_std"].dtype),
+                witness = env.demonstration_action(decision) if hasattr(env, "demonstration_action") else positive
+                actions += (lambda: jp.broadcast_to(jp.asarray(witness, dtype=policy.params["log_std"].dtype),
                                                     (nworld, env.action_size)),
                             lambda: jp.zeros((nworld, env.action_size), dtype=policy.params["log_std"].dtype))
             action = jax.lax.switch(mode, actions)
             after = env.step(state, jp.where(state.done[:, None], 0., action))
             saturated = ((~state.done[:, None]) & (jp.abs(action[:, :env.active_actions]) >= _SATURATION_THRESHOLD)).sum()
-            return after, key, finite(action) & finite_state(after), saturated
+            return after, key, finite(action) & finite_state(after), saturated, action
 
         def frame(state):
             d = state.dynamics.data
@@ -616,10 +676,12 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             profile_started = time.monotonic()
             first_step_s, first_calls, first_intervals = 0., 0, 0
             saturated_total = 0
+            action_delta_sum = action_delta_count = tracking_sum = 0.
+            previous_action = None
             for step in range(horizon_steps):
                 if stopping() or not active.any():
                     break
-                state, key, valid, saturated = advance(state, learner, key, mode_index)
+                state, key, valid, saturated, action = advance(state, learner, key, mode_index, step)
                 calls = int(active.sum())
                 counts["evaluation_interactions"] += calls
                 if mode not in _WITNESS_MODES:
@@ -640,6 +702,14 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                 intervals[active] += step_intervals
                 successes[active], failures[active], terminated[active] = success[active], failure[active], terminal[active]
                 episode_metrics[active] = physical[active]
+                if stance is not None and hasattr(env, "action_map"):
+                    commands, tracking = jax.device_get((action @ env.action_map.T,
+                        state.reference - state.dynamics.data.qpos[:, env.qadr]))
+                    tracking_sum += float(np.abs(tracking[active]).mean(axis=1).sum())
+                    if previous_action is not None:
+                        action_delta_sum += float(np.abs(commands[active, :27] - previous_action[active, :27]).mean(axis=1).sum())
+                        action_delta_count += calls
+                    previous_action = commands
                 if trace:
                     trace.append(frame(state))
                 active &= ~done
@@ -669,6 +739,10 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                            action_saturation_threshold=_SATURATION_THRESHOLD, **_episode_diagnostics(early, failure_bins))
             if calls:
                 summary["action_saturation_rate"] = saturated_total / (calls * env.active_actions)
+                if previous_action is not None:
+                    summary["mean_abs_hinge_tracking_error_rad"] = tracking_sum / calls
+                    if action_delta_count:
+                        summary["mean_abs_normalized_motor_command_change_per_decision"] = action_delta_sum / action_delta_count
             completed_means = {}
             if completed.any():
                 summary.update(completed_mean_decisions=float(decisions[completed].mean()),
@@ -733,6 +807,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                   throughput_summary=dict(**_job_rates(counts, elapsed_s), **warm_rates()),
                   last_training=last_training, evaluations=reports, cumulative_learner_counters=current,
                   fresh_learner_counter_deltas={k: v - baseline[k] for k, v in current.items()})
+    result.update(teacher_free=not bc_lineage, stance_bc=bc_report, stance_bc_lineage=bc_lineage)
     atomic_json(output / "result.json", result)
     log("finished", status=result["status"])
     return result

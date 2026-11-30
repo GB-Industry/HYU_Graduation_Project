@@ -82,6 +82,7 @@ class TrainTrackACliTests(unittest.TestCase):
                 self.assertEqual(cfg["unified_variant"], variant)
                 self.assertEqual(cfg["whole_body"], dict(task="shift", side="right", controller="residual"))
                 self.assertTrue({"limb", "checkpoint", "progressive_reach"}.isdisjoint(cfg))
+                self.assertTrue({"stance_bc_steps", "stance_bc_only"}.isdisjoint(cfg))
                 custom = cli.build_worker_config(parser.parse_args(start + [
                     "--unified-layout", "wide", "--stance-task", "edge", "--stance-side", "left",
                     "--stance-controller", "locked", "--stance-schedule", "coherent",
@@ -93,6 +94,58 @@ class TrainTrackACliTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "require a unified_stance"):
             cli.build_worker_config(parser.parse_args(["start", "--stance-side", "left"]))
+
+    def test_stance_bc_config_and_checkpoint_continuation(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_stance_b_v1", "--stance-task", "unload",
+                 "--stance-schedule", "persistent", "--stance-exploration", "coordinated", "--worlds", "4"]
+        bc = ["--stance-bc-steps", "16"]
+        condition = dict(task="unload", side="right", controller="residual", schedule="persistent",
+                         exploration="coordinated")
+        warmup = cli.build_worker_config(parser.parse_args(start + bc))
+        self.assertEqual(warmup["whole_body"], condition)
+        self.assertEqual(warmup["stance_bc_steps"], 16)
+        self.assertNotIn("stance_bc_only", warmup)
+        reduced_step = cli.build_worker_config(parser.parse_args(start + bc + ["--stance-ppo-lr", "0.00004"]))
+        self.assertEqual(reduced_step["learning_rate"], .00004)
+        independent = cli.build_worker_config(parser.parse_args(start + ["--stance-exploration", "independent"]))
+        self.assertEqual(independent["whole_body"], dict(condition, exploration="independent"))
+
+        bc_only = cli.build_worker_config(parser.parse_args(start + bc + ["--stance-bc-only"]))
+        self.assertIs(bc_only["stance_bc_only"], True)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            ckpt = run / "checkpoint-0000000000"
+            ckpt.mkdir()
+            (ckpt / "state.npz").write_bytes(b"synthetic-stance-bc-checkpoint")
+            (run / "run.json").write_text(json.dumps(dict(config=bc_only)))
+            worker = dict(variant="body-v1", layout="compact_anchor", whole_body=condition, seed=0, nworld=4)
+            (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+
+            for command in (start, start[:3]):
+                resumed = cli.build_worker_config(parser.parse_args(command + ["--resume", str(ckpt)]))
+                self.assertEqual(resumed["whole_body"], condition)
+                self.assertEqual(resumed["nworld"], 4)
+                self.assertEqual(resumed["checkpoint"], str(ckpt))
+                self.assertTrue({"stance_bc_steps", "stance_bc_only", "checkpoint_mode"}.isdisjoint(resumed))
+
+    def test_stance_bc_rejects_incompatible_options(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_stance_b_v1"]
+        for command, message in (
+            (start + ["--stance-task", "excursion", "--stance-exploration", "coordinated"], "requires independent"),
+            (["start", "--stance-bc-steps", "8"], "unified_stance training preset"),
+            (["start", "--preset", "unified_attach_b_v1", "--stance-bc-steps", "8"], "unified_stance training preset"),
+            (start + ["--resume", "unused", "--stance-bc-steps", "8"], "incompatible with --resume"),
+            (start + ["--stance-bc-only"], "requires --stance-bc-steps"),
+            (start + ["--stance-bc-steps", "0", "--stance-bc-only"], "positive integer"),
+            (start + ["--stance-bc-steps", "-1"], "positive integer"),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(command))
+        for flags in (["--stance-bc-steps", "8"], ["--stance-bc-only"]):
+            with self.subTest(flags=flags), patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(["eval", *flags])
 
     def test_stance_checkpoint_metadata_and_witness_on_dev_layouts(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(
@@ -123,6 +176,11 @@ class TrainTrackACliTests(unittest.TestCase):
                           "--unified-layout", "slab"])
             with patch("sys.stderr"), self.assertRaises(SystemExit):
                 parser.parse_args(command[:-1] + ["cross_body"])
+
+            self.assertEqual(cli.main(command + ["--stance-task", "excursion", "--stance-schedule", "persistent",
+                                                 "--stance-exploration", "independent"]), 1)
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(
+                condition, task="excursion", schedule="persistent", exploration="independent"))
 
     def test_progressive_reach_presets_and_geometry_flags(self):
         parser = cli.build_parser()
