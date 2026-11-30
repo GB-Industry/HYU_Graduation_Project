@@ -70,6 +70,83 @@ class TrainTrackACliTests(unittest.TestCase):
                 self.assertEqual((cfg["nworld"], cfg["rollout_horizon"], cfg["updates"], cfg["checkpoint_every"]),
                                  (12, 16, 4, 2))
                 self.assertTrue({"bank", "checkpoint", "checkpoint_state_sha256"}.isdisjoint(cfg))
+                self.assertNotIn("progressive_reach", cfg)
+
+    def test_progressive_reach_presets_and_geometry_flags(self):
+        parser = cli.build_parser()
+        self.assertNotIn("progressive_reach", cli.build_worker_config(parser.parse_args(["start"])))
+        for suffix, variant in (("a", "track-a-v1"), ("b", "body-v1"), ("c", "directional-v1")):
+            with self.subTest(variant=variant):
+                cmd = ["start", "--preset", f"unified_reach_{suffix}_v1"]
+                cfg = cli.build_worker_config(parser.parse_args(cmd))
+                self.assertEqual(cfg["unified_variant"], variant)
+                self.assertEqual(cfg["progressive_reach"], {
+                    "stage": 1, "direction": "normal", "orientation_deg": 0.0, "mode": "fixed",
+                })
+                self.assertTrue({"bank", "checkpoint", "checkpoint_state_sha256", "checkpoint_mode"}.isdisjoint(cfg))
+                custom = cli.build_worker_config(parser.parse_args(cmd + [
+                    "--stage", "3", "--start-distance-mm", "12.5", "12.5", "--approach-direction", "left",
+                    "--orientation-deg", "-5.5", "--curriculum-mode", "progressive", "--replay-fraction", ".25",
+                    "--promotion-report", "external-report.json",
+                ]))
+                self.assertEqual(custom["progressive_reach"], {
+                    "stage": 3, "distance_m": [0.0125, 0.0125], "direction": "left", "orientation_deg": -5.5,
+                    "mode": "progressive", "replay_fraction": 0.25,
+                    "promotion_report": str(Path("external-report.json").resolve()),
+                })
+        with self.assertRaisesRegex(ValueError, "unified_reach preset or checkpoint"):
+            cli.build_worker_config(parser.parse_args(["start", "--preset", "unified_attach_a_v1", "--stage", "1"]))
+        for option in (["--stage", "0"], ["--start-distance-mm", "12"], ["--orientation-deg", "nan"]):
+            with self.subTest(option=option), patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(["start", "--preset", "unified_reach_a_v1", *option])
+
+    def test_progressive_resume_inherits_checkpoint_geometry_and_initialize_uses_target(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_reach_c_v1"]
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "source"
+            ckpt = run / "checkpoint-0000000004"
+            ckpt.mkdir(parents=True)
+            state = b"synthetic-progressive-checkpoint"
+            (ckpt / "state.npz").write_bytes(state)
+            reach = {"stage": 2, "distance_m": [0.02, 0.025], "direction": "right", "orientation_deg": 3.0,
+                     "mode": "fixed"}
+            source = {"unified_layout": "wide", "limb": "RIGHT_HAND", "seed": 17, "progressive_reach": reach}
+            run_json = run / "run.json"
+            run_json.write_text(json.dumps({"config": source}))
+
+            resume = start + ["--resume", str(ckpt)]
+            resumed = cli.build_worker_config(parser.parse_args(resume))
+            for key, value in source.items():
+                self.assertEqual(resumed[key], value)
+            self.assertEqual(resumed["checkpoint"], str(ckpt))
+            self.assertEqual(resumed["checkpoint_state_sha256"], hashlib.sha256(state).hexdigest())
+            self.assertNotIn("checkpoint_mode", resumed)
+            override = cli.build_worker_config(parser.parse_args(resume + ["--orientation-deg", "0", "--seed", "0"]))
+            self.assertEqual(override["progressive_reach"], dict(reach, orientation_deg=0.0))
+            self.assertEqual(override["seed"], 0)
+
+            init = start + ["--initialize-from", str(ckpt), "--stage", "3", "--unified-layout", "compact_anchor"]
+            initialized = cli.build_worker_config(parser.parse_args(init))
+            self.assertEqual(initialized["checkpoint_mode"], "initialize")
+            self.assertEqual(initialized["checkpoint_state_sha256"], resumed["checkpoint_state_sha256"])
+            self.assertEqual(initialized["progressive_reach"], {
+                "stage": 3, "direction": "normal", "orientation_deg": 0.0, "mode": "fixed",
+            })
+            self.assertEqual(initialized["limb"], "LEFT_HAND")
+            self.assertEqual(initialized["unified_layout"], "compact_anchor")
+
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(init + ["--resume", str(ckpt)])
+            with self.assertRaisesRegex(ValueError, "outside the source run"):
+                cli.main(init + ["--run-root", str(run)])
+            self.assertEqual((ckpt / "state.npz").read_bytes(), state)
+            self.assertEqual(json.loads(run_json.read_text()), {"config": source})
+
+            # Historical source metadata signifies stage 0 even under a reach preset.
+            source.pop("progressive_reach")
+            run_json.write_text(json.dumps({"config": source}))
+            self.assertNotIn("progressive_reach", cli.build_worker_config(parser.parse_args(resume)))
 
     def test_unified_resume_and_training_layout_guard(self):
         parser = cli.build_parser()
@@ -152,6 +229,64 @@ class TrainTrackACliTests(unittest.TestCase):
                 self.assertEqual(cfg["nworld"], 6)
                 self.assertTrue(cfg["reach"])
                 self.assertNotIn("unified_variant", cfg)
+
+    def test_frozen_eval_initial_policy_from_preset_with_random_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            command = ["eval", "--run-root", tmp, "--initial-policy", "--preset", "unified_reach_b_v1",
+                       "--seed", "14", "--mode", "gaussian", "--seeds", "12", "--random-seed", "12",
+                       "--random-seed", "13"]
+            self.assertEqual(cli.main(command), 1)
+            eval_root, cfg, _runtime = dispatch.call_args.args
+            self.assertEqual(eval_root, Path(tmp) / "evals")
+            self.assertEqual(cfg["operation"], "evaluate")
+            self.assertTrue(cfg["initial_policy"])
+            self.assertEqual(cfg["seed"], 14)
+            self.assertEqual(cfg["unified_variant"], "body-v1")
+            self.assertEqual(cfg["progressive_reach"]["stage"], 1)
+            self.assertTrue({"checkpoint", "checkpoint_state_sha256", "checkpoint_mode"}.isdisjoint(cfg))
+            self.assertEqual(cfg["profiles"], [
+                {"label": "gaussian-12", "mode": "gaussian", "seed": 12},
+                {"label": "random-12", "mode": "random", "seed": 12},
+                {"label": "random-13", "mode": "random", "seed": 13},
+            ])
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                cli.main(command + ["--checkpoint", tmp])
+
+    def test_frozen_eval_inherits_reach_settings_from_recorded_run_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            root = Path(tmp)
+            run = root / "source"
+            ckpt = run / "checkpoint-0000000002"
+            ckpt.mkdir(parents=True)
+            (ckpt / "state.npz").write_bytes(b"synthetic-checkpoint")
+            command = ["eval", "--run-root", tmp, "--mode", "mean", "--random-seed", "12"]
+            trained = cli.build_worker_config(cli.build_parser().parse_args([
+                "start", "--preset", "unified_reach_c_v1", "--stage", "2", "--seed", "78",
+                "--start-distance-mm", "21", "24", "--approach-direction", "up",
+            ]))
+            (run / "run.json").write_text(json.dumps({"config": trained}))
+            (root / "session_meta.json").write_text(json.dumps({"worker": cli.PRESETS["unified_attach_a_v1"].worker}))
+
+            self.assertEqual(cli.main(command + ["--initial-policy"]), 1)
+            initial = dispatch.call_args.args[1]
+            self.assertEqual(initial["seed"], 78)
+            self.assertEqual(initial["unified_variant"], "directional-v1")
+            self.assertEqual(initial["progressive_reach"], trained["progressive_reach"])
+
+            # If a checkpoint records effective curriculum settings, use them ahead of the launch config.
+            effective = dict(trained["progressive_reach"], stage=3)
+            (ckpt / "manifest.json").write_text(json.dumps({"curriculum": {"progressive_reach": effective}}))
+            self.assertEqual(cli.main(command + ["--checkpoint", str(ckpt), "--orientation-deg", "5"]), 1)
+            frozen = dispatch.call_args.args[1]
+            self.assertEqual(frozen["checkpoint"], str(ckpt))
+            self.assertEqual(frozen["progressive_reach"], dict(effective, orientation_deg=5.0))
+            self.assertNotIn("initial_policy", frozen)
+            self.assertEqual(frozen["profiles"], [{"label": "mean", "mode": "mean"},
+                                                  {"label": "random-12", "mode": "random", "seed": 12}])
 
     def test_unified_render_dispatches_to_optional_renderer(self):
         renderer = ModuleType("scripts.render_unified_learning")

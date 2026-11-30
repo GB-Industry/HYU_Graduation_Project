@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -157,11 +158,12 @@ PRESETS = {
     ),
 }
 
-for _name, _variant in (
-    ("unified_attach_a_v1", "track-a-v1"),
-    ("unified_attach_b_v1", "body-v1"),
-    ("unified_attach_c_v1", "directional-v1"),
+for _suffix, _variant in (
+    ("a", "track-a-v1"),
+    ("b", "body-v1"),
+    ("c", "directional-v1"),
 ):
+    _name = f"unified_attach_{_suffix}_v1"
     PRESETS[_name] = PresetSpec(
         name=_name,
         description=f"Experimental unified attachment PPO from scratch ({_variant}, nworld=12, H=16).",
@@ -181,6 +183,14 @@ for _name, _variant in (
             save_trace_labels=[],
             evaluation_profiles=[],
         ),
+    )
+for _suffix in ("a", "b", "c"):
+    _name = f"unified_reach_{_suffix}_v1"
+    _attachment = PRESETS[f"unified_attach_{_suffix}_v1"].worker
+    PRESETS[_name] = PresetSpec(
+        name=_name,
+        description=f"Opt-in progressive reach PPO from scratch ({_attachment['unified_variant']}, starts at stage 1).",
+        worker=dict(_attachment, progressive_reach=dict(stage=1, direction="normal", orientation_deg=0.0, mode="fixed")),
     )
 
 
@@ -236,23 +246,89 @@ def _unified_task_config(args, source: dict) -> dict:
     )
 
 
+def _recorded_config(path: Path, key: str) -> dict:
+    return json.loads(path.read_text()).get(key, {}) if path.is_file() else {}
+
+
+def _checkpoint_source(ckpt: Path, fallback: dict) -> dict:
+    source = _recorded_config(ckpt.parent / "run.json", "config")
+    manifest_path = ckpt / "manifest.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    if not source:
+        source = fallback.copy()
+        worker = manifest.get("contracts", {}).get("unified_worker")
+        if worker:
+            # A copied checkpoint may no longer have its original Runner metadata.
+            source.update(task="attachment", unified_variant=worker["variant"],
+                          unified_layout=worker["layout"], limb=worker["limb"])
+            source.pop("progressive_reach", None)
+    curriculum = manifest.get("curriculum")
+    if isinstance(curriculum, dict) and "progressive_reach" in curriculum:
+        recorded = source.get("progressive_reach", {})
+        reach = dict(curriculum["progressive_reach"])
+        if "promotion_report" in recorded:
+            reach["promotion_report"] = recorded["promotion_report"]
+        return dict(source, progressive_reach=reach)
+    return source
+
+
+def _progressive_reach_config(args, source: dict, *, preset_reach: dict | None = None) -> dict:
+    reach = source.get("progressive_reach")
+    overrides = {key: value for key, value in dict(
+        stage=args.stage, direction=args.approach_direction, orientation_deg=args.orientation_deg,
+        mode=args.curriculum_mode, replay_fraction=args.replay_fraction, response=args.reach_response,
+    ).items() if value is not None}
+    if args.start_distance_mm is not None:
+        overrides["distance_m"] = [bound / 1000.0 for bound in args.start_distance_mm]
+    if args.promotion_report is not None:
+        overrides["promotion_report"] = str(args.promotion_report.resolve())
+    if reach is None:
+        if not overrides:
+            return {}
+        if preset_reach is None:
+            raise ValueError("Progressive reach options require a unified_reach preset or checkpoint")
+        reach = preset_reach
+    # Leave stage-specific distance defaults and geometry validation to the worker.
+    return {"progressive_reach": dict(reach, **overrides)}
+
+
+def _checkpoint_pin(ckpt: Path) -> dict:
+    state = ckpt / "state.npz"
+    if not state.is_file():
+        raise FileNotFoundError(f"Checkpoint missing state.npz: {ckpt}")
+    return dict(checkpoint=str(ckpt), checkpoint_state_sha256=_sha256(state))
+
+
 def build_worker_config(args) -> dict:
     spec = PRESETS[args.preset]
     cfg = json.loads(json.dumps(spec.worker))
-    unified = _unified_task_config(args, cfg)
+    if args.initialize_from is not None and (not cfg.get("unified_variant") or cfg["operation"] != "train"):
+        raise ValueError("--initialize-from requires a unified training preset")
+    source = cfg.copy()
+    ckpt_path = args.resume or args.initialize_from
+    if ckpt_path is not None:
+        ckpt = ckpt_path.resolve()
+        cfg.update(_checkpoint_pin(ckpt))
+        if args.resume and cfg.get("unified_variant"):
+            saved = _checkpoint_source(ckpt, source)
+            for key in ("unified_layout", "limb", "seed"):
+                if key in saved:
+                    source[key] = saved[key]
+            if "progressive_reach" in saved:
+                source["progressive_reach"] = saved["progressive_reach"]
+            else:
+                source.pop("progressive_reach", None)
+    unified = _unified_task_config(args, source)
     if unified:
         cfg.update(unified)
     else:
         cfg["bank"] = str(_resolve_repo_path(args.bank or cfg["bank"], BANKS))
+    cfg.pop("progressive_reach", None)
+    cfg.update(_progressive_reach_config(args, source, preset_reach=spec.worker.get("progressive_reach")))
+    if args.initialize_from is not None:
+        cfg["checkpoint_mode"] = "initialize"
     if cfg.get("checkpoint"):
         cfg["checkpoint"] = str(_resolve_repo_path(cfg["checkpoint"]))
-    if args.resume:
-        ckpt = Path(args.resume).resolve()
-        state_npz = ckpt / "state.npz"
-        if not state_npz.is_file():
-            raise FileNotFoundError(f"Resume checkpoint missing state.npz: {ckpt}")
-        cfg["checkpoint"] = str(ckpt)
-        cfg["checkpoint_state_sha256"] = _sha256(state_npz)
     if args.worlds is not None:
         cfg["nworld"] = int(args.worlds)
         if cfg["nworld"] >= 32:
@@ -267,8 +343,7 @@ def build_worker_config(args) -> dict:
         cfg["max_transitions"] = int(args.transitions)
     if args.checkpoint_every is not None:
         cfg["checkpoint_every"] = int(args.checkpoint_every)
-    if args.seed is not None:
-        cfg["seed"] = int(args.seed)
+    cfg["seed"] = source["seed"] if args.seed is None else args.seed
     if args.rollout_backend is not None:
         cfg["rollout_backend"] = args.rollout_backend
     return cfg
@@ -374,8 +449,14 @@ def _execute_runner_job(run_root: Path, cfg: dict, runtime_s: float) -> dict:
 def cmd_start(args) -> int:
     run_root = Path(args.run_root).resolve()
     _check_packaged_run_root(run_root)
-    run_root.mkdir(parents=True, exist_ok=True)
     cfg = build_worker_config(args)
+    if args.resume or args.initialize_from:
+        ckpt = Path(cfg["checkpoint"])
+        if run_root.is_relative_to(ckpt) or (
+            (ckpt.parent / "run.json").is_file() and run_root.is_relative_to(ckpt.parent)
+        ):
+            raise ValueError("Use a --run-root outside the source run and checkpoint directories")
+    run_root.mkdir(parents=True, exist_ok=True)
     job_file = run_root / "pending_job.json"
     atomic_json(job_file, dict(worker=cfg, runtime_s=float(args.runtime_s), preset=args.preset))
 
@@ -532,23 +613,30 @@ def cmd_eval(args) -> int:
     run_root = Path(args.run_root).resolve()
     _check_packaged_run_root(run_root)
     eval_root = run_root / "evals"
-    if args.checkpoint:
-        ckpt = Path(args.checkpoint).resolve()
+    if args.initial_policy:
+        if args.preset is not None:
+            source = PRESETS[args.preset].worker
+        else:
+            run_dir = _latest_run_dir(run_root)
+            source = (_recorded_config(run_root / "run.json", "config")
+                      or (_recorded_config(run_dir / "run.json", "config") if run_dir else {})
+                      or _recorded_config(run_root / "session_meta.json", "worker"))
+        if not source.get("unified_variant") or source.get("operation") != "train":
+            raise ValueError("--initial-policy requires a unified training --preset or --run-root")
+        policy_source = {"initial_policy": True}
     else:
-        run_dir = _latest_run_dir(run_root)
-        if run_dir is None or not (run_dir / "latest.json").exists():
-            raise FileNotFoundError(f"No latest.json checkpoint found under {run_root}; pass --checkpoint")
-        ckpt = Path(json.loads((run_dir / "latest.json").read_text())["checkpoint"]).resolve()
-    state_npz = ckpt / "state.npz"
-    if not state_npz.is_file():
-        raise FileNotFoundError(f"Checkpoint missing state.npz: {ckpt}")
-
-    meta_path = run_root / "session_meta.json"
-    source = json.loads(meta_path.read_text()).get("worker", {}) if meta_path.exists() else {}
-    run_meta = ckpt.parent / "run.json"
-    if run_meta.exists():
+        if args.preset is not None or args.seed is not None:
+            raise ValueError("Eval --preset and --seed require --initial-policy")
+        ckpt = args.checkpoint
+        if ckpt is None:
+            run_dir = _latest_run_dir(run_root)
+            if run_dir is None or not (run_dir / "latest.json").exists():
+                raise FileNotFoundError(f"No latest.json checkpoint found under {run_root}; pass --checkpoint")
+            ckpt = Path(json.loads((run_dir / "latest.json").read_text())["checkpoint"])
+        ckpt = ckpt.resolve()
+        policy_source = _checkpoint_pin(ckpt)
         # A run root can be reused; prefer the configuration recorded with this checkpoint.
-        source = json.loads(run_meta.read_text()).get("config", source)
+        source = _checkpoint_source(ckpt, _recorded_config(run_root / "session_meta.json", "worker"))
     unified = _unified_task_config(args, source)
     if unified and args.release:
         raise ValueError("--release is not supported for unified attachment")
@@ -559,21 +647,29 @@ def cmd_eval(args) -> int:
     ] if args.mode not in ("mean", "hybrid_mean", "zero", "positive") else [
         {"label": args.mode, "mode": args.mode}
     ]
+    labels = {profile["label"] for profile in profiles}
+    profiles.extend({"label": f"random-{seed}", "mode": "random", "seed": seed}
+                    for seed in dict.fromkeys(args.random_seed) if f"random-{seed}" not in labels)
     cfg = dict(
         operation="evaluate",
         seed=0,
         rollout_backend=args.rollout_backend,
-        checkpoint=str(ckpt),
-        checkpoint_state_sha256=_sha256(state_npz),
         profiles=profiles,
         save_all_traces=bool(args.save_traces),
         save_trace_labels=[],
+        **policy_source,
     )
     if unified:
-        cfg.update(unified, seed=source["seed"], nworld=source["nworld"] if args.worlds is None else args.worlds)
+        cfg.update(unified, seed=source.get("seed", 0) if args.seed is None else args.seed,
+                   nworld=source.get("nworld", 6) if args.worlds is None else args.worlds)
+        if args.initial_policy:
+            for key in ("learning_rate", "initial_std", "entropy_coefficient", "gamma", "gae_lambda", "epochs", "minibatches"):
+                if key in source:
+                    cfg[key] = source[key]
     else:
         cfg.update(reach=not args.release, nworld=6 if args.worlds is None else args.worlds,
                    bank=str(_resolve_repo_path(args.bank if args.bank is not None else "anchor", BANKS)))
+    cfg.update(_progressive_reach_config(args, source))
     eval_root.mkdir(parents=True, exist_ok=True)
     receipt = _execute_runner_job(eval_root, cfg, float(args.runtime_s))
     out = dict(receipt=receipt)
@@ -583,6 +679,7 @@ def cmd_eval(args) -> int:
         traces = list(rdir.glob("*-traces.npz"))
         if unified and (rdir / UNIFIED_TRACE).is_file():
             traces.append(rdir / UNIFIED_TRACE)
+            traces.extend(rdir.glob(f"example-*/{UNIFIED_TRACE}"))
         out["traces"] = [str(p) for p in sorted(traces)]
     print(json.dumps(out, indent=2))
     return 0 if receipt["status"] == "succeeded" else 1
@@ -600,13 +697,16 @@ def _find_render_python() -> str:
 
 
 def cmd_render(args) -> int:
+    if not args.unified and args.mp4:
+        raise ValueError("--mp4 is specific to unified rendering")
     if args.unified:
         if not args.run_root or args.trace or args.model_xml:
             raise ValueError("Unified rendering takes --run-root, not --trace or --model-xml")
         run_root = args.run_root.resolve()
         source = run_root
         if not (source / UNIFIED_TRACE).is_file():
-            trace = max((p for p in run_root.rglob(UNIFIED_TRACE) if p.is_file()),
+            trace = max((p for p in run_root.rglob(UNIFIED_TRACE) if p.is_file()
+                         and not p.parent.name.startswith("example-")),
                         key=lambda p: p.stat().st_mtime, default=None)
             if trace is None:
                 raise FileNotFoundError(f"No {UNIFIED_TRACE} found under {run_root}")
@@ -614,8 +714,9 @@ def cmd_render(args) -> int:
         output = args.output.resolve() if args.output else source / "renders" / "unified"
         from scripts.render_unified_learning import render_run
 
-        sheet = render_run(source, output)
-        print(json.dumps(dict(source=str(source), contact_sheet=str(sheet)), indent=2))
+        artifact = (render_run(source, output, video=True, speed=args.speed, fps=args.video_fps,
+                               target_geom=args.target_geom, label=args.label) if args.mp4 else render_run(source, output))
+        print(json.dumps(dict(source=str(source), **{"video" if args.mp4 else "contact_sheet": str(artifact)}), indent=2))
         return 0
 
     if args.trace:
@@ -660,6 +761,27 @@ def cmd_render(args) -> int:
     return 0
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("expected a finite number")
+    return number
+
+
+def _add_progressive_reach_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("progressive reach (unified_reach presets)")
+    group.add_argument("--stage", type=int, choices=(1, 2, 3))
+    group.add_argument("--start-distance-mm", type=_finite_float, nargs=2, metavar=("MIN", "MAX"),
+                       help="Detached start-distance bounds in mm; repeat a value for a fixed distance.")
+    group.add_argument("--approach-direction", choices=("normal", "left", "right", "up", "down"))
+    group.add_argument("--orientation-deg", type=_finite_float)
+    group.add_argument("--curriculum-mode", choices=("fixed", "progressive"))
+    group.add_argument("--replay-fraction", type=_finite_float)
+    group.add_argument("--reach-response", choices=("servo-v1", "micro-v2", "micro-v3"),
+                       help="Select the original reach response or calibrated micro-reach ablation.")
+    group.add_argument("--promotion-report", type=Path, help="Path to an external stage-promotion report.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -671,7 +793,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--preset", choices=tuple(PRESETS), default="reach20_continuous")
     p_start.add_argument("--run-root", type=Path, default=ROOT / "outputs/track-a-runs/default")
     p_start.add_argument("--bank", type=str)
-    p_start.add_argument("--resume", type=Path)
+    checkpoint = p_start.add_mutually_exclusive_group()
+    checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
+    checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
     p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS, help="Layout for a unified attachment preset.")
     p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
@@ -684,6 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--runtime-s", type=float, default=1800.0)
     p_start.add_argument("--tmux", action="store_true")
     p_start.add_argument("--session-name", type=str)
+    _add_progressive_reach_args(p_start)
     p_start.set_defaults(func=cmd_start)
 
     p_exec = sub.add_parser("_exec", help=argparse.SUPPRESS)
@@ -700,22 +825,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--timeout-s", type=float, default=60.0)
     p_stop.set_defaults(func=cmd_stop)
 
-    p_ev = sub.add_parser("eval", help="Evaluate latest or explicit checkpoint (optionally saving traces).")
+    p_ev = sub.add_parser("eval", help="Evaluate a frozen checkpoint or a freshly seeded unified policy.")
     p_ev.add_argument("--run-root", type=Path, default=ROOT / "outputs/track-a-runs/default")
-    p_ev.add_argument("--checkpoint", type=Path)
+    policy = p_ev.add_mutually_exclusive_group()
+    policy.add_argument("--checkpoint", type=Path)
+    policy.add_argument("--initial-policy", action="store_true", help="Use a freshly seeded policy, not a checkpoint.")
+    p_ev.add_argument("--preset", choices=tuple(name for name, spec in PRESETS.items()
+                                                if spec.worker.get("unified_variant")),
+                      help="Configuration source for --initial-policy (otherwise use the run root).")
+    p_ev.add_argument("--seed", type=int, help="Override the policy initialization seed with --initial-policy.")
     p_ev.add_argument("--bank", type=str, help="Legacy bank path or alias (default: anchor).")
     p_ev.add_argument("--worlds", type=int, help="World count (default: 6 for legacy, training world count for unified).")
     p_ev.add_argument("--unified-layout", choices=UNIFIED_EVAL_LAYOUTS, help="Override the recorded unified attachment layout.")
     p_ev.add_argument("--mode", choices=("gaussian", "mean", "random", "hybrid", "hybrid_mean", "zero", "positive"), default="gaussian")
     p_ev.add_argument("--seeds", type=int, nargs="+", default=[9929])
+    p_ev.add_argument("--random-seed", type=int, action="append", default=[],
+                      help="Add a seeded zero-mean random baseline with matched policy std; repeat to add more.")
     p_ev.add_argument("--release", action="store_true")
     p_ev.add_argument("--rollout-backend", choices=("optimized", "reference"), default="optimized")
     p_ev.add_argument("--save-traces", action="store_true")
     p_ev.add_argument("--runtime-s", type=float, default=900.0)
+    _add_progressive_reach_args(p_ev)
     p_ev.set_defaults(func=cmd_eval)
 
     p_ren = sub.add_parser("render", help="Render 3-view MP4s and contact-sheet PNG from evaluation traces.")
     p_ren.add_argument("--unified", action="store_true", help="Render a unified contact sheet from --run-root.")
+    p_ren.add_argument("--mp4", action="store_true", help="Play recorded unified states as a three-view MP4.")
+    p_ren.add_argument("--speed", type=_finite_float, default=1., help="Unified MP4 playback rate (e.g. 0.25).")
+    p_ren.add_argument("--video-fps", type=int, default=50, help="Unified MP4 display frames per second.")
+    p_ren.add_argument("--target-geom", help="Optional model geom name to mark a target in a historical trace.")
     p_ren.add_argument("--trace", type=Path)
     p_ren.add_argument("--run-root", type=Path)
     p_ren.add_argument("--model-xml", type=Path)

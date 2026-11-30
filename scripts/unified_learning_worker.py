@@ -1,7 +1,7 @@
 """One unified contact variant per local GPU job, with no demonstrations.
 
-Frozen jobs always run the policy mean and may add seeded Gaussian passes via
-the runner's profiles list. Checkpoints resume on fresh admitted physics state.
+Frozen jobs run the policy mean and may add seeded Gaussian and matched-std
+random passes. Checkpoints resume on fresh admitted physics state.
 """
 
 from contextlib import ExitStack
@@ -23,6 +23,10 @@ class _RolloutCarry(NamedTuple):
     terminal_metrics: object
     finite: object
     aborts: object
+    age: object
+    completed_totals: object
+    early_counts: object
+    saturated: object
 
     def __getattr__(self, name):
         return getattr(self.state, name)
@@ -32,6 +36,12 @@ def _integer(value, name, low=1, high=None):
     if type(value) is not int or value < low or (high is not None and value > high):
         raise ValueError(f"Invalid {name}: {value!r}")
     return value
+
+
+_EARLY_DECISIONS = (1, 2, 4)
+_SATURATION_THRESHOLD = .95
+_FAILURE_OVERFLOW = 32
+_EVAL_MODES = ("mean", "gaussian", "random")
 
 
 def _profiles(c):
@@ -47,11 +57,11 @@ def _profiles(c):
             raise ValueError("Evaluation profile requires a simple label")
         if mode == "mean":
             means.append(dict(label=label, mode=mode))
-        elif mode == "gaussian":
+        elif mode in ("gaussian", "random"):
             seed = _integer(profile.get("seed"), "sampled evaluation seed", 0, 2**32 - 1)
             samples.append(dict(label=label, mode=mode, seed=seed))
         else:
-            raise ValueError("Unified evaluation supports only mean and seeded gaussian policies")
+            raise ValueError("Unified evaluation supports only mean, seeded gaussian and seeded random policies")
     result = (means or [dict(label="mean", mode="mean")]) + samples
     if len(means) > 1 or len({p["label"] for p in result}) != len(result):
         raise ValueError("Require one mean evaluation and unique profile labels")
@@ -59,19 +69,88 @@ def _profiles(c):
 
 
 def frozen_contract(saved, live):
-    """Allow known geometry changes in frozen evaluation, never on resume."""
+    """Ignore condition geometry (including the reach start-bank digest), not policy semantics."""
     def policy_abi(contract):
         out = {**contract, "model_abi": dict(contract["model_abi"]),
                "environment": dict(contract["environment"]), "unified_worker": dict(contract["unified_worker"])}
         for section, fields in (("model_abi", ("xml_sha256",)),
-                                ("environment", ("layout", "seed_sha256", "contact")),
+                                ("environment", ("layout", "seed_sha256", "contact", "reach")),
                                 ("unified_worker", ("layout", "model_sha256"))):
             for field in fields:
-                del out[section][field]
+                out[section].pop(field, None)
         return out
     if policy_abi(saved) != policy_abi(live):
         raise ValueError("Frozen unified evaluation requires matching body, limb, task and policy ABI")
     return saved
+
+
+def initialization_contract(saved, live):
+    """Allow a new condition only when learned coordinates still mean the same thing."""
+    def policy_abi(contract):
+        model = {k: v for k, v in contract["model_abi"].items() if k != "xml_sha256"}
+        if not {"nq", "nv", "nu", "names"} <= model.keys():
+            raise ValueError("Policy initialization requires an explicit model joint ABI")
+        env = contract["environment"]
+        return (contract["action"], contract["observation"], model, contract["profile"],
+                env["variant"], env["moving"])
+
+    if policy_abi(saved) != policy_abi(live):
+        raise ValueError("Policy initialization requires identical action, observation and model joint ABI "
+                         "for the same body and limb (stage 0 cannot initialize progressive reach)")
+    return saved
+
+
+def _policy_source(c, operation):
+    checkpoint = Path(c["checkpoint"]) if c.get("checkpoint") else None
+    pin = c.get("checkpoint_state_sha256")
+    initial_policy = c.get("initial_policy", False)
+    if type(initial_policy) is not bool or (initial_policy and (operation != "evaluate" or checkpoint is not None)):
+        raise ValueError("initial_policy requires evaluation without a checkpoint")
+    mode = c.get("checkpoint_mode", "resume")
+    if mode not in ("resume", "initialize") or (mode == "initialize" and (operation != "train" or checkpoint is None)):
+        raise ValueError("checkpoint_mode=initialize requires a training checkpoint")
+    if checkpoint is not None:
+        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+            raise ValueError("A checkpoint requires its explicit checkpoint_state_sha256 pin")
+    elif pin is not None or (operation == "evaluate" and not initial_policy):
+        raise ValueError("Frozen evaluation requires a checkpoint or initial_policy; pins require a checkpoint")
+    return checkpoint, pin, mode
+
+
+def _fresh_policy_parameters(g, learner, source, cfg):
+    params = dict(learner.params, **{k: source.params[k] for k in ("actor", "hidden", "log_std")})
+    return learner._replace(params=params, opt_state=g.optimizer(cfg).init(params))
+
+
+def _evaluation_action(jax, jp, g, policy, obs, cfg, mode, key):
+    if mode != "random":
+        return g.infer(policy, obs, config=cfg, key=key if mode == "gaussian" else None)
+    # Match policy_action's latent Gaussian scale, draw shape and inactive mask.
+    std = jp.exp(jp.clip(policy.params["log_std"], -7., .5))
+    action = jp.tanh(std * jax.random.normal(key, (obs.shape[0], g.ACTION_SIZE)))
+    return action.at[:, cfg.active_actions:].set(0.)
+
+
+def _scalars(group, prefix=""):
+    for key, value in group.items():
+        tag = f"{prefix}{key}"
+        if isinstance(value, dict):
+            yield from _scalars(value, f"{tag}/")
+        elif type(value) in (int, float, bool):
+            yield tag, value
+
+
+def _job_rates(counts, elapsed):
+    elapsed = max(elapsed, 1e-9)
+    return dict(job_transitions_per_s=(counts["training_interactions"] + counts["evaluation_interactions"]) / elapsed,
+                job_native_intervals_per_s=counts["native_intervals"] / elapsed)
+
+
+def _episode_diagnostics(early, failure_bins):
+    # Cumulative in decisions, and in simulated time expressed as nominal decision periods.
+    return dict(completed_by_decision=dict(zip(map(str, _EARLY_DECISIONS), early[0])),
+                completed_by_nominal_decision_periods=dict(zip(map(str, _EARLY_DECISIONS), early[1])),
+                failure_codes=dict(zip([*map(str, range(1, _FAILURE_OVERFLOW)), "other"], failure_bins)))
 
 
 def run(c, output):
@@ -85,13 +164,7 @@ def run(c, output):
     layouts = UNIFIED_TRAIN_LAYOUTS if operation == "train" else UNIFIED_EVAL_LAYOUTS
     if c.get("unified_layout", "compact_anchor") not in layouts:
         raise ValueError("Layout is outside this job's attachment partition")
-    checkpoint = Path(c["checkpoint"]) if c.get("checkpoint") else None
-    pin = c.get("checkpoint_state_sha256")
-    if checkpoint is not None:
-        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
-            raise ValueError("A checkpoint requires its explicit checkpoint_state_sha256 pin")
-    elif pin is not None or operation == "evaluate":
-        raise ValueError("Frozen evaluation and checkpoint pins require a checkpoint directory")
+    checkpoint, pin, checkpoint_mode = _policy_source(c, operation)
     profiles = _profiles(c) if operation == "evaluate" else []
     nworld = _integer(c.get("nworld", 6), "nworld", 1, 4096)
     seed = _integer(c.get("seed", 0), "seed", 0, 2**32 - 1)
@@ -104,11 +177,11 @@ def run(c, output):
     with ExitStack() as stack:
         for sig in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
             stack.callback(signal.signal, sig, signal.signal(sig, request_stop))
-        return _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed,
+        return _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, nworld, seed,
                         lambda: stop, stack)
 
 
-def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stopping, stack):
+def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, nworld, seed, stopping, stack):
     precision = os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
     if precision != "highest":
         raise ValueError("Unified PPO requires JAX_DEFAULT_MATMUL_PRECISION=highest")
@@ -146,8 +219,15 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
     variant = Variant(c["unified_variant"])
     layout = make_unified_layout(c.get("unified_layout", "compact_anchor"))
     limb = Limb(c.get("limb", "LEFT_HAND"))
+    reach = None
+    if "progressive_reach" in c:
+        from boulder_v1.progressive_curriculum import ReachConfig
+        reach = ReachConfig.parse(c["progressive_reach"], variant=variant.value, layout=layout.name, moving=limb.value)
+    curriculum = {"progressive_reach": reach.as_dict()} if reach is not None else {}
     cm = build_contact_model(layout, variant)
-    env = UnifiedLearningEnv(cm, nworld, moving=tuple(Limb).index(limb))
+    moving = tuple(Limb).index(limb)
+    env = (UnifiedLearningEnv(cm, nworld, moving=moving, reach=reach) if reach is not None
+           else UnifiedLearningEnv(cm, nworld, moving=moving))
     physics_dt = float(cm.native.opt.timestep)
     decision_dt = float(env.decision_dt)
     horizon_steps = _integer(env.horizon_steps, "environment horizon_steps")
@@ -155,14 +235,23 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
     names = tuple(env.metric_names)
     if (env.action_size != g.ACTION_SIZE or env.active_actions != 10
             or env.contracts["observation"]["size"] != observation_size
+            or not math.isfinite(physics_dt) or physics_dt <= 0
             or not math.isfinite(decision_dt) or decision_dt <= 0
             or any(not isinstance(name, str) or not name for name in names)
             or len(set(names)) != len(names)):
         raise ValueError("Invalid unified learning ABI")
+    decision_intervals = round(decision_dt / physics_dt)
     identity = dict(variant=variant.value, layout=layout.name, limb=limb.value,
                     model_sha256=cm.model_sha256, decision_dt=decision_dt, horizon_steps=horizon_steps,
                     active_actions=env.active_actions, metric_names=list(names), matmul_precision=precision)
+    # Preserve the historical pre-admission contract, including the declared 0
+    # for source-preparation cost. Actual cost is accounted for separately.
     contracts = json.loads(json.dumps(dict(env.contracts, unified_worker=identity), allow_nan=False))
+    saved = None
+    if checkpoint is not None and (operation == "evaluate" or checkpoint_mode == "initialize"):
+        saved = json.loads((checkpoint / "manifest.json").read_text())["contracts"]
+        if checkpoint_mode == "initialize":
+            initialization_contract(saved, contracts)  # Reject cross-ABI transfer before running physics.
     preparation_at = time.monotonic()
     log("physical_preparation_started", **identity)
     initial = env.initial()  # Runs the carrier's positive gate on the actual model.
@@ -172,6 +261,15 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
     source_cost = env.contracts.get("GPU_source_preparation_intervals")
     if source_cost is not None:
         counts["source_preparation_intervals"] = _integer(source_cost, "source preparation intervals", 0)
+    if reach is not None:
+        # Admission may finalize start-bank metadata. The work performed to
+        # admit it is an external cost, not part of the checkpoint condition.
+        admitted = dict(env.contracts, unified_worker=identity)
+        if "GPU_source_preparation_intervals" in contracts:
+            admitted["GPU_source_preparation_intervals"] = contracts["GPU_source_preparation_intervals"]
+        else:
+            admitted.pop("GPU_source_preparation_intervals", None)
+        contracts = json.loads(json.dumps(admitted, allow_nan=False))
 
     def finite(*values):
         result = jp.asarray(True)
@@ -195,32 +293,56 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
     (output / "model.xml").write_bytes(cm.xml.encode("utf-8"))
     preparation = dict(positive_gate="passed", positive_action=positive.tolist(),
                        seconds=time.monotonic() - preparation_at)
-    atomic_json(output / "environment.json", dict(contracts=contracts, preparation=preparation, nworld=nworld))
+    touch_semantics = ("actual assembled palm/hold contact and non-separating relative normal velocity"
+                       if variant == Variant.DIRECTIONAL else
+                       "near-gap palm-site and collider proximity (up to 1 mm); physical touch not required")
+    atomic_json(output / "environment.json", dict(contracts=contracts, preparation=preparation, nworld=nworld,
+                                                  capture_touch_semantics=touch_semantics))
     log("physical_preparation", **preparation)
 
     overrides = {key: c[key] for key in ("learning_rate", "initial_std", "entropy_coefficient", "gamma",
                  "gae_lambda", "epochs", "minibatches") if c.get(key) is not None}
     initial_identity = dict(path=None, state_sha256=None, teacher_free=True)
+    fresh_cfg = dict(learning_rate=.0002, initial_std=.5, entropy_coefficient=.005,
+                     gamma=.995, gae_lambda=.975, epochs=2, minibatches=2,
+                     discount_dt=decision_dt, active_actions=env.active_actions) | overrides
     if checkpoint is not None:
         expected = contracts
         if operation == "evaluate":
-            saved = json.loads((checkpoint / "manifest.json").read_text())["contracts"]
             expected = frozen_contract(saved, contracts)
-        learner, cfg, manifest = g.load_checkpoint(checkpoint, expected_contracts=expected)
+        elif checkpoint_mode == "initialize":
+            expected = initialization_contract(saved, contracts)
+        restored, saved_cfg, manifest = g.load_checkpoint(checkpoint, expected_contracts=expected)
         if manifest["state_sha256"] != pin:
             raise ValueError("Explicit checkpoint pin mismatch")
-        if (cfg.mode != "scratch" or cfg.active_actions != env.active_actions or cfg.discount_dt != decision_dt
-                or any(int(getattr(learner, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))):
+        if (saved_cfg.mode != "scratch" or saved_cfg.active_actions != env.active_actions
+                or any(int(getattr(restored, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))):
             raise ValueError("Checkpoint is not unified scratch PPO")
-        if replace(cfg, **overrides) != cfg:
-            raise ValueError("A checkpoint job cannot change the saved PPO configuration")
         initial_identity.update(path=str(checkpoint.absolute()), state_sha256=pin)
-        log("checkpoint_restored", **initial_identity)
+        if checkpoint_mode == "initialize":
+            cfg = g.PPOConfig(**fresh_cfg)
+            if saved_cfg.actor_mean_bound != cfg.actor_mean_bound:
+                raise ValueError("Policy initialization requires matching latent mean semantics")
+            learner = _fresh_policy_parameters(g, g.init_learner(observation_size, seed=seed, config=cfg), restored, cfg)
+            initial_identity.update(mode="parameters_only", seed=seed, transferred=["actor", "hidden", "log_std"],
+                                    reset=["critic", "observation_stats", "optimizer", "rng", "counters"])
+            log("checkpoint_parameters_initialized", **initial_identity)
+        else:
+            learner, cfg = restored, saved_cfg
+            if cfg.discount_dt != decision_dt or replace(cfg, **overrides) != cfg:
+                raise ValueError("A checkpoint job cannot change the saved PPO configuration")
+            if operation == "train" and reach is not None and (
+                    (manifest.get("curriculum") or {}).get("progressive_reach") != curriculum["progressive_reach"]):
+                raise ValueError("Exact resume requires the saved progressive reach configuration")
+            log("checkpoint_restored", **initial_identity)
+            if operation == "evaluate" and reach is not None:
+                log("frozen_reach_condition", saved=expected["environment"].get("reach"),
+                    evaluated=contracts["environment"].get("reach"), start_bank_digest_may_vary=True)
     else:
-        cfg = g.PPOConfig(**(dict(learning_rate=.0002, initial_std=.5, entropy_coefficient=.005,
-                                  gamma=.995, gae_lambda=.975, epochs=2, minibatches=2,
-                                  discount_dt=decision_dt, active_actions=env.active_actions) | overrides))
+        cfg = g.PPOConfig(**fresh_cfg)
         learner = g.init_learner(observation_size, seed=seed, config=cfg)
+        if operation == "evaluate":
+            initial_identity.update(mode="seeded_initial_policy", seed=seed)
         log("learner_initialized", seed=seed, config=asdict(cfg))
 
     def counters(policy):
@@ -231,6 +353,15 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
     planned_updates = 0
     last_training = None
     reports = []
+    warm_samples = warm_intervals = 0
+    warm_rollout_s = warm_update_s = 0.
+
+    def warm_rates():
+        if not warm_samples:
+            return {}
+        return dict(warm_ppo_transitions_per_s=warm_samples / warm_update_s,
+                    warm_rollout_transitions_per_s=warm_samples / warm_rollout_s,
+                    warm_rollout_native_intervals_per_s=warm_intervals / warm_rollout_s)
 
     if operation == "train":
         horizon = _integer(c.get("rollout_horizon", horizon_steps), "rollout_horizon")
@@ -256,10 +387,20 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
             # carrying the full Warp data history back to the host.
             def step(self, current, action):
                 after = env.step(current.state, action)
-                total = current.terminal_metrics + jp.sum(
-                    jp.where(after.done[:, None], after.episode_metrics, 0.), axis=0)
+                done = after.done
+                total = current.terminal_metrics + jp.sum(jp.where(done[:, None], after.episode_metrics, 0.), axis=0)
+                decisions, intervals, returns = current.age
+                age = (decisions + 1, intervals + jp.rint(after.elapsed / physics_dt).astype(jp.int32),
+                       returns + after.reward)
+                totals = current.completed_totals + jp.stack([jp.where(done, x, 0).sum() for x in age])
+                limits = jp.asarray(_EARLY_DECISIONS)[None, :]
+                early = jp.stack([(done[:, None] & (age[0][:, None] <= limits)).sum(axis=0),
+                                  (done[:, None] & (age[1][:, None] <= limits * decision_intervals)).sum(axis=0)])
+                saturated = (jp.abs(action[:, :env.active_actions]) >= _SATURATION_THRESHOLD).sum()
                 return _RolloutCarry(after, total, current.finite & finite_state(after) & finite(action),
-                                     current.aborts + jp.sum(after.operational_abort, dtype=jp.int32))
+                                     current.aborts + jp.sum(after.operational_abort, dtype=jp.int32),
+                                     tuple(jp.where(done, 0, x) for x in age), totals,
+                                     current.early_counts + early, current.saturated + saturated)
 
             def reset_done(self, after):
                 return after._replace(state=env.reset_done(after.state))
@@ -267,21 +408,29 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
         carrier = Carrier()
 
         @jax.jit
-        def collect(state, policy):
+        def collect(state, policy, age):
             policy = policy._replace(stats=g.update_stats(policy.stats, state.obs))
             start = _RolloutCarry(state, jp.zeros_like(state.episode_metrics[0]), jp.asarray(True),
-                                  jp.asarray(0, jp.int32))
+                                  jp.asarray(0, jp.int32), age, jp.zeros(3, state.reward.dtype),
+                                  jp.zeros((2, len(_EARLY_DECISIONS)), jp.int32), jp.asarray(0, jp.int32))
             end, policy, rollout = g.collect_rollout(carrier, start, policy, horizon, cfg)
             rounded_intervals = jp.rint(rollout.duration / physics_dt)
-            summary = dict(finite=end.finite & finite_state(end.state) & finite(policy.stats, rollout, end.terminal_metrics),
+            failure_idx = jp.where((rollout.failure > 0) & (rollout.failure < _FAILURE_OVERFLOW),
+                                   rollout.failure - 1, _FAILURE_OVERFLOW - 1).astype(jp.int32)
+            failure_idx = jp.where(rollout.reset_mask & (rollout.failure != 0), failure_idx, _FAILURE_OVERFLOW)
+            failure_bins = jp.zeros(_FAILURE_OVERFLOW, jp.int32).at[failure_idx.ravel()].add(1, mode="drop")
+            summary = dict(finite=end.finite & finite_state(end.state) & finite(
+                               policy.stats, rollout, end.terminal_metrics, end.completed_totals, end.age),
                            aborts=end.aborts + jp.sum(end.state.operational_abort, dtype=jp.int32),
                            episode_resets=rollout.reset_mask.sum(),
                            success_episodes=(rollout.reset_mask & rollout.success).sum(),
                            failure_episodes=(rollout.reset_mask & (rollout.failure != 0)).sum(),
                            truncated_episodes=(rollout.reset_mask & ~rollout.terminated).sum(),
                            mean_reward=rollout.reward.mean(), simulated_seconds=rollout.duration.sum(),
-                           native_intervals=rounded_intervals.sum(), terminal_totals=end.terminal_metrics)
-            return end.state, policy, rollout, summary
+                           native_intervals=rounded_intervals.sum(), terminal_totals=end.terminal_metrics,
+                           completed_totals=end.completed_totals, early_counts=end.early_counts,
+                           failure_bins=failure_bins, action_saturation_rate=end.saturated / (samples * env.active_actions))
+            return end.state, policy, rollout, end.age, summary
 
         @jax.jit
         def make_batch(rollout, stats):
@@ -294,7 +443,7 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
             if final_checkpoint == str(path):
                 return
             manifest = g.save_checkpoint(path, learner, config=cfg, contracts=contracts,
-                                         curriculum=dict(teacher_free=True, initialization=initial_identity),
+                                          curriculum=dict(teacher_free=True, initialization=initial_identity, **curriculum),
                                          external_cost_totals=counts)
             final_checkpoint = str(path)
             atomic_json(output / "latest.json", dict(checkpoint=final_checkpoint,
@@ -307,11 +456,12 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
             raise RuntimeError(reason)
 
         state = initial
+        age = (jp.zeros(nworld, jp.int32), jp.zeros(nworld, jp.int32), jp.zeros_like(state.reward))
         for cycle in range(1, planned_updates + 1):
             if stopping():
                 break
             before = time.monotonic()
-            state, candidate, rollout, raw = collect(state, learner)
+            state, candidate, rollout, age, raw = collect(state, learner, age)
             physical = {k: np.asarray(v).tolist() for k, v in jax.device_get(raw).items()}
             rollout_s = time.monotonic() - before
             counts["training_interactions"] += samples
@@ -344,18 +494,31 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
                 simulated_seconds=candidate.simulated_seconds + physical["simulated_seconds"])
             completed = physical["episode_resets"]
             terminal = physical.pop("terminal_totals")
+            decisions, duration, returns = physical.pop("completed_totals")
+            physical.update(_episode_diagnostics(physical.pop("early_counts"), physical.pop("failure_bins")),
+                            action_saturation_threshold=_SATURATION_THRESHOLD)
             if completed:
-                physical["success_rate"] = physical["success_episodes"] / completed
+                physical.update(success_rate=physical["success_episodes"] / completed,
+                                completed_mean_decisions=decisions / completed,
+                                completed_mean_simulated_seconds=duration * physics_dt / completed,
+                                completed_mean_return=returns / completed)
             episode_metrics = {k: v / completed for k, v in zip(names, terminal)} if completed else {}
             seconds = max(time.monotonic() - before, 1e-9)
+            rollout_s = max(rollout_s, 1e-9)
+            if cycle > 1:  # First fixed-shape update includes JIT/capture.
+                warm_samples += samples
+                warm_intervals += int(intervals)
+                warm_rollout_s += rollout_s
+                warm_update_s += seconds
             throughput = dict(ppo_transitions_per_s=samples / seconds,
-                              rollout_transitions_per_s=samples / max(rollout_s, 1e-9))
+                              rollout_transitions_per_s=samples / rollout_s,
+                              rollout_native_intervals_per_s=intervals / rollout_s,
+                              **warm_rates(), **_job_rates(counts, time.monotonic() - started))
             last_training = dict(cycle=cycle, seconds=seconds, mean_reward=physical["mean_reward"],
                                  task_summary=dict(physical, episode_metrics=episode_metrics),
                                  episode_metrics=episode_metrics, optimizer_metrics=metrics, throughput_summary=throughput)
-            tb.log_scalars(int(learner.environment_transitions), {
-                f"{prefix}/{key}": value for prefix, group in (("physical", physical), ("episode", episode_metrics),
-                    ("learner", metrics), ("throughput", throughput)) for key, value in group.items()})
+            tb.log_scalars(int(learner.environment_transitions), dict(_scalars(
+                dict(physical=physical, episode=episode_metrics, learner=metrics, throughput=throughput))))
             log("ppo_update", **last_training)
             if cycle % every == 0 or stopping():
                 save()
@@ -363,90 +526,161 @@ def _run_job(c, output, operation, checkpoint, pin, profiles, nworld, seed, stop
 
     else:
         @jax.jit
-        def advance(state, policy, key, sampled):
+        def advance(state, policy, key, mode):
             key, draw = jax.random.split(key)
-            action = jax.lax.cond(sampled, lambda: g.infer(policy, state.obs, config=cfg, key=draw),
-                                 lambda: g.infer(policy, state.obs, config=cfg))
+            # Switch the policy action, not the physics graph, across profiles.
+            action = jax.lax.switch(mode, tuple(
+                lambda m=m: _evaluation_action(jax, jp, g, policy, state.obs, cfg, m, draw) for m in _EVAL_MODES))
             after = env.step(state, jp.where(state.done[:, None], 0., action))
-            return after, key, finite(action) & finite_state(after)
+            saturated = ((~state.done[:, None]) & (jp.abs(action[:, :env.active_actions]) >= _SATURATION_THRESHOLD)).sum()
+            return after, key, finite(action) & finite_state(after), saturated
 
         def frame(state):
             d = state.dynamics.data
-            return {k: np.asarray(v).copy() for k, v in dict(qpos=d.qpos, time=d.time,
-                     anchors=state.dynamics.anchors, eq_active=d.eq_active).items()}
+            fields = dict(qpos=d.qpos, time=d.time, anchors=state.dynamics.anchors, eq_active=d.eq_active)
+            if hasattr(env, "target_id"):
+                # Unified observations contain the measured limb force vectors
+                # in world coordinates, scaled by 850 N. No render-time solves.
+                fields["force_world_N"] = 850. * state.obs[:, -24:-12].reshape(nworld, 4, 3)
+                fields["peak_support_slip_mps"] = state.episode_metrics[:, names.index("peak_foot_slip_mps")]
+            return {k: np.asarray(v).copy() for k, v in fields.items()}
 
         picked = None
+        examples = {}
+        latent_std = np.exp(np.clip(np.asarray(learner.params["log_std"])[:env.active_actions], -7., .5)).tolist()
         for profile in profiles:
             if stopping():
                 break
-            sampled = profile["mode"] == "gaussian"
+            mode = profile["mode"]
+            mode_index = _EVAL_MODES.index(mode)
             key = jax.random.PRNGKey(profile.get("seed", 0))
             state = initial
-            trace = [frame(state)] if c.get("save_all_traces") or not sampled else []
+            trace = [frame(state)] if c.get("save_all_traces") or mode == "mean" else []
             active = np.ones(nworld, dtype=bool)
             successes = np.zeros(nworld, dtype=bool)
             failures = np.zeros(nworld, dtype=np.asarray(state.failure).dtype)
             terminated = np.zeros(nworld, dtype=bool)
             returns, duration = np.zeros(nworld), np.zeros(nworld)
             decisions = np.zeros(nworld, dtype=int)
+            intervals = np.zeros(nworld, dtype=int)
             episode_metrics = np.asarray(state.episode_metrics).copy()
-            for _ in range(horizon_steps):
+            profile_started = time.monotonic()
+            first_step_s, first_calls, first_intervals = 0., 0, 0
+            saturated_total = 0
+            for step in range(horizon_steps):
                 if stopping() or not active.any():
                     break
-                state, key, valid = advance(state, learner, key, sampled)
+                state, key, valid, saturated = advance(state, learner, key, mode_index)
                 calls = int(active.sum())
                 counts["evaluation_interactions"] += calls
                 counts["actor_calls"] += calls
-                reward, elapsed, done, success, failure, terminal, aborts, physical = map(np.asarray, jax.device_get((
+                reward, elapsed, done, success, failure, terminal, aborts, physical, valid, saturated = jax.device_get((
                     state.reward, state.elapsed, state.done, state.success, state.failure, state.terminated,
-                    state.operational_abort, state.episode_metrics)))
+                    state.operational_abort, state.episode_metrics, valid, saturated))
                 if aborts.any() or not bool(valid):
                     log("evaluation_guard_rejected", label=profile["label"], operational_aborts=int(aborts.sum()))
                     raise RuntimeError("Operational abort or nonfinite frozen transition")
-                counts["native_intervals"] += int(np.rint(elapsed[active] / physics_dt).sum())
+                step_intervals = np.rint(elapsed[active] / physics_dt).astype(int)
+                step_interval_count = int(step_intervals.sum())
+                counts["native_intervals"] += step_interval_count
+                saturated_total += int(saturated)
                 returns[active] += reward[active]
                 duration[active] += elapsed[active]
                 decisions[active] += 1
+                intervals[active] += step_intervals
                 successes[active], failures[active], terminated[active] = success[active], failure[active], terminal[active]
                 episode_metrics[active] = physical[active]
                 if trace:
                     trace.append(frame(state))
                 active &= ~done
+                if step == 0:
+                    first_step_s = time.monotonic() - profile_started
+                    first_calls, first_intervals = calls, step_interval_count
 
-            summary = dict(episodes=nworld, completed=int((~active).sum()), successes=int(successes.sum()),
+            seconds = max(time.monotonic() - profile_started, 1e-9)
+            calls, native_intervals = int(decisions.sum()), int(intervals.sum())
+            throughput = dict(evaluation_transitions_per_s=calls / seconds,
+                              evaluation_native_intervals_per_s=native_intervals / seconds,
+                              **_job_rates(counts, time.monotonic() - started))
+            if calls > first_calls:
+                warm_s = max(seconds - first_step_s, 1e-9)
+                throughput.update(warm_evaluation_transitions_per_s=(calls - first_calls) / warm_s,
+                                  warm_evaluation_native_intervals_per_s=(native_intervals - first_intervals) / warm_s)
+            completed = ~active
+            failure_values = failures[completed & (failures != 0)]
+            failure_idx = np.where((failure_values > 0) & (failure_values < _FAILURE_OVERFLOW),
+                                   failure_values - 1, _FAILURE_OVERFLOW - 1).astype(int)
+            failure_bins = np.bincount(failure_idx, minlength=_FAILURE_OVERFLOW).tolist()
+            early = [[int((completed & (decisions <= limit)).sum()) for limit in _EARLY_DECISIONS],
+                     [int((completed & (intervals <= limit * decision_intervals)).sum()) for limit in _EARLY_DECISIONS]]
+            summary = dict(episodes=nworld, completed=int(completed.sum()), successes=int(successes.sum()),
                            success_rate=float(successes.mean()), failures=int(np.count_nonzero(failures)),
-                           mean_return=float(returns.mean()), mean_simulated_seconds=float(duration.mean()))
+                           mean_return=float(returns.mean()), mean_simulated_seconds=float(duration.mean()),
+                           action_saturation_threshold=_SATURATION_THRESHOLD, **_episode_diagnostics(early, failure_bins))
+            if calls:
+                summary["action_saturation_rate"] = saturated_total / (calls * env.active_actions)
+            completed_means = {}
+            if completed.any():
+                summary.update(completed_mean_decisions=float(decisions[completed].mean()),
+                               completed_mean_simulated_seconds=float(duration[completed].mean()),
+                               completed_mean_return=float(returns[completed].mean()))
+                completed_means = dict(zip(names, episode_metrics[completed].mean(axis=0, dtype=np.float64).tolist()))
             means = dict(zip(names, episode_metrics.mean(axis=0, dtype=np.float64).tolist()))
             rows = [dict(world=i, done=not bool(active[i]), success=bool(successes[i]), failure=int(failures[i]),
                          terminated=bool(terminated[i]), decisions=int(decisions[i]), return_sum=float(returns[i]),
                          simulated_seconds=float(duration[i]), episode_metrics=dict(zip(names, physical.tolist())))
                     for i, physical in enumerate(episode_metrics)]
             report = dict(profile=profile, checkpoint=initial_identity, stats_adaptation=False, optimizer_updates=0,
-                           complete=not bool(active.any()), summary=summary, episode_metrics=means, rows=rows)
+                          complete=not bool(active.any()), summary=summary, episode_metrics=means, rows=rows,
+                          completed_episode_metrics=completed_means, throughput_summary=throughput)
+            if mode != "mean":
+                report["latent_std"] = latent_std
             if trace:
                 world = int(np.flatnonzero(successes)[0]) if successes.any() else 0
                 length = int(decisions[world]) + 1
                 if picked is None or (successes[world] and not picked[0]):
                     picked = (bool(successes[world]), report, world, trace[:length])
+                if c.get("save_all_traces"):
+                    for label, mask in (("success", completed & successes), ("failure", completed & ~successes)):
+                        name = f"{mode}-{label}"
+                        if name not in examples and mask.any():
+                            example = int(np.flatnonzero(mask)[0])
+                            examples[name] = (report, example, trace[:int(decisions[example]) + 1])
             reports.append(report)
             atomic_json(output / "evaluation.json", reports)
-            tb.log_scalars(int(learner.environment_transitions), {
-                f"eval/{profile['label']}/{prefix}{k}": v for prefix, group in (("", summary), ("episode/", means))
-                for k, v in group.items()})
+            tb.log_scalars(int(learner.environment_transitions), dict(_scalars(
+                dict(summary, episode=means, completed_episode=completed_means, throughput=throughput),
+                f"eval/{profile['label']}/")))
             log("evaluation", label=profile["label"], complete=report["complete"], **summary)
+        def save_trace(folder, world, trace):
+            arrays = {k: np.stack([snapshot[k][world] for snapshot in trace]) for k in trace[0]}
+            if hasattr(env, "target_id"):
+                arrays["target_geom"] = np.asarray(cm.native.geom(int(cm.hold_geoms[env.target_id])).name)
+            with (folder / "unified-trace.npz").open("xb") as stream:
+                np.savez_compressed(stream, **arrays)
+
         if picked is not None:
             _, report, world, trace = picked
-            with (output / "unified-trace.npz").open("xb") as stream:
-                np.savez_compressed(stream, **{k: np.stack([snapshot[k][world] for snapshot in trace]) for k in trace[0]})
+            save_trace(output, world, trace)
             report.update(trace="unified-trace.npz", trace_world=world, trace_frames=len(trace))
+            for label, (record, example, frames) in examples.items():
+                folder = output / f"example-{label}"
+                folder.mkdir()
+                (folder / "model.xml").write_bytes(cm.xml.encode("utf-8"))
+                save_trace(folder, example, frames)
+                record.setdefault("trace_examples", {})[label] = dict(
+                    directory=folder.name, world=example, frames=len(frames))
             atomic_json(output / "evaluation.json", reports)
 
     current = counters(learner)
     interrupted = stopping()
+    elapsed_s = time.monotonic() - started
     result = dict(complete=not interrupted, status=("interrupted_checkpointed" if final_checkpoint else "interrupted")
                   if interrupted else "completed", counts=counts, final_checkpoint=final_checkpoint,
                   initial_checkpoint=initial_identity, rollout_backend="unified_mjx_warp", config=asdict(cfg),
-                  contracts=contracts, elapsed_s=time.monotonic() - started, planned_updates=planned_updates,
+                  contracts=contracts, capture_touch_semantics=touch_semantics,
+                  elapsed_s=elapsed_s, planned_updates=planned_updates,
+                  throughput_summary=dict(**_job_rates(counts, elapsed_s), **warm_rates()),
                   last_training=last_training, evaluations=reports, cumulative_learner_counters=current,
                   fresh_learner_counter_deltas={k: v - baseline[k] for k, v in current.items()})
     atomic_json(output / "result.json", result)

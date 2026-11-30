@@ -10,10 +10,12 @@ the display; the pose, clock, equality data and flags come from the same row.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 
 VIEWS = (("Behind climber", 90., -5.), ("Rear oblique", 145., -15.), ("Side", 5., -10.))
@@ -74,10 +76,30 @@ def _draw_connects(mj, np, scene, pairs):
             scene.ngeom += 1
 
 
-def render_run(source: str | Path, output: str | Path) -> Path:
-    """Write contact-sheet.png in output (or at an explicit PNG path)."""
+def playback_indices(times, speed, fps):
+    """Hold measured states on a frame grid, including both endpoints of short clips."""
+    import numpy as np
+
+    if not math.isfinite(speed) or not .05 <= speed <= 4. or type(fps) is not int or not 10 <= fps <= 240:
+        raise ValueError("Video requires speed 0.05-4 and integer fps 10-240")
+    t = np.asarray(times, dtype=float)
+    if t.ndim != 1 or not t.size or not np.isfinite(t).all() or (np.diff(t) <= 0).any():
+        raise ValueError("Playback requires finite, strictly increasing recorded times")
+    t = t - t[0]
+    count = max(2 if t.size > 1 else 1, round(t[-1] * fps / speed))
+    indices = np.searchsorted(t, np.arange(count) * speed / fps + 1e-7, side="right") - 1
+    # Include the terminal sample on the last display frame, within one frame
+    # of its real timestamp. No intermediate pose is generated.
+    indices[-1] = t.size - 1
+    return indices
+
+
+def render_run(source: str | Path, output: str | Path, *, video=False, speed=1., fps=50,
+               target_geom=None, label=None) -> Path:
+    """Render a contact sheet or encode three-view playback of saved endpoints."""
     source, output = Path(source).resolve(), Path(output).absolute()
-    sheet_path = output if output.suffix.lower() == ".png" and not output.is_dir() else output / "contact-sheet.png"
+    suffix, default = (".mp4", "playback.mp4") if video else (".png", "contact-sheet.png")
+    sheet_path = output if output.suffix.lower() == suffix and not output.is_dir() else output / default
     if sheet_path.exists() or sheet_path.is_symlink():
         raise FileExistsError(sheet_path)
 
@@ -89,8 +111,12 @@ def render_run(source: str | Path, output: str | Path) -> Path:
     gl_backend = type(getattr(loaded_gl, "PLATFORM", None)).__module__
     if ((loaded_mj is not None and mj_backend != "mujoco.osmesa")
             or (loaded_gl is not None and gl_backend != "OpenGL.platform.osmesa")):
+        flags = ["--mp4", "--speed", str(speed), "--fps", str(fps)] if video else []
+        for flag, value in (("--target-geom", target_geom), ("--label", label)):
+            if value is not None:
+                flags.extend((flag, value))
         subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--source", str(source),
-                        "--output", str(sheet_path)], env={**os.environ, **backend},
+                        "--output", str(sheet_path), *flags], env={**os.environ, **backend},
                        stdout=subprocess.DEVNULL, check=True)
         return sheet_path
 
@@ -102,6 +128,20 @@ def render_run(source: str | Path, output: str | Path) -> Path:
     model = mj.MjModel.from_xml_path(str(source / "model.xml"))
     qpos, times, anchors, active = _load_trace(np, model, source / "unified-trace.npz")
     data = mj.MjData(model)
+    forces = slip = None
+    if video:
+        # Telemetry is optional in older traces. Never infer force by stepping
+        # or re-solving saved poses with missing velocities or controls.
+        with np.load(source / "unified-trace.npz", allow_pickle=False) as trace:
+            forces = trace.get("force_world_N")
+            slip = trace.get("peak_support_slip_mps")
+            if target_geom is None and "target_geom" in trace:
+                target_geom = str(trace["target_geom"].item())
+        for name, values, shape in (("forces", forces, (len(times), 4, 3)), ("slip", slip, (len(times),))):
+            if values is not None and (values.shape != shape or not np.isfinite(values).all()):
+                raise ValueError(f"Invalid recorded {name}")
+        schedule = playback_indices(times, speed, fps)
+    marked = None if target_geom is None else model.geom(target_geom).id
     indices = np.linspace(0, len(times) - 1, min(6, len(times)), dtype=int)
 
     def set_endpoint(i):
@@ -120,7 +160,7 @@ def render_run(source: str | Path, output: str | Path) -> Path:
     framed &= model.geom_rgba[:, 3] > 0
     radii = model.geom_rbound[framed, None]
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
-    for i in indices:
+    for i in range(len(times)) if video else indices:
         set_endpoint(i)
         if radii.size:
             points = data.geom_xpos[framed]
@@ -139,10 +179,59 @@ def render_run(source: str | Path, output: str | Path) -> Path:
     options.sitegroup[:] = 0
     model.vis.global_.offwidth, model.vis.global_.offheight = WIDTH, HEIGHT
 
-    header, caption = 47, 25
-    sheet = Image.new("RGB", (WIDTH * len(VIEWS), header + len(indices) * (HEIGHT + caption)), (23, 27, 34))
-    draw = ImageDraw.Draw(sheet)
+    def panels(renderer, image, y):
+        pairs = tuple(_connect_points(mj, model, data))
+        for col, (_, camera.azimuth, camera.elevation) in enumerate(VIEWS):
+            renderer.update_scene(data, camera=camera, scene_option=options)
+            scene = renderer.scene
+            _draw_connects(mj, np, scene, pairs)
+            if marked is not None:
+                mj.mjv_initGeom(scene.geoms[scene.ngeom], mj.mjtGeom.mjGEOM_SPHERE,
+                                [.037] * 3, data.geom_xpos[marked], np.eye(3).ravel(), [1., .82, .12, .40])
+                scene.ngeom += 1
+            image.paste(Image.fromarray(renderer.render()), (col * WIDTH, y))
+
     ink = (238, 242, 245)
+    bg = (23, 27, 34)
+    if video:
+        header = 72
+        width, height = WIDTH * len(VIEWS), HEIGHT + header
+        sheet_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=sheet_path.parent) as tmp:
+            encoded = Path(tmp) / "playback.mp4"
+            cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                   "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0", "-an",
+                   "-c:v", "libx264", "-threads", "2", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(encoded)]
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc, mj.Renderer(
+                    model, height=HEIGHT, width=WIDTH, max_geom=max(1000, model.ngeom + 3 * model.neq + 64)) as renderer:
+                previous = None
+                for i in schedule:
+                    if i != previous:
+                        set_endpoint(i)
+                        image = Image.new("RGB", (width, height), bg)
+                        draw = ImageDraw.Draw(image)
+                        draw.text((10, 4), f"{label or 'Saved physical trajectory'} | {speed:g}x | "
+                                  f"endpoint {i}/{len(times)-1} | sim elapsed {times[i]-times[0]:.3f} s | active grips {int(active[i].sum())}", fill=ink)
+                        load = "forces not recorded" if forces is None else "LH/RH/LF/RF force |N|: " + "/".join(
+                            f"{x:.1f}" for x in np.linalg.norm(forces[i], axis=1))
+                        peak = "slip not recorded" if slip is None else f"support peak so far: {1000*slip[i]:.2f} mm/s"
+                        draw.text((10, 23), f"{load} | {peak}", fill=ink)
+                        draw.text((10, 39), f"Target: {target_geom or 'not recorded'} | cyan/orange: active anchors | recorded states, held between samples", fill=ink)
+                        for col, (view, _, _) in enumerate(VIEWS):
+                            draw.text((col * WIDTH + 10, 56), view, fill=ink)
+                        panels(renderer, image, header)
+                        rgb = image.tobytes()
+                        previous = i
+                    proc.stdin.write(rgb)
+                proc.stdin.close()
+                if proc.wait():
+                    raise RuntimeError("ffmpeg did not encode the unified MP4")
+            os.link(encoded, sheet_path)  # publish atomically without overwriting
+        return sheet_path
+
+    header, caption = 47, 25
+    sheet = Image.new("RGB", (WIDTH * len(VIEWS), header + len(indices) * (HEIGHT + caption)), bg)
+    draw = ImageDraw.Draw(sheet)
     draw.text((10, 4), "Saved endpoints | active connect anchors: cyan = object 1, orange = object 2",
               fill=ink)
     for col, (view, _, _) in enumerate(VIEWS):
@@ -158,10 +247,7 @@ def render_run(source: str | Path, output: str | Path) -> Path:
                 gap = max(np.linalg.norm(two - one) for one, two in pairs)
                 label += f" | max connect gap={1000 * gap:.4g} mm"
             draw.text((10, y + 4), label, fill=ink)
-            for col, (_, camera.azimuth, camera.elevation) in enumerate(VIEWS):
-                renderer.update_scene(data, camera=camera, scene_option=options)
-                _draw_connects(mj, np, renderer.scene, pairs)
-                sheet.paste(Image.fromarray(renderer.render()), (col * WIDTH, y + caption))
+            panels(renderer, sheet, y + caption)
 
     sheet_path.parent.mkdir(parents=True, exist_ok=True)
     with sheet_path.open("xb") as stream:
@@ -173,8 +259,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--mp4", action="store_true")
+    parser.add_argument("--speed", type=float, default=1.)
+    parser.add_argument("--fps", type=int, default=50)
+    parser.add_argument("--target-geom")
+    parser.add_argument("--label")
     args = parser.parse_args(argv)
-    print(render_run(args.source, args.output))
+    print(render_run(args.source, args.output, video=args.mp4, speed=args.speed, fps=args.fps,
+                     target_geom=args.target_geom, label=args.label))
 
 
 if __name__ == "__main__":

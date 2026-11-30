@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import NamedTuple
 
 import jax
@@ -13,6 +14,7 @@ from .gpu_env import motor_reference
 from .gpu_fast_rollout import _mask_integration_fields, allocate_batch_fast
 from .gpu_support import point_jacobians
 from .runtime import IMPEDANCE_GAINS
+from .contact import CAPTURE_DISTANCE
 from .unified_gpu import WarpContactEnv
 from .unified_learning_seed import prepare_landing
 
@@ -54,7 +56,7 @@ class UnifiedLearningEnv:
     metric_names = ("reached", "attached", "stable_s", "release_events", "trial_rejections",
                     "absolute_work_j", "peak_foot_slip_mps", "invalid_intervals", "allocation_used")
 
-    def __init__(self, cm, nworld, moving=0):
+    def __init__(self, cm, nworld, moving=0, *, reach=None):
         if moving not in (0, 1):
             raise ValueError("Select one hand")
         self.cm, self.n, self.hand = cm, nworld, moving
@@ -107,7 +109,93 @@ class UnifiedLearningEnv:
                 initialization="Native verified, Warp stepped source-only admission; no policy labels or BC"),
             GPU_source_preparation_intervals=0)
         self._initial = None
+        self.reach = reach
+        if reach is not None:
+            self._prepare_reach(reach)
         self._step_jit = jax.jit(self._step)
+
+    def _prepare_reach(self, reach):
+        from .progressive_seed import prepare_reach_seed
+        from .progressive_support import prepare_three_contact_support
+
+        cases, lanes = reach.cases(self.n)
+        prepared = [prepare_reach_seed(self.cm, self.seed, self.hand, distance, direction, tilt)
+                    for _, distance, direction, tilt in cases]
+        priors = [prepare_three_contact_support(self.cm, seed) for seed in prepared]
+        self.reach_qpos = np.asarray([prepared[i].qpos for i in lanes])
+        self.reach_ctrl = jnp.asarray([priors[i].admit_control for i in lanes])
+        self.reach_ff = jnp.asarray([priors[i].torque_ff for i in lanes])
+        self.reach_reference = jnp.asarray(self.reach_qpos[:, self.qadr])
+        self.reach_kv = jnp.asarray([26. if "shoulder_roll" in self.names[i] or "elbow" in self.names[i]
+                                      else 5. for i in self.arm])
+        self.lane_stage = jnp.asarray([cases[i][0] for i in lanes])
+        self.horizon_steps = {1: 20, 2: 28, 3: 40}[reach.stage]
+        self.max_ticks = self.substeps * self.horizon_steps
+        self.metric_names += ("intent_seconds", "eligible_ticks", "detached_seconds", "approach_seconds",
+                              "attached_seconds", "stable_seconds", "initial_gap_mm", "min_gap_mm",
+                              "left_foot_fail", "right_foot_fail", "source_hand_fail", "old_source_fail",
+                              "peak_left_foot_slip_mps", "peak_right_foot_slip_mps", "peak_grip_N",
+                              "selected_fatigue", "motor_saturation_seconds", "stage", "grip_age_s")
+        self.positive_action = self.positive_action.at[1].set(1.)
+        action_abi = "unified_reach_" + reach.response.replace("-", "_")
+        self.contracts["action"] = dict(id=action_abi, size=26, active=10)
+        self.contracts["environment"].update(task="progressive_reach_v1", reach=dict(reach.as_dict(),
+            bank_sha256=hashlib.sha256(json.dumps([cases, lanes, [p.qpos for p in prepared],
+                                                   [p.torque_ff for p in priors]]).encode()).hexdigest()),
+            initialization="Native arm-only geometry/support, Warp source-only admission and replay")
+
+    def _destination_gap(self, s):
+        return self.owner.gap(s.data, jnp.full((self.n, 1), self.target_id), jnp.array([self.hand]))[:, 0]
+
+    def _reach_ctrl(self, s, action, ref, ff, gain):
+        """Bounded arm task-space velocity feedback; supporting motors remain impedance controlled."""
+        d = s.data
+        rotation, _ = self._pose(s)
+        frame = d.site_xmat[:, self.target_site]
+        normal = frame[:, :, 2]
+        site = d.site_xpos[:, self.hand_site]
+        goal = d.site_xpos[:, self.target_site] + .00010 * normal
+        # The policy chooses a new hold-frame setpoint each decision. Neutral
+        # commands the admitted hand point; positive channel 1 spans toward goal.
+        progress = action[:, 1:2]
+        tangent_scale, angular_scale = .008, .5
+        if self.reach.response != "servo-v1":
+            micro = (self.lane_stage == 1)[:, None]
+            progress = jnp.where(micro, jnp.clip(3. * progress, -1., 1.), progress)
+            tangent = .0003125 if self.reach.response == "micro-v3" else .00125
+            tangent_scale = jnp.where(micro, tangent, .008)
+            angular_scale = jnp.where(micro, .20, .50)
+        local = jnp.stack((action[:, 0], jnp.zeros(self.n), action[:, 2]), axis=1)
+        target = self.start_site + progress * (goal - self.start_site) + jnp.einsum("wij,wj->wi", rotation, tangent_scale*local)
+        error = target - site
+        linear = 90.*error - 55.*(error*normal).sum(axis=1, keepdims=True)*normal
+        # This caps the desired velocity, not the measured speed used by
+        # the independent physical acquisition guard.
+        linear *= jnp.minimum(1., .055 / jnp.maximum(jnp.linalg.norm(linear, axis=1, keepdims=True), 1e-8))
+        palm = d.site_xmat[:, self.hand_site]
+        angular = 4.*jnp.cross(palm, frame, axis=1).sum(axis=2) + jnp.einsum("wij,wj->wi", rotation, angular_scale*action[:, 3:6])
+        body = self.arm_body
+        jac = point_jacobians(self.owner.ancestors[None, body:body+1], d.cdof, site[:, None],
+                              d.subtree_com[:, np.asarray(self.owner.root)[body:body+1]])[:, 0]
+        col = self.vadr[self.arm]
+        cdof = d.cdof[:, col, :3].transpose(0, 2, 1)
+        arm = jac[:, :, col]
+        mat = jnp.concatenate((arm, .004*cdof), axis=1)
+        drift = (jac @ d.qvel[..., None])[..., 0] - (arm @ d.qvel[:, col, None])[..., 0]
+        rhs = jnp.concatenate((linear - drift, .004*angular), axis=1)
+        jt = mat.transpose(0, 2, 1)
+        posture = jnp.zeros((self.n, len(self.arm))).at[:, self.twist if self.twist is not None else -1].set(.3*action[:, 6])
+        v = posture + (jt @ jnp.linalg.solve(mat @ jt + .000004*jnp.eye(6),
+                     rhs[..., None] - mat @ posture[..., None]))[..., 0]
+        q = d.qpos[:, self.qadr[self.arm]]
+        limits = self.ranges[self.arm]
+        v = jnp.clip(v, jnp.maximum(-1.2, 15.*(limits[:, 0] - q)), jnp.minimum(1.2, 15.*(limits[:, 1] - q)))
+        delta = v - d.qvel[:, col]
+        # A small, capped velocity-servo torque around the measured three-contact
+        # preload. The free root and supporting joints have no velocity actuator.
+        torque = ff + gain*self.kp*(ref-d.qpos[:, self.qadr]) - self.kd*d.qvel[:, self.vadr]
+        torque = torque.at[:, self.arm].set(ff[:, self.arm] + jnp.clip(self.reach_kv*gain[:, self.arm]*delta, -8., 8.))
+        return torque / self.gear
 
     def _pose(self, s):
         d = s.data
@@ -236,7 +324,16 @@ class UnifiedLearningEnv:
                 # The admitted first-capture witness's control is also used for
                 # this single near-touch tick, independently of the grip action.
                 first = e.ticks == 0
-                ctrl = jnp.where(first[:, None], jnp.asarray(self.seed.capture_control), ctrl)
+                if self.reach is None:
+                    ctrl = jnp.where(first[:, None], jnp.asarray(self.seed.capture_control), ctrl)
+                else:
+                    age = e.episode_metrics[:, -1:]
+                    blend = jnp.clip(age / .04, 0., 1.)
+                    detached_correction = correction if self.reach.response == "servo-v1" else .25 * correction
+                    detached = self._reach_ctrl(e.dynamics, action, self.reach_reference, self.reach_ff + detached_correction, gain)
+                    # The two physical preload endpoints have distinct support
+                    # sets; blend after confirmed capture, not on grip intent.
+                    ctrl = blend * ctrl + (1. - blend)*detached
                 ctrl = jnp.clip(ctrl, -1., 1.)
                 new, r = self.owner._step_impl(e.dynamics, ctrl, jnp.where(freeze[:, None], 0., intent), self.target, "continuous")
                 support, attached, ready, outside, rom = self._guards(new, r)
@@ -261,6 +358,41 @@ class UnifiedLearningEnv:
                 metrics = metrics.at[:, 4].add((r.trial_reason[:, self.hand] != 0).astype(jnp.float32))
                 metrics = metrics.at[:, 5].add(work).at[:, 6].max(slip).at[:, 7].add((reason != 0).astype(jnp.float32))
                 metrics = metrics.at[:, 8].max(used.astype(jnp.float32))
+                if self.reach is not None:
+                    gap = self._destination_gap(new)
+                    force = jnp.linalg.norm(r.current.load_world[:, self.hand], axis=1)
+                    actual = r.current.hand_hold[:, self.hand] == self.target_id
+                    support_idx = jnp.arange(2)
+                    fail = jnp.zeros((self.n, 2), bool)
+                    hand_fail = jnp.zeros(self.n, bool)
+                    old_source = jnp.zeros(self.n, bool)
+                    feet_slip = jnp.zeros((self.n, 2))
+                    for sample in (r.applied, r.endpoint, r.current):
+                        fail |= ~sample.foot_support[:, support_idx, self.targets[2:]]
+                        hand_fail |= ~sample.grip_valid[:, self.required_hand] | (sample.hand_hold[:, self.required_hand] != self.targets[self.required_hand])
+                        old_source |= sample.manifold_count[:, self.hand, self.src_id] != 0
+                        feet_slip = jnp.maximum(feet_slip, sample.contacts.slip_mps[:, jnp.arange(2, 4), self.targets[2:]])
+                    old_source |= self.owner.gap(new.data, jnp.full((self.n, 1), self.src_id), jnp.array([self.hand]))[:, 0] <= .0002
+                    prev_min = metrics[:, 16]
+                    # Pay only for new detached clearance progress; no repeated
+                    # approach/release bonus and no reward for invalid motion.
+                    gap_mm = 1000. * gap
+                    progress = jnp.clip(prev_min-jnp.maximum(gap_mm, 0.), 0., 100.)
+                    progress_weight = .04 if self.reach.response == "servo-v1" else .15
+                    reward += progress_weight * progress / jnp.maximum(metrics[:, 15], 1.) * (~actual & support & ~operational)
+                    metrics = metrics.at[:, 9].add(self.dt * (action[:, 8] > .5))
+                    metrics = metrics.at[:, 10].add(r.eligible[:, self.hand])
+                    metrics = metrics.at[:, 11].add(self.dt * ~actual)
+                    metrics = metrics.at[:, 12].add(self.dt * (~actual & (gap_mm < metrics[:, 15] - .25)))
+                    metrics = metrics.at[:, 13].add(self.dt * actual)
+                    metrics = metrics.at[:, 14].add(self.dt * (stable > 0))
+                    metrics = metrics.at[:, 16].min(gap_mm)
+                    metrics = metrics.at[:, 17:19].max(fail)
+                    metrics = metrics.at[:, 19].max(hand_fail).at[:, 20].max(old_source)
+                    metrics = metrics.at[:, 21:23].max(feet_slip).at[:, 23].max(force)
+                    metrics = metrics.at[:, 24].set(e.dynamics.stamina[:, self.hand] - new.stamina[:, self.hand] + metrics[:, 24])
+                    metrics = metrics.at[:, 25].add(self.dt * (jnp.abs(ctrl).max(axis=1) >= .999))
+                    metrics = metrics.at[:, -1].set(jnp.where(actual, e.episode_metrics[:, -1] + self.dt, 0.))
                 obs = self._observe(new, ref, rate, r.current, ticks, stable)
                 old = e.dynamics
                 merged = new._replace(data=_mask_integration_fields(new.data, old.data, freeze),
@@ -299,27 +431,43 @@ class UnifiedLearningEnv:
         if self._initial is not None:
             return self._initial
         own = self.owner
-        s = own.reset(self.seed.qpos)
+        s = own.reset(self.seed.qpos if self.reach is None else self.reach_qpos)
         bcast = lambda v, dtype: jnp.broadcast_to(jnp.asarray(v, dtype=dtype), (self.n, len(v)))
-        s, r = own.step(s, bcast(self.seed.admit_control, jnp.float32), bcast(self.seed.admit_intent, jnp.int32),
+        control = bcast(self.seed.admit_control, jnp.float32) if self.reach is None else self.reach_ctrl
+        s, r = own.step(s, control, bcast(self.seed.admit_intent, jnp.int32),
                         bcast(self.seed.admit_target, jnp.int32))
         support, attached, _, _, rom = self._guards(s, r)
         if not bool(jnp.all(support & ~attached & ~rom & ~s.bad & (s.active_eq[:, self.hand] < 0))):
             raise ValueError("Warp source-only admission failed")
         i, z, b = jnp.zeros(self.n,jnp.int32), jnp.zeros(self.n), jnp.zeros(self.n,bool)
         ref = bcast(self.base,jnp.float32)
+        if self.reach is not None:
+            self.start_site = s.data.site_xpos[:, self.hand_site]
+            gap = self._destination_gap(s)
+            if not bool(jnp.all(gap > CAPTURE_DISTANCE + .00025)):
+                raise ValueError("Warp reach begins inside detached clearance margin")
+            ref = self.reach_reference
         obs = self._observe(s, ref, jnp.zeros_like(ref), r.current, i, i)
-        initial = Episode(s, ref, jnp.zeros_like(ref), ref, obs, i, i, jnp.zeros((self.n,len(self.metric_names))), z,z,b,b,i,b,b)
+        metrics = jnp.zeros((self.n,len(self.metric_names)))
+        if self.reach is not None:
+            metrics = metrics.at[:, 15:17].set(1000. * gap[:, None]).at[:, 26].set(self.lane_stage)
+        initial = Episode(s, ref, jnp.zeros_like(ref), ref, obs, i, i, metrics, z,z,b,b,i,b,b)
 
         actions = bcast(self.positive_action, jnp.float32)
         witness = jax.jit(lambda e, a: self._step(e, a, allocate=False))
         end = initial
-        for _ in range(8):
+        for _ in range(8 if self.reach is None else self.horizon_steps):
             end = witness(end, actions)
+            if self.reach is not None and bool(jnp.all(end.done)):
+                break
         if not bool(jnp.all(end.success & ~end.operational_abort)):
             raise ValueError(f"Warp landed positive failed: success={np.asarray(end.success)}, "
                              f"fail={np.asarray(end.failure)}, metrics={np.asarray(end.episode_metrics)}")
-        negative = witness(initial, jnp.zeros_like(actions))
+        negative_actions = jnp.zeros_like(actions) if self.reach is None else actions.at[:, 8].set(0.)
+        negative = witness(initial, negative_actions)
+        if self.reach is not None:
+            for _ in range(3):
+                negative = witness(negative, negative_actions)
         if bool(jnp.any(negative.episode_metrics[:, 1] > 0.)):
             raise ValueError("Maintain-only command acquired an attachment")
         self.contracts["GPU_source_preparation_intervals"] = int(self.n + np.asarray(end.ticks).sum() + np.asarray(negative.ticks).sum())
