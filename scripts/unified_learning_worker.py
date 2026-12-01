@@ -190,7 +190,8 @@ def run(c, output):
         if "progressive_reach" in c:
             raise ValueError("whole_body and progressive_reach are mutually exclusive")
         c = dict(c, whole_body=normalize_whole_body(c["whole_body"]))
-    validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, whole_body=stance)
+    validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, whole_body=stance,
+                            stance_task=c["whole_body"]["task"] if stance else None)
     checkpoint, pin, checkpoint_mode = _policy_source(c, operation)
     bc_steps, bc_only = _stance_bc_options(c, operation, checkpoint, checkpoint_mode)
     profiles = _profiles(c) if operation == "evaluate" else []
@@ -254,7 +255,11 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         from boulder_v1.whole_body_env import WholeBodyEnv
 
         cm = build_contact_model(layout, variant)
-        env = WholeBodyEnv(cm, nworld, **stance)
+        if stance["task"] == "landing":
+            from boulder_v1.c_landing_env import CLandingEnv
+            env = CLandingEnv(cm, nworld, **stance)
+        else:
+            env = WholeBodyEnv(cm, nworld, **stance)
         curriculum = {"whole_body": stance}
         condition = dict(whole_body=stance, seed=seed, nworld=nworld)
         expected_actions = g.WHOLE_BODY_ACTION_SIZE, g.WHOLE_BODY_ACTION_SIZE
@@ -793,7 +798,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             log("evaluation", label=profile["label"], complete=report["complete"], **summary)
         def save_trace(folder, world, trace):
             arrays = {k: np.stack([snapshot[k][world] for snapshot in trace]) for k in trace[0]}
-            if stance is None and hasattr(env, "target_id"):
+            if hasattr(env, "target_geom"):
+                arrays["target_geom"] = np.asarray(env.target_geom)
+            elif stance is None and hasattr(env, "target_id"):
                 arrays["target_geom"] = np.asarray(cm.native.geom(int(cm.hold_geoms[env.target_id])).name)
             with (folder / "unified-trace.npz").open("xb") as stream:
                 np.savez_compressed(stream, **arrays)

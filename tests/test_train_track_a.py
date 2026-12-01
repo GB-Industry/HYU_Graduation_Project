@@ -108,6 +108,90 @@ class TrainTrackACliTests(unittest.TestCase):
         warmup = cli.build_worker_config(parser.parse_args(start + ["--stance-bc-steps", "16"]))
         self.assertEqual(warmup["stance_bc_steps"], 16)
 
+    def test_c_landing_preset_and_training_partition(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_c_landing_v1"]
+        cfg = cli.build_worker_config(parser.parse_args(start))
+        self.assertEqual(cfg["operation"], "train")
+        self.assertEqual(cfg["task"], "whole_body_stance_v1")
+        self.assertEqual(cfg["unified_variant"], "directional-v1")
+        self.assertEqual(cfg["unified_layout"], "asymmetric_high_step")
+        self.assertEqual(cfg["whole_body"], dict(task="landing", side="right", controller="residual"))
+        self.assertEqual((cfg["learning_rate"], cfg["initial_std"]), (.00004, .12))
+        self.assertTrue({"checkpoint", "bank", "limb", "progressive_reach",
+                         "stance_bc_steps", "stance_bc_only", "stance_bc_features"}.isdisjoint(cfg))
+
+        for budget, key in ((["--updates", "3"], "updates"), (["--transitions", "4096"], "max_transitions")):
+            with self.subTest(budget=budget):
+                scaled = cli.build_worker_config(parser.parse_args(start + budget + [
+                    "--worlds", "64", "--horizon", "32", "--checkpoint-every", "1",
+                ]))
+                self.assertEqual((scaled["nworld"], scaled["rollout_horizon"], scaled["checkpoint_every"]),
+                                 (64, 32, 1))
+                self.assertEqual(scaled[key], int(budget[-1]))
+                self.assertNotIn("updates" if key == "max_transitions" else "max_transitions", scaled)
+                self.assertTrue(scaled["compact_pools"])
+                self.assertEqual(scaled["whole_body"], cfg["whole_body"])
+
+        for preset in ("unified_attach_c_v1", "unified_stance_c_v1", "unified_reach_c_v1"):
+            with self.subTest(preset=preset), patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(["start", "--preset", preset, "--unified-layout", "asymmetric_high_step"])
+        for overrides, message in (
+            (["--stance-task", "unload"], "outside this job's whole-body stance partition"),
+            (["--unified-layout", "wide"], "requires layout"),
+            (["--stance-side", "left"], "requires side='right'"),
+            (["--stance-reset-bank", "perturbed"], "nominal reset bank"),
+            (["--preset", "unified_stance_b_v1", "--stance-task", "landing"], "requires variant C"),
+        ):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(start + overrides))
+
+    def test_c_landing_bc_resume_and_eval_profiles(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_c_landing_v1"]
+        flags = ["--stance-bc-steps", "16", "--stance-bc-only", "--stance-bc-features", "full",
+                 "--stance-ppo-lr", ".00003", "--worlds", "4", "--seed", "8"]
+        bc = cli.build_worker_config(parser.parse_args(start + flags))
+        self.assertEqual((bc["stance_bc_steps"], bc["stance_bc_only"], bc["stance_bc_features"]), (16, True, "full"))
+        self.assertEqual(bc["learning_rate"], .00003)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            run = Path(tmp) / "train"
+            ckpt = run / "checkpoint-0000000000"
+            ckpt.mkdir(parents=True)
+            state = b"synthetic-landing-checkpoint"
+            (ckpt / "state.npz").write_bytes(state)
+            (run / "run.json").write_text(json.dumps(dict(config=bc)))
+            worker = dict(variant=bc["unified_variant"], layout=bc["unified_layout"], whole_body=bc["whole_body"],
+                          seed=bc["seed"], nworld=bc["nworld"])
+            (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+
+            resumed = cli.build_worker_config(parser.parse_args(start + ["--resume", str(ckpt), "--updates", "2"]))
+            for key in ("whole_body", "unified_layout", "unified_variant", "seed", "nworld"):
+                self.assertEqual(resumed[key], bc[key])
+            self.assertEqual(resumed["updates"], 2)
+            self.assertEqual(resumed["checkpoint"], str(ckpt))
+            self.assertEqual(resumed["checkpoint_state_sha256"], hashlib.sha256(state).hexdigest())
+            self.assertTrue({"stance_bc_steps", "stance_bc_only", "stance_bc_features",
+                             "learning_rate", "initial_std", "checkpoint_mode"}.isdisjoint(resumed))
+
+            for source in (["--initial-policy", "--preset", "unified_c_landing_v1"], ["--checkpoint", str(ckpt)]):
+                for mode in ("mean", "positive", "neutral"):
+                    with self.subTest(source=source, mode=mode):
+                        self.assertEqual(cli.main(["eval", "--run-root", tmp, *source, "--mode", mode]), 1)
+                        evaluated = dispatch.call_args.args[1]
+                        for key in ("task", "whole_body", "unified_layout", "unified_variant"):
+                            self.assertEqual(evaluated[key], bc[key])
+                        self.assertEqual(evaluated["profiles"], [dict(label=mode, mode=mode)])
+                        self.assertNotIn("reset_bank", evaluated["whole_body"])  # Nominal by default.
+                        if source[0] == "--initial-policy":
+                            self.assertTrue(evaluated["initial_policy"])
+                            self.assertEqual((evaluated["learning_rate"], evaluated["initial_std"]), (.00004, .12))
+                        else:
+                            self.assertEqual(evaluated["checkpoint_state_sha256"], resumed["checkpoint_state_sha256"])
+
     def test_stance_reset_bank_training_partition(self):
         parser = cli.build_parser()
         c_start = ["start", "--preset", "unified_stance_c_v1", "--stance-reset-bank"]

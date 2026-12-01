@@ -39,12 +39,13 @@ REACH20_00_SHA = "c8460a1de900a771688d3240330b2d22369aec1299d251e2861c46fe3e7a59
 NN32_CKPT = "outputs/macro2-research-mode-v2/9b0307fc56c54b3aafb95a1c0d154d72/checkpoint-0000000032"
 NN32_SHA = "86b9d99a35c39a56b2690fc20d380487b311e7b1ae144407e248a2deceaa97df"
 
+C_LANDING_LAYOUT = "asymmetric_high_step"
 UNIFIED_TRAIN_LAYOUTS = ("compact_anchor", "wide")
-UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, "asymmetric_high_step")
-WHOLE_BODY_DEV_LAYOUTS = ("asymmetric_high_step", "slab", "overhang")
+UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, C_LANDING_LAYOUT)
+WHOLE_BODY_DEV_LAYOUTS = (C_LANDING_LAYOUT, "slab", "overhang")
 WHOLE_BODY_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, *WHOLE_BODY_DEV_LAYOUTS)
 WHOLE_BODY_TASK = "whole_body_stance_v1"
-WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion"), side=("right", "left"),
+WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion", "landing"), side=("right", "left"),
                           controller=("residual", "locked"), schedule=("standard", "coherent", "persistent"),
                           exploration=("independent", "coordinated"), reset_bank=("nominal", "perturbed", "heldout"))
 UNIFIED_LIMBS = ("LEFT_HAND", "RIGHT_HAND")
@@ -213,6 +214,11 @@ def normalize_whole_body(raw: dict) -> dict:
             raise ValueError(f"Invalid whole_body.{key}: {result[key]!r}; expected one of {choices}")
     if result["task"] in ("traverse", "excursion") and result.get("exploration") == "coordinated":
         raise ValueError("This large-movement task requires independent coordinates")
+    if result["task"] == "landing" and (result["side"] != "right" or result.get("reset_bank", "nominal") != "nominal"):
+        raise ValueError("C landing requires side='right' and the nominal reset bank")
+    if result["task"] == "landing" and (result["controller"] != "residual" or result.get("schedule", "standard") != "standard"
+                                        or result.get("exploration", "independent") != "independent"):
+        raise ValueError("C landing requires standard independent residual control")
     return result
 
 
@@ -234,8 +240,19 @@ PRESETS["unified_stance_c_unload_v1"] = PresetSpec(
                 whole_body=normalize_whole_body(dict(task="unload", schedule="coherent", exploration="coordinated"))),
 )
 
+PRESETS["unified_c_landing_v1"] = PresetSpec(
+    name="unified_c_landing_v1",
+    description="Experimental C right-foot landing PPO from a calibrated 10 mm high-step hover; not full transfer.",
+    worker=dict(PRESETS["unified_stance_c_v1"].worker, unified_layout=C_LANDING_LAYOUT,
+                learning_rate=.00004, initial_std=.12, whole_body=normalize_whole_body(dict(task="landing"))),
+)
 
-def validate_unified_layout(layout: str, operation: str, *, whole_body: bool) -> None:
+
+def validate_unified_layout(layout: str, operation: str, *, whole_body: bool, stance_task: str | None = None) -> None:
+    if whole_body and stance_task == "landing":
+        if layout != C_LANDING_LAYOUT:
+            raise ValueError(f"C landing requires layout {C_LANDING_LAYOUT!r}")
+        return
     layouts = UNIFIED_TRAIN_LAYOUTS if operation == "train" else (
         WHOLE_BODY_EVAL_LAYOUTS if whole_body else UNIFIED_EVAL_LAYOUTS)
     if layout not in layouts:
@@ -290,7 +307,7 @@ def _unified_task_config(args, source: dict) -> dict:
     stance_overrides = {key: value for key in WHOLE_BODY_CHOICES
                         if (value := getattr(args, f"stance_{key}", None)) is not None}
     if stance_overrides and not stance:
-        raise ValueError("--stance-* options require a unified_stance preset or checkpoint")
+        raise ValueError("--stance-* options require a unified_stance preset, unified_c_landing_v1, or a whole-body checkpoint")
     if not source.get("unified_variant"):
         if args.unified_layout is not None or limb is not None:
             raise ValueError("--unified-layout and --limb require a unified run")
@@ -301,16 +318,18 @@ def _unified_task_config(args, source: dict) -> dict:
         raise ValueError("Unified runs require the optimized rollout backend")
     layout = args.unified_layout or source["unified_layout"]
     operation = "train" if args.command == "start" else "evaluate"
-    validate_unified_layout(layout, operation, whole_body=stance)
     cfg = dict(task=WHOLE_BODY_TASK if stance else source["task"],
                unified_variant=source["unified_variant"], unified_layout=layout)
     if stance:
         if limb is not None:
             raise ValueError("--limb is not supported for whole-body stance; use --stance-side")
         cfg["whole_body"] = normalize_whole_body(dict(source["whole_body"], **stance_overrides))
+        if cfg["whole_body"]["task"] == "landing" and cfg["unified_variant"] != "directional-v1":
+            raise ValueError("C landing requires variant C (directional-v1)")
         validate_whole_body_reset_bank(cfg["whole_body"].get("reset_bank", "nominal"), cfg["unified_variant"], operation)
     else:
         cfg["limb"] = limb or source["limb"]
+    validate_unified_layout(layout, operation, whole_body=stance, stance_task=cfg.get("whole_body", {}).get("task"))
     return cfg
 
 
@@ -384,7 +403,7 @@ def build_worker_config(args) -> dict:
         cfg["learning_rate"] = args.stance_ppo_lr
     if args.stance_bc_steps is not None or args.stance_bc_only or args.stance_bc_features is not None:
         if "whole_body" not in cfg or cfg["operation"] != "train":
-            raise ValueError("--stance-bc-* options require a unified_stance training preset")
+            raise ValueError("--stance-bc-* options require a unified_stance training preset or unified_c_landing_v1")
         if args.resume is not None:
             raise ValueError("--stance-bc-* options are incompatible with --resume")
         if args.stance_bc_steps is None:
@@ -408,7 +427,7 @@ def build_worker_config(args) -> dict:
             if "whole_body" in source or "whole_body" in saved:
                 if ("whole_body" not in source or "whole_body" not in saved
                         or saved.get("unified_variant", source["unified_variant"]) != source["unified_variant"]):
-                    raise ValueError("Use the matching unified_stance preset to resume a whole-body checkpoint")
+                    raise ValueError("Use a matching whole-body preset to resume a whole-body checkpoint")
                 source["whole_body"] = saved["whole_body"]
                 cfg["nworld"] = saved.get("nworld", cfg["nworld"])
             for key in ("unified_layout", "limb", "seed"):
@@ -421,6 +440,11 @@ def build_worker_config(args) -> dict:
     unified = _unified_task_config(args, source)
     if unified:
         cfg.update(unified)
+        if args.resume and unified.get("whole_body", {}).get("task") == "landing":
+            # Let the worker restore saved PPO settings instead of imposing fresh landing defaults.
+            cfg.pop("initial_std", None)
+            if args.stance_ppo_lr is None:
+                cfg.pop("learning_rate", None)
     else:
         cfg["bank"] = str(_resolve_repo_path(args.bank or cfg["bank"], BANKS))
     cfg.pop("progressive_reach", None)
@@ -741,7 +765,7 @@ def cmd_eval(args) -> int:
     if unified and args.release:
         raise ValueError("--release is not supported for unified runs")
     if args.mode == "neutral" and "whole_body" not in unified:
-        raise ValueError("Neutral witness playback requires a unified_stance preset or checkpoint")
+        raise ValueError("Neutral witness playback requires a whole-body preset or checkpoint")
 
     profiles = [
         {"label": f"{args.mode}-{seed}", "mode": args.mode, "seed": int(seed)}
@@ -885,7 +909,7 @@ def _add_progressive_reach_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = False) -> None:
-    group = parser.add_argument_group("whole-body stance (unified_stance presets)")
+    group = parser.add_argument_group("whole-body stance (unified_stance and unified_c_landing presets)")
     help_by_key = {
         "task": "Stance goal; excursion targets a supported shift of at least 0.10 m.",
         "schedule": "Standard uses the original cadence and reward (fresh-run default); coherent slows decisions "
@@ -893,7 +917,8 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
         "exploration": "Policy action coordinates: independent (fresh-run default) or coordinated joint directions. "
                        "Omit on resume or checkpoint evaluation to inherit the recorded setting.",
         "reset_bank": "Stance start states: nominal by default, perturbed for C training or evaluation, "
-                      "heldout for C evaluation only. Omit on resume or checkpoint evaluation to inherit the recorded bank.",
+                       "heldout for C evaluation only. Landing is nominal-only. "
+                       "Omit on resume or checkpoint evaluation to inherit the recorded bank.",
     }
     for key, choices in WHOLE_BODY_CHOICES.items():
         group.add_argument(f"--stance-{key.replace('_', '-')}", choices=choices, help=help_by_key.get(key))
@@ -923,7 +948,8 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint = p_start.add_mutually_exclusive_group()
     checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
     checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
-    p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS, help="Training layout for a unified preset.")
+    p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS,
+                         help="Override the training layout; C landing is fixed to asymmetric_high_step.")
     p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
     p_start.add_argument("--transitions", type=int)

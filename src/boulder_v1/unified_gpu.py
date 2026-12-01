@@ -43,6 +43,7 @@ class Epoch(NamedTuple):
     bad: object
     loaded_other: object
     manifold_count: object
+    landing: object = None
 
 
 class Step(NamedTuple):
@@ -342,8 +343,30 @@ class WarpContactEnv:
         if self.directional:
             grip_valid &= jp.linalg.norm(eq_pos, axis=-1) <= MAX_HELD_SURFACE_DISTANCE
         bad = self._bad_solve(d) | (jp.zeros(self.nworld, jp.int32).at[w].max(badrow.astype(jp.int32)) != 0)
+        landing = None
+        if getattr(self, "landing_pair", None) is not None:
+            limb, dest = self.landing_pair
+            rows = pair[:, limb, dest]
+            loaded = rows & (fn > 0.)
+            normal_v = jp.sum(velocity[:, limb] * normal[:, limb], axis=-1)
+            reduce_max = lambda x: jp.zeros(self.nworld).at[w].max(x)
+            bad_tread = loaded & (~foot[:, limb-2, dest] | ~touch | (slip[:, limb] > MAX_SLIP_SPEED))
+            origin, tread, offset = self.landing_frame
+            shoe = self.eff[limb]
+            sole = d.geom_xmat[:, shoe]
+            center = d.geom_xpos[:, shoe] - self.sizes[shoe, 2]*sole[:, :, 2]
+            relative = (center-origin) @ tread
+            # ||R-G||_F = 2 sqrt(2) sin(theta/2), including tread yaw.
+            angle = 2.*jp.arcsin(jp.clip(jp.linalg.norm(sole-tread, axis=(1,2))/jp.sqrt(8.), 0., 1.))
+            center_error = jp.linalg.norm(relative[:, :2]-offset, axis=1)
+            vc = self._velocity(d, qvel, self.world[:,0], self.body[shoe], self.body[self.holds[dest]], center, center)
+            landing = jp.stack((reduce_max(bad_tread.astype(jp.float32)),
+                reduce_max(jp.where(rows, -normal_v, 0.)),
+                reduce_max(jp.where(rows, slip[:, limb], 0.)),
+                reduce_max(jp.where(loaded, slip[:, limb], 0.)), angle, center_error,
+                jp.linalg.norm(vc,axis=1)), axis=1)
         return Epoch(contacts, collision, support, hold, eq_force, net, pull, grip_valid, bad,
-                     jp.zeros(self.nworld, jp.int32).at[w].max(loaded_other.astype(jp.int32)) != 0, manifold_count)
+                     jp.zeros(self.nworld, jp.int32).at[w].max(loaded_other.astype(jp.int32)) != 0, manifold_count, landing)
 
     def _flags(self, active):
         return jp.any(active[..., None] == jp.arange(self.cm.native.neq), axis=1)
