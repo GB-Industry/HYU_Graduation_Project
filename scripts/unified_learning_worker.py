@@ -81,8 +81,11 @@ def frozen_contract(saved, live):
         worker_geometry = ("layout", "model_sha256")
         if "whole_body" in out["unified_worker"]:
             worker_geometry += ("nworld", "seed")
+            condition = dict(out["unified_worker"]["whole_body"])
+            condition.pop("reset_bank", None)
+            out["unified_worker"]["whole_body"] = condition
         for section, fields in (("model_abi", ("xml_sha256",)),
-                                ("environment", ("layout", "seed_sha256", "contact", "reach")),
+                                ("environment", ("layout", "seed_sha256", "contact", "reach", "reset_bank")),
                                 ("unified_worker", worker_geometry)):
             for field in fields:
                 out[section].pop(field, None)
@@ -341,6 +344,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                            "near-gap palm-site and collider proximity (up to 1 mm); physical touch not required")
     else:
         preparation["initial_state_admitted"] = True
+        if getattr(env, "reset_bank_report", None) is not None:
+            preparation["reset_bank"] = env.reset_bank_report
         touch_semantics = "not applicable to whole-body stance"
     atomic_json(output / "environment.json", dict(contracts=contracts, preparation=preparation, nworld=nworld,
                                                   capture_touch_semantics=touch_semantics))
@@ -755,8 +760,18 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                          simulated_seconds=float(duration[i]), episode_metrics=dict(zip(names, physical.tolist())))
                     for i, physical in enumerate(episode_metrics)]
             report = dict(profile=profile, checkpoint=initial_identity, stats_adaptation=False, optimizer_updates=0,
-                          complete=not bool(active.any()), summary=summary, episode_metrics=means, rows=rows,
-                          completed_episode_metrics=completed_means, throughput_summary=throughput)
+                           complete=not bool(active.any()), summary=summary, episode_metrics=means, rows=rows,
+                           completed_episode_metrics=completed_means, throughput_summary=throughput)
+            bank_report = getattr(env, "reset_bank_report", None)
+            if bank_report is not None:
+                cases = np.asarray(bank_report["lane_cases"])
+                report["reset_cases"] = {}
+                for case in np.unique(cases):
+                    mask = cases == case
+                    report["reset_cases"][str(case)] = dict(lanes=int(mask.sum()), completed=int((mask & completed).sum()),
+                        success=int((mask & successes).sum()), guard_failures=int((mask & (failures != 0)).sum()))
+                for row, case in zip(rows, cases, strict=True):
+                    row["reset_case"] = int(case)
             if mode in ("gaussian", "random"):
                 report["latent_std"] = latent_std
             if trace:

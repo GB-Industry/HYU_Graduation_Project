@@ -46,7 +46,7 @@ WHOLE_BODY_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, *WHOLE_BODY_DEV_LAYOUTS)
 WHOLE_BODY_TASK = "whole_body_stance_v1"
 WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion"), side=("right", "left"),
                           controller=("residual", "locked"), schedule=("standard", "coherent", "persistent"),
-                          exploration=("independent", "coordinated"))
+                          exploration=("independent", "coordinated"), reset_bank=("nominal", "perturbed", "heldout"))
 UNIFIED_LIMBS = ("LEFT_HAND", "RIGHT_HAND")
 UNIFIED_TRACE = "unified-trace.npz"
 
@@ -205,7 +205,7 @@ def normalize_whole_body(raw: dict) -> dict:
         raise ValueError("whole_body contains an unknown stance setting")
     # Keep opt-in settings absent when unspecified, including in old checkpoint contracts.
     result = {key: raw.get(key, choices[0]) for key, choices in WHOLE_BODY_CHOICES.items()
-              if key in raw or key not in ("schedule", "exploration")}
+              if key in raw or key not in ("schedule", "exploration", "reset_bank")}
     for key, choices in WHOLE_BODY_CHOICES.items():
         if key not in result:
             continue
@@ -227,6 +227,13 @@ for _suffix in ("b", "c"):
         worker=_stance,
     )
 
+PRESETS["unified_stance_c_unload_v1"] = PresetSpec(
+    name="unified_stance_c_unload_v1",
+    description="C compact right-foot unload PPO with coherent scheduling and coordinated exploration; BC is opt-in.",
+    worker=dict(PRESETS["unified_stance_c_v1"].worker, learning_rate=.00004,
+                whole_body=normalize_whole_body(dict(task="unload", schedule="coherent", exploration="coordinated"))),
+)
+
 
 def validate_unified_layout(layout: str, operation: str, *, whole_body: bool) -> None:
     layouts = UNIFIED_TRAIN_LAYOUTS if operation == "train" else (
@@ -234,6 +241,13 @@ def validate_unified_layout(layout: str, operation: str, *, whole_body: bool) ->
     if layout not in layouts:
         partition = "whole-body stance" if whole_body else "attachment"
         raise ValueError(f"Layout {layout!r} is outside this job's {partition} partition: {layouts}")
+
+
+def validate_whole_body_reset_bank(reset_bank: str, variant: str, operation: str) -> None:
+    if reset_bank != "nominal" and variant != "directional-v1":
+        raise ValueError(f"whole_body.reset_bank={reset_bank} requires variant C (directional-v1)")
+    if reset_bank == "heldout" and operation != "evaluate":
+        raise ValueError("whole_body.reset_bank=heldout is evaluation-only")
 
 
 def _sha256(path: Path) -> str:
@@ -286,13 +300,15 @@ def _unified_task_config(args, source: dict) -> dict:
     if args.rollout_backend == "reference":
         raise ValueError("Unified runs require the optimized rollout backend")
     layout = args.unified_layout or source["unified_layout"]
-    validate_unified_layout(layout, "train" if args.command == "start" else "evaluate", whole_body=stance)
+    operation = "train" if args.command == "start" else "evaluate"
+    validate_unified_layout(layout, operation, whole_body=stance)
     cfg = dict(task=WHOLE_BODY_TASK if stance else source["task"],
                unified_variant=source["unified_variant"], unified_layout=layout)
     if stance:
         if limb is not None:
             raise ValueError("--limb is not supported for whole-body stance; use --stance-side")
         cfg["whole_body"] = normalize_whole_body(dict(source["whole_body"], **stance_overrides))
+        validate_whole_body_reset_bank(cfg["whole_body"].get("reset_bank", "nominal"), cfg["unified_variant"], operation)
     else:
         cfg["limb"] = limb or source["limb"]
     return cfg
@@ -876,9 +892,11 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
                     "and rewards sustained goals; persistent holds actions longer.",
         "exploration": "Policy action coordinates: independent (fresh-run default) or coordinated joint directions. "
                        "Omit on resume or checkpoint evaluation to inherit the recorded setting.",
+        "reset_bank": "Stance start states: nominal by default, perturbed for C training or evaluation, "
+                      "heldout for C evaluation only. Omit on resume or checkpoint evaluation to inherit the recorded bank.",
     }
     for key, choices in WHOLE_BODY_CHOICES.items():
-        group.add_argument(f"--stance-{key}", choices=choices, help=help_by_key.get(key))
+        group.add_argument(f"--stance-{key.replace('_', '-')}", choices=choices, help=help_by_key.get(key))
     if training:
         group.add_argument("--stance-ppo-lr", type=_finite_float,
                            help="PPO optimizer learning rate (not the cloning rate); omit for checkpoint resume.")

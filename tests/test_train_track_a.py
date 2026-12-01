@@ -95,6 +95,69 @@ class TrainTrackACliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require a unified_stance"):
             cli.build_worker_config(parser.parse_args(["start", "--stance-side", "left"]))
 
+    def test_stance_c_unload_preset_keeps_bc_explicit(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_stance_c_unload_v1"]
+        cfg = cli.build_worker_config(parser.parse_args(start))
+        self.assertEqual(cfg["unified_variant"], "directional-v1")
+        self.assertEqual(cfg["unified_layout"], "compact_anchor")
+        self.assertEqual(cfg["whole_body"], dict(task="unload", side="right", controller="residual",
+                                                schedule="coherent", exploration="coordinated"))
+        self.assertEqual(cfg["learning_rate"], .00004)
+        self.assertTrue({"checkpoint", "stance_bc_steps", "stance_bc_only", "stance_bc_features"}.isdisjoint(cfg))
+        warmup = cli.build_worker_config(parser.parse_args(start + ["--stance-bc-steps", "16"]))
+        self.assertEqual(warmup["stance_bc_steps"], 16)
+
+    def test_stance_reset_bank_training_partition(self):
+        parser = cli.build_parser()
+        c_start = ["start", "--preset", "unified_stance_c_v1", "--stance-reset-bank"]
+        b_start = ["start", "--preset", "unified_stance_b_v1", "--stance-reset-bank"]
+        for command, bank in ((b_start, "nominal"), (c_start, "nominal"), (c_start, "perturbed")):
+            with self.subTest(command=command, bank=bank):
+                cfg = cli.build_worker_config(parser.parse_args(command + [bank]))
+                self.assertEqual(cfg["whole_body"]["reset_bank"], bank)
+        for command, message in (
+            (b_start + ["perturbed"], "requires variant C"),
+            (c_start + ["heldout"], "evaluation-only"),
+            (["start", "--preset", "unified_attach_c_v1", "--stance-reset-bank", "nominal"], "require a unified_stance"),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(command))
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            parser.parse_args(c_start + ["unknown"])
+
+    def test_stance_reset_bank_checkpoint_inheritance_and_eval_override(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            ckpt = Path(tmp)
+            (ckpt / "state.npz").write_bytes(b"stance")
+            manifest = ckpt / "manifest.json"
+            condition = dict(task="unload", side="right", controller="residual", reset_bank="perturbed")
+            worker = dict(variant="directional-v1", layout="compact_anchor", whole_body=condition)
+            manifest.write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+            parser = cli.build_parser()
+            resume = ["start", "--preset", "unified_stance_c_v1", "--resume", tmp]
+            self.assertEqual(cli.build_worker_config(parser.parse_args(resume))["whole_body"], condition)
+
+            evaluate = ["eval", "--run-root", tmp, "--checkpoint", tmp]
+            self.assertEqual(cli.main(evaluate), 1)
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], condition)
+            self.assertEqual(cli.main(evaluate + ["--stance-reset-bank", "heldout"]), 1)
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(condition, reset_bank="heldout"))
+
+            condition["reset_bank"] = "heldout"
+            manifest.write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+            with self.assertRaisesRegex(ValueError, "evaluation-only"):
+                cli.build_worker_config(parser.parse_args(resume))
+
+            dispatch.reset_mock()
+            initial = ["eval", "--run-root", tmp, "--initial-policy", "--preset", "unified_stance_b_v1"]
+            for bank in ("perturbed", "heldout"):
+                with self.subTest(bank=bank), self.assertRaisesRegex(ValueError, "requires variant C"):
+                    cli.main(initial + ["--stance-reset-bank", bank])
+            dispatch.assert_not_called()
+
     def test_stance_bc_config_and_checkpoint_continuation(self):
         parser = cli.build_parser()
         start = ["start", "--preset", "unified_stance_b_v1", "--stance-task", "unload",

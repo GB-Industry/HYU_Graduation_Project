@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
 import jax
 import jax.numpy as jp
@@ -23,6 +24,28 @@ BODY_TARGET_M = {"shift": SHIFT_M, "traverse": .05, "excursion": .10}
 LARGE_TASKS = ("traverse", "excursion")
 UNLOAD_FRACTION = .20
 
+# Each (waist-roll magnitude, bilateral hip pitch) pair generates two mirrored
+# starts, first toward the task side and then away. The two banks share no case.
+_RESET_BANKS = {"perturbed": ((1.90, .50), (2.50, 1.15)),
+                "heldout": ((2.20, -.90), (2.55, -.45))}
+_SOURCE_SETTLE_S, _BANK_RAMP_S, _BANK_SETTLE_S, _BANK_CALM_S = .60, .60, .80, .20
+_MIN_BANK_LATERAL_M, _MAX_BANK_ROOT_M, _MAX_BANK_JOINT_DEG = .005, .020, 5.
+
+
+def _normalize_reset_bank(value):
+    bank = value.strip().lower() if isinstance(value, str) else None
+    if bank not in ("nominal", *_RESET_BANKS):
+        raise ValueError("reset_bank must be nominal, perturbed, or heldout")
+    return bank
+
+
+def _reset_bank_cases(bank, names, nworld, sign):
+    offsets = np.zeros((2 * len(_RESET_BANKS[bank]), len(names)))
+    cols = [names.index(n) for n in ("waist_roll", "left_hip_pitch", "right_hip_pitch")]
+    for i, (roll, pitch) in enumerate(_RESET_BANKS[bank]):
+        offsets[2*i:2*i+2, cols] = ((-sign*roll, pitch, pitch), (sign*roll, pitch, pitch))
+    return offsets, np.arange(nworld) % len(offsets)
+
 
 def residual_ranges(names):
     """Excursions in radians about the admitted source reference, in motor order."""
@@ -37,6 +60,8 @@ class WholeBodyEnv:
 
     'locked' is an ablation on the same stance task: only the selected arm
     receives pose residuals. No artificial root force or foot attachment.
+    Opt-in reset banks precondition the source with motor references before
+    policy control, identically for residual and locked controllers.
     """
 
     action_size = active_actions = 30
@@ -57,7 +82,8 @@ class WholeBodyEnv:
     step = UnifiedLearningEnv.step
 
     def __init__(self, cm, nworld, *, task="shift", side="right", controller="residual", schedule="standard",
-                 exploration="independent"):
+                 exploration="independent", reset_bank="nominal"):
+        self.reset_bank = _normalize_reset_bank(reset_bank)
         if (task not in (*TASKS, *LARGE_TASKS) or side not in ("left", "right") or controller not in ("residual", "locked")
                 or schedule not in ("standard", "coherent", "persistent") or exploration not in ("independent", "coordinated")):
             raise ValueError("Invalid whole-body stance condition")
@@ -145,8 +171,41 @@ class WholeBodyEnv:
             self.contracts["action"].update(id="whole_body_coordinated_residual_v1", physical_from_policy=matrix.tolist())
         if task in LARGE_TASKS:
             self.contracts["environment"].update(excursion_goal_m=self.movement_goal, episode_seconds=6., witness_ramp_s=2.1)
+        self.reset_bank_report = None
+        if self.reset_bank == "nominal":
+            self.episode_base = jp.broadcast_to(self.base, (self.n, 27))
+        else:
+            self._configure_reset_bank()
         self._initial = None
         self._step_jit = jax.jit(self._step)
+
+    def _configure_reset_bank(self):
+        offsets, lanes = _reset_bank_cases(self.reset_bank, self.names, self.n, self.sign)
+        base = np.asarray(self.base)
+        refs = (base + np.deg2rad(offsets)).astype(base.dtype)
+        # Do not clip a requested case into another case or into the nominal start.
+        limits = np.asarray(self.ranges)
+        if np.any((offsets != 0.) & ((refs < limits[:, 0]) | (refs > limits[:, 1]))):
+            raise ValueError(f"Whole-body reset_bank={self.reset_bank} reference outside joint ROM")
+        self.episode_base = jp.asarray(refs[lanes])
+        self._bank_directions = self.sign * np.where(lanes % 2 == 0, 1., -1.)
+        self._bank_ticks = tuple(round(s / self.dt) for s in (_BANK_RAMP_S, _BANK_SETTLE_S, _BANK_CALM_S))
+        ramp_s = self._bank_ticks[0] * self.dt
+        max_offset = np.max(np.abs(refs - base))
+        if (ramp_s <= 0. or 1.5 * max_offset > .5 * ramp_s or 6. * max_offset > 2. * ramp_s**2
+                or not 0 < self._bank_ticks[2] <= self._bank_ticks[1]):
+            raise ValueError("Whole-body reset bank violates reference rate/acceleration or settle limits")
+        # Keep recipe identity stable across repeated solves. Actual loads and
+        # displacements are evidence, not bit-exact checkpoint compatibility.
+        environment = self.contracts["environment"]
+        bank = dict(id=self.reset_bank, version="waist_hip_precondition_v1", side=self.side,
+                    source_settle_ticks=round(_SOURCE_SETTLE_S / self.dt), ramp_ticks=self._bank_ticks[0],
+                    settle_ticks=self._bank_ticks[1], calm_ticks=self._bank_ticks[2],
+                    min_lateral_m=_MIN_BANK_LATERAL_M, max_root_m=_MAX_BANK_ROOT_M, max_joint_deg=_MAX_BANK_JOINT_DEG,
+                    offsets_deg=offsets.tolist(), motor_reference_rad=refs.tolist(), lane_cases=lanes.tolist())
+        key = dict(bank=bank, source=environment["seed_sha256"], model=self.cm.model_sha256, dt=self.dt)
+        bank["bank_sha256"] = hashlib.sha256(json.dumps(key, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        environment["reset_bank"] = bank
 
     def demonstration_action(self, step):
         """Physically replayed motor witness, never called when sampling a policy."""
@@ -198,6 +257,11 @@ class WholeBodyEnv:
                      (d.qpos[:, self.qadr] > self.ranges[:, 1]+1e-6), axis=1)
         return feet, hands, outside, rom
 
+    def _calm(self, d):
+        return ((jp.linalg.norm(d.qvel[:, :3], axis=1) <= .02) &
+                (jp.linalg.norm(d.qvel[:, 3:6], axis=1) <= .05) &
+                (jp.abs(d.qvel[:, self.vadr]).max(1) <= .10))
+
     def _goal(self, s, load, patches, tilt):
         d, f = s.data, self.foot
         shift = self.sign * (d.qpos[:, 0] - self.root_at_start[:, 0])
@@ -222,7 +286,8 @@ class WholeBodyEnv:
         action = jp.where(valid[:, None], action, 0.)
         if self.coordinated:
             action = action @ self.action_map.T
-        wanted = jp.clip(self.base + action[:, :27]*self.span, self.ranges[:, 0], self.ranges[:, 1])
+        base = self.base if self.reset_bank == "nominal" else e.joints_at_reset
+        wanted = jp.clip(base + action[:, :27]*self.span, self.ranges[:, 0], self.ranges[:, 1])
         intent = action[:, 27:29]
         bias = action[:, 29]
         enabled = (jp.abs(bias) > .25) & ~e.done
@@ -259,9 +324,7 @@ class WholeBodyEnv:
                 old_score, _ = self._goal(current.dynamics, old_tail[:, :2]*self.bw,
                                           current.obs[:, self._patch_start:self._patch_start+8].reshape(self.n,2,4)*self.bw,
                                           old_tail[:, -2:]*45.)
-                calm = ((jp.linalg.norm(post.qvel[:, :3], axis=1) <= .02) &
-                        (jp.linalg.norm(post.qvel[:, 3:6], axis=1) <= .05) &
-                        (jp.abs(post.qvel[:, self.vadr]).max(1) <= .10))
+                calm = self._calm(post)
                 stable = jp.where(at_goal & calm & (reason == 0) & ~new.bad, current.stable_ticks+1, 0)
                 success = stable >= self.hold_ticks
                 terminal = success | (reason != 0)
@@ -300,6 +363,72 @@ class WholeBodyEnv:
             return jax.lax.cond(current.done.all(), lambda: current, live)
         return jax.lax.fori_loop(0, self.substeps, tick, e)
 
+    def _precondition(self, nominal, nominal_epoch, targets):
+        ramp_ticks, settle_ticks, calm_ticks = self._bank_ticks
+        ref = self.episode_base
+        idle = jp.zeros((self.n, 2), jp.int32)
+
+        @jax.jit
+        def prepare(dyn, epoch):
+            def more(carry):
+                tick, _, _, failure, _ = carry
+                return (tick < ramp_ticks + settle_ticks) & ~failure.any()
+
+            def advance(carry):
+                tick, state, _, _, calm = carry
+                d = state.data
+                # Zero endpoint slopes; no pose, velocity or contact-state writes.
+                u = jp.minimum((tick + 1) / ramp_ticks, 1.)
+                blend = u*u*(3. - 2.*u)
+                command = jp.where(tick < ramp_ticks, self.base + blend * (ref - self.base), ref)
+                ctrl = jp.clip((self.ff + self.kp*(command - d.qpos[:, self.qadr]) - self.kd*d.qvel[:, self.vadr])
+                               / self.gear, self.lo, self.hi)
+                state, receipt = self.owner._step_impl(state, ctrl, idle, targets, "hybrid")
+                feet, hands, outside, rom = self._guard(state, receipt)
+                reason = jp.where(state.bad, 4, jp.where(outside, 2,
+                                  jp.where(rom, 3, jp.where(feet.all(1) & hands.all(1), 0, 1))))
+                calm = jp.where((tick >= ramp_ticks) & (reason == 0) & self._calm(d) & self._calm(state.data),
+                                calm + 1, 0)
+                return tick + 1, state, receipt.current, reason.astype(jp.int32), calm
+
+            zero = jp.zeros(self.n, jp.int32)
+            return jax.lax.while_loop(more, advance, (jp.int32(0), dyn, epoch, zero, zero))
+
+        with jax.default_matmul_precision("highest"):
+            ticks, state, epoch, failure, calm = prepare(nominal, nominal_epoch)
+        if bool(failure.any()) or bool((calm < calm_ticks).any()):
+            # Reasons mirror the rollout (1 support, 2 unexpected load, 3 ROM),
+            # plus 4 invalid solve. Nothing falls back to the nominal state.
+            raise ValueError(f"Whole-body reset_bank={self.reset_bank} failed Warp settling at bank tick {int(ticks)}: "
+                             f"reasons={np.asarray(failure)}, calm_ticks={np.asarray(calm)}")
+        return state, epoch
+
+    def _measure_reset_bank(self, nominal, nominal_epoch, state, epoch):
+        old, new = nominal.data, state.data
+        root = np.asarray(new.qpos[:, :3] - old.qpos[:, :3])
+        joint = np.rad2deg(np.asarray(new.qpos[:, self.qadr] - old.qpos[:, self.qadr]))
+        signed = self._bank_directions * root[:, 0]
+        root_m = np.linalg.norm(root, axis=1)
+        joint_max = np.abs(joint).max(axis=1)
+        if not ((signed >= _MIN_BANK_LATERAL_M) & (root_m <= _MAX_BANK_ROOT_M)
+                & (joint_max <= _MAX_BANK_JOINT_DEG)).all():
+            raise ValueError(f"Whole-body reset_bank={self.reset_bank} outside measured perturbation bounds: "
+                             f"signed_x_mm={1000*signed}, root_mm={1000*root_m}, joint_deg={joint_max}")
+        _, foot, _, _, tangent, _ = self._samples(state, epoch)
+        foot_nominal = self._samples(nominal, nominal_epoch)[1]
+        hand = jp.linalg.norm(epoch.load_world, axis=-1)
+        hand_nominal = jp.linalg.norm(nominal_epoch.load_world, axis=-1)
+        com = new.subtree_com[:, self.root_body] - old.subtree_com[:, self.root_body]
+        measurements = dict(root_delta_m=root, com_delta_m=com, joint_delta_deg=joint,
+                            foot_normal_N=foot, foot_tangent_N=tangent, hand_net_N=hand,
+                            nominal_foot_normal_N=foot_nominal, nominal_hand_net_N=hand_nominal)
+        measurements = {k: np.asarray(v) for k, v in measurements.items()}
+        if not all(np.isfinite(v).all() for v in measurements.values()):
+            raise ValueError("Whole-body reset bank produced nonfinite measurements")
+        bank = self.contracts["environment"]["reset_bank"]
+        return dict(id=self.reset_bank, bank_sha256=bank["bank_sha256"], lane_cases=bank["lane_cases"],
+                    measured_vs="same_lane_nominal_admission", **{k: v.tolist() for k, v in measurements.items()})
+
     def initial(self):
         if self._initial is not None:
             return self._initial
@@ -318,13 +447,19 @@ class WholeBodyEnv:
                 feet, hands, outside, rom = self._guard(state, r)
                 return state, clean & jp.all(feet.all(1) & hands.all(1) & ~outside & ~rom & ~state.bad), r.current
             epoch = self.owner.measure(dyn.data, dyn.active_eq, dyn.data.qvel)
-            return jax.lax.fori_loop(0, round(.6/self.dt), settle, (dyn, jp.asarray(True), epoch))
+            return jax.lax.fori_loop(0, round(_SOURCE_SETTLE_S/self.dt), settle, (dyn, jp.asarray(True), epoch))
 
         with jax.default_matmul_precision("highest"):
             s, clean, epoch = admit(s)
         if not bool(clean):
             raise ValueError(f"Whole-body source failed guarded Warp admission/settling: holds={np.asarray(epoch.hand_hold)}"
                              f" feet={np.asarray(epoch.foot_support[:, jp.arange(2),self.targets[2:]])}")
+        prep_ticks = round(_SOURCE_SETTLE_S/self.dt)
+        if self.reset_bank != "nominal":
+            prepared, prepared_epoch = self._precondition(s, epoch, targets)
+            self.reset_bank_report = self._measure_reset_bank(s, epoch, prepared, prepared_epoch)
+            s, epoch, ref = prepared, prepared_epoch, self.episode_base
+            prep_ticks += sum(self._bank_ticks[:2])
         self.limb_at_start = s.data.geom_xpos[:, self.cm.limb_geoms]
         self.root_at_start = s.data.qpos[:, :3]
         self.com_at_start = s.data.subtree_com[:, self.root_body]
@@ -335,7 +470,7 @@ class WholeBodyEnv:
         i, z, b = jp.zeros(self.n, jp.int32), jp.zeros(self.n), jp.zeros(self.n,bool)
         obs = self._observe(s, ref, jp.zeros_like(ref), epoch, i, i)
         p = jp.zeros((self.n, len(self.metric_names))).at[:, 15].set(self.load_at_start[:, self.foot])
-        self.contracts["GPU_source_preparation_intervals"] = self.n * round(.6/self.dt)
+        self.contracts["GPU_source_preparation_intervals"] = self.n * prep_ticks
         self._initial = Episode(s, ref, jp.zeros_like(ref), ref, obs, i, i, p, z,z,b,b,i,b,b)
         return self._initial
 

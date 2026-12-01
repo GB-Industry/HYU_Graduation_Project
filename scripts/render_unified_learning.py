@@ -139,7 +139,12 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             com = trace.get("com_displacement_m")
             bands = trace.get("foot_bands_N")
             if target_geom is None and "target_geom" in trace:
-                target_geom = str(trace["target_geom"].item())
+                value = trace["target_geom"].item()
+                if isinstance(value, int):  # Native transfer witness uses compiled geom IDs.
+                    if not 0 <= value < model.ngeom:
+                        raise ValueError("Recorded target geom ID is out of range")
+                    value = model.geom(value).name
+                target_geom = str(value)
         for name, values, shape in (("forces", forces, (len(times), 4, 3)), ("slip", slip, (len(times),)),
                                     ("pelvis motion", root, (len(times), 3)), ("COM motion", com, (len(times), 3)),
                                     ("foot bands", bands, (len(times), 2, 4))):

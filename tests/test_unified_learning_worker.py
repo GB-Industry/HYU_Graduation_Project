@@ -21,6 +21,18 @@ def _contract():
 
 
 class WorkerContracts(unittest.TestCase):
+    def test_stance_frozen_bank_override_does_not_relax_policy_condition(self):
+        saved = _contract()
+        saved["unified_worker"]["whole_body"] = {"task": "unload", "side": "right"}
+        live = copy.deepcopy(saved)
+        live["environment"]["reset_bank"] = {"bank_sha256": "unseen"}
+        live["unified_worker"]["whole_body"]["reset_bank"] = "heldout"
+        self.assertIs(worker.frozen_contract(saved, live), saved)
+        self.assertNotEqual(saved, live)
+        live["unified_worker"]["whole_body"]["side"] = "left"
+        with self.assertRaises(ValueError):
+            worker.frozen_contract(saved, live)
+
     def test_frozen_and_initialization_allow_new_condition_but_not_semantics(self):
         saved = _contract()
         live = copy.deepcopy(saved)
