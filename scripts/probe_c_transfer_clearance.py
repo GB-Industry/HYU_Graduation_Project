@@ -19,6 +19,7 @@ else:
     import probe_c_landing as landing
 
 from boulder_v1.support import MAX_SLIP_SPEED
+from boulder_v1.goal_motor import FrameGoal, GoalMotor
 from boulder_v1.unified_body import Variant
 
 
@@ -182,7 +183,7 @@ def run_native(probe, *, handoff=False):
     return result, arrays, owner
 
 
-def continue_hover(probe, env, prefix, prefix_result, screen, path, deadline):
+def continue_hover(probe, env, prefix, prefix_result, screen, path, deadline, *, support_ik=False):
     cm, motors, dt = probe.cm, probe.motors, probe.dt
     m, d = env.model, env.data
     src, dst = int(cm.source[RF]), int(cm.destinations[RF])
@@ -197,10 +198,16 @@ def continue_hover(probe, env, prefix, prefix_result, screen, path, deadline):
     base = np.asarray(probe.prep.qpos)[motors.qadr]
     zero = np.zeros(2, dtype=int)
     start, _ = landing.sole_center(m, d, screen.shoe)
+    motor = GoalMotor(m) if support_ik else None
+    stance_geoms = tuple(int(cm.limb_geoms[i]) for i in required)
+    stance_frames = [(int(m.geom_bodyid[g]), d.geom_xpos[g].copy(), d.geom_xmat[g].reshape(3,3).copy()) for g in stance_geoms]
+    pelvis = d.xpos[probe.root].copy()
+    local_prior = d.qpos[motors.qadr].copy()
     segment_start = screen.rot.T @ (start - screen.origin)
     segment, segment_age, dwell = 0, 0., 0
     details, rows = [], []
     report = dict(status="hover_timeout", hover_qualified=False, landing_commanded=False,
+                  controller="measured_goal_motor_retained_frames_v1" if support_ik else "local_leg_baseline",
                   start_s=float(d.time), reached_waypoints=0, longest_hover_dwell_s=0., waypoint_reached_s=[])
     for _ in range(round(BRANCH_S / dt)):
         if monotonic() >= deadline:
@@ -222,16 +229,29 @@ def continue_hover(probe, env, prefix, prefix_result, screen, path, deadline):
                 rotation = matrix.reshape(3, 3) @ path[0][1]
         # Use the FK/Jacobian on scratch data only; the owner is read-only outside step().
         center0, sole0 = screen.pose(d.qpos)
-        wanted = base.copy()
-        wanted[screen.leg] = d.qpos[screen.qa] + np.clip(
-            2. * screen.delta(screen.d, center0, sole0, target, rotation), -.08, .08)
-        next_ref, next_rate = native.reference_tick(ref, rate, wanted, motors.limits, dt)
+        if motor is None:
+            wanted = base.copy()
+            wanted[screen.leg] = d.qpos[screen.qa] + np.clip(
+                2. * screen.delta(screen.d, center0, sole0, target, rotation), -.08, .08)
+            next_ref, next_rate = native.reference_tick(ref, rate, wanted, motors.limits, dt)
+        else:
+            goals = [FrameGoal(int(m.geom_bodyid[screen.shoe]),center0,center0+2.*(target-center0),sole0,rotation)]
+            for g,(body,p,r) in zip(stance_geoms,stance_frames,strict=True):
+                # Grip equalities retain points but do not impose a fictitious hand moment.
+                shoe = g == int(cm.limb_geoms[2])
+                point = d.geom_xpos[g].copy()
+                goals.append(FrameGoal(body,point,p,d.geom_xmat[g].reshape(3,3) if shoe else None,r if shoe else None,3.))
+            goals.append(FrameGoal(probe.root,d.xpos[probe.root].copy(),pelvis,weight=.4))
+            wanted = motor.target(d,local_prior,goals,virtual_root=True)
+            next_ref,next_rate,goal_ctrl = motor.command(d,ref,rate,wanted,ff)
         coast = screen.coast(d.qpos, d.qvel)
         # Separate frozen-body command-ray check, not a claim about future solver forces.
         command = []
+        command_qadr = motors.qadr if support_ik else screen.qa
+        command_ref = next_ref if support_ik else next_ref[screen.leg]
         for fraction in (.25, .5, 1.):
             q = d.qpos.copy()
-            q[screen.qa] += fraction * (next_ref[screen.leg] - q[screen.qa])
+            q[command_qadr] += fraction * (command_ref - q[command_qadr])
             command.append(dict(fraction=fraction, **screen.sample(q)))
         blockers = [kind for kind, samples in (("coast", coast), ("command_ray", command))
                     if not all(clear(s) for s in samples)]
@@ -242,8 +262,8 @@ def continue_hover(probe, env, prefix, prefix_result, screen, path, deadline):
         ref, rate = next_ref, next_rate
         vel = d.qvel[motors.vadr].copy()
         before = native.speed(d, motors)
-        ctrl = np.clip((ff + motors.kp * (ref - d.qpos[motors.qadr]) - motors.kd * vel) / motors.gear,
-                       *m.actuator_ctrlrange.T)
+        ctrl = (np.clip((ff + motors.kp * (ref - d.qpos[motors.qadr]) - motors.kd * vel) / motors.gear,
+                       *m.actuator_ctrlrange.T) if motor is None else goal_ctrl)
         env.audit.clear()
         env.foot_audit.clear()
         try:
@@ -362,6 +382,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new output directory, never overwritten")
     parser.add_argument("--archive", type=Path, default=ARCHIVE, help="read-only authored crossing")
+    parser.add_argument("--support-ik", action="store_true", help="Try the virtual-root/retained-frame motor controller")
     args = parser.parse_args(argv)
     args.out.mkdir(exist_ok=False)
     probe = native.Probe(Variant.DIRECTIONAL, "asymmetric_high_step")
@@ -397,7 +418,8 @@ def main(argv=None):
                 path_report, path = waypoint_path(screen, env.data.qpos.copy(), deadline)
                 report["path"] = path_report
                 if path is not None:
-                    result, branch, extension = continue_hover(probe, env, prefix, prefix_result, screen, path, deadline)
+                    result, branch, extension = continue_hover(probe, env, prefix, prefix_result, screen, path, deadline,
+                                                               support_ik=args.support_ik)
                     report["branch"] = result
                     full = {k: np.concatenate((prefix[k], v)) for k, v in branch.items()} if branch else prefix
                     if branch:

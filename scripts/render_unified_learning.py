@@ -95,7 +95,7 @@ def playback_indices(times, speed, fps):
 
 
 def render_run(source: str | Path, output: str | Path, *, video=False, speed=1., fps=50,
-               target_geom=None, label=None) -> Path:
+               target_geom=None, label=None, focus_geom=None) -> Path:
     """Render a contact sheet or encode three-view playback of saved endpoints."""
     source, output = Path(source).resolve(), Path(output).absolute()
     suffix, default = (".mp4", "playback.mp4") if video else (".png", "contact-sheet.png")
@@ -112,7 +112,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     if ((loaded_mj is not None and mj_backend != "mujoco.osmesa")
             or (loaded_gl is not None and gl_backend != "OpenGL.platform.osmesa")):
         flags = ["--mp4", "--speed", str(speed), "--fps", str(fps)] if video else []
-        for flag, value in (("--target-geom", target_geom), ("--label", label)):
+        for flag, value in (("--target-geom", target_geom), ("--label", label), ("--focus-geom", focus_geom)):
             if value is not None:
                 flags.extend((flag, value))
         subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--source", str(source),
@@ -152,6 +152,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                 raise ValueError(f"Invalid recorded {name}")
         schedule = playback_indices(times, speed, fps)
     marked = None if target_geom is None else model.geom(target_geom).id
+    focus = None if focus_geom is None else model.geom(focus_geom).id
     indices = np.linspace(0, len(times) - 1, min(6, len(times)), dtype=int)
 
     def set_endpoint(i):
@@ -170,8 +171,19 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     framed &= model.geom_rgba[:, 3] > 0
     radii = model.geom_rbound[framed, None]
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    focus_lo, focus_hi = lo.copy(), hi.copy()
+    focus_positions, focus_angles = [], []
+    focus_rotation = None
     for i in range(len(times)) if video else indices:
         set_endpoint(i)
+        if focus is not None:
+            p = data.geom_xpos[focus].copy()
+            r = data.geom_xmat[focus].reshape(3, 3)
+            if focus_rotation is None:
+                focus_rotation = r.copy()
+            focus_positions.append(p)
+            focus_angles.append(np.rad2deg(np.arccos(np.clip((np.trace(focus_rotation.T @ r)-1.)/2., -1., 1.))))
+            focus_lo, focus_hi = np.minimum(focus_lo,p), np.maximum(focus_hi,p)
         if radii.size:
             points = data.geom_xpos[framed]
             lo, hi = np.minimum(lo, (points - radii).min(axis=0)), np.maximum(hi, (points + radii).max(axis=0))
@@ -185,14 +197,24 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
         camera.distance = max(2.7, 1.1 * radius / np.sin(np.deg2rad(model.vis.global_.fovy / 2)))
     else:
         mj.mjv_defaultFreeCamera(model, camera)
+    # Only the third view changes: the focus camera stays fixed for the whole
+    # clip and its bounds include every saved position, not a moving camera target.
+    focus_camera = None
+    if focus is not None:
+        focus_camera = mj.MjvCamera()
+        focus_camera.lookat[:] = (focus_lo+focus_hi)/2
+        extent = model.geom_rbound[focus] + np.linalg.norm(focus_hi-focus_lo)/2
+        focus_camera.distance = max(.48, 1.25*extent/np.sin(np.deg2rad(model.vis.global_.fovy/2)))
+        focus_camera.azimuth, focus_camera.elevation = 145., -10.
+    views = VIEWS if focus is None else (*VIEWS[:2], (f"Fixed close-up: {focus_geom}", 145., -10.))
     options = mj.MjvOption()
     options.sitegroup[:] = 0
     model.vis.global_.offwidth, model.vis.global_.offheight = WIDTH, HEIGHT
 
     def panels(renderer, image, y):
         pairs = tuple(_connect_points(mj, model, data))
-        for col, (_, camera.azimuth, camera.elevation) in enumerate(VIEWS):
-            renderer.update_scene(data, camera=camera, scene_option=options)
+        for col, (_, camera.azimuth, camera.elevation) in enumerate(views):
+            renderer.update_scene(data, camera=focus_camera if col==2 and focus_camera is not None else camera, scene_option=options)
             scene = renderer.scene
             _draw_connects(mj, np, scene, pairs)
             if marked is not None:
@@ -204,7 +226,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     ink = (238, 242, 245)
     bg = (23, 27, 34)
     if video:
-        header = 72
+        header = 90 if focus is not None else 72
         width, height = WIDTH * len(VIEWS), HEIGHT + header
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=sheet_path.parent) as tmp:
@@ -232,8 +254,11 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                             details = (f"Pelvis dx {1000*root[i,0]:+.1f} mm | COM shift {1000*np.linalg.norm(com[i]):.1f} mm"
                                        f" | Toe/inside/outside LF then RF (N): {edge} | saved endpoints")
                         draw.text((10, 39), details, fill=ink)
-                        for col, (view, _, _) in enumerate(VIEWS):
-                            draw.text((col * WIDTH + 10, 56), view, fill=ink)
+                        if focus is not None:
+                            travel = np.linalg.norm(focus_positions[i]-focus_positions[0])
+                            draw.text((10, 56), f"{focus_geom}: {1000*travel:.1f} mm from first frame | world rotation {focus_angles[i]:.1f} deg", fill=ink)
+                        for col, (view, _, _) in enumerate(views):
+                            draw.text((col * WIDTH + 10, header - 16), view, fill=ink)
                         panels(renderer, image, header)
                         rgb = image.tobytes()
                         previous = i
@@ -249,7 +274,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     draw = ImageDraw.Draw(sheet)
     draw.text((10, 4), "Saved endpoints | active connect anchors: cyan = object 1, orange = object 2",
               fill=ink)
-    for col, (view, _, _) in enumerate(VIEWS):
+    for col, (view, _, _) in enumerate(views):
         draw.text((col * WIDTH + 10, 26), view, fill=ink)
 
     with mj.Renderer(model, height=HEIGHT, width=WIDTH, max_geom=max(1000, model.ngeom + 3 * model.neq + 64)) as renderer:
@@ -279,9 +304,10 @@ def main(argv=None):
     parser.add_argument("--fps", type=int, default=50)
     parser.add_argument("--target-geom")
     parser.add_argument("--label")
+    parser.add_argument("--focus-geom", help="Replace side panel with a fixed close-up of this compiled geom")
     args = parser.parse_args(argv)
     print(render_run(args.source, args.output, video=args.mp4, speed=args.speed, fps=args.fps,
-                     target_geom=args.target_geom, label=args.label))
+                     target_geom=args.target_geom, label=args.label, focus_geom=args.focus_geom))
 
 
 if __name__ == "__main__":
