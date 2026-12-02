@@ -21,6 +21,19 @@ def _contract():
 
 
 class WorkerContracts(unittest.TestCase):
+    def test_foot_motion_frozen_override_keeps_action_abi(self):
+        saved = _contract()
+        saved["unified_worker"]["whole_body"] = {"task": "foot_motion", "motion_duration": 1.8}
+        saved["environment"]["motion_duration_s"] = 1.8
+        live = copy.deepcopy(saved)
+        live["unified_worker"]["whole_body"]["motion_duration"] = 1.2
+        live["environment"]["motion_duration_s"] = 1.2
+        self.assertIs(worker.frozen_contract(saved, live), saved)
+        self.assertNotEqual(saved, live)
+        live["action"]["id"] = "different"
+        with self.assertRaisesRegex(ValueError, "policy ABI"):
+            worker.frozen_contract(saved, live)
+
     def test_stance_frozen_bank_override_does_not_relax_policy_condition(self):
         saved = _contract()
         saved["unified_worker"]["whole_body"] = {"task": "unload", "side": "right"}

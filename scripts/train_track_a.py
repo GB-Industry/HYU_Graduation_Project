@@ -40,12 +40,14 @@ NN32_CKPT = "outputs/macro2-research-mode-v2/9b0307fc56c54b3aafb95a1c0d154d72/ch
 NN32_SHA = "86b9d99a35c39a56b2690fc20d380487b311e7b1ae144407e248a2deceaa97df"
 
 C_LANDING_LAYOUT = "asymmetric_high_step"
+C_HIGH_STEP_TASKS = {"landing": "C landing", "foot_motion": "C foot motion"}
+FOOT_MOTION_BOUNDS = {"motion_duration": (1.2, 3.0), "motion_distance": (.08, .14)}
 UNIFIED_TRAIN_LAYOUTS = ("compact_anchor", "wide")
 UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, C_LANDING_LAYOUT)
 WHOLE_BODY_DEV_LAYOUTS = (C_LANDING_LAYOUT, "slab", "overhang")
 WHOLE_BODY_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, *WHOLE_BODY_DEV_LAYOUTS)
 WHOLE_BODY_TASK = "whole_body_stance_v1"
-WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion", "landing"), side=("right", "left"),
+WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion", *C_HIGH_STEP_TASKS), side=("right", "left"),
                           controller=("residual", "locked"), schedule=("standard", "coherent", "persistent"),
                           exploration=("independent", "coordinated"), reset_bank=("nominal", "perturbed", "heldout"))
 UNIFIED_LIMBS = ("LEFT_HAND", "RIGHT_HAND")
@@ -202,7 +204,7 @@ for _suffix in ("a", "b", "c"):
 
 
 def normalize_whole_body(raw: dict) -> dict:
-    if not isinstance(raw, dict) or raw.keys() - WHOLE_BODY_CHOICES.keys():
+    if not isinstance(raw, dict) or raw.keys() - (WHOLE_BODY_CHOICES.keys() | FOOT_MOTION_BOUNDS.keys()):
         raise ValueError("whole_body contains an unknown stance setting")
     # Keep opt-in settings absent when unspecified, including in old checkpoint contracts.
     result = {key: raw.get(key, choices[0]) for key, choices in WHOLE_BODY_CHOICES.items()
@@ -214,11 +216,21 @@ def normalize_whole_body(raw: dict) -> dict:
             raise ValueError(f"Invalid whole_body.{key}: {result[key]!r}; expected one of {choices}")
     if result["task"] in ("traverse", "excursion") and result.get("exploration") == "coordinated":
         raise ValueError("This large-movement task requires independent coordinates")
-    if result["task"] == "landing" and (result["side"] != "right" or result.get("reset_bank", "nominal") != "nominal"):
-        raise ValueError("C landing requires side='right' and the nominal reset bank")
-    if result["task"] == "landing" and (result["controller"] != "residual" or result.get("schedule", "standard") != "standard"
-                                        or result.get("exploration", "independent") != "independent"):
-        raise ValueError("C landing requires standard independent residual control")
+    if label := C_HIGH_STEP_TASKS.get(result["task"]):
+        if result["side"] != "right" or result.get("reset_bank", "nominal") != "nominal":
+            raise ValueError(f"{label} requires side='right' and the nominal reset bank")
+        if (result["controller"] != "residual" or result.get("schedule", "standard") != "standard"
+                or result.get("exploration", "independent") != "independent"):
+            raise ValueError(f"{label} requires standard independent residual control")
+    for key, (low, high) in FOOT_MOTION_BOUNDS.items():
+        if key not in raw:
+            continue
+        if result["task"] != "foot_motion":
+            raise ValueError(f"whole_body.{key} requires --stance-task foot_motion")
+        value = raw[key]
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"Invalid whole_body.{key}: {value!r}; expected a number in [{low}, {high}]")
+        result[key] = float(value)
     return result
 
 
@@ -247,11 +259,17 @@ PRESETS["unified_c_landing_v1"] = PresetSpec(
                 learning_rate=.00004, initial_std=.12, whole_body=normalize_whole_body(dict(task="landing"))),
 )
 
+PRESETS["unified_c_foot_motion_v1"] = PresetSpec(
+    name="unified_c_foot_motion_v1",
+    description="Experimental detached C right-foot motion PPO from the calibrated high-step reverse hover; not landing or transfer.",
+    worker=dict(PRESETS["unified_c_landing_v1"].worker, whole_body=normalize_whole_body(dict(task="foot_motion"))),
+)
+
 
 def validate_unified_layout(layout: str, operation: str, *, whole_body: bool, stance_task: str | None = None) -> None:
-    if whole_body and stance_task == "landing":
+    if whole_body and (label := C_HIGH_STEP_TASKS.get(stance_task)):
         if layout != C_LANDING_LAYOUT:
-            raise ValueError(f"C landing requires layout {C_LANDING_LAYOUT!r}")
+            raise ValueError(f"{label} requires layout {C_LANDING_LAYOUT!r}")
         return
     layouts = UNIFIED_TRAIN_LAYOUTS if operation == "train" else (
         WHOLE_BODY_EVAL_LAYOUTS if whole_body else UNIFIED_EVAL_LAYOUTS)
@@ -304,10 +322,10 @@ def _worker_env(run_root: Path) -> dict[str, str]:
 def _unified_task_config(args, source: dict) -> dict:
     limb = getattr(args, "limb", None)
     stance = "whole_body" in source
-    stance_overrides = {key: value for key in WHOLE_BODY_CHOICES
+    stance_overrides = {key: value for key in (*WHOLE_BODY_CHOICES, *FOOT_MOTION_BOUNDS)
                         if (value := getattr(args, f"stance_{key}", None)) is not None}
     if stance_overrides and not stance:
-        raise ValueError("--stance-* options require a unified_stance preset, unified_c_landing_v1, or a whole-body checkpoint")
+        raise ValueError("--stance-* options require a unified_stance or C high-step preset, or a whole-body checkpoint")
     if not source.get("unified_variant"):
         if args.unified_layout is not None or limb is not None:
             raise ValueError("--unified-layout and --limb require a unified run")
@@ -324,8 +342,9 @@ def _unified_task_config(args, source: dict) -> dict:
         if limb is not None:
             raise ValueError("--limb is not supported for whole-body stance; use --stance-side")
         cfg["whole_body"] = normalize_whole_body(dict(source["whole_body"], **stance_overrides))
-        if cfg["whole_body"]["task"] == "landing" and cfg["unified_variant"] != "directional-v1":
-            raise ValueError("C landing requires variant C (directional-v1)")
+        label = C_HIGH_STEP_TASKS.get(cfg["whole_body"]["task"])
+        if label and cfg["unified_variant"] != "directional-v1":
+            raise ValueError(f"{label} requires variant C (directional-v1)")
         validate_whole_body_reset_bank(cfg["whole_body"].get("reset_bank", "nominal"), cfg["unified_variant"], operation)
     else:
         cfg["limb"] = limb or source["limb"]
@@ -403,7 +422,7 @@ def build_worker_config(args) -> dict:
         cfg["learning_rate"] = args.stance_ppo_lr
     if args.stance_bc_steps is not None or args.stance_bc_only or args.stance_bc_features is not None:
         if "whole_body" not in cfg or cfg["operation"] != "train":
-            raise ValueError("--stance-bc-* options require a unified_stance training preset or unified_c_landing_v1")
+            raise ValueError("--stance-bc-* options require a unified_stance training preset or C high-step training preset")
         if args.resume is not None:
             raise ValueError("--stance-bc-* options are incompatible with --resume")
         if args.stance_bc_steps is None:
@@ -440,11 +459,17 @@ def build_worker_config(args) -> dict:
     unified = _unified_task_config(args, source)
     if unified:
         cfg.update(unified)
-        if args.resume and unified.get("whole_body", {}).get("task") == "landing":
-            # Let the worker restore saved PPO settings instead of imposing fresh landing defaults.
-            cfg.pop("initial_std", None)
-            if args.stance_ppo_lr is None:
-                cfg.pop("learning_rate", None)
+        if args.resume and "whole_body" in unified:
+            stance = unified["whole_body"]
+            saved_stance = source["whole_body"]
+            if ("foot_motion" in (stance["task"], saved_stance.get("task"))
+                    and stance != normalize_whole_body(saved_stance)):
+                raise ValueError("Exact resume requires the saved C foot motion condition; omit changed --stance-* overrides")
+            if stance["task"] in C_HIGH_STEP_TASKS:
+                # Let the worker restore saved PPO settings instead of imposing fresh preset defaults.
+                cfg.pop("initial_std", None)
+                if args.stance_ppo_lr is None:
+                    cfg.pop("learning_rate", None)
     else:
         cfg["bank"] = str(_resolve_repo_path(args.bank or cfg["bank"], BANKS))
     cfg.pop("progressive_reach", None)
@@ -909,7 +934,7 @@ def _add_progressive_reach_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = False) -> None:
-    group = parser.add_argument_group("whole-body stance (unified_stance and unified_c_landing presets)")
+    group = parser.add_argument_group("whole-body stance (unified_stance and C high-step presets)")
     help_by_key = {
         "task": "Stance goal; excursion targets a supported shift of at least 0.10 m.",
         "schedule": "Standard uses the original cadence and reward (fresh-run default); coherent slows decisions "
@@ -917,11 +942,16 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
         "exploration": "Policy action coordinates: independent (fresh-run default) or coordinated joint directions. "
                        "Omit on resume or checkpoint evaluation to inherit the recorded setting.",
         "reset_bank": "Stance start states: nominal by default, perturbed for C training or evaluation, "
-                       "heldout for C evaluation only. Landing is nominal-only. "
+                       "heldout for C evaluation only. Landing and foot motion are nominal-only. "
                        "Omit on resume or checkpoint evaluation to inherit the recorded bank.",
     }
     for key, choices in WHOLE_BODY_CHOICES.items():
         group.add_argument(f"--stance-{key.replace('_', '-')}", choices=choices, help=help_by_key.get(key))
+    group.add_argument("--stance-motion-duration", type=_finite_float, metavar="SECONDS",
+                       help="Foot-motion goal ramp duration (1.2 to 3 seconds); omit to inherit on resume or frozen eval.")
+    group.add_argument("--stance-motion-distance", type=_finite_float, metavar="METERS",
+                       help="Foot-motion goal distance along the calibrated direction (0.08 to 0.14 m); "
+                            "omit to inherit on resume or frozen eval.")
     if training:
         group.add_argument("--stance-ppo-lr", type=_finite_float,
                            help="PPO optimizer learning rate (not the cloning rate); omit for checkpoint resume.")
@@ -949,7 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
     checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
     p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS,
-                         help="Override the training layout; C landing is fixed to asymmetric_high_step.")
+                         help="Override the training layout; C landing and foot motion are fixed to asymmetric_high_step.")
     p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
     p_start.add_argument("--transitions", type=int)

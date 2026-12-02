@@ -249,7 +249,8 @@ def run(probe, hand, seed, p0, p1, feet_fraction, ramp, fit, stance_gain, deadli
     rows = []
     result = dict(status="time_budget", reset_admitted=False, swing_qualified=False, decimetre_dwell=False,
                   controller="measured_goal_motor_v1" if goal_motor else "local_arm_baseline",
-                  transfer_qualified=False, continuous_release_attempted=False, motor_prior_Nm=ff.tolist(),
+                  goal_profile="cubic_smoothstep_v1", transfer_qualified=False,
+                  continuous_release_attempted=False, destination_capture_commanded=False, motor_prior_Nm=ff.tolist(),
                   scratch_preload_fit=fit_report,
                   baseline_prepared_root_balance_residual=probe.prep.planned_root_balance_residual,
                   destination_endpoint_screen=destination_screen(env, hand))
@@ -412,6 +413,7 @@ def run(probe, hand, seed, p0, p1, feet_fraction, ramp, fit, stance_gain, deadli
                 if stable >= round(HOLD_S / dt):
                     minimum = min(np.min(row["motion_projection_m"]) for row in rows[-stable:])
                     result.update(status="detached_swing_qualified", swing_qualified=True, swing_qualified_s=float(d.time),
+                                  qualification_elapsed_s=float(d.time) - swing_start,
                                   dwell_min_projection_m=float(minimum), decimetre_dwell=bool(minimum >= LARGE_MIN))
                     break
             if elapsed >= MOVE_LIMIT_S - dt - 1e-12:
@@ -421,6 +423,16 @@ def run(probe, hand, seed, p0, p1, feet_fraction, ramp, fit, stance_gain, deadli
     result.update(peak_guard_clean_displacement_m=clean_peak, peak_guard_clean_projection_m=clean_projection,
                   guard_clean_endpoint_path_m=float(path), longest_eligible_dwell_s=best_dwell * dt,
                   work_abs_J=float(work), steps=len(rows))
+    if swing_start is not None:
+        result["motion_elapsed_s"] = rows[-1]["time"] - swing_start
+        flown = [row for row in rows if row["clean"] and row["phase"] != PHASES.index("admit")]
+        if flown:
+            result["peak_clean_palm_speed_mps"] = float(max(
+                np.linalg.norm(row["hand_velocity_mps"], axis=1).max() for row in flown))
+            within = next((row for row in flown
+                           if np.linalg.norm(np.asarray(row["hand_xyz_m"]) - p1, axis=1).max() <= POSE_TOL), None)
+            if within is not None:
+                result["first_within_final_goal_s"] = within["time"] - swing_start
     return result, rows
 
 
@@ -433,7 +445,7 @@ def main():
     parser.add_argument("--start-offset-m", type=float, default=.145)
     parser.add_argument("--end-offset-m", type=float, default=.035)
     parser.add_argument("--feet-fraction", type=float, default=.8)
-    parser.add_argument("--ramp-s", type=float, default=2.8)
+    parser.add_argument("--ramp-s", type=float, default=2.8, help="detached goal ramp in simulated seconds (default: 2.8)")
     parser.add_argument("--fit-preload", action="store_true")
     parser.add_argument("--root-shift-m", nargs=3, type=float, default=(0., 0., 0.), metavar=("X", "Y", "Z"))
     parser.add_argument("--foot-seat-m", type=float, default=0.)
@@ -466,7 +478,8 @@ def main():
                   contact_law=dict(direction_patience_s=cm.rules.directional_patience_s,
                                    direction_min_net_N=cm.rules.cone_min_load, fatigue_rate=cm.rules.fatigue_rate,
                                    recovery_rate=cm.rules.recovery_rate, cooldown_s=cm.rules.cooldown_s),
-                  reset_admitted=False, swing_qualified=False, transfer_qualified=False, continuous_release_attempted=False)
+                   reset_admitted=False, swing_qualified=False, transfer_qualified=False,
+                   continuous_release_attempted=False, destination_capture_commanded=False)
     (out / "model.xml").write_text(cm.xml)
     try:
         seed, p0, p1, geometry = draft(probe, hand, args.start_offset_m, args.end_offset_m,

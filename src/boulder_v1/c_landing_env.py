@@ -124,8 +124,11 @@ class CLandingEnv:
         return self.owner.gap(d, jp.full((self.n,1), hold), jp.array([RF]))[:,0]
 
     def _controller(self, d, ref, rate, height, press, trim, ff):
-        center, sole = self._sole(d)
         pos = self.origin + (jp.asarray(TREAD_OFFSET_M) + height[:, None]*jp.array([0.,0.,1.])) @ self.rot.T
+        return self._pose_controller(d, ref, rate, pos, press, trim, ff)
+
+    def _pose_controller(self, d, ref, rate, pos, press, trim, ff):
+        center, sole = self._sole(d)
         error = jp.concatenate((pos-center, .12*sole_orientation_error(sole,self.rot)), axis=1)
         pos_jac = self._jac(d, center)[:, :, self.vadr[self.leg]]
         angular = d.cdof[:, self.vadr[self.leg], :3].transpose(0,2,1)

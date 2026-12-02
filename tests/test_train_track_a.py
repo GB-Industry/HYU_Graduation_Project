@@ -192,6 +192,104 @@ class TrainTrackACliTests(unittest.TestCase):
                         else:
                             self.assertEqual(evaluated["checkpoint_state_sha256"], resumed["checkpoint_state_sha256"])
 
+    def test_c_foot_motion_preset_and_optional_goal(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_c_foot_motion_v1"]
+        cfg = cli.build_worker_config(parser.parse_args(start))
+        landing = cli.build_worker_config(parser.parse_args(["start", "--preset", "unified_c_landing_v1"]))
+        self.assertEqual(cfg, dict(landing, whole_body=dict(task="foot_motion", side="right", controller="residual")))
+        self.assertEqual((cfg["task"], cfg["unified_variant"], cfg["unified_layout"]),
+                         ("whole_body_stance_v1", "directional-v1", "asymmetric_high_step"))
+        for flag, key, bounds in (
+            ("--stance-motion-duration", "motion_duration", ("1.2", "3")),
+            ("--stance-motion-distance", "motion_distance", (".08", ".14")),
+        ):
+            for bound in bounds:
+                with self.subTest(flag=flag, bound=bound):
+                    custom = cli.build_worker_config(parser.parse_args(start + [flag, bound]))
+                    self.assertEqual(custom["whole_body"], dict(cfg["whole_body"], **{key: float(bound)}))
+
+    def test_c_foot_motion_rejects_incompatible_options(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_c_foot_motion_v1"]
+        for overrides, message in (
+            (["--unified-layout", "wide"], "requires layout"),
+            (["--stance-side", "left"], "requires side='right'"),
+            (["--stance-controller", "locked"], "standard independent residual"),
+            (["--stance-schedule", "coherent"], "standard independent residual"),
+            (["--stance-exploration", "coordinated"], "standard independent residual"),
+            (["--stance-reset-bank", "perturbed"], "nominal reset bank"),
+            (["--limb", "RIGHT_HAND"], "--limb is not supported"),
+            (["--bank", "anchor"], "--bank is not supported"),
+            (["--preset", "unified_stance_b_v1", "--stance-task", "foot_motion"], "requires variant C"),
+            (["--stance-motion-duration", "1.19"], "motion_duration"),
+            (["--stance-motion-duration", "3.01"], "motion_duration"),
+            (["--stance-motion-distance", ".079"], "motion_distance"),
+            (["--stance-motion-distance", ".141"], "motion_distance"),
+        ):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(start + overrides))
+        for key, valid in (("duration", "1.8"), ("distance", ".12")):
+            flag = f"--stance-motion-{key}"
+            for preset in ("reach20_continuous", "unified_attach_c_v1", "unified_stance_c_v1", "unified_c_landing_v1"):
+                with self.subTest(flag=flag, preset=preset), self.assertRaisesRegex(ValueError, "require"):
+                    cli.build_worker_config(parser.parse_args(["start", "--preset", preset, flag, valid]))
+            for invalid in ("nan", "inf"):
+                with self.subTest(flag=flag, invalid=invalid), patch("sys.stderr"), self.assertRaises(SystemExit):
+                    parser.parse_args(start + [flag, invalid])
+        for invalid in (True, "1.8", None, float("nan")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "motion_duration"):
+                cli.normalize_whole_body(dict(task="foot_motion", motion_duration=invalid))
+
+    def test_c_foot_motion_checkpoint_inheritance_and_eval_overrides(self):
+        parser = cli.build_parser()
+        preset = "unified_c_foot_motion_v1"
+        start = ["start", "--preset", preset]
+        default = cli.build_worker_config(parser.parse_args(start))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            run = Path(tmp) / "train"
+            ckpt = run / "checkpoint-0000000001"
+            ckpt.mkdir(parents=True)
+            state = b"synthetic-foot-motion-checkpoint"
+            (ckpt / "state.npz").write_bytes(state)
+            # The checkpoint contract wins over stale launch settings.
+            (run / "run.json").write_text(json.dumps(dict(config=dict(
+                default, whole_body=dict(default["whole_body"], motion_duration=3., motion_distance=.14),
+            ))))
+            condition = dict(default["whole_body"], motion_duration=1.8, motion_distance=.12)
+            worker = dict(variant="directional-v1", layout="asymmetric_high_step", whole_body=condition, seed=8, nworld=4)
+            (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+            resume = start + ["--resume", str(ckpt)]
+            resumed = cli.build_worker_config(parser.parse_args(resume))
+            self.assertEqual(resumed["whole_body"], condition)
+            self.assertEqual((resumed["seed"], resumed["nworld"]), (8, 4))
+            self.assertEqual(resumed["checkpoint"], str(ckpt))
+            self.assertEqual(resumed["checkpoint_state_sha256"], hashlib.sha256(state).hexdigest())
+            self.assertTrue({"initial_std", "learning_rate", "checkpoint_mode"}.isdisjoint(resumed))
+            self.assertEqual(cli.build_worker_config(parser.parse_args(resume + ["--stance-motion-duration", "1.8"])), resumed)
+            for flag, value in (("--stance-motion-duration", "2"), ("--stance-motion-distance", ".13")):
+                with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "Exact resume"):
+                    cli.build_worker_config(parser.parse_args(resume + [flag, value]))
+
+            evaluate = ["eval", "--run-root", tmp, "--mode", "positive"]
+            frozen = evaluate + ["--checkpoint", str(ckpt)]
+            self.assertEqual(cli.main(frozen), 1)
+            evaluated = dispatch.call_args.args[1]
+            self.assertEqual(evaluated["whole_body"], condition)
+            self.assertEqual(evaluated["checkpoint_state_sha256"], resumed["checkpoint_state_sha256"])
+            self.assertEqual(cli.main(frozen + ["--stance-motion-duration", "2.5"]), 1)
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(condition, motion_duration=2.5))
+
+            initial = evaluate + ["--initial-policy", "--preset", preset, "--stance-motion-distance", ".09"]
+            self.assertEqual(cli.main(initial), 1)
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(default["whole_body"], motion_distance=.09))
+            dispatch.reset_mock()
+            with self.assertRaisesRegex(ValueError, "requires layout"):
+                cli.main(initial + ["--unified-layout", "slab"])
+            dispatch.assert_not_called()
+
     def test_stance_reset_bank_training_partition(self):
         parser = cli.build_parser()
         c_start = ["start", "--preset", "unified_stance_c_v1", "--stance-reset-bank"]

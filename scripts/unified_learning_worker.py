@@ -83,6 +83,10 @@ def frozen_contract(saved, live):
             worker_geometry += ("nworld", "seed")
             condition = dict(out["unified_worker"]["whole_body"])
             condition.pop("reset_bank", None)
+            if condition.get("task") == "foot_motion":
+                for key, field in (("motion_duration", "motion_duration_s"), ("motion_distance", "motion_distance_m")):
+                    condition.pop(key, None)
+                    out["environment"].pop(field, None)
             out["unified_worker"]["whole_body"] = condition
         for section, fields in (("model_abi", ("xml_sha256",)),
                                 ("environment", ("layout", "seed_sha256", "contact", "reach", "reset_bank")),
@@ -258,6 +262,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         if stance["task"] == "landing":
             from boulder_v1.c_landing_env import CLandingEnv
             env = CLandingEnv(cm, nworld, **stance)
+        elif stance["task"] == "foot_motion":
+            from boulder_v1.c_foot_motion_env import CFootMotionEnv
+            env = CFootMotionEnv(cm, nworld, **stance)
         else:
             env = WholeBodyEnv(cm, nworld, **stance)
         curriculum = {"whole_body": stance}

@@ -364,7 +364,12 @@ class WarpContactEnv:
                 reduce_max(jp.where(rows, -normal_v, 0.)),
                 reduce_max(jp.where(rows, slip[:, limb], 0.)),
                 reduce_max(jp.where(loaded, slip[:, limb], 0.)), angle, center_error,
-                jp.linalg.norm(vc,axis=1)), axis=1)
+                 jp.linalg.norm(vc,axis=1)), axis=1)
+            if getattr(self, "free_limb_geoms", None) is not None:
+                geoms = p.contact__geom
+                present = jp.arange(len(w)) < p.nacon.reshape(-1)[0]
+                moving = (geoms[..., None] == self.free_limb_geoms).any(axis=(1, 2))
+                landing = jp.concatenate((landing, reduce_max((present & moving).astype(jp.float32))[:, None]), axis=1)
         return Epoch(contacts, collision, support, hold, eq_force, net, pull, grip_valid, bad,
                      jp.zeros(self.nworld, jp.int32).at[w].max(loaded_other.astype(jp.int32)) != 0, manifold_count, landing)
 

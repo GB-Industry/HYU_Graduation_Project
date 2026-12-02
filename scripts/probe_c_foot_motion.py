@@ -65,7 +65,7 @@ class MotionEnv(native.EntryAuditEnv):
         return e
 
 
-def run(probe, seed, delta_tread, *, goal_motor=False):
+def run(probe, seed, delta_tread, *, ramp_s=RAMP_S, goal_motor=False):
     started = monotonic()
     deadline = started + WALL_LIMIT_S
     cm, motors, dt = probe.cm, probe.motors, probe.dt
@@ -89,7 +89,9 @@ def run(probe, seed, delta_tread, *, goal_motor=False):
     rows = []
     result = dict(status="simulated_budget", admitted=False, large_motion_qualified=False,
                   controller="measured_goal_motor_v1" if goal_motor else "local_leg_baseline",
-                  transfer_qualified=False, landing_commanded=False, admission_goal_world_m=hover.tolist(),
+                  move_ramp_s=ramp_s, goal_profile="cubic_smoothstep_v1",
+                  transfer_qualified=False, landing_commanded=False, landing_qualified=False,
+                  admission_goal_world_m=hover.tolist(),
                   travel_goal_delta_tread_m=list(delta_tread), travel_goal_delta_world_m=chord.tolist(),
                   cold_reset=dict(time_s=d.time, qpos=d.qpos.tolist(), qvel=d.qvel.tolist(),
                                   active_equalities=int(d.eq_active.sum()), stamina=env.stamina.tolist()))
@@ -99,9 +101,9 @@ def run(probe, seed, delta_tread, *, goal_motor=False):
             result.update(status="wall_budget", failure=dict(phase=phase, next_tick=tick + 1, time_s=d.time))
             break
         age = 0. if motion_start is None else d.time - motion_start
-        if phase == "move" and age >= RAMP_S - 1e-12:
+        if phase == "move" and age >= ramp_s - 1e-12:
             phase = "dwell"
-        target = hover if origin is None else origin + native.smooth(age / RAMP_S) * chord
+        target = hover if origin is None else origin + native.smooth(age / ramp_s) * chord
         wanted = base.copy()
         intent = np.full(2, int(tick == 0), dtype=int)
         ff = seed.prior + native.smooth(d.time / landing.PRELOAD_RAMP_S) * (seed.torque - seed.prior)
@@ -232,7 +234,7 @@ def run(probe, seed, delta_tread, *, goal_motor=False):
                               dwell_max_goal_error_m=max(np.max(row["goal_error_m"]) for row in window),
                               dwell_max_sole_speed_mps=max(np.linalg.norm(row["sole_velocity_world_mps"], axis=1).max()
                                                            for row in window),
-                              qualified_s=d.time)
+                               qualified_s=d.time, qualification_elapsed_s=d.time - motion_start)
                 break
             if d.time - motion_start >= MOVE_LIMIT_S - 1e-12:
                 result.update(status="motion_timeout", failure=dict(phase=phase, time_s=d.time,
@@ -253,11 +255,20 @@ def run(probe, seed, delta_tread, *, goal_motor=False):
         if origin is not None:
             moved = clean & (arrays["time"] >= motion_start)
             displacement = arrays["sole_xyz_m"][moved, 2] - origin
+            result["motion_elapsed_s"] = float(arrays["time"][-1] - motion_start)
             result.update(peak_clean_displacement_m=float(np.linalg.norm(displacement, axis=1).max()),
                           peak_clean_projection_m=float(arrays["projection_m"][moved, 2].max()),
                           clean_world_delta_min_max_m=[displacement.min(axis=0).tolist(), displacement.max(axis=0).tolist()],
                           last_clean_world_delta_m=displacement[-1].tolist(),
                           clean_endpoint_path_m=float(np.linalg.norm(np.diff(displacement, axis=0), axis=1).sum()))
+            flown = clean & (arrays["phase"] != PHASES.index("admit"))
+            if flown.any():
+                result["peak_clean_sole_speed_mps"] = float(np.linalg.norm(
+                    arrays["sole_velocity_world_mps"][flown], axis=2).max())
+                final_error = np.linalg.norm(arrays["sole_xyz_m"] - (origin + chord), axis=2)
+                within = flown & (final_error.max(axis=1) <= GOAL_TOL_M)
+                if within.any():
+                    result["first_within_final_goal_s"] = float(arrays["time"][within][0] - motion_start)
     return result, arrays
 
 
@@ -269,8 +280,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path, help="fresh output directory; refuses overwrite")
     parser.add_argument("--case", choices=CASES, help="run one fixed case instead of the full catalog")
+    parser.add_argument("--ramp-s", type=float, default=RAMP_S,
+                        help=f"detached goal ramp in simulated seconds (default: {RAMP_S:g})")
     parser.add_argument("--goal-motor", action="store_true", help="Use reusable goal motor after the same hover admission")
     args = parser.parse_args(argv)
+    max_ramp = MOVE_LIMIT_S - native.WINDOW
+    if not .8 <= args.ramp_s <= max_ramp:
+        parser.error(f"--ramp-s must be between 0.8 and {max_ramp:g} seconds")
     case_order = [args.case] if args.case else list(CASES)
     args.out.mkdir()
     probe = native.Probe(Variant.DIRECTIONAL, "asymmetric_high_step")
@@ -281,7 +297,8 @@ def main(argv=None):
                   hold_order=probe.cm.hold_ids, moving_pair_audit_columns=landing.AUDIT_COLUMNS,
                   foot_order=("LF retained source", "RF destination"), tread_origin_world_m=seed.tread_origin.tolist(),
                   tread_rotation_to_world=seed.tread_rotation.tolist(),
-                  admission_s=native.ENTRY_S, admission_limit_s=ADMIT_LIMIT_S, move_ramp_s=RAMP_S,
+                  admission_s=native.ENTRY_S, admission_limit_s=ADMIT_LIMIT_S, move_ramp_s=args.ramp_s,
+                  goal_profile="cubic_smoothstep_v1",
                   move_limit_s=MOVE_LIMIT_S, wall_limit_s_per_case=WALL_LIMIT_S, clear_m=native.CLEAR_M,
                   support_slip_limit_mps=MAX_SLIP_SPEED, dwell_s=native.WINDOW, projected_travel_gate_m=LARGE_M,
                   calm_articulation_limits=native.CALM.tolist(), dwell_goal_tolerance_m=GOAL_TOL_M,
@@ -291,7 +308,7 @@ def main(argv=None):
                   case_order=case_order, attempts={})
     write_json(args.out / "report.json", report)
     for name in case_order:
-        result, arrays = run(probe, seed, CASES[name], goal_motor=args.goal_motor)
+        result, arrays = run(probe, seed, CASES[name], ramp_s=args.ramp_s, goal_motor=args.goal_motor)
         events = [result["failure"]] if "failure" in result else []
         landing.save_trial(args.out / name, probe.cm, result, arrays, events, moving=RF)
         write_json(args.out / name / "result.json", result)
