@@ -5,7 +5,7 @@ import numpy as np
 
 from boulder_v1.toe_shoe import toe_shoe_xml
 from boulder_v1.unified_body import BodyProfile, Variant
-from boulder_v1.unified_contact import build_contact_model
+from boulder_v1.unified_contact import build_contact_model, forefoot_bands
 from boulder_v1.unified_layouts import UNIFIED_LAYOUT_NAMES, make_unified_layout
 
 
@@ -114,6 +114,12 @@ class ContactModelShoeTests(unittest.TestCase):
                     m = build_contact_model(make_unified_layout(name), Variant.DIRECTIONAL, shoe=shoe).native
                     for field in ("geom_margin", "geom_gap", "pair_margin", "pair_gap"):
                         np.testing.assert_array_equal(getattr(m, field), 0., err_msg=field)
+
+    def test_forefoot_sides_are_same_row_intersections(self):
+        np.testing.assert_array_equal(
+            forefoot_bands(np, np.array([.7, .9, .61, -.8]), np.array([0., .56, -.56, .9])),
+            [[True, False, False], [True, True, False], [True, False, True], [False, False, False]],
+        )
 
 
 if __name__ == "__main__":

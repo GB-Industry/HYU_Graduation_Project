@@ -129,6 +129,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     qpos, times, anchors, active = _load_trace(np, model, source / "unified-trace.npz")
     data = mj.MjData(model)
     forces = slip = root = com = bands = foot_normal = toe_fraction = None
+    ankle_torque = ankle_angle = toe_load = heel = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
@@ -140,6 +141,17 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             bands = trace.get("foot_bands_N")
             foot_normal = trace.get("foot_normal_N")
             toe_fraction = trace.get("rf_toe_load_fraction")
+            if {"motor_joint_names", "motor_torque_Nm", "motor_angle_rad", "foot_toe_N", "foot_heel_m"} <= set(trace.files):
+                names = trace["motor_joint_names"].tolist()
+                if "right_ankle_pitch" in names:
+                    j = names.index("right_ankle_pitch")
+                    motor_shape = (len(times), 3, len(names))
+                    foot_shape = (len(times), 3, 2)
+                    torque, angle, load, clearance = (trace[k] for k in
+                        ("motor_torque_Nm", "motor_angle_rad", "foot_toe_N", "foot_heel_m"))
+                    if torque.shape == angle.shape == motor_shape and load.shape == clearance.shape == foot_shape:
+                        ankle_torque, ankle_angle = torque[:, -1, j], np.rad2deg(angle[:, -1, j])
+                        toe_load, heel = load[:, -1, 1], 1000.*clearance[:, -1, 1]
             if target_geom is None and "target_geom" in trace:
                 value = trace["target_geom"].item()
                 if isinstance(value, int):  # Native transfer witness uses compiled geom IDs.
@@ -236,6 +248,8 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     bg = (23, 27, 34)
     if video:
         header = 90 if focus is not None else 72
+        if ankle_torque is not None:
+            header += 18
         width, height = WIDTH * len(VIEWS), HEIGHT + header
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=sheet_path.parent) as tmp:
@@ -272,6 +286,11 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                             sampled = (np.linalg.norm(focus_positions[i]-focus_positions[i-1])/(times[i]-times[i-1])) if i else 0.
                             draw.text((10, 56), f"{focus_geom}: {1000*travel:.1f} mm | rotation {focus_angles[i]:.1f} deg"
                                       f" | between saved states {1000*sampled:.1f} mm/s", fill=ink)
+                        if ankle_torque is not None:
+                            com_z = "" if com is None else f" | COM dz {1000*com[i,2]:+.1f} mm"
+                            draw.text((10, 74 if focus is not None else 56),
+                                      f"RF ankle {ankle_angle[i]:+.1f} deg / {ankle_torque[i]:+.1f} Nm"
+                                      f" | toe {toe_load[i]:.1f} N | heel clearance {heel[i]:.1f} mm{com_z}", fill=ink)
                         for col, (view, _, _) in enumerate(views):
                             draw.text((col * WIDTH + 10, header - 16), view, fill=ink)
                         panels(renderer, image, header)

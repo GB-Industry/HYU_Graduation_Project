@@ -17,7 +17,7 @@ from .gpu_env import box_gap, sphere_box_gap
 from .grasp import MAX_HELD_SURFACE_DISTANCE
 from .support import FORCE_TOLERANCE, MAX_SLIP_SPEED, MIN_FOOT_LOAD, MIN_NORMAL_ALIGNMENT
 from .unified_body import Variant
-from .unified_contact import ContactSample, decode_continuous, grip_update
+from .unified_contact import ContactSample, decode_continuous, forefoot_bands, grip_update
 
 
 class State(NamedTuple):
@@ -318,12 +318,17 @@ class WarpContactEnv:
         bands = jp.stack((y >= .6, y <= -.6, medial >= .6, medial <= -.6), axis=-1)
         patches = sum_vector(weights * bands[:, :, None], physical & (region[..., 2:] <= -.8)
                              & (jp.arange(4)[None, :, None] >= 2))
+        forefoot = None
+        if self.cm.shoe == "toe-v1":
+            eligible = physical & jp.pad(foot, ((0, 0), (2, 0), (0, 0)))
+            # Tread admission already rejects side normals, including on the bevel.
+            forefoot = sum_vector(weights * forefoot_bands(jp, y, medial)[:, :, None], eligible)
         speed = jp.zeros(shape).at[w].max(jp.where(physical, slip[..., None], 0.))
         loaded_speed = jp.zeros(shape).at[w].max(jp.where(pair & (fn[:, None, None] > 0.), slip[..., None], 0.))
         count = jp.zeros(shape, jp.int32).at[w].add(physical.astype(jp.int32))
         support = (support_load > MIN_FOOT_LOAD) & (loaded_speed[:, 2:] <= MAX_SLIP_SPEED)
         contacts = ContactSample(cent, picked[..., 0, :], picked, force, load, sum_scalar(ftmag[:, None, None]),
-                                 speed, loc, count, patches)
+                                 speed, loc, count, patches, forefoot)
 
         r = jp.arange(p.efc__force.shape[1])
         rows = (r < p.nefc[:, None]) & (p.efc__type == int(mujoco.mjtConstraint.mjCNSTR_EQUALITY))

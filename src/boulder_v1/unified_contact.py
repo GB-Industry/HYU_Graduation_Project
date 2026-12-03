@@ -38,6 +38,15 @@ class ContactSample(NamedTuple):
     local_pos: object
     count: object
     regions_N: object
+    # Toe mesh only: forefoot total, medial intersection, lateral intersection.
+    # These are tread-admissible row loads, not guard or legacy policy inputs.
+    forefoot_N: object = None
+
+
+def forefoot_bands(xp, forward, medial):
+    """Bin one tread-admissible row in the anatomical box frame (normalized)."""
+    toe = forward >= .6
+    return xp.stack((toe, toe & (medial >= .55), toe & (medial <= -.55)), axis=-1)
 
 
 @dataclass(frozen=True)

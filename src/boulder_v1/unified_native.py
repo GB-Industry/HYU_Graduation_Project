@@ -12,7 +12,7 @@ from .contact import CAPTURE_DISTANCE
 from .grasp import MAX_HELD_SURFACE_DISTANCE
 from .support import FORCE_TOLERANCE, MAX_SLIP_SPEED, MIN_FOOT_LOAD, MIN_NORMAL_ALIGNMENT
 from .unified_body import Variant
-from .unified_contact import ContactModel, ContactSample, grip_update
+from .unified_contact import ContactModel, ContactSample, forefoot_bands, grip_update
 
 __all__ = ["CaptureCandidate", "ContactEpoch", "NativeContactEnv", "NativeContactStep", "ReleaseReason"]
 
@@ -229,6 +229,7 @@ class NativeContactEnv:
         count = np.zeros(shape, dtype=np.int32)
         manifold = np.zeros(shape, dtype=np.int32)
         regions = np.zeros((*shape, 4))
+        forefoot = np.zeros((*shape, 3)) if getattr(cm, "shoe", "stock") == "toe-v1" else None
         pair_valid = np.ones(shape, dtype=bool)
         support_load = np.zeros(shape)
         loaded_pairs = set()
@@ -283,6 +284,9 @@ class NativeContactEnv:
                         and rotation[:, 2] @ n >= MIN_NORMAL_ALIGNMENT
                         and cm.foot_normals[hold] @ n >= MIN_NORMAL_ALIGNMENT and friction_ok):
                     support_load[key] += f_normal
+                    if forefoot is not None:
+                        x, y = p_local[:2] / m.geom_size[frame_geom, :2]
+                        forefoot[key] += f_normal * forefoot_bands(np, y, x if limb == 2 else -x)
                 x, y, z = p_local / m.geom_size[frame_geom]
                 if z <= -.8:
                     medial = x if limb == 2 else -x
@@ -301,7 +305,7 @@ class NativeContactEnv:
         denom = np.where(fn > 0., fn, 1.)[..., None]
         sample = ContactSample(point_world=point / denom, normal_world=normal, frame_world=frame,
                                force_world=force, normal_N=fn, tangent_N=ft, slip_mps=slip,
-                               local_pos=local / denom, count=count, regions_N=regions)
+                               local_pos=local / denom, count=count, regions_N=regions, forefoot_N=forefoot)
         foot_support = (pair_valid[2:] & (support_load[2:] > MIN_FOOT_LOAD) & (loaded_slip[2:] <= MAX_SLIP_SPEED))
 
         hand_hold = np.full(2, -1, dtype=int)
