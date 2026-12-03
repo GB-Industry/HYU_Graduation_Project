@@ -98,6 +98,7 @@ class WarpContactEnv:
                 p = int(m.body_parentid[p])
         self.ancestors = jp.asarray(ancestors)
         self.eff, self.holds = jp.asarray(cm.limb_geoms), jp.asarray(cm.hold_geoms)
+        self.colliders = jp.asarray(cm.collision_geoms)
         self.lookup, self.eq_holds = jp.asarray(cm.eq_lookup), jp.asarray(cm.eq_holds)
         self.capacity, self.pull, self.cone = map(jp.asarray, (cm.capacity, cm.pull_local, cm.cone_cos))
         self.lower, self.upper = jp.asarray(m.actuator_ctrlrange).T
@@ -204,8 +205,8 @@ class WarpContactEnv:
         w = jp.clip(p.contact__worldid, 0, self.nworld - 1)
         row = p.contact__efc_address[:, 0]
         valid = (jp.arange(len(w)) < p.nacon.reshape(-1)[0]) & (row >= 0) & (row < p.nefc[w])
-        sign = jp.where(geom[:, 1, None] == self.eff, 1., -1.)
-        match = (geom[:, 0, None] == self.eff) | (sign > 0.)
+        sign = jp.where(geom[:, 1, None] == self.colliders, 1., -1.)
+        match = (geom[:, 0, None] == self.colliders) | (sign > 0.)
         other = jp.where(sign > 0., geom[:, 0, None], geom[:, 1, None])
         return p, w, row, valid, sign, match, other
 

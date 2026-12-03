@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jp
 import numpy as np
 
-from .c_landing_seed import HOVER_M, TREAD_OFFSET_M, prepare_c_landing
+from .c_landing_seed import HOVER_M, TOE_TREAD_OFFSET_M, TREAD_OFFSET_M, prepare_c_landing
 from .contact_geometry import canonical_geometry
 from .gpu_env import motor_reference
 from .gpu_fast_rollout import _mask_integration_fields
@@ -46,11 +46,11 @@ class CLandingEnv:
     _calm = WholeBodyEnv._calm
 
     def __init__(self, cm, nworld, *, task="landing", side="right", controller="residual", schedule="standard",
-                 exploration="independent", reset_bank="nominal"):
+                 exploration="independent", reset_bank="nominal", _detached_motion=False):
         if (task, side, controller, schedule, exploration, reset_bank) != (
                 "landing", "right", "residual", "standard", "independent", "nominal"):
             raise ValueError("Landing v1 requires nominal right-foot reset and standard independent residual control")
-        self.seed = prepare_c_landing(cm)
+        self.seed = prepare_c_landing(cm, for_detached_motion=_detached_motion)
         self.cm, self.n = cm, nworld
         self.owner = WarpContactEnv(cm, nworld)
         self.dt = self.owner.dt
@@ -78,6 +78,7 @@ class CLandingEnv:
         self.ff = jp.asarray(self.seed.torque)
         self.prior = jp.asarray(self.seed.prior)
         self.rot, self.origin = jp.asarray(self.seed.tread_rotation), jp.asarray(self.seed.tread_origin)
+        self.tread_offset = jp.asarray(TOE_TREAD_OFFSET_M if cm.shoe == "toe-v1" else TREAD_OFFSET_M)
         self.shoe, self.body = int(cm.limb_geoms[RF]), int(cm.limb_bodies[RF])
         self.root_body = m.body("climber_root").id
         self.sole_depth = float(m.geom_size[self.shoe,2])
@@ -85,7 +86,7 @@ class CLandingEnv:
         self.src_id, self.target_id = int(cm.source[RF]), int(cm.destinations[RF])
         self.targets[RF] = self.target_id
         self.owner.landing_pair = RF, self.target_id
-        self.owner.landing_frame = self.origin,self.rot,jp.asarray(TREAD_OFFSET_M[:2])
+        self.owner.landing_frame = self.origin,self.rot,self.tread_offset[:2]
         self.permitted = jp.asarray(np.eye(len(cm.hold_ids), dtype=bool)[self.targets])
         self.target_geom = m.geom(int(cm.hold_geoms[self.target_id])).name
         self.foot_rot = jp.asarray([canonical_geometry(cm.layout.scene.region(cm.hold_ids[h])).foot_surface_frame.rotation
@@ -124,7 +125,7 @@ class CLandingEnv:
         return self.owner.gap(d, jp.full((self.n,1), hold), jp.array([RF]))[:,0]
 
     def _controller(self, d, ref, rate, height, press, trim, ff):
-        pos = self.origin + (jp.asarray(TREAD_OFFSET_M) + height[:, None]*jp.array([0.,0.,1.])) @ self.rot.T
+        pos = self.origin + (self.tread_offset + height[:, None]*jp.array([0.,0.,1.])) @ self.rot.T
         return self._pose_controller(d, ref, rate, pos, press, trim, ff)
 
     def _pose_controller(self, d, ref, rate, pos, press, trim, ff):
@@ -294,7 +295,7 @@ class CLandingEnv:
         center, sole = self._sole(d)
         local = (center-self.origin)@self.rot
         return ((jp.abs(self._gap(d,self.target_id)-HOVER_M)<=.0015)&self._calm(d)
-                &(jp.linalg.norm(local[:,:2]-jp.array([0.,-.006]),axis=1)<=.003)
+                &(jp.linalg.norm(local[:,:2]-self.tread_offset[:2],axis=1)<=.003)
                 &(sole[:,:,2]@self.rot[:,2]>=np.cos(.035)))
 
     def _episode(self,s,epoch,ref,rate):

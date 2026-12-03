@@ -13,6 +13,7 @@ import numpy as np
 from .contact_geometry import canonical_geometry
 from .mjcf_builder import END_EFFECTOR_SITES, get_grasp_equality_name
 from .schema import Affordance, ClimberProfile, Limb
+from .toe_shoe import TOE_SHOE_GEOMS, toe_shoe_xml
 from .unified_body import BODY_PROFILES, DIRECTIONAL_CAPTURE_SITES, BodyProfile, Variant, build_unified_mjcf
 from .unified_layouts import UnifiedLayout, build_layout_mjcf
 
@@ -21,8 +22,8 @@ class ContactSample(NamedTuple):
     """Limb x hold measurements, optionally with a leading world axis.
 
     Frame rows are normal (toward limb), tangent1, tangent2. Force is on
-    the limb. Points are force-weighted; local positions use collider axes
-    in metres. Slip is the maximum measured contact-point tangential speed.
+    the limb. Points are force-weighted; local positions use anatomical limb
+    axes in metres. Slip is the maximum measured contact-point tangential speed.
     Region loads are overlapping toe, heel, medial and lateral bands, in N.
     A zero count means no measured point; zero vectors are not actual frames.
     """
@@ -53,6 +54,8 @@ class GripRules:
 
 @dataclass(frozen=True)
 class ContactModel:
+    """Compiled model with anatomical frames and physical collider IDs in Limb order."""
+
     native: mujoco.MjModel
     xml: str
     layout: UnifiedLayout
@@ -77,15 +80,52 @@ class ContactModel:
     capacity: np.ndarray
     source: np.ndarray
     destinations: np.ndarray
+    shoe: str = "stock"
+
+    @property
+    def collision_geoms(self) -> np.ndarray:
+        """Physical collider IDs; use ``limb_geoms`` for anatomical frame/size."""
+        ids = self.limb_geoms.copy()
+        if self.shoe == "toe-v1":
+            ids[2:] = [self.native.geom(name).id for name in TOE_SHOE_GEOMS]
+        return ids
+
+    @property
+    def foot_vertices_normalized(self) -> np.ndarray:
+        """Collider vertices [LF/RF, vertex, xyz] in anatomical box half-extents.
+
+        Multiply by ``native.geom_size[limb_geoms[2:]]`` (broadcast over
+        vertices) to recover anatomical local metres. Vertex order is not ABI.
+        """
+        if self.shoe == "stock":
+            corners = [(x, y, z) for x in (-1., 1.) for y in (-1., 1.) for z in (-1., 1.)]
+            return np.array([corners, corners])
+
+        m = self.native
+        vertices = []
+        rot = np.empty(9)
+        for frame, collider in zip(self.limb_geoms[2:], self.collision_geoms[2:]):
+            mesh = m.geom_dataid[collider]
+            start, count = m.mesh_vertadr[mesh], m.mesh_vertnum[mesh]
+            # MuJoCo recenters/rotates the mesh. Both geoms share a body frame.
+            mujoco.mju_quat2Mat(rot, m.geom_quat[collider])
+            body = m.mesh_vert[start:start + count] @ rot.reshape(3, 3).T + m.geom_pos[collider]
+            mujoco.mju_quat2Mat(rot, m.geom_quat[frame])
+            vertices.append(((body - m.geom_pos[frame]) @ rot.reshape(3, 3)) / m.geom_size[frame])
+        return np.stack(vertices)
 
     @property
     def model_sha256(self) -> str:
         return hashlib.sha256(self.xml.encode()).hexdigest()
 
 
-def build_contact_model(layout, variant=Variant.TRACK_A, profile=None, *, timestep=.002):
-    """Compile an explicit version and bind every runtime index by name."""
+def build_contact_model(layout, variant=Variant.TRACK_A, profile=None, *, timestep=.002, shoe="stock"):
+    """Compile by name; only directional-v1 supports the diagnostic toe-v1 shoe."""
     variant = Variant(variant)
+    if not isinstance(shoe, str) or shoe not in ("stock", "toe-v1"):
+        raise ValueError("shoe must be 'stock' or 'toe-v1'")
+    if shoe == "toe-v1" and variant is not Variant.DIRECTIONAL:
+        raise ValueError("toe-v1 requires directional-v1 (C)")
     if timestep not in (.001, .002):
         raise ValueError("unified experiments support 1 ms and 2 ms timesteps")
     if profile is None:
@@ -100,6 +140,8 @@ def build_contact_model(layout, variant=Variant.TRACK_A, profile=None, *, timest
                 hold = link.attrib.pop("site2").removeprefix("site_")
                 link.attrib.update(body1=f"{hand}_hand", body2=f"contact_{hold}", anchor="0 0 0")
         xml = ET.tostring(tree, encoding="unicode")
+    if shoe == "toe-v1":
+        xml = toe_shoe_xml(xml)
     m = mujoco.MjModel.from_xml_string(xml)
     if (m.opt.cone != mujoco.mjtCone.mjCONE_PYRAMIDAL or m.eq_active0.any()
             or not np.all(m.eq_type == mujoco.mjtEq.mjEQ_CONNECT)
@@ -144,7 +186,8 @@ def build_contact_model(layout, variant=Variant.TRACK_A, profile=None, *, timest
                         np.array([canonical_geometry(r).foot_surface_frame.normal for r in regions]),
                         pull, cosine, np.array([r.grip_quality * profile.grip_capacity for r in regions]),
                         np.array([holds.index(layout.scene.start_configuration[l]) if l in layout.scene.start_configuration
-                                  else -1 for l in limbs]), np.array([holds.index(layout.destinations[l]) for l in limbs]))
+                                  else -1 for l in limbs]), np.array([holds.index(layout.destinations[l]) for l in limbs]),
+                        shoe=shoe)
 
 
 def grip_update(xp, rules, dt, stamina, violation_s, cooldown_s, active, base_N,

@@ -209,6 +209,45 @@ class TrainTrackACliTests(unittest.TestCase):
                     custom = cli.build_worker_config(parser.parse_args(start + [flag, bound]))
                     self.assertEqual(custom["whole_body"], dict(cfg["whole_body"], **{key: float(bound)}))
 
+    def test_c_foot_motion_experimental_shoes_and_profiles(self):
+        parser = cli.build_parser()
+        stock = ["start", "--preset", "unified_c_foot_motion_v1"]
+        toe = ["start", "--preset", "unified_c_toe_foot_motion_v1"]
+        baseline = cli.build_worker_config(parser.parse_args(stock))
+        toe_config = cli.build_worker_config(parser.parse_args(toe))
+        self.assertEqual(toe_config, dict(baseline, whole_body=dict(baseline["whole_body"], shoe="toe-v1")))
+        self.assertEqual(cli.build_worker_config(parser.parse_args(stock + ["--stance-shoe", "toe-v1"])), toe_config)
+        self.assertNotIn("shoe", baseline["whole_body"])
+        self.assertNotIn("motion_profile", baseline["whole_body"])
+        for profile in ("cubic", "quintic"):
+            with self.subTest(profile=profile):
+                custom = cli.build_worker_config(parser.parse_args(toe + [
+                    "--stance-shoe", "stock", "--stance-motion-profile", profile,
+                ]))
+                self.assertEqual(custom["whole_body"], dict(baseline["whole_body"], shoe="stock", motion_profile=profile))
+
+    def test_experimental_stance_options_reject_out_of_scope_jobs(self):
+        parser = cli.build_parser()
+        shoe = ["--stance-shoe", "toe-v1"]
+        profile = ["--stance-motion-profile", "quintic"]
+        for options, message in (
+            (["--preset", "unified_stance_b_v1", "--stance-task", "foot_motion", *shoe], "requires variant C"),
+            (["--preset", "unified_stance_c_v1", "--stance-task", "foot_motion", *shoe], "requires layout"),
+            (["--preset", "unified_stance_b_v1", *shoe], "requires C high-step foot motion"),
+            (["--preset", "unified_c_landing_v1", *shoe], "requires C high-step foot motion"),
+            (["--preset", "unified_c_landing_v1", *profile], "motion_profile requires --stance-task foot_motion"),
+            (["--preset", "unified_attach_c_v1", *shoe], "require a unified_stance"),
+            (profile, "require a unified_stance"),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(["start", *options]))
+        for key, flag in (("shoe", "--stance-shoe"), ("motion_profile", "--stance-motion-profile")):
+            with self.subTest(key=key):
+                with patch("sys.stderr"), self.assertRaises(SystemExit):
+                    parser.parse_args(["start", "--preset", "unified_c_foot_motion_v1", flag, "unknown"])
+                with self.assertRaisesRegex(ValueError, rf"Invalid whole_body\.{key}"):
+                    cli.normalize_whole_body(dict(task="foot_motion", **{key: "unknown"}))
+
     def test_c_foot_motion_rejects_incompatible_options(self):
         parser = cli.build_parser()
         start = ["start", "--preset", "unified_c_foot_motion_v1"]
@@ -289,6 +328,52 @@ class TrainTrackACliTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires layout"):
                 cli.main(initial + ["--unified-layout", "slab"])
             dispatch.assert_not_called()
+
+    def test_c_foot_motion_checkpoint_inherits_experimental_semantics(self):
+        parser = cli.build_parser()
+        stock = "unified_c_foot_motion_v1"
+        toe = "unified_c_toe_foot_motion_v1"
+        baseline = cli.PRESETS[stock].worker
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_execute_runner_job", return_value={"status": "busy"}
+        ) as dispatch, patch("builtins.print"):
+            run = Path(tmp) / "train"
+            ckpt = run / "checkpoint-0000000001"
+            ckpt.mkdir(parents=True)
+            (ckpt / "state.npz").write_bytes(b"synthetic-foot-motion-checkpoint")
+            eval_args = ["eval", "--run-root", tmp, "--mode", "mean"]
+            frozen = eval_args + ["--checkpoint", str(ckpt)]
+            for recorded, matching, changed, resume_preset in (
+                ({}, ("stock", "cubic"), ("toe-v1", "quintic"), toe),
+                (dict(shoe="stock", motion_profile="cubic"), ("stock", "cubic"), ("toe-v1", "quintic"), toe),
+                (dict(shoe="toe-v1", motion_profile="quintic"), ("toe-v1", "quintic"), ("stock", "cubic"), stock),
+            ):
+                with self.subTest(recorded=recorded):
+                    condition = dict(baseline["whole_body"], **recorded)
+                    worker = dict(variant="directional-v1", layout="asymmetric_high_step", whole_body=condition)
+                    (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+                    # A reused run root and the selected resume preset may disagree with the checkpoint.
+                    stale = dict(condition, shoe=changed[0], motion_profile=changed[1])
+                    (run / "run.json").write_text(json.dumps(dict(config=dict(baseline, whole_body=stale))))
+                    resume = ["start", "--preset", resume_preset, "--resume", str(ckpt)]
+                    same_flags = ["--stance-shoe", matching[0], "--stance-motion-profile", matching[1]]
+                    for flags in ([], same_flags):
+                        self.assertEqual(cli.build_worker_config(parser.parse_args(resume + flags))["whole_body"], condition)
+                        self.assertEqual(cli.main(frozen + flags), 1)
+                        self.assertEqual(dispatch.call_args.args[1]["whole_body"], condition)
+                    dispatch.reset_mock()
+                    for key, value in zip(("shoe", "motion_profile"), changed):
+                        flags = [f"--stance-{key.replace('_', '-')}", value]
+                        with self.assertRaisesRegex(ValueError, rf"Exact resume.*whole_body\.{key}"):
+                            cli.build_worker_config(parser.parse_args(resume + flags))
+                        with self.assertRaisesRegex(ValueError, rf"Frozen evaluation.*whole_body\.{key}"):
+                            cli.main(frozen + flags)
+                    dispatch.assert_not_called()
+
+            self.assertEqual(cli.main(eval_args + ["--initial-policy", "--preset", toe,
+                                                   "--stance-motion-profile", "quintic"]), 1)
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"],
+                             dict(baseline["whole_body"], shoe="toe-v1", motion_profile="quintic"))
 
     def test_stance_reset_bank_training_partition(self):
         parser = cli.build_parser()

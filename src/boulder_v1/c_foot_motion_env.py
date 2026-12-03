@@ -21,10 +21,14 @@ class CFootMotionEnv(CLandingEnv):
                     "peak_root_m", "peak_com_m", "peak_foot_slip_mps", "absolute_work_j",
                     "projection_m", "max_shoe_alignment_rad", "fatigue_loss", "allocation_used")
 
-    def __init__(self, cm, nworld, *, task="foot_motion", motion_distance=None, motion_duration=None, **kwargs):
+    def __init__(self, cm, nworld, *, task="foot_motion", motion_distance=None, motion_duration=None,
+                 motion_profile="cubic", **kwargs):
         if task != "foot_motion":
             raise ValueError("Expected a detached foot-motion task")
-        super().__init__(cm, nworld, **kwargs)
+        super().__init__(cm, nworld, _detached_motion=True, **kwargs)
+        if motion_profile not in ("cubic", "quintic"):
+            raise ValueError("Expected cubic or quintic motion profile")
+        self.motion_profile = motion_profile
         distance = .14 if motion_distance is None else float(motion_distance)
         duration = 1.8 if motion_duration is None else float(motion_duration)
         if not (.08 <= distance <= .14 and 1.2 <= duration <= 3.):
@@ -42,6 +46,13 @@ class CFootMotionEnv(CLandingEnv):
         del self.contracts["action"]["descent_coordinate"]
         self.contracts["environment"].update(goal="foot_motion", motion_distance_m=distance, motion_duration_s=duration,
                                              clear_flight_m=.0002)
+        if cm.shoe == "toe-v1":
+            if np.max(np.abs(cm.foot_vertices_normalized)) > 1.00001:
+                raise ValueError("Toe hull exceeds the conservative box clearance envelope")
+            self.contracts["environment"].update(shoe=cm.shoe, clearance="enclosing_anatomical_box_and_actual_manifolds",
+                                                 hover_offset_tread_m=[0., -.018, 0.], calibration="heelward_v1")
+        if motion_profile != "cubic":
+            self.contracts["environment"]["motion_profile"] = motion_profile
 
     def _motion_obs(self, state, epoch, ref, rate, ticks, stable, progress):
         center = self._sole(state.data)[0]
@@ -75,6 +86,8 @@ class CFootMotionEnv(CLandingEnv):
                     old = cur.dynamics
                     progress = jp.clip(cur.obs[:, self.goal_start] + action[:, self.drive]*self.dt/(.8*self.motion_duration), 0., 1.)
                     blend = progress**2 * (3.-2.*progress)
+                    if self.motion_profile == "quintic":
+                        blend = progress**3 * (10.+progress*(-15.+6.*progress))
                     pos = self.sole_start + blend[:, None] * self.chord
                     ref, rate, invalid, ctrl = self._pose_controller(old.data, cur.reference, cur.rate, pos, jp.zeros(self.n),
                                                                      trim, self.ff + .025*correction)

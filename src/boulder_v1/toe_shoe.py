@@ -3,6 +3,9 @@
 import xml.etree.ElementTree as ET
 
 
+TOE_SHOE_GEOMS = ("left_toe_shoe_geom", "right_toe_shoe_geom")
+
+
 def toe_shoe_xml(xml: str) -> str:
     """Replace collision on both builder foot boxes with one convex mesh each.
 
@@ -13,10 +16,11 @@ def toe_shoe_xml(xml: str) -> str:
     right medial, -Z bottom). MuJoCo recenters/rotates compiled meshes, so
     their geom poses and sizes are not anatomical box frames/half extents.
 
-    This does not enable the box-specific support/admission pipeline for
-    meshes. Warp 3.14 supports box/mesh collision, but rejects nonzero
-    box/mesh margins with multicontact enabled and some other mesh pairs
-    have only one contact. Native results do not establish Warp parity.
+    Margins and gaps are retained. The current C layouts compile with both
+    zero, so Warp 3.14's nonzero box/mesh margin restriction with multicontact
+    does not require an MJCF change. Some other mesh pairs have only one
+    contact; neither this transform nor Native results establish Warp parity
+    or qualify box-specific clearance and admission routines for meshes.
     """
     root = ET.fromstring(xml, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
     if root.tag != "mujoco":
@@ -39,7 +43,7 @@ def toe_shoe_xml(xml: str) -> str:
         faces.extend(((a, b, b + n), (a, b + n, a + n)))
 
     collision_geoms = {}
-    for side, sign in (("left", 1), ("right", -1)):
+    for (side, sign), geom_name in zip((("left", 1), ("right", -1)), TOE_SHOE_GEOMS):
         body = root.find(f"./worldbody//body[@name='{side}_foot']")
         box_name = f"{side}_foot_geom"
         box = None if body is None else body.find(f"geom[@name='{box_name}']")
@@ -48,7 +52,6 @@ def toe_shoe_xml(xml: str) -> str:
             raise ValueError(f"Expected the builder's {box_name} box on {side}_foot")
 
         mesh_name = f"{side}_toe_shoe_mesh"
-        geom_name = f"{side}_toe_shoe_geom"
         if (asset.find(f"mesh[@name='{mesh_name}']") is not None
                 or root.find(f".//geom[@name='{geom_name}']") is not None):
             raise ValueError(f"Toe shoe name already in use for {side}_foot")

@@ -115,7 +115,10 @@ class NativeContactEnv:
         self.dt = float(self.model.opt.timestep)
         self._directional = Variant(contact_model.variant) is Variant.DIRECTIONAL
         self._n_holds = len(contact_model.hold_ids)
-        self._limbs = {int(geom): i for i, geom in enumerate(contact_model.limb_geoms)}
+        # Row attribution uses physical colliders, which can differ from the
+        # anatomical limb frames used below. Legacy rigs use one geom for both.
+        colliders = getattr(contact_model, "collision_geoms", contact_model.limb_geoms)
+        self._limbs = {int(geom): i for i, geom in enumerate(colliders)}
         self._holds = {int(geom): i for i, geom in enumerate(contact_model.hold_geoms) if geom >= 0}
         self.reset(qpos, qvel)
 
@@ -259,9 +262,9 @@ class NativeContactEnv:
             if f_normal <= 0.:
                 continue
             n = sign * basis[0]
-            geom = cm.limb_geoms[limb]
-            rotation = d.geom_xmat[geom].reshape(3, 3)
-            p_local = rotation.T @ (c.pos - d.geom_xpos[geom])
+            frame_geom = cm.limb_geoms[limb]
+            rotation = d.geom_xmat[frame_geom].reshape(3, 3)
+            p_local = rotation.T @ (c.pos - d.geom_xpos[frame_geom])
             velocity = self._pair_velocity(d, limb, hold, c.pos, qvel)
             speed = np.linalg.norm(velocity - (velocity @ n) * n)
             if not np.isfinite([speed, *p_local]).all():
@@ -280,7 +283,7 @@ class NativeContactEnv:
                         and rotation[:, 2] @ n >= MIN_NORMAL_ALIGNMENT
                         and cm.foot_normals[hold] @ n >= MIN_NORMAL_ALIGNMENT and friction_ok):
                     support_load[key] += f_normal
-                x, y, z = p_local / m.geom_size[geom]
+                x, y, z = p_local / m.geom_size[frame_geom]
                 if z <= -.8:
                     medial = x if limb == 2 else -x
                     regions[key] += f_normal * np.array([y >= .6, y <= -.6, medial >= .6, medial <= -.6])

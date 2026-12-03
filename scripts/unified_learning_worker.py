@@ -258,15 +258,17 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     if stance is not None:
         from boulder_v1.whole_body_env import WholeBodyEnv
 
-        cm = build_contact_model(layout, variant)
+        settings = dict(stance)
+        shoe = settings.pop("shoe", "stock")
+        cm = build_contact_model(layout, variant, **({"shoe": shoe} if shoe != "stock" else {}))
         if stance["task"] == "landing":
             from boulder_v1.c_landing_env import CLandingEnv
-            env = CLandingEnv(cm, nworld, **stance)
+            env = CLandingEnv(cm, nworld, **settings)
         elif stance["task"] == "foot_motion":
             from boulder_v1.c_foot_motion_env import CFootMotionEnv
-            env = CFootMotionEnv(cm, nworld, **stance)
+            env = CFootMotionEnv(cm, nworld, **settings)
         else:
-            env = WholeBodyEnv(cm, nworld, **stance)
+            env = WholeBodyEnv(cm, nworld, **settings)
         curriculum = {"whole_body": stance}
         condition = dict(whole_body=stance, seed=seed, nworld=nworld)
         expected_actions = g.WHOLE_BODY_ACTION_SIZE, g.WHOLE_BODY_ACTION_SIZE

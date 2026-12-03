@@ -128,7 +128,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     model = mj.MjModel.from_xml_path(str(source / "model.xml"))
     qpos, times, anchors, active = _load_trace(np, model, source / "unified-trace.npz")
     data = mj.MjData(model)
-    forces = slip = root = com = bands = None
+    forces = slip = root = com = bands = foot_normal = toe_fraction = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
@@ -138,6 +138,8 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             root = trace.get("root_displacement_m")
             com = trace.get("com_displacement_m")
             bands = trace.get("foot_bands_N")
+            foot_normal = trace.get("foot_normal_N")
+            toe_fraction = trace.get("rf_toe_load_fraction")
             if target_geom is None and "target_geom" in trace:
                 value = trace["target_geom"].item()
                 if isinstance(value, int):  # Native transfer witness uses compiled geom IDs.
@@ -151,6 +153,13 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             if values is not None and (values.shape != shape or not np.isfinite(values).all()):
                 raise ValueError(f"Invalid recorded {name}")
         schedule = playback_indices(times, speed, fps)
+        # Some Native traces retain all three epochs; use the current solve.
+        if foot_normal is not None and foot_normal.shape == (len(times), 3, 2):
+            foot_normal = foot_normal[:, -1]
+        if foot_normal is not None and (foot_normal.shape != (len(times), 2) or not np.isfinite(foot_normal).all()):
+            foot_normal = None
+        if toe_fraction is not None and toe_fraction.shape != (len(times),):
+            toe_fraction = None
     marked = None if target_geom is None else model.geom(target_geom).id
     focus = None if focus_geom is None else model.geom(focus_geom).id
     indices = np.linspace(0, len(times) - 1, min(6, len(times)), dtype=int)
@@ -246,6 +255,10 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                                   f"endpoint {i}/{len(times)-1} | sim elapsed {times[i]-times[0]:.3f} s | active grips {int(active[i].sum())}", fill=ink)
                         load = "forces not recorded" if forces is None else "LH/RH/LF/RF force |N|: " + "/".join(
                             f"{x:.1f}" for x in np.linalg.norm(forces[i], axis=1))
+                        if forces is None and foot_normal is not None:
+                            load = f"LF/RF normal load (N): {foot_normal[i,0]:.1f}/{foot_normal[i,1]:.1f}"
+                        if toe_fraction is not None and np.isfinite(toe_fraction[i]):
+                            load += f" | RF forefoot load {toe_fraction[i]:.0%}"
                         peak = "slip not recorded" if slip is None else f"support peak so far: {1000*slip[i]:.2f} mm/s"
                         draw.text((10, 23), f"{load} | {peak}", fill=ink)
                         details = f"Target: {target_geom or 'not recorded'} | cyan/orange: active anchors | recorded states, held between samples"
@@ -256,7 +269,9 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                         draw.text((10, 39), details, fill=ink)
                         if focus is not None:
                             travel = np.linalg.norm(focus_positions[i]-focus_positions[0])
-                            draw.text((10, 56), f"{focus_geom}: {1000*travel:.1f} mm from first frame | world rotation {focus_angles[i]:.1f} deg", fill=ink)
+                            sampled = (np.linalg.norm(focus_positions[i]-focus_positions[i-1])/(times[i]-times[i-1])) if i else 0.
+                            draw.text((10, 56), f"{focus_geom}: {1000*travel:.1f} mm | rotation {focus_angles[i]:.1f} deg"
+                                      f" | between saved states {1000*sampled:.1f} mm/s", fill=ink)
                         for col, (view, _, _) in enumerate(views):
                             draw.text((col * WIDTH + 10, header - 16), view, fill=ink)
                         panels(renderer, image, header)

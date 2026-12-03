@@ -16,6 +16,7 @@ __all__ = ["CLandingSeed", "HOVER_M", "TREAD_OFFSET_M", "prepare_c_landing"]
 
 HOVER_M = .010
 TREAD_OFFSET_M = (0., -.006, 0.)
+TOE_TREAD_OFFSET_M = (0., -.018, 0.)
 _DT_S = .002
 _MODEL_SHA256 = "8a9e4cc655fcb7e5c69e4a4969541c989e28ac662c71a03ab935576487ba03a6"
 _TRACE_SHA256 = "5324e907c38db7a3e2f954f56aaa8dc6b99fa396cd5c5367ff6e6b6c96957f00"
@@ -51,6 +52,24 @@ _FITTED_NM = (
     0.573906977177684, 3.658305178770301, -1.032544765449285, 0.34597944666850294,
     0.0009803372287713447, 0.5012248314014728, 1.6244870481406317,
 )
+
+# Warp heelward diagnostic, wall_0 lane 5 LF preload, 12 mm RF tread retarget.
+_TOE_QPOS = (*_QPOS[:22], 1.6587056764778085, 0.02660468256563912,
+             -0.1502921782684383, 1.7117798669474191, 0.31687670530493633,
+             -0.1526113050234146, 1.595781203675559, -0.09180731171645454,
+             0.36303112698638446, 1.564815145420067, 0.2476946982145058, 0.37396036094364254)
+_TOE_PRIOR_NM = (_PRIOR_NM[0], 8.280460193932182, *_PRIOR_NM[2:13],
+                 -96.66118659128911, 12.518424466174675, 3.6371984399519173,
+                 -66.72249606733493, -24.798353045620026, 5.075524249408378,
+                 37.60955355379777, -0.17392695975342887, 3.726705334254777,
+                 -0.2591792137183052, 0.35635313713277417, -1.4330429315423387e-08,
+                 *_PRIOR_NM[25:])
+_TOE_FITTED_NM = (_FITTED_NM[0], 8.595207595940241, *_FITTED_NM[2:13],
+                  -96.99957728361433, 12.720571728009686, 3.9561084237680646,
+                  -66.84307922174712, -26.68195303392252, 3.9347396412412303,
+                  37.82964117107456, 0.3804933454581869, 3.697952425261669,
+                  -0.6148073175334343, 0.35572049469908057, 0.0009803359418776281,
+                  *_FITTED_NM[25:])
 
 
 @dataclass(frozen=True)
@@ -94,18 +113,25 @@ def _load_native_trace(artifact_dir: Path | None) -> dict[str, np.ndarray]:
 
 
 def prepare_c_landing(cm: ContactModel, *, include_native_trace: bool = False,
-                      artifact_dir: str | Path | None = None) -> CLandingSeed:
+                      artifact_dir: str | Path | None = None, for_detached_motion: bool = False) -> CLandingSeed:
     """Reuse the calibrated nominal C high-step reset without touching live state.
 
-    Only the original 2 ms directional high-step model is supported. No files
+    Only the calibrated 2 ms directional high-step models are supported. No files
     are needed unless ``include_native_trace`` is true. The optional read-only
     artifact path is the directory containing ``landing-RF``. Trace rows give
     normalized ``ctrl``, ``intent``, and ``grip_target`` for one 2 ms interval;
     ``time``, ``qpos`` and ``qvel`` are its endpoint, not inputs to the owner.
     The tape is a Native comparator, not a Warp or perturbation qualification.
     """
+    model_matches = cm.model_sha256 == _MODEL_SHA256
+    if cm.shoe == "toe-v1" and for_detached_motion and not include_native_trace:
+        from .unified_contact import build_contact_model
+        from .toe_shoe import toe_shoe_xml
+
+        stock = build_contact_model(cm.layout, cm.variant, cm.profile, timestep=cm.native.opt.timestep)
+        model_matches = stock.model_sha256 == _MODEL_SHA256 and cm.xml == toe_shoe_xml(stock.xml)
     if (cm.variant is not Variant.DIRECTIONAL or cm.layout.name != "asymmetric_high_step"
-            or cm.model_sha256 != _MODEL_SHA256 or cm.native.opt.timestep != _DT_S):
+            or not model_matches or cm.native.opt.timestep != _DT_S):
         raise ValueError("C landing requires the calibrated directional-v1 asymmetric_high_step model at 2 ms")
 
     dst = int(cm.destinations[tuple(Limb).index(Limb.RIGHT_FOOT)])
@@ -115,5 +141,6 @@ def prepare_c_landing(cm: ContactModel, *, include_native_trace: bool = False,
     trace = None
     if include_native_trace:
         trace = _load_native_trace(None if artifact_dir is None else Path(artifact_dir))
-    return CLandingSeed(np.array(_QPOS), np.array(_PRIOR_NM), np.array(_FITTED_NM),
-                        np.array(surface.position), np.array(surface.rotation), trace)
+    arrays = (_TOE_QPOS, _TOE_PRIOR_NM, _TOE_FITTED_NM) if cm.shoe == "toe-v1" else (_QPOS, _PRIOR_NM, _FITTED_NM)
+    return CLandingSeed(*(np.array(x) for x in arrays),
+                         np.array(surface.position), np.array(surface.rotation), trace)
