@@ -226,6 +226,48 @@ class TrainTrackACliTests(unittest.TestCase):
                 ]))
                 self.assertEqual(custom["whole_body"], dict(baseline["whole_body"], shoe="stock", motion_profile=profile))
 
+    def test_diverse_foot_opt_in_and_eval_partitions(self):
+        parser = cli.build_parser()
+        preset = "unified_c_diverse_foot_v1"
+        start = ["start", "--preset", preset]
+        cfg = cli.build_worker_config(parser.parse_args(start))
+        self.assertEqual(cfg["unified_layout"], "asymmetric_high_step")
+        self.assertEqual(cfg["whole_body"], dict(task="diverse_foot", side="right", controller="residual",
+                                                shoe="toe-v1", distribution="fixed", eval_bank="train", difficulty=4))
+        scaled = cli.build_worker_config(parser.parse_args(start + ["--stance-distribution", "progressive",
+                                        "--stance-difficulty", "0", "--epochs", "3", "--minibatches", "1"]))
+        self.assertEqual((scaled["whole_body"]["distribution"], scaled["whole_body"]["difficulty"],
+                          scaled["epochs"], scaled["minibatches"]), ("progressive", 0, 3, 1))
+        for bank in ("development", "final"):
+            with self.assertRaisesRegex(ValueError, "evaluation-only"):
+                cli.build_worker_config(parser.parse_args(start + ["--stance-eval-bank", bank]))
+        with self.assertRaisesRegex(ValueError, "requires the calibrated toe-v1"):
+            cli.build_worker_config(parser.parse_args(start + ["--stance-shoe", "stock"]))
+        with self.assertRaisesRegex(ValueError, "require diverse_foot"):
+            cli.build_worker_config(parser.parse_args(["start", "--preset", "unified_c_toe_foot_motion_v1",
+                                                       "--stance-distribution", "nominal"]))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                cli, "_execute_runner_job", return_value={"status": "busy"}) as dispatch, patch("builtins.print"):
+            ckpt = Path(tmp) / "checkpoint-0000000000"
+            ckpt.mkdir()
+            (ckpt / "state.npz").write_bytes(b"diverse-foot-policy")
+            worker = dict(variant=cfg["unified_variant"], layout=cfg["unified_layout"], whole_body=cfg["whole_body"],
+                          nworld=128, rollout_horizon=32, seed=37)
+            (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+            cli.main(["eval", "--run-root", tmp, "--checkpoint", str(ckpt), "--stance-eval-bank", "final"])
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(cfg["whole_body"], eval_bank="final"))
+            with self.assertRaisesRegex(ValueError, "requires the saved C diverse foot condition"):
+                cli.build_worker_config(parser.parse_args(start + ["--resume", str(ckpt), "--stance-difficulty", "1"]))
+            resume = start + ["--resume", str(ckpt)]
+            inherited = cli.build_worker_config(parser.parse_args(resume))
+            self.assertEqual((inherited["nworld"], inherited["rollout_horizon"], inherited["seed"]), (128, 32, 37))
+            for flag in ("--worlds", "--horizon"):
+                with self.assertRaisesRegex(ValueError, "saved world count and rollout horizon"):
+                    cli.build_worker_config(parser.parse_args(resume + [flag, "64"]))
+            with self.assertRaisesRegex(ValueError, "cannot cross"):
+                cli.build_worker_config(parser.parse_args(["start", "--preset", "unified_c_toe_foot_motion_v1",
+                                                           "--initialize-from", str(ckpt)]))
+
     def test_experimental_stance_options_reject_out_of_scope_jobs(self):
         parser = cli.build_parser()
         shoe = ["--stance-shoe", "toe-v1"]

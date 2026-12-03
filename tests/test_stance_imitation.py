@@ -177,3 +177,89 @@ class StanceImitationTests(unittest.TestCase):
             scratch = run("scratch", operation="train", rollout_horizon=1, minibatches=1)
             self.assertTrue(scratch["teacher_free"])
             self.assertEqual(scratch["counts"]["BC_interactions"], 0)
+
+    def test_diverse_foot_progress_and_frozen_positive_command(self):
+        from boulder_v1 import gpu_fast_rollout as fast, unified_contact
+
+        class ToyDiverse(ToyStance):
+            metric_names = (*ToyStance.metric_names, "case", "command")
+
+            def __init__(self, cm, nworld, *, task, seed, distribution, eval_bank, difficulty, **settings):
+                super().__init__(cm, nworld, **settings)
+                assert task == "diverse_foot" and seed == 3
+                self.contracts["action"]["id"] = "diverse"
+                self.contracts["environment"]["curriculum"] = dict(distribution=distribution, eval_bank=eval_bank,
+                                                                    difficulty=difficulty)
+                self.offset = 10 if eval_bank == "final" else 0
+
+            def _reset(self, level):
+                state = super().initial()
+                case = self.offset + 2 * level + jp.arange(self.nworld) % 2
+                return state._replace(episode_metrics=jp.column_stack((state.reward, case, state.reward)))
+
+            def initial(self, curriculum_level=0):
+                self.curriculum_report = dict(admitted=True, initial_level=curriculum_level)
+                return self._reset(curriculum_level)
+
+            def step(self, state, action):
+                after = super().step(state, action)
+                return after._replace(episode_metrics=jp.column_stack((after.episode_metrics[:, 0],
+                                                                      state.episode_metrics[:, 1], after.obs[:, 2])))
+
+            def reset_done(self, state, *, curriculum_level=0):
+                return jax.tree.map(lambda a, b: jp.where(state.done.reshape((-1,) + (1,) * (a.ndim - 1)), b, a),
+                                    state, self._reset(curriculum_level))
+
+            def demonstration_action(self, step):
+                return -self.positive_action
+
+        cond = dict(task="diverse_foot", distribution="progressive", difficulty=2)
+        cfg = dict(unified_variant="directional-v1", unified_layout="asymmetric_high_step", whole_body=cond,
+                   nworld=4, seed=3)
+        cm = SimpleNamespace(native=SimpleNamespace(opt=SimpleNamespace(timestep=.1)), model_sha256="xml", xml="<mujoco/>")
+        update = lambda state, batch: (state, dict(attempts=0, accepted_count=0, rejected_count=0, all_finite=True))
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(sys.modules, {"boulder_v1.c_diverse_env": SimpleNamespace(CDiverseFootEnv=ToyDiverse)}),
+              patch.object(jax, "default_backend", return_value="gpu"), patch("sys.stdout", new_callable=io.StringIO),
+              patch.object(unified_contact, "build_contact_model", return_value=cm) as build_model,
+              patch.object(fast, "make_ppo_epoch_updater", return_value=update)):
+            def run(label, **config):
+                output = Path(tmp) / label
+                output.mkdir()
+                return worker.run(cfg | config, output)
+
+            def pin(result):
+                checkpoint = Path(result["final_checkpoint"])
+                manifest = json.loads((checkpoint / "manifest.json").read_text())
+                self.assertEqual(manifest["curriculum"]["curriculum_streak"], result["curriculum_streak"])
+                self.assertEqual(manifest["curriculum"]["curriculum_level"], result["curriculum_level"])
+                return dict(checkpoint=str(checkpoint), checkpoint_state_sha256=manifest["state_sha256"])
+
+            trained = run("train", operation="train", rollout_horizon=3)
+            self.assertEqual(build_model.call_args.kwargs, {"shoe": "toe-v1"})
+            self.assertEqual((trained["curriculum_level"], trained["curriculum_streak"]), (0, 1))
+            self.assertEqual(set(trained["last_training"]["task_summary"]["cases"]), {"0", "1"})
+            for options in (dict(nworld=8, rollout_horizon=3), dict(rollout_horizon=4)):
+                with self.assertRaisesRegex(ValueError, "saved seed, world count and rollout horizon"):
+                    run(f"shape-{options.get('nworld', 4)}", operation="train", **options, **pin(trained))
+            promoted = run("resume", operation="train", rollout_horizon=3, max_transitions=12, **pin(trained))
+            self.assertEqual((promoted["curriculum_level"], promoted["curriculum_streak"]), (1, 0))
+            resumed = run("resume2", operation="train", rollout_horizon=3, **pin(promoted))
+            self.assertEqual(resumed["curriculum_report"]["initial_level"], 1)
+            self.assertEqual(set(resumed["last_training"]["task_summary"]["cases"]), {"2", "3"})
+
+            continuous = run("continuous", operation="train", rollout_horizon=3, updates=4)
+            summary = continuous["last_training"]["task_summary"]
+            self.assertEqual(set(summary["cases"]), {"2", "3"})
+            self.assertEqual((summary["curriculum"]["rollout_level"], continuous["curriculum_streak"]), (1, 1))
+
+            result = run("final", operation="evaluate", whole_body=dict(cond, eval_bank="final"),
+                         profiles=[dict(label="positive", mode="positive")], **pin(promoted))
+            report, = result["evaluations"]
+            self.assertEqual(set(report["reset_cases"]), {"12", "13"})
+            self.assertEqual(report["episode_metrics"]["command"], .75)
+            cloned = run("bc", operation="train", stance_bc_steps=1, stance_bc_only=True)
+            with np.load(cloned["stance_bc"]["archive"]["path"]) as samples:
+                np.testing.assert_array_equal(samples["actions"][:, 0], .75)
+            with self.assertRaisesRegex(ValueError, "evaluation-only"):
+                run("invalid", operation="train", whole_body=dict(cond, eval_bank="final"))

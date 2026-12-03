@@ -130,6 +130,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     data = mj.MjData(model)
     forces = slip = root = com = bands = foot_normal = toe_fraction = None
     ankle_torque = ankle_angle = toe_load = heel = None
+    goal = case = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
@@ -141,6 +142,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             bands = trace.get("foot_bands_N")
             foot_normal = trace.get("foot_normal_N")
             toe_fraction = trace.get("rf_toe_load_fraction")
+            goal, case = trace.get("goal_world_m"), trace.get("case")
             if {"motor_joint_names", "motor_torque_Nm", "motor_angle_rad", "foot_toe_N", "foot_heel_m"} <= set(trace.files):
                 names = trace["motor_joint_names"].tolist()
                 if "right_ankle_pitch" in names:
@@ -161,7 +163,8 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                 target_geom = str(value)
         for name, values, shape in (("forces", forces, (len(times), 4, 3)), ("slip", slip, (len(times),)),
                                     ("pelvis motion", root, (len(times), 3)), ("COM motion", com, (len(times), 3)),
-                                    ("foot bands", bands, (len(times), 2, 4))):
+                                     ("foot bands", bands, (len(times), 2, 4)),
+                                     ("free-space goal", goal, (len(times), 3)), ("case", case, (len(times),))):
             if values is not None and (values.shape != shape or not np.isfinite(values).all()):
                 raise ValueError(f"Invalid recorded {name}")
         schedule = playback_indices(times, speed, fps)
@@ -232,15 +235,19 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     options.sitegroup[:] = 0
     model.vis.global_.offwidth, model.vis.global_.offheight = WIDTH, HEIGHT
 
-    def panels(renderer, image, y):
+    def panels(renderer, image, y, i):
         pairs = tuple(_connect_points(mj, model, data))
         for col, (_, camera.azimuth, camera.elevation) in enumerate(views):
             renderer.update_scene(data, camera=focus_camera if col==2 and focus_camera is not None else camera, scene_option=options)
             scene = renderer.scene
             _draw_connects(mj, np, scene, pairs)
-            if marked is not None:
+            if marked is not None and goal is None:
                 mj.mjv_initGeom(scene.geoms[scene.ngeom], mj.mjtGeom.mjGEOM_SPHERE,
                                 [.037] * 3, data.geom_xpos[marked], np.eye(3).ravel(), [1., .82, .12, .40])
+                scene.ngeom += 1
+            if goal is not None:
+                mj.mjv_initGeom(scene.geoms[scene.ngeom], mj.mjtGeom.mjGEOM_SPHERE,
+                                [.010] * 3, goal[i], np.eye(3).ravel(), [1., .82, .12, .65])
                 scene.ngeom += 1
             image.paste(Image.fromarray(renderer.render()), (col * WIDTH, y))
 
@@ -265,7 +272,8 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                         set_endpoint(i)
                         image = Image.new("RGB", (width, height), bg)
                         draw = ImageDraw.Draw(image)
-                        draw.text((10, 4), f"{label or 'Saved physical trajectory'} | {speed:g}x | "
+                        condition = "" if case is None else f"case {int(case[i])} | "
+                        draw.text((10, 4), f"{label or 'Saved physical trajectory'} | {condition}{speed:g}x | "
                                   f"endpoint {i}/{len(times)-1} | sim elapsed {times[i]-times[0]:.3f} s | active grips {int(active[i].sum())}", fill=ink)
                         load = "forces not recorded" if forces is None else "LH/RH/LF/RF force |N|: " + "/".join(
                             f"{x:.1f}" for x in np.linalg.norm(forces[i], axis=1))
@@ -280,6 +288,8 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                             edge = "/".join(f"{x:.0f}" for x in bands[i, :, [0, 2, 3]].T.ravel())
                             details = (f"Pelvis dx {1000*root[i,0]:+.1f} mm | COM shift {1000*np.linalg.norm(com[i]):.1f} mm"
                                        f" | Toe/inside/outside LF then RF (N): {edge} | saved endpoints")
+                        if goal is not None:
+                            details += " | yellow: detached goal"
                         draw.text((10, 39), details, fill=ink)
                         if focus is not None:
                             travel = np.linalg.norm(focus_positions[i]-focus_positions[0])
@@ -293,7 +303,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                                       f" | toe {toe_load[i]:.1f} N | heel clearance {heel[i]:.1f} mm{com_z}", fill=ink)
                         for col, (view, _, _) in enumerate(views):
                             draw.text((col * WIDTH + 10, header - 16), view, fill=ink)
-                        panels(renderer, image, header)
+                        panels(renderer, image, header, i)
                         rgb = image.tobytes()
                         previous = i
                     proc.stdin.write(rgb)
@@ -321,7 +331,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                 gap = max(np.linalg.norm(two - one) for one, two in pairs)
                 label += f" | max connect gap={1000 * gap:.4g} mm"
             draw.text((10, y + 4), label, fill=ink)
-            panels(renderer, sheet, y + caption)
+            panels(renderer, sheet, y + caption, i)
 
     sheet_path.parent.mkdir(parents=True, exist_ok=True)
     with sheet_path.open("xb") as stream:

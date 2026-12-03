@@ -40,7 +40,10 @@ NN32_CKPT = "outputs/macro2-research-mode-v2/9b0307fc56c54b3aafb95a1c0d154d72/ch
 NN32_SHA = "86b9d99a35c39a56b2690fc20d380487b311e7b1ae144407e248a2deceaa97df"
 
 C_LANDING_LAYOUT = "asymmetric_high_step"
-C_HIGH_STEP_TASKS = {"landing": "C landing", "foot_motion": "C foot motion"}
+DIVERSE_FOOT_TASK = "diverse_foot"
+C_HIGH_STEP_TASKS = {"landing": "C landing", "foot_motion": "C foot motion", DIVERSE_FOOT_TASK: "C diverse foot"}
+DIVERSE_FOOT_CHOICES = dict(distribution=("nominal", "fixed", "progressive"), eval_bank=("train", "development", "final"))
+DIVERSE_FOOT_MAX_DIFFICULTY = 4
 FOOT_MOTION_BOUNDS = {"motion_duration": (1.2, 3.0), "motion_distance": (.08, .14)}
 UNIFIED_TRAIN_LAYOUTS = ("compact_anchor", "wide")
 UNIFIED_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, C_LANDING_LAYOUT)
@@ -206,7 +209,8 @@ for _suffix in ("a", "b", "c"):
 
 
 def normalize_whole_body(raw: dict) -> dict:
-    if not isinstance(raw, dict) or raw.keys() - (WHOLE_BODY_CHOICES.keys() | FOOT_MOTION_BOUNDS.keys()):
+    diverse_keys = DIVERSE_FOOT_CHOICES.keys() | {"difficulty"}
+    if not isinstance(raw, dict) or raw.keys() - (WHOLE_BODY_CHOICES.keys() | FOOT_MOTION_BOUNDS.keys() | diverse_keys):
         raise ValueError("whole_body contains an unknown stance setting")
     # Keep opt-in settings absent when unspecified, including in old checkpoint contracts.
     result = {key: raw.get(key, choices[0]) for key, choices in WHOLE_BODY_CHOICES.items()
@@ -216,8 +220,23 @@ def normalize_whole_body(raw: dict) -> dict:
             continue
         if result[key] not in choices:
             raise ValueError(f"Invalid whole_body.{key}: {result[key]!r}; expected one of {choices}")
+    if result["task"] == DIVERSE_FOOT_TASK:
+        if result.get("shoe", "toe-v1") != "toe-v1":
+            raise ValueError("C diverse foot requires the calibrated toe-v1 shoe")
+        result["shoe"] = "toe-v1"
+        for key, choices in DIVERSE_FOOT_CHOICES.items():
+            value = raw.get(key, {"distribution": "fixed", "eval_bank": "train"}[key])
+            if value not in choices:
+                raise ValueError(f"Invalid whole_body.{key}: {value!r}; expected one of {choices}")
+            result[key] = value
+        difficulty = raw.get("difficulty", DIVERSE_FOOT_MAX_DIFFICULTY)
+        if type(difficulty) is not int or not 0 <= difficulty <= DIVERSE_FOOT_MAX_DIFFICULTY:
+            raise ValueError("whole_body.difficulty must be an integer in [0, 4]")
+        result["difficulty"] = difficulty
+    elif raw.keys() & diverse_keys:
+        raise ValueError("--stance-distribution, --stance-eval-bank and --stance-difficulty require diverse_foot")
     if result["task"] != "foot_motion":
-        if result.get("shoe") == "toe-v1":
+        if result.get("shoe") == "toe-v1" and result["task"] != DIVERSE_FOOT_TASK:
             raise ValueError("whole_body.shoe=toe-v1 requires C high-step foot motion (--stance-task foot_motion)")
         if "motion_profile" in result:
             raise ValueError("whole_body.motion_profile requires --stance-task foot_motion")
@@ -279,6 +298,23 @@ PRESETS["unified_c_toe_foot_motion_v1"] = PresetSpec(
     worker=dict(_foot_motion, whole_body=dict(_foot_motion["whole_body"], shoe="toe-v1")),
 )
 
+PRESETS["unified_c_diverse_foot_v1"] = PresetSpec(
+    name="unified_c_diverse_foot_v1",
+    description="Opt-in C detached right-foot motion across calibrated Toe-v1 high-step conditions.",
+    worker=dict(_foot_motion, whole_body=normalize_whole_body(dict(task=DIVERSE_FOOT_TASK))),
+)
+
+
+def validate_diverse_foot_job(condition: dict, variant: str, operation: str) -> None:
+    if condition["task"] != DIVERSE_FOOT_TASK:
+        return
+    if variant != "directional-v1":
+        raise ValueError("C diverse foot requires variant C (directional-v1)")
+    if operation == "train" and condition["eval_bank"] != "train":
+        raise ValueError("C diverse foot development and final banks are evaluation-only")
+    if condition["distribution"] == "nominal" and condition["eval_bank"] != "train":
+        raise ValueError("C diverse foot nominal comparison is not a held-out bank")
+
 
 def validate_unified_layout(layout: str, operation: str, *, whole_body: bool, stance_task: str | None = None) -> None:
     if whole_body and (label := C_HIGH_STEP_TASKS.get(stance_task)):
@@ -336,7 +372,7 @@ def _worker_env(run_root: Path) -> dict[str, str]:
 def _unified_task_config(args, source: dict) -> dict:
     limb = getattr(args, "limb", None)
     stance = "whole_body" in source
-    stance_overrides = {key: value for key in (*WHOLE_BODY_CHOICES, *FOOT_MOTION_BOUNDS)
+    stance_overrides = {key: value for key in (*WHOLE_BODY_CHOICES, *FOOT_MOTION_BOUNDS, *DIVERSE_FOOT_CHOICES, "difficulty")
                         if (value := getattr(args, f"stance_{key}", None)) is not None}
     if stance_overrides and not stance:
         raise ValueError("--stance-* options require a unified_stance or C high-step preset, or a whole-body checkpoint")
@@ -356,7 +392,10 @@ def _unified_task_config(args, source: dict) -> dict:
         if limb is not None:
             raise ValueError("--limb is not supported for whole-body stance; use --stance-side")
         saved = source["whole_body"]
+        if (stance_overrides.get("task", saved.get("task")) == DIVERSE_FOOT_TASK) != (saved.get("task") == DIVERSE_FOOT_TASK):
+            raise ValueError("Use unified_c_diverse_foot_v1 (or its checkpoint) for diverse_foot; task cannot cross its policy ABI")
         condition = normalize_whole_body(dict(saved, **stance_overrides))
+        validate_diverse_foot_job(condition, cfg["unified_variant"], operation)
         checkpoint_backed = args.resume is not None if operation == "train" else not args.initial_policy
         if checkpoint_backed:
             checkpoint_job = "Exact resume" if operation == "train" else "Frozen evaluation"
@@ -396,6 +435,8 @@ def _checkpoint_source(ckpt: Path, fallback: dict) -> dict:
         for key in ("seed", "nworld"):
             if key in worker:
                 source[key] = worker[key]
+        if worker["whole_body"].get("task") == DIVERSE_FOOT_TASK and "rollout_horizon" in worker:
+            source["rollout_horizon"] = worker["rollout_horizon"]
         source.pop("limb", None)
         source.pop("progressive_reach", None)
     elif worker and not recorded_run:
@@ -468,14 +509,21 @@ def build_worker_config(args) -> dict:
     if ckpt_path is not None:
         ckpt = ckpt_path.resolve()
         cfg.update(_checkpoint_pin(ckpt))
+        saved = _checkpoint_source(ckpt, source)
+        if ((saved.get("whole_body", {}).get("task") == DIVERSE_FOOT_TASK)
+                != (source.get("whole_body", {}).get("task") == DIVERSE_FOOT_TASK)):
+            raise ValueError("Use a matching diverse_foot preset and checkpoint; checkpoints cannot cross its policy ABI")
         if args.resume and cfg.get("unified_variant"):
-            saved = _checkpoint_source(ckpt, source)
             if "whole_body" in source or "whole_body" in saved:
                 if ("whole_body" not in source or "whole_body" not in saved
                         or saved.get("unified_variant", source["unified_variant"]) != source["unified_variant"]):
                     raise ValueError("Use a matching whole-body preset to resume a whole-body checkpoint")
                 source["whole_body"] = saved["whole_body"]
                 cfg["nworld"] = saved.get("nworld", cfg["nworld"])
+                if saved["whole_body"].get("task") == DIVERSE_FOOT_TASK:
+                    for key in ("nworld", "rollout_horizon"):
+                        if key in saved:
+                            source[key] = saved[key]
             for key in ("unified_layout", "limb", "seed"):
                 if key in saved:
                     source[key] = saved[key]
@@ -489,9 +537,11 @@ def build_worker_config(args) -> dict:
         if args.resume and "whole_body" in unified:
             stance = unified["whole_body"]
             saved_stance = source["whole_body"]
-            if ("foot_motion" in (stance["task"], saved_stance.get("task"))
+            exact_tasks = {"foot_motion", DIVERSE_FOOT_TASK}
+            if (exact_tasks & {stance["task"], saved_stance.get("task")}
                     and stance != normalize_whole_body(saved_stance)):
-                raise ValueError("Exact resume requires the saved C foot motion condition; omit changed --stance-* overrides")
+                label = "C diverse foot" if stance["task"] == DIVERSE_FOOT_TASK else "C foot motion"
+                raise ValueError(f"Exact resume requires the saved {label} condition; omit changed --stance-* overrides")
             if stance["task"] in C_HIGH_STEP_TASKS:
                 # Let the worker restore saved PPO settings instead of imposing fresh preset defaults.
                 cfg.pop("initial_std", None)
@@ -511,6 +561,11 @@ def build_worker_config(args) -> dict:
             cfg["compact_pools"] = True
     if args.horizon is not None:
         cfg["rollout_horizon"] = int(args.horizon)
+    if args.resume and cfg.get("whole_body", {}).get("task") == DIVERSE_FOOT_TASK:
+        batch = {key: source[key] for key in ("nworld", "rollout_horizon") if key in source}
+        if any((args.worlds if key == "nworld" else args.horizon) not in (None, value) for key, value in batch.items()):
+            raise ValueError("Diverse-foot resume requires the saved world count and rollout horizon")
+        cfg.update(batch)
     if args.updates is not None:
         cfg["updates"] = int(args.updates)
         cfg.pop("max_transitions", None)
@@ -522,6 +577,11 @@ def build_worker_config(args) -> dict:
     cfg["seed"] = source["seed"] if args.seed is None else args.seed
     if args.rollout_backend is not None:
         cfg["rollout_backend"] = args.rollout_backend
+    for key in ("epochs", "minibatches"):
+        if (value := getattr(args, key)) is not None:
+            if not unified or cfg["operation"] != "train" or value < 1:
+                raise ValueError(f"--{key} requires unified training and a positive integer")
+            cfg[key] = value
     return cfg
 
 
@@ -971,8 +1031,8 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
         "reset_bank": "Stance start states: nominal by default, perturbed for C training or evaluation, "
                        "heldout for C evaluation only. Landing and foot motion are nominal-only. "
                        "Omit on resume or checkpoint evaluation to inherit the recorded bank.",
-        "shoe": "Experimental shoe selection. Stock is the default; toe-v1 is only for C high-step foot motion "
-                "(including unified_c_toe_foot_motion_v1). Omit on resume or frozen eval to inherit the saved shoe.",
+        "shoe": "Stock is the default; toe-v1 is optional for C high-step foot motion and required for diverse_foot. "
+                "Omit on resume or frozen eval to inherit the saved shoe.",
         "motion_profile": "Experimental goal ramp for C high-step foot motion (cubic by default). "
                           "Omit on resume or frozen eval to inherit the saved profile.",
     }
@@ -983,6 +1043,12 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
     group.add_argument("--stance-motion-distance", type=_finite_float, metavar="METERS",
                        help="Foot-motion goal distance along the calibrated direction (0.08 to 0.14 m); "
                             "omit to inherit on resume or frozen eval.")
+    group.add_argument("--stance-distribution", choices=DIVERSE_FOOT_CHOICES["distribution"],
+                       help="Diverse-foot reset distribution (fresh-run default: fixed).")
+    group.add_argument("--stance-eval-bank", choices=DIVERSE_FOOT_CHOICES["eval_bank"],
+                       help="Diverse-foot case bank (default: train); development and final are evaluation-only.")
+    group.add_argument("--stance-difficulty", type=int, choices=range(DIVERSE_FOOT_MAX_DIFFICULTY + 1),
+                       help="Diverse-foot maximum difficulty (default: 4).")
     if training:
         group.add_argument("--stance-ppo-lr", type=_finite_float,
                            help="PPO optimizer learning rate (not the cloning rate); omit for checkpoint resume.")
@@ -1010,12 +1076,14 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
     checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
     p_start.add_argument("--unified-layout", choices=UNIFIED_TRAIN_LAYOUTS,
-                         help="Override the training layout; C landing and foot motion are fixed to asymmetric_high_step.")
+                         help="Override the training layout; C high-step presets are fixed to asymmetric_high_step.")
     p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
     p_start.add_argument("--transitions", type=int)
     p_start.add_argument("--updates", type=int)
     p_start.add_argument("--horizon", type=int)
+    p_start.add_argument("--epochs", type=int, help="PPO epochs per unified rollout (default: 2 for new runs).")
+    p_start.add_argument("--minibatches", type=int, help="PPO minibatches per unified epoch (default: 2 for new runs).")
     p_start.add_argument("--checkpoint-every", type=int)
     p_start.add_argument("--seed", type=int)
     p_start.add_argument("--rollout-backend", choices=("optimized", "reference"))
