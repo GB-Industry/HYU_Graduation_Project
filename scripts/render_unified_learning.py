@@ -130,7 +130,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     data = mj.MjData(model)
     forces = slip = root = com = bands = foot_normal = toe_fraction = None
     ankle_torque = ankle_angle = toe_load = heel = None
-    goal = case = None
+    goal = case = phase = heel_rise = reference_progress = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
@@ -143,6 +143,11 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             foot_normal = trace.get("foot_normal_N")
             toe_fraction = trace.get("rf_toe_load_fraction")
             goal, case = trace.get("goal_world_m"), trace.get("case")
+            phase, heel_rise = trace.get("phase"), trace.get("heel_rise_m")
+            reference_progress = trace.get("reference_progress")
+            measured_load = trace.get("normal_load_N")
+            if measured_load is not None and measured_load.shape == (len(times), 2):
+                foot_normal = measured_load[:, ::-1]  # Goal trace stores RF then LF.
             if {"motor_joint_names", "motor_torque_Nm", "motor_angle_rad", "foot_toe_N", "foot_heel_m"} <= set(trace.files):
                 names = trace["motor_joint_names"].tolist()
                 if "right_ankle_pitch" in names:
@@ -175,6 +180,9 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             foot_normal = None
         if toe_fraction is not None and toe_fraction.shape != (len(times),):
             toe_fraction = None
+        if not all(x is not None and x.shape == (len(times),) and np.isfinite(x).all()
+                   for x in (phase, heel_rise, reference_progress)):
+            phase = heel_rise = reference_progress = None
     marked = None if target_geom is None else model.geom(target_geom).id
     focus = None if focus_geom is None else model.geom(focus_geom).id
     indices = np.linspace(0, len(times) - 1, min(6, len(times)), dtype=int)
@@ -277,8 +285,9 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                                   f"endpoint {i}/{len(times)-1} | sim elapsed {times[i]-times[0]:.3f} s | active grips {int(active[i].sum())}", fill=ink)
                         load = "forces not recorded" if forces is None else "LH/RH/LF/RF force |N|: " + "/".join(
                             f"{x:.1f}" for x in np.linalg.norm(forces[i], axis=1))
-                        if forces is None and foot_normal is not None:
-                            load = f"LF/RF normal load (N): {foot_normal[i,0]:.1f}/{foot_normal[i,1]:.1f}"
+                        if foot_normal is not None and (forces is None or phase is not None):
+                            normal_caption = f"LF/RF normal (N): {foot_normal[i,0]:.1f}/{foot_normal[i,1]:.1f}"
+                            load = normal_caption if forces is None else f"{load} | {normal_caption}"
                         if toe_fraction is not None and np.isfinite(toe_fraction[i]):
                             load += f" | RF forefoot load {toe_fraction[i]:.0%}"
                         peak = "slip not recorded" if slip is None else f"support peak so far: {1000*slip[i]:.2f} mm/s"
@@ -288,6 +297,10 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                             edge = "/".join(f"{x:.0f}" for x in bands[i, :, [0, 2, 3]].T.ravel())
                             details = (f"Pelvis dx {1000*root[i,0]:+.1f} mm | COM shift {1000*np.linalg.norm(com[i]):.1f} mm"
                                        f" | Toe/inside/outside LF then RF (N): {edge} | saved endpoints")
+                        elif phase is not None and root is not None and com is not None:
+                            details = (f"Pelvis dx/dz {1000*root[i,0]:+.1f}/{1000*root[i,2]:+.1f} mm | "
+                                       f"COM dz {1000*com[i,2]:+.1f} mm | peak RF heel rise {1000*heel_rise[i]:.1f} mm | "
+                                       f"phase {int(phase[i])} / reference {reference_progress[i]:.0%}")
                         if goal is not None:
                             details += " | yellow: detached goal"
                         draw.text((10, 39), details, fill=ink)

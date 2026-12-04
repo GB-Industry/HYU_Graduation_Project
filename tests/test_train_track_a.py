@@ -290,6 +290,118 @@ class TrainTrackACliTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, rf"Invalid whole_body\.{key}"):
                     cli.normalize_whole_body(dict(task="foot_motion", **{key: "unknown"}))
 
+    def test_active_reference_keeps_diverse_settings_without_sharing_its_task(self):
+        parser = cli.build_parser()
+        args = ["--stance-distribution", "progressive", "--stance-difficulty", "2"]
+        active = ["start", "--preset", "unified_c_active_reference_v1"]
+        diverse = ["start", "--preset", "unified_c_diverse_foot_v1"]
+        cfg = cli.build_worker_config(parser.parse_args(active + args))
+        historical = cli.build_worker_config(parser.parse_args(diverse + args))
+        self.assertEqual(cfg, dict(historical, whole_body=dict(historical["whole_body"], task="active_reference")))
+        with self.assertRaisesRegex(ValueError, "policy ABI"):
+            cli.build_worker_config(parser.parse_args(diverse + ["--stance-task", "active_reference"]))
+        with self.assertRaisesRegex(ValueError, "evaluation-only"):
+            cli.build_worker_config(parser.parse_args(active + ["--stance-eval-bank", "final"]))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                cli, "_execute_runner_job", return_value={"status": "busy"}) as dispatch, patch("builtins.print"):
+            cli.main(["eval", "--run-root", tmp, "--initial-policy", "--preset", active[2],
+                      "--stance-eval-bank", "development", *args])
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(cfg["whole_body"], eval_bank="development"))
+
+    def test_goal_control_fixed_mixed_adaptive_and_partition_validation(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_c_goal_control_v1"]
+        fixed = cli.build_worker_config(parser.parse_args(start + ["--stance-goal-family", "heel"]))
+        self.assertEqual(fixed["whole_body"], dict(task="goal_control", capability="baseline", goal_family="heel",
+                                                 distribution="fixed", eval_bank="train", difficulty=0))
+        mixed = cli.build_worker_config(parser.parse_args(start + ["--unified-layout", "easy_slab",
+            "--stance-capability", "grip_90", "--stance-distribution", "mixed", "--stance-difficulty", "4",
+            "--stance-retention", ".3"]))
+        self.assertEqual(mixed["unified_layout"], "easy_slab")
+        self.assertEqual(mixed["whole_body"], dict(fixed["whole_body"], capability="grip_90", goal_family="shift",
+                                                   distribution="mixed", difficulty=4, retention=.3))
+        adaptive = cli.build_worker_config(parser.parse_args(start + ["--stance-distribution", "adaptive",
+                                                                       "--stance-difficulty", "3"]))
+        self.assertEqual(adaptive["whole_body"], dict(fixed["whole_body"], goal_family="shift", distribution="adaptive",
+                                                       difficulty=3, retention=.4))
+        for args, message in (
+                (["--unified-layout", "wide"], "fixture partition"),
+                (["--stance-eval-bank", "final"], "evaluation-only"),
+                (["--stance-retention", ".3"], "requires the mixed"),
+                (["--stance-distribution", "mixed", "--stance-retention", "1.1"], "fraction"),
+                (["--stance-distribution", "adaptive", "--stance-retention", "1"], "retention must be less than 1"),
+                (["--stance-controller", "locked"], "only goal-control")):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(start + args))
+        with self.assertRaisesRegex(ValueError, "require goal_control"):
+            cli.build_worker_config(parser.parse_args(["start", "--preset", "unified_stance_c_v1",
+                                                        "--stance-capability", "grip_90"]))
+
+    def test_goal_checkpoint_eval_overrides_but_exact_resume_keeps_condition(self):
+        parser = cli.build_parser()
+        start = ["start", "--preset", "unified_c_goal_control_v1"]
+        cfg = cli.build_worker_config(parser.parse_args(start + ["--stance-distribution", "adaptive",
+            "--stance-difficulty", "3", "--stance-retention", ".2"]))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                cli, "_execute_runner_job", return_value={"status": "busy"}) as dispatch, patch("builtins.print"):
+            ckpt = Path(tmp) / "checkpoint-0000000001"
+            ckpt.mkdir()
+            (ckpt / "state.npz").write_bytes(b"goal-control-policy")
+            worker = dict(variant=cfg["unified_variant"], layout="easy_slab", whole_body=cfg["whole_body"],
+                          nworld=64, rollout_horizon=32, seed=17)
+            (ckpt / "manifest.json").write_text(json.dumps(dict(contracts=dict(unified_worker=worker))))
+            resume = start + ["--resume", str(ckpt)]
+            inherited = cli.build_worker_config(parser.parse_args(resume))
+            self.assertEqual((inherited["nworld"], inherited["rollout_horizon"], inherited["seed"]), (64, 32, 17))
+            self.assertEqual(inherited["whole_body"], cfg["whole_body"])
+            with self.assertRaisesRegex(ValueError, "saved C goal control condition"):
+                cli.build_worker_config(parser.parse_args(resume + ["--stance-capability", "grip_90"]))
+            with self.assertRaisesRegex(ValueError, "policy ABI"):
+                cli.build_worker_config(parser.parse_args(["start", "--preset", "unified_c_active_reference_v1",
+                                                            "--initialize-from", str(ckpt)]))
+            evaluate = ["eval", "--run-root", tmp, "--checkpoint", str(ckpt), "--unified-layout", "easy_slab_offset"]
+            for overrides in ([], ["--stance-distribution", "sequential"]):
+                with self.assertRaisesRegex(ValueError, "explicit --stance-distribution fixed or mixed"):
+                    cli.main(evaluate + ["--stance-eval-bank", "final", *overrides])
+            dispatch.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "final evaluation bank"):
+                cli.main(evaluate + ["--stance-eval-bank", "development", "--stance-distribution", "mixed"])
+            cli.main(evaluate + ["--stance-eval-bank", "final", "--stance-distribution", "mixed"])
+            self.assertEqual(dispatch.call_args.args[1]["whole_body"], dict(cfg["whole_body"], distribution="mixed",
+                                                                                 eval_bank="final"))
+            cli.main(evaluate + ["--stance-eval-bank", "final", "--stance-capability", "grip_90",
+                                 "--stance-distribution", "fixed", "--stance-goal-family", "contact_transition"])
+            dispatched = dispatch.call_args.args[1]
+            self.assertEqual(dispatched["unified_layout"], "easy_slab_offset")
+            self.assertEqual(dispatched["whole_body"], dict(task="goal_control", capability="grip_90",
+                goal_family="contact_transition", distribution="fixed", eval_bank="final", difficulty=3))
+
+    def test_goal_detached_hand_requires_dedicated_fixed_baseline_fixture(self):
+        parser = cli.build_parser()
+        preset = ["--preset", "unified_c_goal_control_v1"]
+        layout = ["--unified-layout", "slab_hand"]
+        family = ["--stance-goal-family", "detached_hand"]
+        start = ["start", *preset]
+        cfg = cli.build_worker_config(parser.parse_args(start + layout + family))
+        self.assertEqual(cfg["unified_layout"], "slab_hand")
+        self.assertEqual(cfg["whole_body"], dict(task="goal_control", capability="baseline", goal_family="detached_hand",
+                                                 distribution="fixed", eval_bank="train", difficulty=0))
+        for args, message in ((layout, "must be used together"), (family, "must be used together"),
+                              (layout + family + ["--stance-distribution", "adaptive"], "requires fixed"),
+                              (layout + family + ["--stance-distribution", "mixed"], "requires fixed"),
+                              (layout + family + ["--stance-capability", "grip_90"], "baseline capability"),
+                              (layout + family + ["--stance-side", "left"], "only goal-control")):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
+                cli.build_worker_config(parser.parse_args(start + args))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                cli, "_execute_runner_job", return_value={"status": "busy"}) as dispatch, patch("builtins.print"):
+            evaluate = ["eval", "--run-root", tmp, "--initial-policy", *preset, *layout, *family]
+            for bank in ("train", "development", "final"):
+                cli.main(evaluate + ["--stance-eval-bank", bank])
+                dispatched = dispatch.call_args.args[1]
+                self.assertEqual(dispatched["unified_layout"], "slab_hand")
+                self.assertEqual(dispatched["whole_body"], dict(cfg["whole_body"], eval_bank=bank))
+
     def test_c_foot_motion_rejects_incompatible_options(self):
         parser = cli.build_parser()
         start = ["start", "--preset", "unified_c_foot_motion_v1"]

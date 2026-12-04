@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark nominal vs. diverse C detached-foot rollouts, without optimizer updates.
+"""Benchmark C detached-foot and goal-control rollouts, without optimizer updates.
 
 Run on an idle NVIDIA GPU. Each environment/world-count pair runs in a fresh
 subprocess. --plan prints the bounded sweep without importing JAX or querying a GPU.
@@ -23,7 +23,8 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ENVIRONMENTS = ("nominal", "diverse")
+DEFAULT_ENVIRONMENTS = ("nominal", "diverse")
+ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference")
 SHOES = ("toe-v1", "stock")
 SCHEMA = "c_diverse_benchmark_v1"
 RESULT_PREFIX = "C_DIVERSE_BENCHMARK_RESULT "
@@ -41,8 +42,8 @@ SMI_TIMEOUT_S = 2.0
 def _validate(case, timeout_s):
     if case["environment"] not in ENVIRONMENTS:
         raise ValueError(f"environment must be one of {ENVIRONMENTS}")
-    if case["shoe"] not in SHOES or (case["environment"] == "diverse" and case["shoe"] != "toe-v1"):
-        raise ValueError("diverse requires toe-v1; nominal allows toe-v1 or stock")
+    if case["shoe"] not in SHOES or (case["environment"] != "nominal" and case["shoe"] != "toe-v1"):
+        raise ValueError("Only nominal allows stock; all other environments require toe-v1")
     for key, low, high in (("nworld", 1, 1024), ("horizon", 1, 128), ("repeats", 1, 20),
                            ("warmups", 1, 5), ("seed", 0, 2**32 - 1)):
         value = case[key]
@@ -172,21 +173,34 @@ def _worker(case):
     import mujoco
 
     from boulder_v1 import gpu_learning as g
-    from boulder_v1.unified_body import Variant
-    from boulder_v1.unified_contact import build_contact_model
-    from boulder_v1.unified_layouts import make_unified_layout
 
-    if case["environment"] == "nominal":
-        from boulder_v1.c_foot_motion_env import CFootMotionEnv as Environment
+    environment = case["environment"]
+    if environment == "goal":
+        from boulder_v1.c_goal_env import CGoalEnv
+        from boulder_v1.c_goal_tasks import build_fixture
     else:
-        from boulder_v1.c_diverse_env import CDiverseFootEnv as Environment
+        from boulder_v1.unified_body import Variant
+        from boulder_v1.unified_contact import build_contact_model
+        from boulder_v1.unified_layouts import make_unified_layout
+
+        if environment == "nominal":
+            from boulder_v1.c_foot_motion_env import CFootMotionEnv as Environment
+        elif environment == "diverse":
+            from boulder_v1.c_diverse_env import CDiverseFootEnv as Environment
+        else:
+            from boulder_v1.c_active_reference_env import CActiveReferenceEnv as Environment
 
     started = time.monotonic()
     devices = jax.devices()
     if len(devices) != 1 or devices[0].platform != "gpu":
         raise RuntimeError("Benchmark requires exactly one visible NVIDIA JAX GPU")
-    cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe=case["shoe"])
-    env = Environment(cm, case["nworld"])
+    nworld = case["nworld"]
+    if environment == "goal":
+        cm, fixture = build_fixture("compact_anchor", "baseline")
+        env = CGoalEnv(cm, nworld, fixture=fixture, seed=case["seed"], distribution="mixed", difficulty=2)
+    else:
+        cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe=case["shoe"])
+        env = Environment(cm, nworld, **({"seed": case["seed"]} if environment == "active_reference" else {}))
     dt, cadence = float(env.dt), float(env.decision_dt)
     substeps = round(cadence / dt)
     if substeps < 1 or not math.isclose(cadence, substeps * dt, rel_tol=1e-6):
@@ -197,12 +211,15 @@ def _worker(case):
     config = g.PPOConfig(action_size=env.action_size, active_actions=env.action_size,
                          discount_dt=cadence, initial_std=.12)
     learner = jax.block_until_ready(g.init_learner(env.observation_size, seed=case["seed"], config=config))
+    if case.get("normalize_first_batch", False):
+        # Seed the stats as the training worker does for its first collect, but outside timing.
+        learner = learner._replace(stats=jax.block_until_ready(g.update_stats(learner.stats, initial.obs)))
     report = dict(schema=SCHEMA, case=case, optimizer_updates=0, device=str(devices[0]),
                   jax_version=jax.__version__, mujoco_version=mujoco.__version__, model_sha256=cm.model_sha256,
                   observation_size=env.observation_size, action_size=env.action_size, initial_std=config.initial_std,
                   dt_s=dt, decision_dt_s=cadence, substeps=substeps, setup_s=time.monotonic() - started,
                   source_preparation_intervals=env.contracts.get("GPU_source_preparation_intervals"))
-    if case["environment"] == "diverse":
+    if environment != "nominal":
         from collections import Counter
         report["initial_case_counts"] = dict(Counter(env.curriculum_report["initial_lane_cases"]))
 
@@ -247,10 +264,12 @@ def _worker(case):
 
 
 def run_case(environment, nworld, *, gpu, shoe="toe-v1", horizon=16, repeats=3, warmups=1, seed=0,
-             sample_interval_s=1., timeout_s=600, feedback=True, python=sys.executable):
+             sample_interval_s=1., timeout_s=600, feedback=True, normalize_first_batch=False, python=sys.executable):
     """Run one GPU case in an isolated subprocess and return its JSON-ready result."""
     case = dict(environment=environment, nworld=nworld, gpu=gpu, shoe=shoe, horizon=horizon, repeats=repeats,
                 warmups=warmups, seed=seed, sample_interval_s=sample_interval_s, feedback=feedback)
+    if normalize_first_batch:
+        case["normalize_first_batch"] = True
     _validate(case, timeout_s)
     if gpu is None:
         raise ValueError("A physical GPU UUID is required to run")
@@ -284,14 +303,18 @@ def run_case(environment, nworld, *, gpu, shoe="toe-v1", horizon=16, repeats=3, 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env", choices=(*ENVIRONMENTS, "both"), default="both")
+    parser.add_argument("--env", choices=(*ENVIRONMENTS, "both"), default="both",
+                        help="both runs only nominal and diverse (default); goal uses compact_anchor/baseline, mixed difficulty 2")
     parser.add_argument("--nominal-shoe", choices=SHOES, default="toe-v1",
                         help="nominal model shoe; default toe-v1 matches diverse")
     parser.add_argument("--worlds", type=int, nargs="+", default=[8], help="1-1024 worlds per case, up to 12 counts; check GPU headroom")
     parser.add_argument("--horizon", type=int, default=16, help="1-128 decisions per rollout")
     parser.add_argument("--repeats", type=int, default=3, help="1-20 timed rollouts per phase")
     parser.add_argument("--warmups", type=int, default=1, help="1-5 untimed synchronized rollouts per phase")
-    parser.add_argument("--seed", type=int, default=0, help="initial learner seed; environment uses constructor defaults")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="initial learner seed; also seeds goal and active_reference (nominal/diverse use constructor defaults)")
+    parser.add_argument("--normalize-first-batch", action="store_true",
+                        help="fit observation stats to the admitted initial batch before timing, as in the first training collect")
     parser.add_argument("--gpu", help="full physical NVIDIA GPU UUID; required except with --plan")
     parser.add_argument("--sample-interval-s", type=float, default=1., help="nvidia-smi period, 0 to disable")
     parser.add_argument("--timeout-s", type=float, default=600, help="per-case subprocess timeout, including setup")
@@ -311,13 +334,15 @@ def main(argv=None):
         return 0
     if not 1 <= len(args.worlds) <= 12 or len(set(args.worlds)) != len(args.worlds):
         parser.error("choose 1-12 distinct world counts")
-    envs = ENVIRONMENTS if args.env == "both" else (args.env,)
+    envs = DEFAULT_ENVIRONMENTS if args.env == "both" else (args.env,)
     cases = [dict(environment=env, nworld=n, gpu=args.gpu, shoe=args.nominal_shoe if env == "nominal" else "toe-v1",
                   horizon=args.horizon, repeats=args.repeats,
                   warmups=args.warmups, seed=args.seed, sample_interval_s=args.sample_interval_s,
                   feedback=not args.no_feedback) for n in args.worlds for env in envs]
     try:
         for case in cases:
+            if args.normalize_first_batch:
+                case["normalize_first_batch"] = True
             _validate(case, args.timeout_s)
         if not args.plan and args.gpu is None:
             raise ValueError("--gpu is required to run; use --plan to review without a GPU")
@@ -340,7 +365,9 @@ def main(argv=None):
             break
     report.update(results=rows, complete=len(rows) == len(cases),
                   measurement_scope=dict(
-                      input="Same admitted initial state and initial learner PRNG key on each collect repeat.",
+                       input="Same admitted initial state and initial learner PRNG key on each collect repeat."
+                             + (" Observation stats fit once to the admitted initial batch before timing."
+                                if args.normalize_first_batch else ""),
                       feedback="Replays the last collect's sampled actions with env.step and reset_done; omits actor/critic, RNG and PPO buffers. Activity matching is not a trajectory equality check or an additive cost breakdown.",
                       physics="Active lane-ticks from per-lane transition duration; excludes setup/reset forward solves and work on frozen lanes.",
                       gpu="Device-wide nvidia-smi samples, not process memory or true peaks. Summaries use query midpoints in timed calls; hardware utilization has its own trailing window. Short calls may have no samples. Both phases share the worker's allocator.",

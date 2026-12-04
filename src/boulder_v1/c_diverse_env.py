@@ -170,6 +170,9 @@ class CDiverseFootEnv(CFootMotionEnv):
         reason = jp.where(invalid, 3, jp.where((reason == 0) & forbidden, 6, reason))
         return reason, speed, angle, slip
 
+    def _advance_progress(self, progress, action, duration):
+        return jp.clip(progress + action[:, self.drive]*self.dt/(.8*duration), 0., 1.)
+
     def _step(self, e, action):
         with jax.default_matmul_precision("highest"):
             valid = jp.isfinite(action).all(1) & (jp.abs(action) <= 1.).all(1)
@@ -189,7 +192,7 @@ class CDiverseFootEnv(CFootMotionEnv):
             def tick(_, cur):
                 def live():
                     freeze, old, task = cur.done, cur.dynamics, cur.task
-                    progress = jp.clip(cur.obs[:, self.goal_start] + action[:, self.drive]*self.dt/(.8*task.duration), 0., 1.)
+                    progress = self._advance_progress(cur.obs[:, self.goal_start], action, task.duration)
                     blend = progress**2 * (3.-2.*progress)
                     pos = task.sole + blend[:, None] * task.chord
                     ref, rate, invalid, ctrl = self._pose_controller(old.data, cur.reference, cur.rate, pos, jp.zeros(self.n),
@@ -257,10 +260,13 @@ class CDiverseFootEnv(CFootMotionEnv):
                 (s, ref, jp.zeros_like(ref), self.owner.measure(s.data, s.active_eq, s.data.qvel),
                  jp.zeros(self.n, jp.int32), jp.zeros(self.n, jp.int32)))
 
+    def _admission_probe(self, nworld):
+        return CDiverseFootEnv(self.cm, nworld)
+
     def _admit(self):
         catalog = cases()
         # Fixed admission shape and recipe, independent of learner batch size, bank or seed.
-        probe = CDiverseFootEnv(self.cm, len(catalog))
+        probe = self._admission_probe(len(catalog))
         offsets = jp.asarray([c.start_tread_m for c in catalog]) @ probe.rot.T
         seed = probe.owner.reset(probe.seed.qpos)
         settled, ref, rate, epoch, failed, calm = jax.jit(probe._prepare_starts)(seed, offsets)

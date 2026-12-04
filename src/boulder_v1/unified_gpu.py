@@ -466,7 +466,14 @@ class WarpContactEnv:
             updated = self.forward(end.replace(eq_active=self._flags(active)), anchors)
             return updated, self.measure(updated, active, updated.qvel)
 
+        # Opt-in probe sees the original solves, not kinematics reconstructed later.
+        inspect = getattr(self, "_inspect_step", None)
+        if inspect is not None:
+            inspect("applied", advanced, applied)
+            inspect("endpoint", end, endpoint)
         end, current = jax.lax.cond(broken.any(), detached, lambda _: (end, endpoint), operand=None)
+        if inspect is not None:
+            inspect("current", end, current)
         supported = jp.zeros_like(s.support_s, dtype=bool).at[:, 2:].set(applied.foot_support & current.foot_support)
         hand = self._flags(active)[:, None, :] & (jp.asarray(self.cm.eq_hands)[None, None, :] == jp.arange(2)[None, :, None])
         hand &= endpoint.grip_valid[..., None] & applied.grip_valid[..., None]

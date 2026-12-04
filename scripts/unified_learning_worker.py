@@ -16,7 +16,11 @@ import time
 from typing import NamedTuple
 
 from scripts.local_training_runner import atomic_json
-from scripts.train_track_a import DIVERSE_FOOT_TASK
+from scripts.train_track_a import (
+    ACTIVE_REFERENCE_TASK, CASE_TASK_PRESETS, DIVERSE_CASE_TASKS, DIVERSE_FOOT_TASK, GOAL_CHOICES,
+    GOAL_CONTROL_TASK, GOAL_DEFAULT_RETENTION, GOAL_STAGE_FAMILIES, WHOLE_BODY_TASK, case_policy_task,
+    validate_stance_job,
+)
 
 
 class _RolloutCarry(NamedTuple):
@@ -48,13 +52,15 @@ _FAILURE_OVERFLOW = 32
 _EVAL_MODES = ("mean", "gaussian", "random")
 _WITNESS_MODES = ("positive", "neutral")
 _DIVERSE_SAMPLING_SETTINGS = ("distribution", "eval_bank", "difficulty")
+_GOAL_SAMPLING_SETTINGS = (*GOAL_CHOICES, "difficulty", "retention")
+_GOAL_EXPLORATION_MIX = .1
 _DIVERSE_PROMOTION_STREAK = 2
 _DIVERSE_PROMOTION_MIN_EPISODES = 4
 _DIVERSE_PROMOTION_MIN_SUCCESS_RATE = .8
 
 
-def _diverse_contract(contract):
-    return contract.get("unified_worker", {}).get("whole_body", {}).get("task") == DIVERSE_FOOT_TASK
+def _contract_case_task(contract):
+    return case_policy_task(contract.get("unified_worker", {}).get("whole_body", {}))
 
 
 def _profiles(c):
@@ -87,6 +93,10 @@ def _profiles(c):
 
 def frozen_contract(saved, live):
     """Ignore condition geometry (including the reach start-bank digest), not policy semantics."""
+    case_task = _contract_case_task(saved)
+    if case_task != _contract_case_task(live):
+        raise ValueError("Checkpoints cannot cross the stance task's policy ABI")
+
     def policy_abi(contract):
         out = {**contract, "model_abi": dict(contract["model_abi"]),
                "environment": dict(contract["environment"]), "unified_worker": dict(contract["unified_worker"])}
@@ -99,7 +109,21 @@ def frozen_contract(saved, live):
                 for key, field in (("motion_duration", "motion_duration_s"), ("motion_distance", "motion_distance_m")):
                     condition.pop(key, None)
                     out["environment"].pop(field, None)
-            if _diverse_contract(contract):
+            if case_task == GOAL_CONTROL_TASK:
+                # The command and fixture may change, but only within the same
+                # observation, action, articulated-model and runtime contracts.
+                if not {"nq", "nv", "nu", "names"} <= out["model_abi"].keys():
+                    raise ValueError("Goal-control frozen evaluation requires an explicit model joint ABI")
+                for key in _GOAL_SAMPLING_SETTINGS:
+                    condition.pop(key, None)
+                for key in (*_GOAL_SAMPLING_SETTINGS, "family", "layout", "fixture", "profile", "seed_sha256",
+                            "model_sha256", "compiled_model_sha256", "contact", "contact_sha256", "profile_sha256",
+                            "curriculum"):
+                    out["environment"].pop(key, None)
+                if out.get("profile") in GOAL_CHOICES["capability"]:
+                    out.pop("profile")
+                worker_geometry += ("rollout_horizon",)
+            if case_task in DIVERSE_CASE_TASKS:
                 for key in _DIVERSE_SAMPLING_SETTINGS:
                     condition.pop(key, None)
                 # Only the diverse-foot sampling metadata may differ. Require the
@@ -123,7 +147,7 @@ def frozen_contract(saved, live):
 
 def initialization_contract(saved, live):
     """Allow a new condition only when learned coordinates still mean the same thing."""
-    if _diverse_contract(saved) or _diverse_contract(live):
+    if _contract_case_task(saved) or _contract_case_task(live):
         return frozen_contract(saved, live)
 
     def policy_abi(contract):
@@ -233,6 +257,55 @@ def _advance_diverse_progress(progress, difficulty, qualification):
     return dict(curriculum_level=level, curriculum_streak=streak)
 
 
+def _goal_adaptive_counts(cases, provenance=None):
+    keys = [str(case["case_id"]) for case in cases]
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("Adaptive goal control requires a nonempty table of unique case IDs")
+    if provenance is None:
+        return {key: dict(completed=0, successes=0) for key in keys}
+    saved = provenance.get("goal_adaptive_counts")
+    if not isinstance(saved, dict) or saved.keys() != set(keys):
+        raise ValueError("Checkpoint adaptive goal counters must match the training case IDs")
+    result = {}
+    for key in keys:
+        row = saved[key]
+        if not isinstance(row, dict) or row.keys() != {"completed", "successes"}:
+            raise ValueError("Invalid checkpoint adaptive goal counter")
+        completed = _integer(row["completed"], "goal completed episodes", 0)
+        result[key] = dict(completed=completed, successes=_integer(row["successes"], "goal successes", 0, completed))
+    return result
+
+
+def _advance_goal_adaptive_counts(counts, outcomes):
+    if outcomes.keys() - counts.keys():
+        raise ValueError("Adaptive goal rollout contains a case outside the training table")
+    return {key: {field: count + outcomes.get(key, {}).get(field, 0) for field, count in row.items()}
+            for key, row in counts.items()}
+
+
+def _goal_adaptive_weights(cases, base_weights, counts, stage):
+    if len(cases) != len(base_weights) or not all(math.isfinite(p) and p > 0 for p in base_weights):
+        raise ValueError("Adaptive goal control requires positive default probabilities in case table order")
+    total = math.fsum(base_weights)
+    weights = [p / total for p in base_weights]
+    # Preserve the carrier's aggregate earlier/current family mix. Within each
+    # group, prioritize Laplace-smoothed non-success, with a floor of 10% of base.
+    current_family = GOAL_STAGE_FAMILIES[stage]
+    for current in (False, True):
+        indices = [i for i, case in enumerate(cases) if (case["family"] == current_family) == current]
+        if not indices:
+            continue
+        scores = []
+        for i in indices:
+            row = counts[str(cases[i]["case_id"])]
+            n, s = row["completed"], row["successes"]
+            scores.append(weights[i] * ((n - s + 1) / (n + 2)))
+        mass, score_sum = math.fsum(weights[i] for i in indices), math.fsum(scores)
+        for i, score in zip(indices, scores, strict=True):
+            weights[i] = _GOAL_EXPLORATION_MIX * weights[i] + (1. - _GOAL_EXPLORATION_MIX) * mass * (score / score_sum)
+    return weights
+
+
 class _PositiveOnlyCarrier:
     # Do not let BC pick up a witness inherited from a different stance task.
     demonstration_action = None
@@ -251,17 +324,16 @@ def run(c, output):
         raise ValueError("Unified learning requires operation=train or evaluate")
     if c.get("rollout_backend", "optimized") != "optimized":
         raise ValueError("Unified learning requires the optimized rollout backend")
-    from scripts.train_track_a import normalize_whole_body, validate_diverse_foot_job, validate_unified_layout
+    from scripts.train_track_a import normalize_whole_body, validate_unified_layout
     stance = "whole_body" in c
     if stance:
         if "progressive_reach" in c:
             raise ValueError("whole_body and progressive_reach are mutually exclusive")
         c = dict(c, whole_body=normalize_whole_body(c["whole_body"]))
-        validate_diverse_foot_job(c["whole_body"], c.get("unified_variant"), operation)
-    if c.get("task") == DIVERSE_FOOT_TASK and c.get("whole_body", {}).get("task") != DIVERSE_FOOT_TASK:
-        raise ValueError("diverse_foot requires its explicit whole_body condition")
-    validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, whole_body=stance,
-                            stance_task=c["whole_body"]["task"] if stance else None)
+        validate_stance_job(c["whole_body"], c.get("unified_variant"), operation)
+    if c.get("task") in CASE_TASK_PRESETS and c.get("whole_body", {}).get("task") != c["task"]:
+        raise ValueError(f"{c['task']} requires its explicit whole_body condition")
+    validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, condition=c.get("whole_body"))
     checkpoint, pin, checkpoint_mode = _policy_source(c, operation)
     bc_steps, bc_only = _stance_bc_options(c, operation, checkpoint, checkpoint_mode)
     profiles = _profiles(c) if operation == "evaluate" else []
@@ -280,6 +352,44 @@ def run(c, output):
                         lambda: stop, stack, bc_steps=bc_steps, bc_only=bc_only)
 
 
+def _stance_carrier(layout, variant, stance, nworld, seed):
+    task = stance["task"]
+    if task == GOAL_CONTROL_TASK:
+        from boulder_v1.c_goal_env import CGoalEnv
+        from boulder_v1.c_goal_tasks import build_fixture
+
+        cm, fixture = build_fixture(layout, stance["capability"])
+        # Adaptive weights change at worker rollout boundaries, not the carrier's static case table.
+        distribution = "mixed" if stance["distribution"] == "adaptive" else stance["distribution"]
+        return cm, CGoalEnv(cm, nworld, fixture=fixture, seed=seed, family=stance["goal_family"],
+                            distribution=distribution, eval_bank=stance["eval_bank"],
+                            difficulty=stance["difficulty"], retention=stance.get("retention", GOAL_DEFAULT_RETENTION))
+
+    from boulder_v1.unified_contact import build_contact_model
+    from boulder_v1.unified_layouts import make_unified_layout
+
+    settings = dict(stance)
+    shoe = settings.pop("shoe", "stock")
+    cm = build_contact_model(make_unified_layout(layout), variant, **({"shoe": shoe} if shoe != "stock" else {}))
+    if task == "landing":
+        from boulder_v1.c_landing_env import CLandingEnv
+        env = CLandingEnv(cm, nworld, **settings)
+    elif task == "foot_motion":
+        from boulder_v1.c_foot_motion_env import CFootMotionEnv
+        env = CFootMotionEnv(cm, nworld, **settings)
+    elif task == DIVERSE_FOOT_TASK:
+        from boulder_v1.c_diverse_env import CDiverseFootEnv
+        env = CDiverseFootEnv(cm, nworld, **settings, seed=seed)
+    elif task == ACTIVE_REFERENCE_TASK:
+        from boulder_v1.c_active_reference_env import CActiveReferenceEnv
+        settings.pop("task")  # The carrier's parent expects its historical task name.
+        env = CActiveReferenceEnv(cm, nworld, **settings, seed=seed)
+    else:
+        from boulder_v1.whole_body_env import WholeBodyEnv
+        env = WholeBodyEnv(cm, nworld, **settings)
+    return cm, env
+
+
 def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, nworld, seed, stopping, stack,
              *, bc_steps=0, bc_only=False):
     precision = os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
@@ -295,7 +405,6 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     from boulder_v1.unified_body import Variant
     from boulder_v1.unified_contact import build_contact_model
     from boulder_v1.unified_layouts import make_unified_layout
-    from scripts.train_track_a import WHOLE_BODY_TASK
 
     jax.config.update("jax_default_matmul_precision", precision)
     started = time.monotonic()
@@ -318,41 +427,35 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         raise RuntimeError("Actual GPU default backend required, no CPU fallback")
     log("gpu_initialized", devices=[str(d) for d in jax.devices()])
     variant = Variant(c["unified_variant"])
-    layout = make_unified_layout(c.get("unified_layout", "compact_anchor"))
+    layout_name = c.get("unified_layout", "compact_anchor")
     stance = c.get("whole_body")
-    diverse = stance is not None and stance["task"] == DIVERSE_FOOT_TASK
+    case_task = case_policy_task(stance or {})
+    case_tracked = case_task is not None
+    diverse = case_task in DIVERSE_CASE_TASKS
+    goal = case_task == GOAL_CONTROL_TASK
     progressive = diverse and stance["distribution"] == "progressive"
+    adaptive = goal and operation == "train" and stance["distribution"] == "adaptive"
     saved_manifest = (json.loads((checkpoint / "manifest.json").read_text())
-                      if checkpoint is not None and (diverse or operation == "evaluate" or checkpoint_mode == "initialize")
+                      if checkpoint is not None
                       else None)
-    if saved_manifest is not None and _diverse_contract(saved_manifest["contracts"]) != diverse:
-        raise ValueError("Checkpoints cannot cross the diverse_foot policy ABI")
+    if saved_manifest is not None and _contract_case_task(saved_manifest["contracts"]) != case_task:
+        raise ValueError("Checkpoints cannot cross the stance task's policy ABI")
+    if goal and operation == "evaluate" and saved_manifest is not None:
+        validate_stance_job(stance, variant.value, operation,
+                            saved_condition=saved_manifest["contracts"]["unified_worker"]["whole_body"])
     reach = None
     if stance is not None:
-        from boulder_v1.whole_body_env import WholeBodyEnv
-
-        settings = dict(stance)
-        shoe = settings.pop("shoe", "stock")
-        cm = build_contact_model(layout, variant, **({"shoe": shoe} if shoe != "stock" else {}))
-        if stance["task"] == "landing":
-            from boulder_v1.c_landing_env import CLandingEnv
-            env = CLandingEnv(cm, nworld, **settings)
-        elif stance["task"] == "foot_motion":
-            from boulder_v1.c_foot_motion_env import CFootMotionEnv
-            env = CFootMotionEnv(cm, nworld, **settings)
-        elif diverse:
-            from boulder_v1.c_diverse_env import CDiverseFootEnv
-            env = CDiverseFootEnv(cm, nworld, **settings, seed=seed)
-        else:
-            env = WholeBodyEnv(cm, nworld, **settings)
+        cm, env = _stance_carrier(layout_name, variant, stance, nworld, seed)
         curriculum = {"whole_body": stance}
         condition = dict(whole_body=stance, seed=seed, nworld=nworld)
-        expected_actions = g.WHOLE_BODY_ACTION_SIZE, g.WHOLE_BODY_ACTION_SIZE
+        width = {ACTIVE_REFERENCE_TASK: 31, GOAL_CONTROL_TASK: 40}.get(case_task, g.WHOLE_BODY_ACTION_SIZE)
+        expected_actions = width, width
         if env.contracts["environment"].get("task") != WHOLE_BODY_TASK:
             raise ValueError("Invalid whole-body stance task contract")
     else:
         from boulder_v1.unified_learning_env import UnifiedLearningEnv
 
+        layout = make_unified_layout(layout_name)
         limb = Limb(c.get("limb", "LEFT_HAND"))
         if "progressive_reach" in c:
             from boulder_v1.progressive_curriculum import ReachConfig
@@ -368,7 +471,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     horizon_steps = _integer(env.horizon_steps, "environment horizon_steps")
     observation_size = _integer(env.observation_size, "observation size")
     names = tuple(env.metric_names)
-    case_index = names.index("case") if diverse else None
+    case_index = names.index("case") if case_tracked else None
     # Case is a categorical identifier, never an averaged physical metric.
     metric_indices = tuple(i for i in range(len(names)) if i != case_index)
     if ((env.action_size, env.active_actions) != expected_actions
@@ -379,20 +482,23 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             or len(set(names)) != len(names)):
         raise ValueError("Invalid unified learning ABI")
     decision_intervals = round(decision_dt / physics_dt)
-    identity = dict(variant=variant.value, layout=layout.name, **condition,
+    identity = dict(variant=variant.value, layout=layout_name, **condition,
                     model_sha256=cm.model_sha256, decision_dt=decision_dt, horizon_steps=horizon_steps,
                     active_actions=env.active_actions, metric_names=list(names), matmul_precision=precision)
-    if diverse and operation == "train":
+    if case_tracked and operation == "train":
         identity["rollout_horizon"] = _integer(c.get("rollout_horizon", horizon_steps), "rollout_horizon")
     # Preserve the historical pre-admission contract, including the declared 0
     # for source-preparation cost. Actual cost is accounted for separately.
     contracts = json.loads(json.dumps(dict(env.contracts, unified_worker=identity), allow_nan=False))
     saved = saved_manifest["contracts"] if saved_manifest is not None else None
     progress = None
+    if case_tracked and saved is not None and checkpoint_mode == "resume" and operation == "train":
+        saved_worker = saved["unified_worker"]
+        if any(saved_worker.get(k) != identity[k] for k in ("nworld", "seed", "rollout_horizon")):
+            raise ValueError("Exact resume requires the saved seed, world count and rollout horizon")
+        if goal and any(saved_worker.get(k) != identity[k] for k in ("layout", "whole_body")):
+            raise ValueError("Exact resume requires the saved C goal control condition and layout")
     if diverse:
-        if saved is not None and checkpoint_mode == "resume" and operation == "train":
-            if any(saved["unified_worker"].get(k) != identity[k] for k in ("nworld", "seed", "rollout_horizon")):
-                raise ValueError("Diverse-foot resume requires the saved seed, world count and rollout horizon")
         progress = _diverse_progress(stance)
         if saved_manifest is not None and checkpoint_mode == "resume":
             saved_stance = saved["unified_worker"]["whole_body"]
@@ -411,8 +517,15 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     preparation_at = time.monotonic()
     log("physical_preparation_started", **identity)
     initial = env.initial(curriculum_level=progress["curriculum_level"]) if progressive else env.initial()
+    if adaptive:
+        goal_cases = env.curriculum_report["cases"]
+        goal_base_weights = np.asarray(env.case_weights).tolist()
+        provenance = (saved_manifest.get("curriculum") or {}) if saved is not None and checkpoint_mode == "resume" else None
+        goal_counts = _goal_adaptive_counts(goal_cases, provenance)
+        goal_weights = _goal_adaptive_weights(goal_cases, goal_base_weights, goal_counts, stance["difficulty"])
+        progress = dict(goal_adaptive_counts=goal_counts)
     positive = np.asarray(env.positive_action)
-    positive_shapes = ((env.action_size,), (nworld, env.action_size)) if diverse else ((env.action_size,),)
+    positive_shapes = ((env.action_size,), (nworld, env.action_size)) if case_tracked else ((env.action_size,),)
     if positive.shape not in positive_shapes or not np.isfinite(positive).all() or np.any(abs(positive) > 1.):
         raise ValueError("Invalid normalized positive action from the unified carrier")
     source_cost = env.contracts.get("GPU_source_preparation_intervals")
@@ -440,7 +553,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         valid = (finite(state.obs, state.reward, elapsed, state.episode_metrics, d.qpos, d.qvel,
                         d.time, state.dynamics.anchors) & jp.all(elapsed >= 0.)
                  & jp.all((d.eq_active == 0) | (d.eq_active == 1)))
-        if diverse:
+        if case_tracked:
             case = state.episode_metrics[:, case_index]
             valid &= jp.all((case >= 0) & (case == jp.floor(case)))
         return valid
@@ -462,8 +575,15 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         preparation["initial_state_admitted"] = True
         if getattr(env, "reset_bank_report", None) is not None:
             preparation["reset_bank"] = env.reset_bank_report
-        if diverse:
-            preparation.update(curriculum_report=env.curriculum_report, **progress)
+        if case_tracked:
+            preparation.update(curriculum_report=env.curriculum_report, **(progress or {}))
+        if goal:
+            preparation["curriculum_dynamics"] = dict(stage=stance["difficulty"] if stance["distribution"] != "fixed" else None,
+                stage_source="configured", resampling="carrier_on_reset", automatic_promotion=False, adaptive_weights=adaptive)
+            if adaptive:
+                preparation["curriculum_dynamics"].update(weight_update="training_rollout_boundary",
+                    case_ids=[case["case_id"] for case in goal_cases], exploration_mix=_GOAL_EXPLORATION_MIX,
+                    first_rollout_reset_case_weights=goal_weights)
         touch_semantics = "not applicable to whole-body stance"
     atomic_json(output / "environment.json", dict(contracts=contracts, preparation=preparation, nworld=nworld,
                                                   capture_touch_semantics=touch_semantics))
@@ -554,7 +674,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         clock_index = env.elapsed_clock_index if features == "clock" else None
         log("stance_bc_started", optimizer_steps=bc_steps, only=bc_only, features=features)
         try:
-            data, collection = bc.collect(_PositiveOnlyCarrier(env) if diverse else env, initial,
+            data, collection = bc.collect(_PositiveOnlyCarrier(env) if case_tracked else env, initial,
                                           physics_dt=physics_dt, finite_state=finite_state,
                                           counts=counts, stopping=stopping)
             if collection is not None:
@@ -583,6 +703,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         provenance = dict(teacher_free=not bc_lineage, initialization=initial_identity, **curriculum)
         if progress is not None:
             provenance.update(progress)
+        if goal:
+            provenance["curriculum_dynamics"] = preparation["curriculum_dynamics"]
         if bc_lineage:
             provenance["stance_bc_lineage"] = bc_lineage
         manifest = g.save_checkpoint(path, learner, config=cfg, contracts=contracts, curriculum=provenance,
@@ -623,8 +745,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         class Carrier:
             # Preserve terminal metrics and guard results across autoresets, without
             # carrying the full Warp data history back to the host.
-            def __init__(self, curriculum_level):
+            def __init__(self, curriculum_level, case_weights):
                 self.curriculum_level = curriculum_level
+                self.case_weights = case_weights
 
             def step(self, current, action):
                 after = env.step(current.state, action)
@@ -640,7 +763,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                 saturated = (jp.abs(action[:, :env.active_actions]) >= _SATURATION_THRESHOLD).sum()
                 case_records, index = current.case_records, current.index
                 valid = current.finite & finite_state(after) & finite(action)
-                if diverse:
+                if case_tracked:
                     case = after.episode_metrics[:, case_index]
                     valid &= jp.all(case == current.state.episode_metrics[:, case_index])
                     success = after.terminated & after.success & (after.failure == 0)
@@ -659,17 +782,19 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                     state = env.reset_done(after.state, curriculum_level=self.curriculum_level)
                     return after._replace(state=state, reset_levels=jp.where(
                         after.done, self.curriculum_level, after.reset_levels))
+                if adaptive:
+                    return after._replace(state=env.reset_done(after.state, case_weights=self.case_weights))
                 return after._replace(state=env.reset_done(after.state))
 
         @jax.jit
-        def collect(state, policy, age, reset_levels, curriculum_level):
+        def collect(state, policy, age, reset_levels, curriculum_level, case_weights):
             policy = policy._replace(stats=g.update_stats(policy.stats, state.obs))
             start = _RolloutCarry(state, jp.zeros_like(state.episode_metrics[0]), jp.asarray(True),
                                   jp.asarray(0, jp.int32), age, jp.zeros(3, state.reward.dtype),
                                   jp.zeros((2, len(_EARLY_DECISIONS)), jp.int32), jp.asarray(0, jp.int32),
-                                  jp.empty((horizon, nworld, 3), jp.int32) if diverse else (),
+                                  jp.empty((horizon, nworld, 3), jp.int32) if case_tracked else (),
                                   reset_levels, jp.asarray(0, jp.int32))
-            end, policy, rollout = g.collect_rollout(Carrier(curriculum_level), start, policy, horizon, cfg)
+            end, policy, rollout = g.collect_rollout(Carrier(curriculum_level, case_weights), start, policy, horizon, cfg)
             rounded_intervals = jp.rint(rollout.duration / physics_dt)
             failure_idx = jp.where((rollout.failure > 0) & (rollout.failure < _FAILURE_OVERFLOW),
                                    rollout.failure - 1, _FAILURE_OVERFLOW - 1).astype(jp.int32)
@@ -700,13 +825,15 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
 
         state = initial
         age = (jp.zeros(nworld, jp.int32), jp.zeros(nworld, jp.int32), jp.zeros_like(state.reward))
-        reset_levels = jp.full(nworld, progress["curriculum_level"], jp.int32) if diverse else ()
+        reset_levels = jp.full(nworld, progress["curriculum_level"] if diverse else stance["difficulty"],
+                               jp.int32) if case_tracked else ()
         for cycle in range(1, planned_updates + 1):
             if stopping():
                 break
             before = time.monotonic()
             level = jp.asarray(progress["curriculum_level"], jp.int32) if progressive else ()
-            state, candidate, rollout, age, reset_levels, case_records, raw = collect(state, learner, age, reset_levels, level)
+            weights = jp.asarray(goal_weights, dtype=env.case_weights.dtype) if adaptive else ()
+            state, candidate, rollout, age, reset_levels, case_records, raw = collect(state, learner, age, reset_levels, level, weights)
             physical = {k: np.asarray(v).tolist() for k, v in jax.device_get(raw).items()}
             rollout_s = time.monotonic() - before
             counts["training_interactions"] += samples
@@ -734,9 +861,6 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             if not metrics["all_finite"] or not all(map(math.isfinite, metrics.values())):
                 reject(cycle, "Nonfinite fused PPO proposal; discarded learner update")
 
-            learner = candidate._replace(rollouts=candidate.rollouts + 1,
-                environment_transitions=candidate.environment_transitions + samples,
-                simulated_seconds=candidate.simulated_seconds + physical["simulated_seconds"])
             completed = physical["episode_resets"]
             terminal = physical.pop("terminal_totals")
             decisions, duration, returns = physical.pop("completed_totals")
@@ -747,7 +871,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                                 completed_mean_decisions=decisions / completed,
                                 completed_mean_simulated_seconds=duration * physics_dt / completed,
                                 completed_mean_return=returns / completed)
-            if diverse:
+            if case_tracked:
                 records = np.asarray(case_records).reshape(-1, 3)
                 records = records[records[:, 0] >= 0]
                 by_case = {}
@@ -764,6 +888,21 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                                          successes=int((current[:, 2] == 1).sum()))
                     progress = _advance_diverse_progress(progress, stance["difficulty"], qualification)
                     physical["curriculum"] = dict(rollout_level=active_level, qualification=qualification, **progress)
+                elif adaptive:
+                    try:
+                        next_counts = _advance_goal_adaptive_counts(goal_counts, by_case)
+                    except ValueError as exc:
+                        reject(cycle, str(exc))
+                    next_weights = _goal_adaptive_weights(goal_cases, goal_base_weights, next_counts, stance["difficulty"])
+                    physical["curriculum"] = dict(preparation["curriculum_dynamics"], rollout_reset_case_weights=goal_weights,
+                                                  next_reset_case_weights=next_weights)
+                    goal_counts, goal_weights = next_counts, next_weights
+                    progress = dict(goal_adaptive_counts=goal_counts)
+                elif goal:
+                    physical["curriculum"] = preparation["curriculum_dynamics"]
+            learner = candidate._replace(rollouts=candidate.rollouts + 1,
+                environment_transitions=candidate.environment_transitions + samples,
+                simulated_seconds=candidate.simulated_seconds + physical["simulated_seconds"])
             episode_metrics = {names[i]: terminal[i] / completed for i in metric_indices} if completed else {}
             seconds = max(time.monotonic() - before, 1e-9)
             rollout_s = max(rollout_s, 1e-9)
@@ -796,7 +935,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             actions = tuple(lambda m=m: _evaluation_action(jax, jp, g, policy, state.obs, cfg, m, draw)
                             for m in _EVAL_MODES)
             if stance is not None:
-                witness = env.demonstration_action(decision) if not diverse and hasattr(env, "demonstration_action") else positive
+                demonstration = getattr(env, "demonstration_action", None)
+                witness = demonstration(decision) if not case_tracked and callable(demonstration) else positive
                 actions += (lambda: jp.broadcast_to(jp.asarray(witness, dtype=policy.params["log_std"].dtype),
                                                     (nworld, env.action_size)),
                             lambda: jp.zeros((nworld, env.action_size), dtype=policy.params["log_std"].dtype))
@@ -804,7 +944,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             after = env.step(state, jp.where(state.done[:, None], 0., action))
             saturated = ((~state.done[:, None]) & (jp.abs(action[:, :env.active_actions]) >= _SATURATION_THRESHOLD)).sum()
             valid = finite(action) & finite_state(after)
-            if diverse:
+            if case_tracked:
                 valid &= jp.all(after.episode_metrics[:, case_index] == state.episode_metrics[:, case_index])
             return after, key, valid, saturated, action
 
@@ -812,8 +952,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             d = state.dynamics.data
             fields = dict(qpos=d.qpos, time=d.time, anchors=state.dynamics.anchors, eq_active=d.eq_active)
             if stance is not None:
-                fields.update(env.trace_fields(state))
-                if diverse:
+                if (trace_fields := getattr(env, "trace_fields", None)) is not None:
+                    fields.update(trace_fields(state))
+                if case_tracked:
                     fields["case"] = state.episode_metrics[:, case_index]
             elif hasattr(env, "target_id"):
                 # Unified observations contain the measured limb force vectors
@@ -870,7 +1011,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                 intervals[active] += step_intervals
                 successes[active], failures[active], terminated[active] = success[active], failure[active], terminal[active]
                 episode_metrics[active] = physical[active]
-                if stance is not None and hasattr(env, "action_map"):
+                if stance is not None and not goal and hasattr(env, "action_map"):
                     commands, tracking = jax.device_get((action @ env.action_map.T,
                         state.reference - state.dynamics.data.qpos[:, env.qadr]))
                     tracking_sum += float(np.abs(tracking[active]).mean(axis=1).sum())
@@ -930,14 +1071,14 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                            complete=not bool(active.any()), summary=summary, episode_metrics=means, rows=rows,
                            completed_episode_metrics=completed_means, throughput_summary=throughput)
             bank_report = getattr(env, "reset_bank_report", None)
-            if diverse or bank_report is not None:
-                cases = (episode_metrics[:, case_index].astype(int) if diverse else np.asarray(bank_report["lane_cases"]))
+            if case_tracked or bank_report is not None:
+                cases = (episode_metrics[:, case_index].astype(int) if case_tracked else np.asarray(bank_report["lane_cases"]))
                 report["reset_cases"] = {}
                 for case in np.unique(cases):
                     mask = cases == case
                     report["reset_cases"][str(case)] = dict(lanes=int(mask.sum()), completed=int((mask & completed).sum()),
                         success=int((mask & successes).sum()), guard_failures=int((mask & (failures != 0)).sum()))
-                    if diverse and (mask & completed).any():
+                    if case_tracked and (mask & completed).any():
                         report["reset_cases"][str(case)]["completed_episode_metrics"] = averaged_metrics(mask & completed)
                 for row, case in zip(rows, cases, strict=True):
                     row["reset_case"] = int(case)
@@ -954,7 +1095,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                         if name not in examples and mask.any():
                             example = int(np.flatnonzero(mask)[0])
                             examples[name] = (report, example, trace[:int(decisions[example]) + 1])
-                        if diverse and mask.any():
+                        if case_tracked and mask.any():
                             for case in np.unique(cases[mask]):
                                 case_name = f"{profile['label']}-{label}-case-{case}"
                                 example = int(np.flatnonzero(mask & (cases == case))[0])
@@ -963,10 +1104,10 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             atomic_json(output / "evaluation.json", reports)
             tb.log_scalars(int(learner.environment_transitions), dict(_scalars(
                 dict(summary, episode=means, completed_episode=completed_means, throughput=throughput,
-                     **({"cases": report["reset_cases"]} if diverse else {})),
+                     **({"cases": report["reset_cases"]} if case_tracked else {})),
                 f"eval/{profile['label']}/")))
             log("evaluation", label=profile["label"], complete=report["complete"], **summary,
-                **({"cases": report["reset_cases"]} if diverse else {}))
+                 **({"cases": report["reset_cases"]} if case_tracked else {}))
         def save_trace(folder, world, trace):
             arrays = {k: np.stack([snapshot[k][world] for snapshot in trace]) for k in trace[0]}
             if hasattr(env, "target_geom"):
@@ -1001,8 +1142,10 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                   last_training=last_training, evaluations=reports, cumulative_learner_counters=current,
                   fresh_learner_counter_deltas={k: v - baseline[k] for k, v in current.items()})
     result.update(teacher_free=not bc_lineage, stance_bc=bc_report, stance_bc_lineage=bc_lineage)
-    if diverse:
-        result.update(curriculum_report=preparation["curriculum_report"], **progress)
+    if case_tracked:
+        result.update(curriculum_report=preparation["curriculum_report"], **(progress or {}))
+    if goal:
+        result["curriculum_dynamics"] = preparation["curriculum_dynamics"]
     atomic_json(output / "result.json", result)
     log("finished", status=result["status"])
     return result

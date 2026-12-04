@@ -48,12 +48,12 @@ class PPOConfig:
     def __post_init__(self, action_size):
         if self.mode not in MODES:
             raise ValueError("Unknown learner mode")
-        if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE):
+        if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE, 31, 40):
             raise ValueError("Unsupported learner action_size")
         if type(self.active_actions) is not int or not 1 <= self.active_actions <= action_size:
             raise ValueError("Require a bounded number of active policy coordinates")
-        if action_size == WHOLE_BODY_ACTION_SIZE and (self.mode != "scratch" or self.active_actions != action_size):
-            raise ValueError("Whole-body PPO requires scratch mode with all 30 actions active")
+        if action_size != ACTION_SIZE and (self.mode != "scratch" or self.active_actions != action_size):
+            raise ValueError("Whole-body PPO requires scratch mode with all actions active")
         if self.active_actions != action_size and self.mode != "scratch":
             raise ValueError("Reduced action likelihoods are currently explicit scratch-policy contracts only")
         for name, value in asdict(self).items():
