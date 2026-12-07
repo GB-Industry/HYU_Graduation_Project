@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
@@ -163,13 +164,14 @@ class CpuFastRolloutUnitTests(unittest.TestCase):
             max_kl=0.05,
             actor_mean_bound=2.0,
             active_actions=10,
+            initial_std_groups=[[[4, 5, 6], .2]],
         )
         obs_dim = 64
         samples = 16
         learner0 = g.init_learner(obs_dim, seed=11, config=cfg)
         rng = np.random.default_rng(19)
         mean0 = jp.asarray(rng.normal(0.0, 0.2, (samples, g.ACTION_SIZE)).astype(np.float32))
-        log_std0 = jp.full((samples, g.ACTION_SIZE), np.log(0.05), dtype=jp.float32)
+        log_std0 = jp.broadcast_to(learner0.params["log_std"], mean0.shape)
         latent0 = jp.asarray(rng.normal(0.0, 0.05, (samples, g.ACTION_SIZE)).astype(np.float32))
         obs0 = jp.asarray(rng.normal(0.0, 0.5, (samples, obs_dim)).astype(np.float32))
         batch = g.Batch(
@@ -187,7 +189,7 @@ class CpuFastRolloutUnitTests(unittest.TestCase):
         l_ref = learner0
         ref_update = jax.jit(lambda policy, mini, full: g.ppo_minibatch(policy, mini, full, cfg))
         mb = samples // cfg.minibatches
-        acc_ref, rej_ref = 0, 0
+        acc_ref, rej_ref, kl_ref = 0, 0, []
         for _ in range(cfg.epochs):
             key, draw = jax.random.split(l_ref.key)
             l_ref = l_ref._replace(key=key)
@@ -198,6 +200,7 @@ class CpuFastRolloutUnitTests(unittest.TestCase):
                 l_ref, m_ref = ref_update(l_ref, mini, batch)
                 acc_ref += int(m_ref["accepted"])
                 rej_ref += int(not m_ref["accepted"])
+                kl_ref.append(float(m_ref["proposal_kl"]))
 
         fast_updater = fast.make_ppo_epoch_updater(g, cfg, samples)
         l_fast, summary = fast_updater(learner0, batch)
@@ -206,10 +209,35 @@ class CpuFastRolloutUnitTests(unittest.TestCase):
         self.assertEqual(int(summary["accepted_count"]), acc_ref)
         self.assertEqual(int(summary["rejected_count"]), rej_ref)
         self.assertTrue(bool(summary["all_finite"]))
+        np.testing.assert_allclose(summary["proposal_kl_max"], max(kl_ref), rtol=1e-6)
+        np.testing.assert_allclose(summary["proposal_kl_mean"], np.mean(kl_ref), rtol=1e-6)
+        self.assertEqual(int(summary["proposal_kl_rejected_count"]), rej_ref)
+        self.assertEqual(int(summary["proposal_nonfinite_rejected_count"]), 0)
         self.assertEqual(int(l_fast.step), int(l_ref.step))
         self.assertEqual(int(l_fast.accepted), int(l_ref.accepted))
         for a, b in zip(jax.tree.leaves(l_fast.params), jax.tree.leaves(l_ref.params)):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-6)
+
+    def test_epoch_diagnostics_do_not_hide_earlier_rejections(self):
+        cfg = g.PPOConfig(epochs=2, minibatches=2)
+
+        def update(learner, mini, full, config):
+            i = learner.step
+            kl = jp.asarray([.07, jp.nan, .03, .01])[i]
+            # A proposal may have a finite KL and still be rejected for nonfinite gradients/critic.
+            return learner._replace(step=i+1), dict(proposal_kl=kl, proposal_finite=(i == 0) | (i == 3),
+                                                     accepted=i == 3)
+
+        run = fast.make_ppo_epoch_updater(SimpleNamespace(ppo_minibatch=update), cfg, 4)
+        _, summary = run(g.init_learner(3, config=cfg), jp.zeros((4, 3)))
+        np.testing.assert_allclose(summary["proposal_kl"], .01)  # Last attempt, as before.
+        np.testing.assert_allclose(summary["proposal_kl_max"], .07)
+        np.testing.assert_allclose(summary["proposal_kl_mean"], (.07 + .03 + .01) / 3)
+        self.assertEqual(int(summary["proposal_kl_finite_count"]), 3)
+        self.assertEqual(int(summary["proposal_kl_rejected_count"]), 1)
+        self.assertEqual(int(summary["proposal_nonfinite_rejected_count"]), 2)
+        self.assertEqual(int(summary["rejected_count"]), 3)
+        self.assertFalse(bool(summary["all_finite"]))
 
 
 class GpuFastRolloutParityTests(unittest.TestCase):

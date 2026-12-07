@@ -142,6 +142,67 @@ class LearningMathTests(unittest.TestCase):
             np.testing.assert_allclose(g.gaussian_kl(mu,std,mu,std),0.,atol=1e-7)
             """)
 
+    def test_group_initial_std_preserves_config_and_active_prefix_contracts(self):
+        self.cpu("""
+            from dataclasses import asdict, replace
+            legacy=g.PPOConfig(active_actions=10)
+            assert legacy.to_manifest_config()==asdict(legacy)
+            assert vars(legacy)==asdict(legacy)|{'action_size':26}
+            assert 'initial_std_groups' not in vars(legacy)
+            groups=[[[6,4,5],.2],[[1],.1]]
+            cfg=replace(legacy,initial_std_groups=groups)
+            groups[0][0].append(9)
+            assert cfg!=legacy and asdict(cfg)==asdict(legacy)
+            assert cfg.to_manifest_config()['initial_std_groups']==[[[1],.1],[[4,5,6],.2]]
+            assert replace(cfg,learning_rate=1e-4).initial_std_groups==cfg.initial_std_groups
+            assert replace(cfg,initial_std_groups=[])==legacy
+
+            learner=g.init_learner(3,config=cfg)
+            expected=np.full(26,.05); expected[1]=.1; expected[4:7]=.2
+            obs=jp.zeros((2,3))
+            a,z,lp,_,mu,ls=g.policy_action(learner,obs,key=learner.key,active_actions=cfg.active_actions)
+            np.testing.assert_allclose(np.exp(ls[0]),expected,rtol=1e-6)
+            np.testing.assert_array_equal(a[:,10:],0.)
+            np.testing.assert_array_equal(g.infer(learner,obs,config=cfg)[:,10:],0.)
+            np.testing.assert_allclose(lp,g.tanh_log_prob(z[:,:10],mu[:,:10],ls[:,:10]))
+            with TestCase().assertRaisesRegex(ValueError,'all policy coordinates'):
+                g.policy_action(learner,obs,baseline=jp.ones_like(a),active_actions=10)
+
+            # Verify the exact action sent to an environment is zero on the inactive tail.
+            class TailEnv(MathEnv):
+                def step(self,state,action):
+                    return state._replace(reward=jp.sum(jp.abs(action[:,10:]),axis=-1))
+            env=TailEnv()
+            _,_,rollout=g.collect_rollout(env,env.reset(),learner,2,cfg)
+            np.testing.assert_array_equal(rollout.reward,0.)
+            batch=g.rollout_batch(rollout,learner.stats,cfg)
+            _,metrics=g.ppo_loss(learner.params,batch,cfg)
+            np.testing.assert_allclose(metrics['latent_entropy'],
+                np.sum(np.log(expected[:10])+.5*np.log(2.*np.pi*np.e)),rtol=1e-6)
+            np.testing.assert_array_equal(g.gaussian_kl(mu,ls,mu.at[:,10:].add(1),ls,10),0.)
+
+            for bad in ({}, [[[],.1]], [[[10],.1]], [[[True],.1]], [[[0,0],.1]],
+                        [[[0],.1],[[0],.2]], [[[1],0.]], [[[1],1e-5]], [[[1],1.1]],
+                        [[[1],True]], [[[1],float('nan')]], [[0,.1]], [[0]]):
+                with TestCase().assertRaises(ValueError):
+                    replace(legacy,initial_std_groups=bad)
+
+            for width in (26,30,31,40):
+                c=g.PPOConfig(action_size=width,active_actions=width,initial_std_groups=[[[width-1],.3]])
+                policy=g.init_learner(3,config=c)
+                np.testing.assert_allclose(np.exp(policy.params['log_std'][-1]),.3)
+                assert replace(c,epochs=1).action_size==width
+                # Persist the init recipe, but restore learned stds, never re-initialize them.
+                policy=policy._replace(params=dict(policy.params,log_std=policy.params['log_std']+.1))
+                abi=contracts|{'action':dict(contracts['action'],size=width)}
+                path=root/f'group-{width}'
+                manifest=g.save_checkpoint(path,policy,config=c,contracts=abi)
+                assert manifest['config']==c.to_manifest_config()
+                restored,rc,receipt=g.load_checkpoint(path,expected_contracts=abi)
+                assert rc==c and hash(rc)==hash(c) and rc.action_size==width and receipt==manifest
+                same_tree(policy,restored)
+            """)
+
     def test_actual_duration_gae_intrinsic_terminal_truncation_and_reset_masks(self):
         self.cpu("""
             reward=jp.ones((3,1)); value=jp.asarray([[1.],[2.],[4.]])
@@ -254,6 +315,9 @@ class LearningMathTests(unittest.TestCase):
             state,learner,metrics=g.train(env,env.reset(),updates=1,horizon=4,budget=budget,config=config)
             assert len(budget.calls)==4 and int(metrics['optimizer_attempted'])==4
             assert int(metrics['optimizer_accepted']+metrics['optimizer_rejected'])==4
+            assert int(metrics['proposal_kl_finite_count'])==4
+            assert float(metrics['proposal_kl_mean'])<=float(metrics['proposal_kl_max'])
+            assert int(metrics['proposal_kl_rejected_count']+metrics['proposal_nonfinite_rejected_count'])==int(metrics['optimizer_rejected'])
             assert int(learner.rollouts)==1 and int(learner.environment_transitions)==8
             np.testing.assert_allclose(learner.simulated_seconds,.16,rtol=1e-6)
             assert float(learner.stats.count)==2

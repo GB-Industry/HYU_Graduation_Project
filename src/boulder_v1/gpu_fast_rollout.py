@@ -2187,6 +2187,8 @@ def build_fast_advance(env, *, reach_reward_cfg: dict | None = None):
 
 def make_ppo_epoch_updater(algo, cfg, samples: int):
     """Compile all epochs x minibatches of KL-gated PPO Adam updates into one GPU dispatch."""
+    from .gpu_learning import summarize_proposals
+
     if samples % cfg.minibatches != 0:
         raise ValueError("Rollout samples must divide evenly into minibatches")
     mb_size = samples // cfg.minibatches
@@ -2196,8 +2198,7 @@ def make_ppo_epoch_updater(algo, cfg, samples: int):
         del key  # Use learner.key identically to local_gpu_worker.py's epoch loop.
         accepted_count = jp.asarray(0, jp.int32)
         rejected_count = jp.asarray(0, jp.int32)
-        all_finite = jp.asarray(True)
-        last_metrics = None
+        proposals = []
         for _ in range(cfg.epochs):
             k_next, draw = jax.random.split(learner.key)
             learner = learner._replace(key=k_next)
@@ -2209,14 +2210,15 @@ def make_ppo_epoch_updater(algo, cfg, samples: int):
                 acc = metrics["accepted"].astype(jp.int32)
                 accepted_count = accepted_count + acc
                 rejected_count = rejected_count + (1 - acc)
-                all_finite = all_finite & metrics["proposal_finite"]
-                last_metrics = metrics
+                proposals.append(metrics)
+        proposal_stats = summarize_proposals(proposals)
         summary = dict(
-            last_metrics,
+            metrics,
+            **proposal_stats,
             attempts=jp.asarray(cfg.epochs * cfg.minibatches, jp.int32),
             accepted_count=accepted_count,
             rejected_count=rejected_count,
-            all_finite=all_finite,
+            all_finite=proposal_stats["proposal_nonfinite_rejected_count"] == 0,
         )
         return learner, summary
 

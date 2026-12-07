@@ -76,11 +76,11 @@ class AuditEnv(NativeContactEnv):
             if not self._assembled(d, j, c):
                 continue
             geoms = {int(c.geom1), int(c.geom2)}
-            if geoms == {cm.limb_geoms[i], cm.hold_geoms[src]}:
+            if geoms == {cm.collision_geoms[i], cm.hold_geoms[src]}:
                 mujoco.mj_contactForce(m, d, j, wrench)
                 raw_collision += np.linalg.norm(wrench[:3])
             for k, h in enumerate(cm.source[2:]):
-                shoe, ledge = cm.limb_geoms[k + 2], cm.hold_geoms[h]
+                shoe, ledge = cm.collision_geoms[k + 2], cm.hold_geoms[h]
                 if geoms != {shoe, ledge}:
                     continue
                 mujoco.mj_contactForce(m, d, j, wrench)
@@ -89,7 +89,7 @@ class AuditEnv(NativeContactEnv):
                 n = c.frame[:3] * (1. if c.geom2 == shoe else -1.)
                 v = self._pair_velocity(d, k + 2, h, c.pos, qvel)
                 slip[k] = max(slip[k], np.linalg.norm(v - n * (v @ n)))
-                sole = d.geom_xmat[shoe].reshape(3, 3)[:, 2]
+                sole = d.geom_xmat[cm.limb_geoms[k + 2]].reshape(3, 3)[:, 2]
                 admissible = (-self.rules.max_penetration_m < c.dist <= 0. and c.dim == 3
                               and min(sole @ n, cm.foot_normals[h] @ n) >= MIN_NORMAL_ALIGNMENT
                               and np.sum(np.abs(wrench[1:3]) / np.maximum(c.friction[:2], 1e-12))
@@ -159,12 +159,16 @@ def destination_screen(env, hand):
                 scratch_capture_geometry_at_zero_velocity=bool(candidate is not None and candidate.eligible))
 
 
-def run(layout, hand, *, slow=False):
+def run(layout, hand, *, slow=False, toe=False):
     ramp_s, limit_s = (2.5, 3.) if slow else (1.10, 2.)
-    cm = build_contact_model(make_unified_layout(layout), Variant.DIRECTIONAL, timestep=.002)
+    if toe:
+        from boulder_v1.c_goal_tasks import build_fixture
+        cm, fixture = build_fixture(layout, "baseline")
+    else:
+        cm = build_contact_model(make_unified_layout(layout), Variant.DIRECTIONAL, timestep=.002)
     src, dst = cm.source, cm.destinations[hand]
     report = dict(revision="e785003", backend="native_cpu", mujoco=mujoco.__version__, variant=cm.variant.value,
-                  profile=cm.profile.name, model_sha256=cm.model_sha256, layout=layout, hand=LIMBS[hand].value,
+                  profile=cm.profile.name, model_sha256=cm.model_sha256, layout=layout, hand=LIMBS[hand].value, shoe=cm.shoe,
                   source_map=[cm.hold_ids[h] for h in src], destination=cm.hold_ids[dst],
                   dt_s=.002, settle_s=SETTLE, entry_dwell_s=ENTRY, unload_dwell_s=UNLOAD,
                   unload_limit_s=limit_s, unload_ramp_s=ramp_s, clearance_m=CLEAR,
@@ -175,14 +179,18 @@ def run(layout, hand, *, slow=False):
                   source_pull_local=cm.pull_local[src[:2]].tolist(), release_commanded=False)
     if np.any(src < 0) or len(set(src)) != 4 or dst in src or cm.eq_lookup[hand, dst] < 0:
         return dict(report, outcome="entry_rejected", reason="illegal source or destination map")
-    prep = prepare_unified_source(cm)
-    if prep.failure_reason:
-        return dict(report, outcome="entry_rejected", reason=prep.failure_reason)
-    env = AuditEnv(cm, prep.qpos, hand)
+    if toe:
+        qpos, torque = fixture["seed_qpos"], fixture["feedforward_tau"]
+    else:
+        prep = prepare_unified_source(cm)
+        if prep.failure_reason:
+            return dict(report, outcome="entry_rejected", reason=prep.failure_reason)
+        qpos, torque = prep.qpos, prep.torque_ff
+    env = AuditEnv(cm, qpos, hand)
     d, m, dt = env.data, env.model, env.dt
     motors = MotorMap.from_model(m)
-    base, ff = np.asarray(prep.qpos)[motors.qadr], np.asarray(prep.torque_ff)
-    allow = {frozenset((g, cm.hold_geoms[h])) for g, h in zip(cm.limb_geoms, src)}
+    base, ff = np.asarray(qpos)[motors.qadr], np.asarray(torque)
+    allow = {frozenset((g, cm.hold_geoms[h])) for g, h in zip(cm.collision_geoms, src)}
     report.update(entry_provenance="prepare_unified_source; both real source acquisitions; continuous motor hold",
                   motor_names=motors.names, initial_motor_ff_Nm=ff.tolist())
     root = int(m.joint("root").dofadr[0])
@@ -333,5 +341,8 @@ if __name__ == "__main__":
     parser.add_argument("--layout", choices=("compact_anchor", "wide"), default="compact_anchor")
     parser.add_argument("--hand", choices=("LH", "RH"), default="RH")
     parser.add_argument("--slow", action="store_true", help="2.5 s ramp in a 3 s unload window")
+    parser.add_argument("--toe", action="store_true", help="Use the admitted compact Toe-v1 plant and prior")
     args = parser.parse_args()
-    print(json.dumps(run(args.layout, ("LH", "RH").index(args.hand), slow=args.slow), indent=2, allow_nan=False))
+    if args.toe and args.layout != "compact_anchor":
+        parser.error("Toe-v1 hand release only has a prepared compact entry")
+    print(json.dumps(run(args.layout, ("LH", "RH").index(args.hand), slow=args.slow, toe=args.toe), indent=2, allow_nan=False))

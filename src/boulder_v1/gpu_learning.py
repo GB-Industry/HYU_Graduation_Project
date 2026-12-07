@@ -42,10 +42,11 @@ class PPOConfig:
     minibatches: int = 4
     actor_mean_bound: float = 2.  # Zero selects standard unbounded latent mean; tanh still bounds physical actions.
     active_actions: int = ACTION_SIZE
-    # Keep legacy asdict() consumers working. Valid active_actions uniquely determines the width.
+    # Keep legacy asdict() consumers working. Use to_manifest_config() for the full contract.
     action_size: InitVar[int] = ACTION_SIZE
+    initial_std_groups: InitVar[tuple | list | None] = None
 
-    def __post_init__(self, action_size):
+    def __post_init__(self, action_size, initial_std_groups):
         if self.mode not in MODES:
             raise ValueError("Unknown learner mode")
         if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE, 31, 40):
@@ -70,6 +71,43 @@ class PPOConfig:
         if any(type(v) is not int or v < 1 for v in (self.epochs, self.minibatches)):
             raise ValueError("Require positive integer epochs/minibatches")
         object.__setattr__(self, "action_size", action_size)
+        # Each entry is (zero-based action indices, latent std). Unlisted coordinates
+        # retain initial_std. Reject overrides outside the existing active prefix.
+        if initial_std_groups is not None:
+            if not isinstance(initial_std_groups, (tuple, list)):
+                raise ValueError("initial_std_groups must be a sequence of (indices, std) pairs")
+            groups, seen = [], set()
+            for group in initial_std_groups:
+                if not isinstance(group, (tuple, list)) or len(group) != 2:
+                    raise ValueError("Require (indices, std) for each initial std group")
+                indices, std = group
+                if (not isinstance(indices, (tuple, list)) or not indices
+                        or any(type(i) is not int or not 0 <= i < self.active_actions for i in indices)
+                        or len(set(indices)) != len(indices) or seen.intersection(indices)):
+                    raise ValueError("Initial std groups require distinct active action indices")
+                if type(std) not in (int, float) or not math.exp(-7.) <= std <= 1.:
+                    raise ValueError("Group initial std must be in [exp(-7), 1], within the policy's log std bounds")
+                seen.update(indices)
+                groups.append((tuple(sorted(indices)), float(std)))
+            if groups:
+                object.__setattr__(self, "initial_std_groups", tuple(sorted(groups)))
+
+    # InitVars are not compared by the generated dataclass methods.
+    def __eq__(self, other):
+        if type(other) is not type(self):
+            return NotImplemented
+        return vars(self) == vars(other)
+
+    def __hash__(self):
+        return hash(frozenset(vars(self).items()))
+
+    def to_manifest_config(self):
+        config = asdict(self)
+        if self.action_size != ACTION_SIZE:
+            config["action_size"] = self.action_size
+        if self.initial_std_groups is not None:
+            config["initial_std_groups"] = [[list(indices), std] for indices, std in self.initial_std_groups]
+        return config
 
 
 class ObsStats(NamedTuple):
@@ -132,9 +170,15 @@ def init_learner(observation_size, *, seed=0, config=PPOConfig()):
     keys = jax.random.split(jax.random.PRNGKey(seed), 5)
     def layer(key, ni, no, scale=1.):
         return dict(w=jax.random.normal(key, (ni, no)) * (scale / math.sqrt(ni)), b=jp.zeros(no))
+    default_log_std = math.log(config.initial_std)
+    if config.initial_std_groups is None:
+        log_std = jp.full((config.action_size,), default_log_std)
+    else:
+        overrides = {i: math.log(std) for indices, std in config.initial_std_groups for i in indices}
+        log_std = jp.asarray([overrides.get(i, default_log_std) for i in range(config.action_size)])
     params = dict(hidden=[layer(keys[0], observation_size, 128), layer(keys[1], 128, 128)],
         actor=layer(keys[2], 128, config.action_size, .01), critic=layer(keys[3], 128, 1),
-        log_std=jp.full((config.action_size,), math.log(config.initial_std)))
+        log_std=log_std)
     zero = jp.asarray(0, jp.int32)
     return LearnerState(params, optimizer(config).init(params), keys[4],
         ObsStats(jp.asarray(0., jp.float32), jp.zeros(observation_size), jp.zeros(observation_size)),
@@ -190,6 +234,8 @@ def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std, active_actions=Non
 
 def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.,active_actions=None):
     """Deterministic without key. A residual baseline is an action, not attachments."""
+    if baseline is not None and active_actions not in (None, learner.params["log_std"].shape[-1]):
+        raise ValueError("Residual baselines require all policy coordinates to be active")
     mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations),mean_bound)
     latent = mean if key is None else mean + jp.exp(log_std) * jax.random.normal(key, mean.shape)
     action = jp.tanh(latent)
@@ -321,6 +367,20 @@ def ppo_minibatch(learner, minibatch, full_batch, config):
     return learner, metrics | proposal | dict(loss=loss)
 
 
+def summarize_proposals(attempts):
+    """Scalar diagnostics over a nonempty sequence of PPO attempts, including rejections."""
+    kl, finite, accepted = (jp.stack([m[key] for m in attempts]) for key in
+        ("proposal_kl", "proposal_finite", "accepted"))
+    valid_kl = jp.isfinite(kl)
+    count = jp.sum(valid_kl, dtype=jp.int32)
+    # Zero is a placeholder when there are no finite KL readings; check count.
+    return dict(proposal_kl_max=jp.where(count > 0, jp.max(jp.where(valid_kl, kl, -jp.inf)), 0.),
+        proposal_kl_mean=jp.sum(jp.where(valid_kl, kl, 0.) / jp.maximum(count, 1)),
+        proposal_kl_finite_count=count,
+        proposal_kl_rejected_count=jp.sum(finite & ~accepted, dtype=jp.int32),
+        proposal_nonfinite_rejected_count=jp.sum(~finite & ~accepted, dtype=jp.int32))
+
+
 def training_kernels(env,horizon,config=PPOConfig(),baseline=None):
     """Keep compiled kernels across logging/checkpoint segments and resume cycles."""
     return (jax.jit(lambda current,policy:collect_rollout(env,current,policy,horizon,config,baseline)),
@@ -333,6 +393,7 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
 
     updates counts rollout/update cycles, NOT Adam calls. Adam attempts are
     updates * epochs * minibatches, plus any explicit BC initialization attempts.
+    Proposal KL and rejection diagnostics cover PPO attempts only, not BC.
     Rollout and minibatch kernels are device-resident. One necessary scalar
     operational-abort check at the rollout boundary prevents corrupt training.
     """
@@ -363,9 +424,9 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
     elif demonstrations is not None or bc_updates:
         raise ValueError("BC data/updates require explicit bc_initialized mode")
     collect,update=training_kernels(env,horizon,config,baseline) if kernels is None else kernels
-    reward_sum, kl_max = jp.asarray(0.), jp.asarray(0.)
+    reward_sum = jp.asarray(0.)
     success_count, failure_count = jp.asarray(0, jp.int32), jp.asarray(0, jp.int32)
-    proposals_finite = jp.asarray(True)
+    proposals = []
     for _ in range(updates):
         # Admission boundary only: freeze this snapshot for the entire rollout
         # and all of its epochs. No post-update normalization shift escapes KL.
@@ -386,20 +447,20 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
                 mini = jax.tree.map(lambda x: x[indices], batch)
                 budget.charge("optimizer_updates")
                 learner, metrics = update(learner, mini, batch)
-                kl_max = jp.maximum(kl_max, metrics["proposal_kl"])
-                proposals_finite = proposals_finite & metrics["proposal_finite"]
+                proposals.append(metrics)
         reward_sum = reward_sum + jp.mean(rollout.reward)
         success_count = success_count + jp.sum(rollout.success & rollout.reset_mask)
         failure_count = failure_count + jp.sum((rollout.failure != 0) & rollout.reset_mask)
+    proposal_stats = summarize_proposals(proposals)
     metrics = dict(mode=config.mode, optimizer_attempted=learner.step - initial.step,
         optimizer_accepted=learner.accepted - initial.accepted, optimizer_rejected=learner.rejected - initial.rejected,
         environment_transitions=learner.environment_transitions - initial.environment_transitions,
         simulated_seconds=learner.simulated_seconds - initial.simulated_seconds,
         mean_reward=reward_sum / updates, success_transitions=success_count,
-        failure_transitions=failure_count, proposal_kl_max=kl_max, proposals_finite=proposals_finite,
+        failure_transitions=failure_count, proposals_finite=proposal_stats["proposal_nonfinite_rejected_count"] == 0,
         bc=bc_metrics, physical_qualification=False, diagnostic_value_loss=metrics["value_loss"],
         diagnostic_policy_loss=metrics["policy_loss"],diagnostic_gradient_norm=metrics["gradient_norm"],
-        diagnostic_latent_entropy=metrics["latent_entropy"])
+        diagnostic_latent_entropy=metrics["latent_entropy"]) | proposal_stats
     return state, learner, metrics
 
 
@@ -458,10 +519,7 @@ def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, e
     directory = Path(directory).absolute()
     if directory != directory.resolve():
         raise ValueError("Require canonical checkpoint directory")
-    serialized_config = asdict(config)
-    if config.action_size != ACTION_SIZE:
-        serialized_config["action_size"] = config.action_size
-    manifest = dict(schema=CHECKPOINT_SCHEMA, config=serialized_config, contracts=contracts,
+    manifest = dict(schema=CHECKPOINT_SCHEMA, config=config.to_manifest_config(), contracts=contracts,
         curriculum=curriculum, external_cost_totals=external_cost_totals,
         versions=dict(jax=jax.__version__, optax=optax.__version__),
         arrays={name: dict(shape=list(value.shape), dtype=str(value.dtype)) for name, value in arrays.items()},

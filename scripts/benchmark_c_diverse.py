@@ -24,7 +24,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENVIRONMENTS = ("nominal", "diverse")
-ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference")
+ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer")
 SHOES = ("toe-v1", "stock")
 SCHEMA = "c_diverse_benchmark_v1"
 RESULT_PREFIX = "C_DIVERSE_BENCHMARK_RESULT "
@@ -187,6 +187,8 @@ def _worker(case):
             from boulder_v1.c_foot_motion_env import CFootMotionEnv as Environment
         elif environment == "diverse":
             from boulder_v1.c_diverse_env import CDiverseFootEnv as Environment
+        elif environment == "transfer":
+            from boulder_v1.c_transfer_env import CTransferEnv as Environment
         else:
             from boulder_v1.c_active_reference_env import CActiveReferenceEnv as Environment
 
@@ -200,7 +202,7 @@ def _worker(case):
         env = CGoalEnv(cm, nworld, fixture=fixture, seed=case["seed"], distribution="mixed", difficulty=2)
     else:
         cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe=case["shoe"])
-        env = Environment(cm, nworld, **({"seed": case["seed"]} if environment == "active_reference" else {}))
+        env = Environment(cm, nworld, **({"seed": case["seed"]} if environment in ("active_reference", "transfer") else {}))
     dt, cadence = float(env.dt), float(env.decision_dt)
     substeps = round(cadence / dt)
     if substeps < 1 or not math.isclose(cadence, substeps * dt, rel_tol=1e-6):

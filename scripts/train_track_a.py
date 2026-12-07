@@ -43,11 +43,17 @@ C_LANDING_LAYOUT = "asymmetric_high_step"
 DIVERSE_FOOT_TASK = "diverse_foot"
 ACTIVE_REFERENCE_TASK = "active_reference"
 GOAL_CONTROL_TASK = "goal_control"
+TRANSFER_TASK = "transfer"
+SUPPORT_TASK = "support"
 DIVERSE_CASE_TASKS = (DIVERSE_FOOT_TASK, ACTIVE_REFERENCE_TASK)
-CASE_TASK_PRESETS = {task: f"unified_c_{task}_v1" for task in (*DIVERSE_CASE_TASKS, GOAL_CONTROL_TASK)}
+FIXED_CASE_TASKS = (TRANSFER_TASK, SUPPORT_TASK)
+CASE_TASK_PRESETS = {task: f"unified_c_{task}_v1" for task in (*DIVERSE_CASE_TASKS, GOAL_CONTROL_TASK, *FIXED_CASE_TASKS)}
 C_HIGH_STEP_TASKS = {"landing": "C landing", "foot_motion": "C foot motion", DIVERSE_FOOT_TASK: "C diverse foot",
-                     ACTIVE_REFERENCE_TASK: "C active reference"}
+                     ACTIVE_REFERENCE_TASK: "C active reference", TRANSFER_TASK: "C transfer"}
 DIVERSE_FOOT_CHOICES = dict(distribution=("nominal", "fixed", "progressive"), eval_bank=("train", "development", "final"))
+FIXED_CASE_FAMILIES = {TRANSFER_TASK: ("land_near", "land_approach", "land_move"),
+                       SUPPORT_TASK: ("support_shift", "unload", "hand_support")}
+SUPPORT_LAYOUTS = ("easy_slab", "compact_anchor")
 DIVERSE_FOOT_MAX_DIFFICULTY = 4
 GOAL_HAND_LAYOUT, GOAL_HAND_FAMILY = "slab_hand", "detached_hand"
 GOAL_LAYOUTS = ("compact_anchor", "easy_slab", "easy_slab_offset", GOAL_HAND_LAYOUT)
@@ -63,7 +69,8 @@ WHOLE_BODY_DEV_LAYOUTS = (C_LANDING_LAYOUT, "slab", "overhang")
 WHOLE_BODY_EVAL_LAYOUTS = (*UNIFIED_TRAIN_LAYOUTS, *WHOLE_BODY_DEV_LAYOUTS)
 WHOLE_BODY_TASK = "whole_body_stance_v1"
 EXPERIMENTAL_STANCE_CHOICES = dict(shoe=("stock", "toe-v1"), motion_profile=("cubic", "quintic"))
-WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion", *C_HIGH_STEP_TASKS, GOAL_CONTROL_TASK), side=("right", "left"),
+WHOLE_BODY_CHOICES = dict(task=("shift", "unload", "edge", "hold", "traverse", "excursion", *C_HIGH_STEP_TASKS,
+                              GOAL_CONTROL_TASK, SUPPORT_TASK), side=("right", "left"),
                           controller=("residual", "locked"), schedule=("standard", "coherent", "persistent"),
                           exploration=("independent", "coordinated"), reset_bank=("nominal", "perturbed", "heldout"),
                           **EXPERIMENTAL_STANCE_CHOICES)
@@ -222,6 +229,18 @@ for _suffix in ("a", "b", "c"):
 
 def normalize_whole_body(raw: dict) -> dict:
     diverse_keys = DIVERSE_FOOT_CHOICES.keys() | {"difficulty"}
+    if isinstance(raw, dict) and raw.get("task") in FIXED_CASE_TASKS:
+        task = raw["task"]
+        choices = dict(goal_family=FIXED_CASE_FAMILIES[task], distribution=("fixed",), eval_bank=DIVERSE_FOOT_CHOICES["eval_bank"])
+        if raw.keys() - (choices.keys() | {"task"}):
+            raise ValueError(f"whole_body.{task} accepts only --stance-goal-family, --stance-distribution and --stance-eval-bank")
+        result = dict(task=task)
+        for key, values in choices.items():
+            value = raw.get(key, values[0])
+            if value not in values:
+                raise ValueError(f"Invalid whole_body.{key} for {task}: {value!r}; expected one of {values}")
+            result[key] = value
+        return result
     if isinstance(raw, dict) and raw.get("task") == GOAL_CONTROL_TASK:
         if raw.keys() - (GOAL_CHOICES.keys() | {"task", "difficulty", "retention"}):
             raise ValueError("whole_body.goal_control accepts only goal-control stance settings")
@@ -350,6 +369,17 @@ PRESETS["unified_c_goal_control_v1"] = PresetSpec(
     description="Goal-conditioned C stance PPO with fixed or staged physical goal families (40 actions).",
     worker=dict(PRESETS["unified_stance_c_v1"].worker, whole_body=normalize_whole_body(dict(task=GOAL_CONTROL_TASK))),
 )
+PRESETS["unified_c_transfer_v1"] = PresetSpec(
+    name="unified_c_transfer_v1",
+    description="C high-step landing from admitted detached-foot starts (31 actions, fixed case banks).",
+    worker=dict(PRESETS["unified_c_landing_v1"].worker, whole_body=normalize_whole_body(dict(task=TRANSFER_TASK))),
+)
+PRESETS["unified_c_support_v1"] = PresetSpec(
+    name="unified_c_support_v1",
+    description="C support shift or unload on easy slab or compact anchor (40 actions, fixed case banks).",
+    worker=dict(PRESETS["unified_stance_c_v1"].worker, unified_layout="easy_slab",
+                whole_body=normalize_whole_body(dict(task=SUPPORT_TASK))),
+)
 
 
 def case_policy_task(condition: dict) -> str | None:
@@ -359,7 +389,7 @@ def case_policy_task(condition: dict) -> str | None:
 
 def validate_stance_job(condition: dict, variant: str, operation: str, *, saved_condition: dict | None = None) -> None:
     task = condition["task"]
-    label = "C goal control" if task == GOAL_CONTROL_TASK else C_HIGH_STEP_TASKS.get(task)
+    label = {GOAL_CONTROL_TASK: "C goal control", SUPPORT_TASK: "C support"}.get(task, C_HIGH_STEP_TASKS.get(task))
     if label and variant != "directional-v1":
         raise ValueError(f"{label} requires variant C (directional-v1)")
     if case_policy_task(condition):
@@ -378,6 +408,14 @@ def validate_stance_job(condition: dict, variant: str, operation: str, *, saved_
 
 def validate_unified_layout(layout: str, operation: str, *, condition: dict | None) -> None:
     task = condition["task"] if condition is not None else None
+    if task == SUPPORT_TASK:
+        if condition["goal_family"] == "hand_support":
+            if layout != GOAL_HAND_LAYOUT:
+                raise ValueError("The experimental hand_support family requires slab_hand")
+            return
+        if layout not in SUPPORT_LAYOUTS:
+            raise ValueError(f"Layout {layout!r} is outside the C support fixture partition: {SUPPORT_LAYOUTS}")
+        return
     if task == GOAL_CONTROL_TASK:
         if layout not in GOAL_LAYOUTS:
             raise ValueError(f"Layout {layout!r} is outside the goal-control fixture partition: {GOAL_LAYOUTS}")
@@ -423,8 +461,9 @@ def _resolve_repo_path(path_or_alias: str, aliases: dict[str, str] | None = None
 
 
 def _worker_env(run_root: Path) -> dict[str, str]:
-    warp_cache = run_root / "warp-cache"
-    jax_cache = run_root / "jax-cache"
+    cache = Path(os.environ["BOULDER_LOCAL_CACHE_ROOT"]).resolve() if "BOULDER_LOCAL_CACHE_ROOT" in os.environ else run_root
+    warp_cache = cache / "warp-cache"
+    jax_cache = cache / "jax-cache"
     warp_cache.mkdir(parents=True, exist_ok=True)
     jax_cache.mkdir(parents=True, exist_ok=True)
     return dict(
@@ -565,6 +604,10 @@ def build_worker_config(args) -> dict:
         if "whole_body" not in cfg or args.resume is not None or not 0. < args.stance_initial_std <= 1.:
             raise ValueError("--stance-initial-std requires fresh stance training and a standard deviation in (0, 1]")
         cfg["initial_std"] = args.stance_initial_std
+    if args.stance_initial_std_groups is not None:
+        if "whole_body" not in cfg or args.resume is not None or args.initialize_from is not None:
+            raise ValueError("--stance-initial-std-groups requires fresh stance training without a checkpoint")
+        cfg["initial_std_groups"] = args.stance_initial_std_groups
     if args.stance_bc_steps is not None or args.stance_bc_only or args.stance_bc_features is not None:
         if "whole_body" not in cfg or cfg["operation"] != "train":
             raise ValueError("--stance-bc-* options require a unified_stance training preset or C high-step training preset")
@@ -616,14 +659,15 @@ def build_worker_config(args) -> dict:
             exact_tasks = {"foot_motion", *CASE_TASK_PRESETS}
             if (exact_tasks & {stance["task"], saved_stance.get("task")}
                      and stance != normalize_whole_body(saved_stance)):
-                label = C_HIGH_STEP_TASKS.get(stance["task"], "C goal control")
+                label = "C support" if stance["task"] == SUPPORT_TASK else C_HIGH_STEP_TASKS.get(stance["task"], "C goal control")
                 raise ValueError(f"Exact resume requires the saved {label} condition; omit changed --stance-* overrides")
             if case_policy_task(stance) and stance["task"] != DIVERSE_FOOT_TASK:
                 if unified["unified_layout"] != source["unified_layout"] or args.seed not in (None, source["seed"]):
                     raise ValueError("Exact resume requires the saved layout and seed")
-            if stance["task"] in C_HIGH_STEP_TASKS or stance["task"] == GOAL_CONTROL_TASK:
+            if stance["task"] in C_HIGH_STEP_TASKS or case_policy_task(stance):
                 # Let the worker restore saved PPO settings instead of imposing fresh preset defaults.
                 cfg.pop("initial_std", None)
+                cfg.pop("initial_std_groups", None)
                 if args.stance_ppo_lr is None:
                     cfg.pop("learning_rate", None)
     else:
@@ -957,6 +1001,8 @@ def cmd_eval(args) -> int:
         raise ValueError("--release is not supported for unified runs")
     if args.mode == "neutral" and "whole_body" not in unified:
         raise ValueError("Neutral witness playback requires a whole-body preset or checkpoint")
+    if args.stance_initial_std_groups is not None and (not args.initial_policy or "whole_body" not in unified):
+        raise ValueError("--stance-initial-std-groups requires --initial-policy with a stance preset or run")
 
     profiles = [
         {"label": f"{args.mode}-{seed}", "mode": args.mode, "seed": int(seed)}
@@ -980,9 +1026,12 @@ def cmd_eval(args) -> int:
         cfg.update(unified, seed=source.get("seed", 0) if args.seed is None else args.seed,
                    nworld=source.get("nworld", 6) if args.worlds is None else args.worlds)
         if args.initial_policy:
-            for key in ("learning_rate", "initial_std", "entropy_coefficient", "gamma", "gae_lambda", "epochs", "minibatches"):
+            for key in ("learning_rate", "initial_std", "initial_std_groups", "entropy_coefficient", "gamma",
+                        "gae_lambda", "epochs", "minibatches"):
                 if key in source:
                     cfg[key] = source[key]
+            if args.stance_initial_std_groups is not None:
+                cfg["initial_std_groups"] = args.stance_initial_std_groups
     else:
         cfg.update(reach=not args.release, nworld=6 if args.worlds is None else args.worlds,
                    bank=str(_resolve_repo_path(args.bank if args.bank is not None else "anchor", BANKS)))
@@ -1085,6 +1134,23 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def _std_groups_json(value: str) -> list:
+    try:
+        groups = json.loads(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected JSON groups such as [[[0,1],0.05],[[30],0.2]]") from exc
+    if not isinstance(groups, list) or any(
+        not isinstance(group, list) or len(group) != 2 or not isinstance(group[0], list) or not group[0]
+        or any(type(i) is not int or i < 0 for i in group[0])
+        or type(group[1]) not in (int, float) or not math.exp(-7.) <= group[1] <= 1. for group in groups
+    ):
+        raise argparse.ArgumentTypeError("expected [indices, std] groups with zero-based indices and std in [exp(-7), 1]")
+    indices = [i for group, _ in groups for i in group]
+    if len(set(indices)) != len(indices):
+        raise argparse.ArgumentTypeError("each action index may appear only once across std groups")
+    return groups
+
+
 def _add_progressive_reach_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("progressive reach (unified_reach presets)")
     group.add_argument("--stage", type=int, choices=(1, 2, 3))
@@ -1125,17 +1191,21 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
     group.add_argument("--stance-distribution", choices=tuple(dict.fromkeys(
         (*DIVERSE_FOOT_CHOICES["distribution"], *GOAL_CHOICES["distribution"]))),
          help="Diverse foot and active reference: nominal/fixed/progressive. Goal control: fixed/sequential/mixed/adaptive. "
-              "Adaptive is training-only; use fixed or mixed to evaluate an adaptive checkpoint.")
+               "Adaptive is training-only; use fixed or mixed to evaluate an adaptive checkpoint. Transfer/support: fixed only.")
     group.add_argument("--stance-eval-bank", choices=DIVERSE_FOOT_CHOICES["eval_bank"],
                        help="Case bank (default: train); development and final are evaluation-only.")
     group.add_argument("--stance-difficulty", type=int, choices=range(DIVERSE_FOOT_MAX_DIFFICULTY + 1),
                        help="Diverse foot/active reference: maximum difficulty (default: 4). "
                             "Non-fixed goal control: family stage (default: 0).")
     group.add_argument("--stance-capability", choices=GOAL_CHOICES["capability"], help="Goal-control fixture capability.")
-    group.add_argument("--stance-goal-family", choices=GOAL_CHOICES["goal_family"],
-                       help="Goal family for fixed goal control; detached_hand is left-hand on slab_hand (baseline only).")
+    group.add_argument("--stance-goal-family", choices=tuple(dict.fromkeys(
+        (*GOAL_CHOICES["goal_family"], *FIXED_CASE_FAMILIES[TRANSFER_TASK], *FIXED_CASE_FAMILIES[SUPPORT_TASK]))),
+        help="Fixed goal family for goal control, transfer or support; detached_hand is goal control on slab_hand only.")
     group.add_argument("--stance-retention", type=_finite_float, metavar="FRACTION",
                        help="Mixed or adaptive goal control: probability mass for earlier families (default: 0.4).")
+    group.add_argument("--stance-initial-std-groups", type=_std_groups_json, metavar="JSON",
+                       help="Fresh policy latent std by zero-based action index, e.g. '[[[0,1],0.05],[[30],0.2]]'. "
+                            "Unlisted indices use the scalar initial std; not for checkpoint jobs.")
     if training:
         group.add_argument("--stance-ppo-lr", type=_finite_float,
                            help="PPO optimizer learning rate (not the cloning rate); omit for checkpoint resume.")
@@ -1150,8 +1220,17 @@ def _add_whole_body_args(parser: argparse.ArgumentParser, *, training: bool = Fa
                                 "to run PPO later, use --resume with the same stance settings and omit both BC flags.")
 
 
+class _TrackAParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if (parsed.command == "start" and parsed.unified_layout == C_LANDING_LAYOUT
+                and parsed.preset != CASE_TASK_PRESETS[TRANSFER_TASK]):
+            self.error(f"Explicit --unified-layout {C_LANDING_LAYOUT} for training requires {CASE_TASK_PRESETS[TRANSFER_TASK]}")
+        return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _TrackAParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_pre = sub.add_parser("presets", help="List available Track A training/eval presets.")
@@ -1164,9 +1243,9 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint = p_start.add_mutually_exclusive_group()
     checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
     checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
-    p_start.add_argument("--unified-layout", choices=(*UNIFIED_TRAIN_LAYOUTS, "easy_slab", GOAL_HAND_LAYOUT),
-                         help="Override the training layout. easy_slab and slab_hand are goal-control only; "
-                              "slab_hand is the separate three-contact detached_hand fixture. C high-step presets use asymmetric_high_step.")
+    p_start.add_argument("--unified-layout", choices=(*UNIFIED_TRAIN_LAYOUTS, "easy_slab", GOAL_HAND_LAYOUT, C_LANDING_LAYOUT),
+                          help="Override the training layout. easy_slab is for goal control or support; slab_hand is for "
+                               "detached_hand. C high-step presets use asymmetric_high_step (explicit for transfer only).")
     p_start.add_argument("--limb", choices=UNIFIED_LIMBS, help="Moving limb for a unified attachment preset.")
     p_start.add_argument("--worlds", type=int)
     p_start.add_argument("--transitions", type=int)
@@ -1210,8 +1289,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--bank", type=str, help="Legacy bank path or alias (default: anchor).")
     p_ev.add_argument("--worlds", type=int, help="World count (default: 6 for legacy, training world count for unified).")
     p_ev.add_argument("--unified-layout", choices=(*WHOLE_BODY_EVAL_LAYOUTS, *GOAL_LAYOUTS[1:]),
-                       help="Override the recorded layout. easy_slab, easy_slab_offset (final only), and slab_hand "
-                            "(detached_hand only) are goal-control fixtures.")
+                        help="Override the recorded layout. easy_slab is for goal control or support; easy_slab_offset "
+                             "(final only) and slab_hand (detached_hand only) are goal-control fixtures.")
     p_ev.add_argument("--mode", choices=("gaussian", "mean", "random", "hybrid", "hybrid_mean", "zero", "positive", "neutral"),
                       default="gaussian")
     p_ev.add_argument("--seeds", type=int, nargs="+", default=[9929])

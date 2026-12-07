@@ -5,7 +5,7 @@ random passes. Checkpoints resume on fresh admitted physics state.
 """
 
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import math
 import os
@@ -18,8 +18,8 @@ from typing import NamedTuple
 from scripts.local_training_runner import atomic_json
 from scripts.train_track_a import (
     ACTIVE_REFERENCE_TASK, CASE_TASK_PRESETS, DIVERSE_CASE_TASKS, DIVERSE_FOOT_TASK, GOAL_CHOICES,
-    GOAL_CONTROL_TASK, GOAL_DEFAULT_RETENTION, GOAL_STAGE_FAMILIES, WHOLE_BODY_TASK, case_policy_task,
-    validate_stance_job,
+    FIXED_CASE_TASKS, GOAL_CONTROL_TASK, GOAL_DEFAULT_RETENTION, GOAL_STAGE_FAMILIES, SUPPORT_TASK,
+    TRANSFER_TASK, WHOLE_BODY_TASK, case_policy_task, validate_stance_job,
 )
 
 
@@ -53,6 +53,8 @@ _EVAL_MODES = ("mean", "gaussian", "random")
 _WITNESS_MODES = ("positive", "neutral")
 _DIVERSE_SAMPLING_SETTINGS = ("distribution", "eval_bank", "difficulty")
 _GOAL_SAMPLING_SETTINGS = (*GOAL_CHOICES, "difficulty", "retention")
+_FIXED_SAMPLING_SETTINGS = ("goal_family", "eval_bank")
+_CASE_ACTION_WIDTHS = {ACTIVE_REFERENCE_TASK: 31, GOAL_CONTROL_TASK: 40, TRANSFER_TASK: 31, SUPPORT_TASK: 40}
 _GOAL_EXPLORATION_MIX = .1
 _DIVERSE_PROMOTION_STREAK = 2
 _DIVERSE_PROMOTION_MIN_EPISODES = 4
@@ -133,6 +135,22 @@ def frozen_contract(saved, live):
                 for key in ("nworld", "seed", "rollout_horizon"):
                     out["unified_worker"].pop(key, None)
                 return out
+            if case_task in FIXED_CASE_TASKS:
+                # Only commands and their case bank may change. In particular,
+                # equal widths do not make these policies interchangeable.
+                _validate_fixed_action_contract(out, case_task)
+                family = condition.get("goal_family")
+                for key in _FIXED_SAMPLING_SETTINGS:
+                    condition.pop(key, None)
+                env = out["environment"]
+                if family is not None and env.get("goal") == family:
+                    env.pop("goal")
+                for key in (*_FIXED_SAMPLING_SETTINGS, "family", "bank", "curriculum"):
+                    env.pop(key, None)
+                out["unified_worker"]["whole_body"] = condition
+                for key in ("nworld", "seed", "rollout_horizon"):
+                    out["unified_worker"].pop(key, None)
+                return out
             out["unified_worker"]["whole_body"] = condition
         for section, fields in (("model_abi", ("xml_sha256",)),
                                 ("environment", ("layout", "seed_sha256", "contact", "reach", "reset_bank")),
@@ -143,6 +161,33 @@ def frozen_contract(saved, live):
     if policy_abi(saved) != policy_abi(live):
         raise ValueError("Frozen unified evaluation requires matching body, limb or stance condition, and policy ABI")
     return saved
+
+
+def _validate_fixed_action_contract(contracts, task):
+    action = contracts.get("action", {})
+    width = _CASE_ACTION_WIDTHS[task]
+    if not isinstance(action.get("id"), str) or not action["id"] or action.get("size") != width or action.get("active") != width:
+        raise ValueError(f"Invalid {task} action policy ABI: requires an explicit {width}-action contract")
+
+
+def _fixed_case_cohort(report, lane_cases, stance, layout, *, evaluate):
+    # initial() assigns the admitted physics, not just labels, in seeded cyclic
+    # catalog order. Each evaluation profile then reuses that exact state.
+    rows = report.get("cases", [])
+    bank, family = stance["eval_bank"], stance["goal_family"]
+    ids = [_integer(row.get("case_id"), "case ID", 0) for row in rows]
+    if (not ids or len(set(ids)) != len(ids) or report.get("bank") != bank or report.get("layout") != layout
+            or any(row.get("family") != family or row.get("split") != bank for row in rows)):
+        raise ValueError("Invalid fixed-case curriculum report for the requested fixture, family and bank")
+    if not set(lane_cases) <= set(ids) or report.get("initial_lane_cases", lane_cases) != lane_cases:
+        raise ValueError("Fixed-case initial state disagrees with the reported case lanes")
+    if evaluate:
+        if len(lane_cases) < len(ids):
+            raise ValueError(f"Fixed-case evaluation needs --worlds >= {len(ids)} to cover the {bank} bank")
+        offset = ids.index(lane_cases[0])
+        if lane_cases != [ids[(offset + lane) % len(ids)] for lane in range(len(lane_cases))]:
+            raise ValueError("Fixed-case evaluation requires deterministic lane rotation through the case bank")
+    return ids, dict(report, initial_lane_cases=[int(case) for case in lane_cases])
 
 
 def initialization_contract(saved, live):
@@ -335,6 +380,8 @@ def run(c, output):
         raise ValueError(f"{c['task']} requires its explicit whole_body condition")
     validate_unified_layout(c.get("unified_layout", "compact_anchor"), operation, condition=c.get("whole_body"))
     checkpoint, pin, checkpoint_mode = _policy_source(c, operation)
+    if c.get("initial_std_groups") is not None and (not stance or checkpoint is not None):
+        raise ValueError("initial_std_groups requires a fresh whole-body policy without a checkpoint")
     bc_steps, bc_only = _stance_bc_options(c, operation, checkpoint, checkpoint_mode)
     profiles = _profiles(c) if operation == "evaluate" else []
     nworld = _integer(c.get("nworld", 6), "nworld", 1, 4096)
@@ -354,6 +401,17 @@ def run(c, output):
 
 def _stance_carrier(layout, variant, stance, nworld, seed):
     task = stance["task"]
+    if task == SUPPORT_TASK:
+        from boulder_v1.c_goal_tasks import build_fixture
+        from boulder_v1.c_support_env import CSupportEnv
+
+        cm, fixture = build_fixture(layout, "baseline")
+        if stance["goal_family"] == "hand_support":
+            from boulder_v1.c_hand_support_env import CHandSupportEnv
+
+            return cm, CHandSupportEnv(cm, nworld, fixture=fixture, eval_bank=stance["eval_bank"], seed=seed)
+        return cm, CSupportEnv(cm, nworld, fixture=fixture, family=stance["goal_family"],
+                               eval_bank=stance["eval_bank"], seed=seed)
     if task == GOAL_CONTROL_TASK:
         from boulder_v1.c_goal_env import CGoalEnv
         from boulder_v1.c_goal_tasks import build_fixture
@@ -367,6 +425,12 @@ def _stance_carrier(layout, variant, stance, nworld, seed):
 
     from boulder_v1.unified_contact import build_contact_model
     from boulder_v1.unified_layouts import make_unified_layout
+
+    if task == TRANSFER_TASK:
+        from boulder_v1.c_transfer_env import CTransferEnv
+
+        cm = build_contact_model(make_unified_layout(layout), variant, shoe="toe-v1")
+        return cm, CTransferEnv(cm, nworld, family=stance["goal_family"], eval_bank=stance["eval_bank"], seed=seed)
 
     settings = dict(stance)
     shoe = settings.pop("shoe", "stock")
@@ -431,6 +495,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     stance = c.get("whole_body")
     case_task = case_policy_task(stance or {})
     case_tracked = case_task is not None
+    fixed_cases = case_task in FIXED_CASE_TASKS
     diverse = case_task in DIVERSE_CASE_TASKS
     goal = case_task == GOAL_CONTROL_TASK
     progressive = diverse and stance["distribution"] == "progressive"
@@ -448,10 +513,12 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         cm, env = _stance_carrier(layout_name, variant, stance, nworld, seed)
         curriculum = {"whole_body": stance}
         condition = dict(whole_body=stance, seed=seed, nworld=nworld)
-        width = {ACTIVE_REFERENCE_TASK: 31, GOAL_CONTROL_TASK: 40}.get(case_task, g.WHOLE_BODY_ACTION_SIZE)
+        width = _CASE_ACTION_WIDTHS.get(case_task, g.WHOLE_BODY_ACTION_SIZE)
         expected_actions = width, width
         if env.contracts["environment"].get("task") != WHOLE_BODY_TASK:
             raise ValueError("Invalid whole-body stance task contract")
+        if fixed_cases:
+            _validate_fixed_action_contract(env.contracts, case_task)
     else:
         from boulder_v1.unified_learning_env import UnifiedLearningEnv
 
@@ -496,8 +563,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         saved_worker = saved["unified_worker"]
         if any(saved_worker.get(k) != identity[k] for k in ("nworld", "seed", "rollout_horizon")):
             raise ValueError("Exact resume requires the saved seed, world count and rollout horizon")
-        if goal and any(saved_worker.get(k) != identity[k] for k in ("layout", "whole_body")):
-            raise ValueError("Exact resume requires the saved C goal control condition and layout")
+        if (goal or fixed_cases) and any(saved_worker.get(k) != identity[k] for k in ("layout", "whole_body")):
+            label = "C goal control" if goal else f"C {case_task}"
+            raise ValueError(f"Exact resume requires the saved {label} condition and layout")
     if diverse:
         progress = _diverse_progress(stance)
         if saved_manifest is not None and checkpoint_mode == "resume":
@@ -556,12 +624,18 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         if case_tracked:
             case = state.episode_metrics[:, case_index]
             valid &= jp.all((case >= 0) & (case == jp.floor(case)))
+            if fixed_cases:
+                valid &= jp.all(jp.any(case[:, None] == fixed_case_ids, axis=1))
         return valid
 
     if (initial.obs.shape != (nworld, observation_size)
             or initial.episode_metrics.shape != (nworld, len(names))
             or initial.done.shape != (nworld,)):
         raise ValueError("Initial state does not match the batched carrier ABI")
+    if fixed_cases:
+        ids, fixed_report = _fixed_case_cohort(env.curriculum_report, np.asarray(initial.episode_metrics[:, case_index]).tolist(),
+                                              stance, layout_name, evaluate=operation == "evaluate")
+        fixed_case_ids = jp.asarray(ids)
     if not bool(finite_state(initial)) or bool(jp.any(initial.done | initial.operational_abort)):
         raise RuntimeError("Unified initial state is nonfinite, terminal, or operationally aborted")
     (output / "model.xml").write_bytes(cm.xml.encode("utf-8"))
@@ -576,7 +650,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         if getattr(env, "reset_bank_report", None) is not None:
             preparation["reset_bank"] = env.reset_bank_report
         if case_tracked:
-            preparation.update(curriculum_report=env.curriculum_report, **(progress or {}))
+            preparation.update(curriculum_report=fixed_report if fixed_cases else env.curriculum_report, **(progress or {}))
         if goal:
             preparation["curriculum_dynamics"] = dict(stage=stance["difficulty"] if stance["distribution"] != "fixed" else None,
                 stage_source="configured", resampling="carrier_on_reset", automatic_promotion=False, adaptive_weights=adaptive)
@@ -589,7 +663,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                                                   capture_touch_semantics=touch_semantics))
     log("physical_preparation", **preparation)
 
-    overrides = {key: c[key] for key in ("learning_rate", "initial_std", "entropy_coefficient", "gamma",
+    overrides = {key: c[key] for key in ("learning_rate", "initial_std", "initial_std_groups", "entropy_coefficient", "gamma",
                  "gae_lambda", "epochs", "minibatches") if c.get(key) is not None}
     initial_identity = dict(path=None, state_sha256=None, teacher_free=True)
     bc_lineage = []
@@ -646,9 +720,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         if operation == "evaluate":
             initial_identity.update(mode="seeded_initial_policy", seed=seed)
 
-    config_report = asdict(cfg)
-    if stance is not None:
-        config_report["action_size"] = env.action_size
+    config_report = cfg.to_manifest_config()
     if checkpoint is None:
         log("learner_initialized", seed=seed, config=config_report)
 
@@ -825,7 +897,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
 
         state = initial
         age = (jp.zeros(nworld, jp.int32), jp.zeros(nworld, jp.int32), jp.zeros_like(state.reward))
-        reset_levels = jp.full(nworld, progress["curriculum_level"] if diverse else stance["difficulty"],
+        reset_levels = jp.full(nworld, progress["curriculum_level"] if diverse else stance.get("difficulty", 0),
                                jp.int32) if case_tracked else ()
         for cycle in range(1, planned_updates + 1):
             if stopping():
@@ -1011,7 +1083,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                 intervals[active] += step_intervals
                 successes[active], failures[active], terminated[active] = success[active], failure[active], terminal[active]
                 episode_metrics[active] = physical[active]
-                if stance is not None and not goal and hasattr(env, "action_map"):
+                if stance is not None and not (goal or fixed_cases) and hasattr(env, "action_map"):
                     commands, tracking = jax.device_get((action @ env.action_map.T,
                         state.reference - state.dynamics.data.qpos[:, env.qadr]))
                     tracking_sum += float(np.abs(tracking[active]).mean(axis=1).sum())

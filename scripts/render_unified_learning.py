@@ -130,7 +130,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     data = mj.MjData(model)
     forces = slip = root = com = bands = foot_normal = toe_fraction = None
     ankle_torque = ankle_angle = toe_load = heel = None
-    goal = case = phase = heel_rise = reference_progress = None
+    goal = case = phase = heel_rise = reference_progress = destination_load = stable = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
@@ -145,6 +145,10 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             goal, case = trace.get("goal_world_m"), trace.get("case")
             phase, heel_rise = trace.get("phase"), trace.get("heel_rise_m")
             reference_progress = trace.get("reference_progress")
+            destination_load, stable = trace.get("destination_normal_N"), trace.get("stable_s")
+            if not all(x is not None and x.shape == (len(times),) and np.isfinite(x).all()
+                       for x in (destination_load, stable)):
+                destination_load = stable = None
             measured_load = trace.get("normal_load_N")
             if measured_load is not None and measured_load.shape == (len(times), 2):
                 foot_normal = measured_load[:, ::-1]  # Goal trace stores RF then LF.
@@ -303,6 +307,9 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                                        f"phase {int(phase[i])} / reference {reference_progress[i]:.0%}")
                         if goal is not None:
                             details += " | yellow: detached goal"
+                        if destination_load is not None:
+                            details = (f"Destination normal: {destination_load[i]:.1f} N | "
+                                       f"Current guarded dwell: {stable[i]:.3f} s | recorded physical state")
                         draw.text((10, 39), details, fill=ink)
                         if focus is not None:
                             travel = np.linalg.norm(focus_positions[i]-focus_positions[0])
