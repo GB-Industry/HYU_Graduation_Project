@@ -22,6 +22,19 @@ class FakeTrack:
         self.feedback_passes = True
         self.frozen_passes = True
 
+    def configure(self, cfg, contracts):
+        pass
+
+    def case_row(self, case_id, bank, stance, layout, release):
+        return dict(case_id=case_id, family=stance["goal_family"], split=bank,
+                    **({"layout": layout} if release else {}))
+
+    def lanes(self, cases, n, seed):
+        return (cases * n)[:n]
+
+    def checkpoint_extra(self):
+        return {}
+
     def __call__(self, argv, attempt, runner_root, _lock, _stopping):
         spec = q.read(attempt / "attempt.json")["spec"]
         self.calls.append((spec, argv))
@@ -60,8 +73,7 @@ class FakeTrack:
                 preparation["positive_action"][30] = 1.
 
         def case_row(case_id, bank):
-            return dict(case_id=case_id, family=stance["goal_family"], split=bank,
-                        **({"layout": layout} if release else {}))
+            return self.case_row(case_id, bank, stance, layout, release)
 
         counts = dict(training_interactions=0, optimizer_attempts=0, evaluation_interactions=0)
         result = dict(contracts=contracts, initial_checkpoint=identity, final_checkpoint=None, complete=True,
@@ -72,10 +84,11 @@ class FakeTrack:
             worker["rollout_horizon"] = horizon
             requested = int(arg("--transitions"))
             cfg.update(rollout_horizon=horizon, max_transitions=requested, checkpoint_every=int(arg("--checkpoint-every")))
+            self.configure(cfg, contracts)
             q.publish(run / "run.json", dict(config=cfg))
             catalog = [case_row(c, "train") for c in (1, 2)]
             q.publish(run / "environment.json", dict(contracts=contracts, preparation=dict(preparation,
-                curriculum_report=dict(cases=catalog, initial_lane_cases=([1, 2] * n)[:n], bank="train", layout=layout))))
+                curriculum_report=dict(cases=catalog, initial_lane_cases=self.lanes([1, 2], n, seed), bank="train", layout=layout))))
             start = source["committed_decisions"] if source else 0
             delta = requested if self.train.startswith("complete") else 2 * batch
             counts["training_interactions"] = delta + (batch if self.train != "complete" else 0)
@@ -90,7 +103,7 @@ class FakeTrack:
                 q.publish(cp / "manifest.json", dict(schema="boulder_gpu_learner_v1", dynamics_state_saved=False,
                           resume_semantics="fresh_admitted_episode_resets_not_bit_exact_rollout", contracts=contracts,
                           curriculum=dict(teacher_free=True, initialization=identity),
-                          external_cost_totals=counts, state_sha256=q.sha(cp / "state.npz")))
+                          external_cost_totals=counts, state_sha256=q.sha(cp / "state.npz"), **self.checkpoint_extra()))
                 if committed == start + batch or self.train not in ("partial_crash", "complete_no_result"):
                     q.publish(run / "latest.json", dict(checkpoint=str(cp), state_sha256=q.sha(cp / "state.npz")))
             result["final_checkpoint"] = str(cp)
@@ -111,16 +124,18 @@ class FakeTrack:
             seeds = [int(x) for x in argv[argv.index("--seeds") + 1:argv.index("--random-seed")]]
             sampled = [dict(label=f"{mode}-{s}", mode=mode, seed=s) for mode in ("gaussian", "random") for s in seeds]
         cfg.update(profiles=sampled, **({"initial_policy": True} if source is None else {}))
+        self.configure(cfg, contracts)
         q.publish(run / "run.json", dict(config=cfg))
         profiles = sampled if kind == "feedback" else [dict(label="mean", mode="mean"), *sampled]
         if self.bad_eval == "seed" and kind == "frozen":
             worker["seed"] += 1
-        case_ids = [11, 12]
+        bank = stance["eval_bank"]
+        case_ids = [1, 2] if bank == "train" else [11, 12]
         if self.bad_eval == "case-order" and kind == "frozen":
             case_ids.reverse()
-        lanes = (case_ids * n)[:n]
-        cases = [case_row(c, "development") for c in sorted(case_ids)]
-        curriculum = dict(cases=cases, initial_lane_cases=lanes, bank="development", layout=layout)
+        lanes = self.lanes(case_ids, n, seed)
+        cases = [case_row(c, bank) for c in sorted(case_ids)]
+        curriculum = dict(cases=cases, initial_lane_cases=lanes, bank=bank, layout=layout)
         q.publish(run / "environment.json", dict(contracts=contracts,
                   preparation=dict(preparation, curriculum_report=curriculum)))
         evaluations = []

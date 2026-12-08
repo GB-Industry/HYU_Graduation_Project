@@ -53,7 +53,8 @@ class CLandingEnv:
         if _release_fixture is None:
             self.seed = prepare_c_landing(cm, for_detached_motion=_detached_motion)
         else:
-            if _release_fixture.cm is not cm or cm.layout.name != "c_release_high_step" or cm.shoe != "toe-v1":
+            if (_release_fixture.cm is not cm or cm.layout.name not in ("c_release_high_step", "c_connected_high_step")
+                    or cm.shoe != "toe-v1"):
                 raise ValueError("Invalid release fixture")
             self.seed = _release_fixture.seed
         self.cm, self.n = cm, nworld

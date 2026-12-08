@@ -145,9 +145,9 @@ def request_worker_stop(run_root):
     return False
 
 
-def run_cli(argv, attempt, run_root, lock_fd, stopping):
+def run_cli(argv, attempt, run_root, lock_fd, stopping, *, env=None):
     with (attempt / "cli.stdout.log").open("xb") as out, (attempt / "cli.stderr.log").open("xb") as err:
-        proc = subprocess.Popen(argv, cwd=REPO, stdout=out, stderr=err, start_new_session=True,
+        proc = subprocess.Popen(argv, cwd=REPO, env=env, stdout=out, stderr=err, start_new_session=True,
                                 pass_fds=(lock_fd,))
         sent = False
         while proc.poll() is None:
@@ -181,6 +181,7 @@ class Queue:
         self.stopping, self.execute = stopping, execute
         self.batch = args.worlds * args.horizon
         self.release = args.release
+        self.distribution = "fixed"
         self.preset, self.layout = (RELEASE_PRESET, RELEASE_LAYOUT) if self.release else (PRESET, LAYOUT)
         self.settings = dict(schema=1, preset=self.preset, layout=self.layout, families=args.families,
                              seed=args.seed, sample_seeds=args.sample_seeds, worlds=args.worlds,
@@ -232,13 +233,17 @@ class Queue:
     def spec(self, family, kind, pin=None, remaining=None):
         return dict(family=family, kind=kind, source=pin, remaining_decisions=remaining)
 
+    @staticmethod
+    def bank(spec, train):
+        return "train" if train else "development"
+
     def command(self, spec, cli_root, runtime):
         a = self.args
         kind, pin = spec["kind"], spec["source"]
         train = kind == "train"
         argv = [sys.executable, "-B", str(REPO / "scripts/train_track_a.py"), "start" if train else "eval",
                 "--run-root", str(cli_root), "--stance-goal-family", spec["family"], "--unified-layout", self.layout,
-                "--stance-distribution", "fixed", "--stance-eval-bank", "train" if train else "development",
+                 "--stance-distribution", self.distribution, "--stance-eval-bank", self.bank(spec, train),
                 "--worlds", str(a.worlds if train else a.dev_worlds), "--runtime-s", str(runtime)]
         if train or pin is None:
             argv += ["--preset", self.preset, "--seed", str(a.seed)]
@@ -319,10 +324,14 @@ class Queue:
             return run
 
     def condition(self, stance, spec, train):
-        require(stance.get("goal_family") == spec["family"] and stance.get("distribution") == "fixed"
+        require(stance.get("goal_family") == spec["family"] and stance.get("distribution") == self.distribution
                 and (not self.release or stance.get("task") == "release")
-                and stance.get("eval_bank") == ("train" if train else "development"),
+                and stance.get("eval_bank") == self.bank(spec, train),
                 f"Worker stance condition mismatch for {spec['family']}")
+
+    def case_condition(self, case, spec, bank):
+        return (case["family"] == spec["family"] and case["split"] == bank
+                and (not self.release or case.get("layout") == self.layout))
 
     def worker_contract(self, contracts, spec, train):
         worker = contracts["unified_worker"]
@@ -346,11 +355,10 @@ class Queue:
         report = preparation["curriculum_report"]
         cases, lanes = report["cases"], report["initial_lane_cases"]
         case_ids = [integer(c["case_id"], "reset case ID") for c in cases]
-        bank = "train" if train else "development"
+        bank = self.bank(spec, train)
         require(report["bank"] == bank and report["layout"] == self.layout
                 and len(set(case_ids)) == len(case_ids) and bool(case_ids)
-                and all(c["family"] == spec["family"] and c["split"] == bank
-                        and (not self.release or c.get("layout") == self.layout) for c in cases)
+                and all(self.case_condition(c, spec, bank) for c in cases)
                 and len(lanes) == (self.args.worlds if train else self.args.dev_worlds)
                 and all(type(c) is int for c in lanes) and set(lanes) <= set(case_ids)
                 and (train or set(lanes) == set(case_ids)), f"Wrong {bank} reset cases or incomplete case coverage")

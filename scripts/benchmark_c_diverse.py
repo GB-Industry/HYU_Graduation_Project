@@ -24,7 +24,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENVIRONMENTS = ("nominal", "diverse")
-ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer", "release")
+ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer", "release", "connected")
 SHOES = ("toe-v1", "stock")
 SCHEMA = "c_diverse_benchmark_v1"
 RESULT_PREFIX = "C_DIVERSE_BENCHMARK_RESULT "
@@ -181,6 +181,9 @@ def _worker(case):
     elif environment == "release":
         from boulder_v1.c_release_env import CReleaseEnv
         from boulder_v1.c_release_fixture import build_c_release_fixture
+    elif environment == "connected":
+        from boulder_v1.c_connected_env import CConnectedEnv
+        from boulder_v1.c_connected_fixture import build_connected_fixture
     else:
         from boulder_v1.unified_body import Variant
         from boulder_v1.unified_contact import build_contact_model
@@ -207,6 +210,10 @@ def _worker(case):
         fixture = build_c_release_fixture()
         cm = fixture.cm
         env = CReleaseEnv(fixture,nworld,seed=case["seed"])
+    elif environment == "connected":
+        fixture=build_connected_fixture()
+        cm=fixture.cm
+        env=CConnectedEnv(fixture,nworld,seed=case["seed"])
     else:
         cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe=case["shoe"])
         env = Environment(cm, nworld, **({"seed": case["seed"]} if environment in ("active_reference", "transfer") else {}))
