@@ -24,7 +24,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENVIRONMENTS = ("nominal", "diverse")
-ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer")
+ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer", "release")
 SHOES = ("toe-v1", "stock")
 SCHEMA = "c_diverse_benchmark_v1"
 RESULT_PREFIX = "C_DIVERSE_BENCHMARK_RESULT "
@@ -178,6 +178,9 @@ def _worker(case):
     if environment == "goal":
         from boulder_v1.c_goal_env import CGoalEnv
         from boulder_v1.c_goal_tasks import build_fixture
+    elif environment == "release":
+        from boulder_v1.c_release_env import CReleaseEnv
+        from boulder_v1.c_release_fixture import build_c_release_fixture
     else:
         from boulder_v1.unified_body import Variant
         from boulder_v1.unified_contact import build_contact_model
@@ -200,6 +203,10 @@ def _worker(case):
     if environment == "goal":
         cm, fixture = build_fixture("compact_anchor", "baseline")
         env = CGoalEnv(cm, nworld, fixture=fixture, seed=case["seed"], distribution="mixed", difficulty=2)
+    elif environment == "release":
+        fixture = build_c_release_fixture()
+        cm = fixture.cm
+        env = CReleaseEnv(fixture,nworld,seed=case["seed"])
     else:
         cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe=case["shoe"])
         env = Environment(cm, nworld, **({"seed": case["seed"]} if environment in ("active_reference", "transfer") else {}))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the bounded C transfer development queue via the foreground Track A CLI."""
+"""Run the bounded C transfer or opt-in release queue via the foreground Track A CLI."""
 
 import argparse
 from collections import Counter
@@ -23,6 +23,9 @@ REPO = Path(__file__).resolve().parents[1]
 PRESET = "unified_c_transfer_v1"
 BUDGETS = {"100k": 100_000, "500k": 500_000, "1M": 1_000_000, "5M": 5_000_000}
 LAYOUT = "asymmetric_high_step"
+RELEASE_PRESET = "unified_c_release_v1"
+RELEASE_LAYOUT = "c_release_high_step"
+RELEASE_FAMILY = "release_ready"
 TIERS = tuple(BUDGETS)
 
 
@@ -101,15 +104,19 @@ def lock(path):
 
 
 def same_cases(left, right):
-    """Exact case recipe, with a 5 um tolerance for separately solved Warp gaps."""
+    """Exact case recipe with bounded tolerances for measured Warp telemetry."""
     if len(left) != len(right):
         return False
     for a, b in zip(left, right, strict=True):
         pa, pb = (dict(x) for x in (a, b))
+        la, lb = (p.pop("measured_start_load_n", None) for p in (pa, pb))
         ga, gb = (p.pop("actual_gap_m", None) for p in (pa, pb))
         if pa != pb or (ga is None) != (gb is None):
             return False
         if ga is not None and not (math.isfinite(ga) and math.isfinite(gb) and abs(ga-gb) <= .000005):
+            return False
+        if (la is None) != (lb is None) or (la is not None and not
+                (math.isfinite(la) and math.isfinite(lb) and abs(la-lb) <= .05)):
             return False
     return True
 
@@ -173,10 +180,38 @@ class Queue:
         self.args, self.root, self.lock_fd = args, args.queue_root, lock_fd
         self.stopping, self.execute = stopping, execute
         self.batch = args.worlds * args.horizon
-        self.settings = dict(schema=1, preset=PRESET, layout=LAYOUT, families=args.families,
+        self.release = args.release
+        self.preset, self.layout = (RELEASE_PRESET, RELEASE_LAYOUT) if self.release else (PRESET, LAYOUT)
+        self.settings = dict(schema=1, preset=self.preset, layout=self.layout, families=args.families,
                              seed=args.seed, sample_seeds=args.sample_seeds, worlds=args.worlds,
                              horizon=args.horizon, dev_worlds=args.dev_worlds,
                              checkpoint_every=args.checkpoint_every)
+        self.evidence = getattr(args, "release_evidence", None)
+        if self.evidence:
+            native, warp = (read(path) for path in self.evidence)
+            self.credibility = self.validate_release_evidence(native, warp)
+            self.settings["release_evidence"] = [{"path": str(path), "sha256": sha(path)} for path in self.evidence]
+
+    @staticmethod
+    def validate_release_evidence(native, warp):
+        eq = native["equilibrium"]["loaded_without_3"]
+        residual = eq["free_root_residual"]
+        report, rows = warp["admission"], warp["episodes"]
+        ids = {r["case_id"] for r in report["cases"] if r["admitted"] is True}
+        require(eq["status"] == "feasible" and len(residual) == 6 and all(abs(x) <= 1e-6 for x in residual)
+                and len(eq["torque_targets_Nm"]) == 27 and native["departure_observed"] is True,
+                "Missing conservative equilibrium and Native departure evidence")
+        require(warp["connected"] is False and warp["optimizer_updates"] == 0 and len(rows) == 2
+                and report["bank"] == "train" and report["family"] == "release_loaded"
+                and report["layout"] == RELEASE_LAYOUT and report["model_sha256"] == native["model_sha256"]
+                and ids == {r["case"] for r in rows}, "Wrong Warp loaded-source evidence cohort")
+        for row in rows:
+            p = row["metrics"]
+            require(p["initial_source_n"] >= .8*p["full_reference_n"] > 0.
+                    and 0. <= p["minimum_clean_source_n"] < .5*p["initial_source_n"]
+                    and p["reward_unload"] > .15, "Insufficient measured loaded-source progress")
+        return {"model_sha256": native["model_sha256"], "case_ids": sorted(ids),
+                "kind": "static_equilibrium_and_observed_partial_progress_not_controller_qualification"}
 
     def event(self, event, **data):
         row = dict(event=event, utc=time.time(), **data)
@@ -202,11 +237,11 @@ class Queue:
         kind, pin = spec["kind"], spec["source"]
         train = kind == "train"
         argv = [sys.executable, "-B", str(REPO / "scripts/train_track_a.py"), "start" if train else "eval",
-                "--run-root", str(cli_root), "--stance-goal-family", spec["family"], "--unified-layout", LAYOUT,
+                "--run-root", str(cli_root), "--stance-goal-family", spec["family"], "--unified-layout", self.layout,
                 "--stance-distribution", "fixed", "--stance-eval-bank", "train" if train else "development",
                 "--worlds", str(a.worlds if train else a.dev_worlds), "--runtime-s", str(runtime)]
         if train or pin is None:
-            argv += ["--preset", PRESET, "--seed", str(a.seed)]
+            argv += ["--preset", self.preset, "--seed", str(a.seed)]
         if train:
             argv += ["--horizon", str(a.horizon), "--transitions", str(spec["remaining_decisions"]),
                      "--checkpoint-every", str(a.checkpoint_every)]
@@ -262,7 +297,7 @@ class Queue:
             train = spec["kind"] == "train"
             self.condition(cfg.get("whole_body", {}), spec, train)
             require(cfg.get("operation") == ("train" if train else "evaluate")
-                    and cfg.get("unified_layout") == LAYOUT
+                    and cfg.get("unified_layout") == self.layout
                     and cfg.get("seed") == self.args.seed
                     and cfg.get("nworld") == (self.args.worlds if train else self.args.dev_worlds),
                     f"Runner configuration mismatch: {run}")
@@ -283,32 +318,39 @@ class Queue:
                         f"Runner evaluation profile mismatch: {run}")
             return run
 
-    @staticmethod
-    def condition(stance, spec, train):
+    def condition(self, stance, spec, train):
         require(stance.get("goal_family") == spec["family"] and stance.get("distribution") == "fixed"
+                and (not self.release or stance.get("task") == "release")
                 and stance.get("eval_bank") == ("train" if train else "development"),
                 f"Worker stance condition mismatch for {spec['family']}")
 
     def worker_contract(self, contracts, spec, train):
         worker = contracts["unified_worker"]
         self.condition(worker["whole_body"], spec, train)
-        require(worker.get("layout") == LAYOUT and worker.get("seed") == self.args.seed
+        require(worker.get("layout") == self.layout and worker.get("seed") == self.args.seed
                 and worker.get("nworld") == (self.args.worlds if train else self.args.dev_worlds)
                 and (not train or worker.get("rollout_horizon") == self.args.horizon),
                 "Worker contract has a different layout, reset seed or batch")
+        if self.release:
+            action = contracts.get("action", {})
+            require(action.get("size") == action.get("active") == 31 and bool(action.get("id")),
+                    "Worker does not have a 31-action release contract")
 
     def reset_cohort(self, run, spec, train):
         environment = read(run / "environment.json")
         contracts, preparation = environment["contracts"], environment["preparation"]
         self.worker_contract(contracts, spec, train)
         require(preparation["initial_state_admitted"] is True, "Worker did not admit the initial state")
+        if self.release and spec["kind"] == "feedback":
+            require(preparation.get("positive_action") == [0.] * 31, "Release feedback must use the all-zero action")
         report = preparation["curriculum_report"]
         cases, lanes = report["cases"], report["initial_lane_cases"]
         case_ids = [integer(c["case_id"], "reset case ID") for c in cases]
         bank = "train" if train else "development"
-        require(report["bank"] == bank and report["layout"] == LAYOUT
+        require(report["bank"] == bank and report["layout"] == self.layout
                 and len(set(case_ids)) == len(case_ids) and bool(case_ids)
-                and all(c["family"] == spec["family"] and c["split"] == bank for c in cases)
+                and all(c["family"] == spec["family"] and c["split"] == bank
+                        and (not self.release or c.get("layout") == self.layout) for c in cases)
                 and len(lanes) == (self.args.worlds if train else self.args.dev_worlds)
                 and all(type(c) is int for c in lanes) and set(lanes) <= set(case_ids)
                 and (train or set(lanes) == set(case_ids)), f"Wrong {bank} reset cases or incomplete case coverage")
@@ -539,8 +581,13 @@ class Queue:
         feedback, cohort = self.eval_stage(base / "feedback", self.spec(family, "feedback"), launch=launch)
         if feedback is None:
             return False
-        require(all(row["success"] > 0 for row in feedback["scores"]["positive"]["by_case"].values()),
-                f"{family}: feedback did not pass every development case; training blocked")
+        feedback_pass = all(row["success"] > 0 for row in feedback["scores"]["positive"]["by_case"].values())
+        if family == "release_loaded" and self.evidence:
+            require(cohort["contracts"]["unified_worker"]["model_sha256"] == self.credibility["model_sha256"],
+                    "Loaded pilot model differs from its physical evidence")
+            self.event("credible_pilot_admission", family=family, feedback_pass=feedback_pass, **self.credibility)
+        else:
+            require(feedback_pass, f"{family}: feedback did not pass every development case; training blocked")
         initial, _ = self.eval_stage(base / "initial", self.spec(family, "initial"), cohort, launch=launch)
         if initial is None:
             return False
@@ -553,7 +600,7 @@ class Queue:
             stage = base / tier
             require(current or (stage / "completed.json").is_file(), f"{family}: finish {tier} before promoting")
             mkdir(stage)
-            requested = BUDGETS[tier]
+            requested = 32768 if family == "release_loaded" and self.evidence else BUDGETS[tier]
             target = requested // self.batch * self.batch
             start = pin["committed_decisions"] if pin else 0
             plan = dict(requested_decisions=requested, rounded_target_decisions=target, start_decisions=start,
@@ -585,6 +632,10 @@ class Queue:
         return True
 
     def run(self):
+        if self.release:
+            require(self.args.budget == TIERS[0] and (self.args.families == [RELEASE_FAMILY]
+                    or (self.evidence and self.args.families == ["release_loaded"])),
+                    "Release queue only allows configured bounded release pilots")
         seal(self.root / "queue-manifest.json", self.settings)
         for family in self.args.families:
             if self.stopping() or not self.family(family):
@@ -602,6 +653,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--queue-root", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--budget", choices=TIERS, default="100k", help="Cumulative target; larger tiers require prior results")
+    parser.add_argument("--release", action="store_true", help="Use a separate root for the release_ready pilot (100k only)")
+    parser.add_argument("--release-evidence", nargs=2, type=lambda p: Path(p).resolve(), metavar=("NATIVE", "WARP"),
+                        help="Opt in to a separate capped 32768-decision loaded release pilot with pinned evidence")
     parser.add_argument("--include-land-approach", action="store_true", help="Opt in to a separate feedback-gated landing pilot")
     parser.add_argument("--readiness-only", action="store_true", help="Run only feedback and seeded development baselines; never train")
     parser.add_argument("--seed", type=int, default=42, help="Training, initial-policy and matched reset seed")
@@ -614,7 +668,12 @@ def parse_args(argv=None):
     a = parser.parse_args(argv)
     if a.readiness_only and a.budget != TIERS[0]:
         parser.error("--readiness-only does not select a training tier")
-    a.families = ["land_near"] + (["land_approach"] if a.include_land_approach else [])
+    if a.release and (a.budget != TIERS[0] or a.include_land_approach):
+        parser.error("--release allows only the 100k tier and cannot be combined with --include-land-approach")
+    if a.release_evidence and (not a.release or a.worlds*a.horizon > 32768):
+        parser.error("--release-evidence requires --release and a batch no larger than the loaded pilot")
+    a.families = (["release_loaded" if a.release_evidence else RELEASE_FAMILY] if a.release else
+                  ["land_near"] + (["land_approach"] if a.include_land_approach else []))
     if not (1 <= a.worlds <= 4096 and 1 <= a.dev_worlds <= 4096 and a.horizon > 0
             and 0 < a.worlds * a.horizon <= BUDGETS["100k"] and a.checkpoint_every > 0
             and math.isfinite(a.runtime_s) and a.runtime_s > 0
@@ -645,7 +704,7 @@ def main(argv=None):
             except (QueueError, ValueError, OSError, KeyError, TypeError) as exc:
                 queue.event("error", message=str(exc))
                 return 1
-    except (QueueError, OSError) as exc:
+    except (QueueError, ValueError, OSError, KeyError, TypeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     finally:

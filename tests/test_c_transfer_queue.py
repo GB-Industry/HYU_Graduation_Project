@@ -36,11 +36,14 @@ class FakeTrack:
         (attempt / "cli.stdout.log").write_text("unrelated CLI output; not authoritative\n")
         (attempt / "cli.stderr.log").touch()
         n = int(arg("--worlds"))
-        stance = dict(task="transfer", goal_family=arg("--stance-goal-family"), distribution=arg("--stance-distribution"),
+        layout = arg("--unified-layout")
+        release = layout == q.RELEASE_LAYOUT
+        stance = dict(task="release" if release else "transfer", goal_family=arg("--stance-goal-family"),
+                      distribution=arg("--stance-distribution"),
                       eval_bank=arg("--stance-eval-bank"))
         seed = (int(arg("--seed")) if "--seed" in argv else
                 q.read(Path(source["path"]) / "manifest.json")["contracts"]["unified_worker"]["seed"])
-        worker = dict(whole_body=stance, layout=arg("--unified-layout"), nworld=n, seed=seed)
+        worker = dict(whole_body=stance, layout=layout, nworld=n, seed=seed)
         cfg = dict(operation="train" if training else "evaluate", seed=seed, nworld=n, whole_body=stance,
                    unified_layout=worker["layout"])
         identity = dict(q.pin_source(source), teacher_free=True)
@@ -49,6 +52,17 @@ class FakeTrack:
         elif not training:
             identity.update(mode="seeded_initial_policy", seed=seed)
         contracts = dict(unified_worker=worker, environment=dict(seed_sha256="1" * 64))
+        preparation = dict(initial_state_admitted=True)
+        if release:
+            contracts["action"] = dict(id="release-v1", size=31, active=31)
+            preparation["positive_action"] = [0.] * 31
+            if self.bad_eval == "nonzero-feedback":
+                preparation["positive_action"][30] = 1.
+
+        def case_row(case_id, bank):
+            return dict(case_id=case_id, family=stance["goal_family"], split=bank,
+                        **({"layout": layout} if release else {}))
+
         counts = dict(training_interactions=0, optimizer_attempts=0, evaluation_interactions=0)
         result = dict(contracts=contracts, initial_checkpoint=identity, final_checkpoint=None, complete=True,
                       status="completed", teacher_free=True, counts=counts)
@@ -59,9 +73,9 @@ class FakeTrack:
             requested = int(arg("--transitions"))
             cfg.update(rollout_horizon=horizon, max_transitions=requested, checkpoint_every=int(arg("--checkpoint-every")))
             q.publish(run / "run.json", dict(config=cfg))
-            catalog = [dict(case_id=c, family=stance["goal_family"], split="train") for c in (1, 2)]
-            q.publish(run / "environment.json", dict(contracts=contracts, preparation=dict(initial_state_admitted=True,
-                curriculum_report=dict(cases=catalog, initial_lane_cases=([1, 2] * n)[:n], bank="train", layout=q.LAYOUT))))
+            catalog = [case_row(c, "train") for c in (1, 2)]
+            q.publish(run / "environment.json", dict(contracts=contracts, preparation=dict(preparation,
+                curriculum_report=dict(cases=catalog, initial_lane_cases=([1, 2] * n)[:n], bank="train", layout=layout))))
             start = source["committed_decisions"] if source else 0
             delta = requested if self.train.startswith("complete") else 2 * batch
             counts["training_interactions"] = delta + (batch if self.train != "complete" else 0)
@@ -105,10 +119,10 @@ class FakeTrack:
         if self.bad_eval == "case-order" and kind == "frozen":
             case_ids.reverse()
         lanes = (case_ids * n)[:n]
-        cases = [dict(case_id=c, family=stance["goal_family"], split="development") for c in sorted(case_ids)]
-        curriculum = dict(cases=cases, initial_lane_cases=lanes, bank="development", layout=q.LAYOUT)
-        q.publish(run / "environment.json", dict(contracts=contracts, preparation=dict(
-            initial_state_admitted=True, curriculum_report=curriculum)))
+        cases = [case_row(c, "development") for c in sorted(case_ids)]
+        curriculum = dict(cases=cases, initial_lane_cases=lanes, bank="development", layout=layout)
+        q.publish(run / "environment.json", dict(contracts=contracts,
+                  preparation=dict(preparation, curriculum_report=curriculum)))
         evaluations = []
         for profile in profiles:
             passed = (kind == "feedback" and self.feedback_passes) or (
@@ -163,6 +177,46 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(self.kinds(), ["feedback", "initial"])
         self.assertEqual(self.invoke("--readiness-only"), 0)
         self.assertEqual(self.kinds(), ["feedback", "initial"])
+
+    def test_release_is_opt_in_and_uses_only_its_own_queue_root(self):
+        self.assertEqual(self.invoke("--release", "--readiness-only"), 0)
+        self.assertEqual(self.kinds(), ["feedback", "initial"])
+        settings = q.read(self.root / "queue-manifest.json")
+        self.assertEqual((settings["preset"], settings["layout"], settings["families"]),
+                         ("unified_c_release_v1", "c_release_high_step", ["release_ready"]))
+        with self.assertRaisesRegex(q.QueueError, "Pinned record changed"):
+            self.invoke()
+        self.assertEqual(self.invoke("--release"), 0)
+        self.assertEqual(self.kinds(), ["feedback", "initial", "train", "frozen"])
+        for spec, argv in self.fake.calls:
+            self.assertEqual(spec["family"], "release_ready")
+            self.assertEqual(argv[argv.index("--unified-layout") + 1], "c_release_high_step")
+            bank = argv[argv.index("--stance-eval-bank") + 1]
+            self.assertEqual(bank, "train" if spec["kind"] == "train" else "development")
+        train, argv = self.fake.calls[-2]
+        self.assertEqual(train["remaining_decisions"], 98_304)
+        self.assertEqual(argv[argv.index("--preset") + 1], "unified_c_release_v1")
+        self.assertNotIn("--initialize-from", argv)
+        budget = q.read(self.root / "release_ready" / "100k" / "budget.json")
+        self.assertEqual(self.fake.calls[-1][0]["source"], budget["checkpoint"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            for flags in (("--budget", "500k"), ("--include-land-approach",)):
+                with self.subTest(flags=flags), self.assertRaises(SystemExit):
+                    self.invoke("--release", *flags)
+        self.assertEqual(len(self.fake.calls), 4)
+
+    def test_release_all_zero_feedback_and_success_are_required(self):
+        root = self.root
+        for mode, error in (("nonzero-feedback", "all-zero action"), (None, "training blocked")):
+            with self.subTest(mode=mode):
+                self.root = root / str(mode)
+                self.root.mkdir()
+                self.fake = FakeTrack()
+                self.fake.bad_eval = mode
+                self.fake.feedback_passes = mode is not None
+                with self.assertRaisesRegex(q.QueueError, error):
+                    self.invoke("--release")
+                self.assertEqual(self.kinds(), ["feedback"])
 
     def test_queue_rounds_and_never_reruns_completed_stages(self):
         self.assertEqual(self.invoke(), 0)

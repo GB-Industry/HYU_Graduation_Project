@@ -131,6 +131,7 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
     forces = slip = root = com = bands = foot_normal = toe_fraction = None
     ankle_torque = ankle_angle = toe_load = heel = None
     goal = case = phase = heel_rise = reference_progress = destination_load = stable = None
+    source_load = source_gap = None
     if video:
         # Telemetry is optional in older traces. Never infer force by stepping
         # or re-solving saved poses with missing velocities or controls.
@@ -146,6 +147,9 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
             phase, heel_rise = trace.get("phase"), trace.get("heel_rise_m")
             reference_progress = trace.get("reference_progress")
             destination_load, stable = trace.get("destination_normal_N"), trace.get("stable_s")
+            source_load, source_gap = trace.get("source_load_n"), trace.get("source_gap_m")
+            if not all(x is not None and x.shape == (len(times),) and np.isfinite(x).all() for x in (source_load, source_gap)):
+                source_load = source_gap = None
             if not all(x is not None and x.shape == (len(times),) and np.isfinite(x).all()
                        for x in (destination_load, stable)):
                 destination_load = stable = None
@@ -307,7 +311,10 @@ def render_run(source: str | Path, output: str | Path, *, video=False, speed=1.,
                                        f"phase {int(phase[i])} / reference {reference_progress[i]:.0%}")
                         if goal is not None:
                             details += " | yellow: detached goal"
-                        if destination_load is not None:
+                        if destination_load is not None and source_load is not None:
+                            details = (f"Source {source_load[i]:.1f} N | conservative gap {1000*source_gap[i]:+.2f} mm | "
+                                       f"Destination {destination_load[i]:.1f} N | guarded dwell {stable[i]:.3f} s")
+                        elif destination_load is not None:
                             details = (f"Destination normal: {destination_load[i]:.1f} N | "
                                        f"Current guarded dwell: {stable[i]:.3f} s | recorded physical state")
                         draw.text((10, 39), details, fill=ink)

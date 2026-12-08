@@ -46,11 +46,16 @@ class CLandingEnv:
     _calm = WholeBodyEnv._calm
 
     def __init__(self, cm, nworld, *, task="landing", side="right", controller="residual", schedule="standard",
-                 exploration="independent", reset_bank="nominal", _detached_motion=False):
+                 exploration="independent", reset_bank="nominal", _detached_motion=False, _release_fixture=None):
         if (task, side, controller, schedule, exploration, reset_bank) != (
                 "landing", "right", "residual", "standard", "independent", "nominal"):
             raise ValueError("Landing v1 requires nominal right-foot reset and standard independent residual control")
-        self.seed = prepare_c_landing(cm, for_detached_motion=_detached_motion)
+        if _release_fixture is None:
+            self.seed = prepare_c_landing(cm, for_detached_motion=_detached_motion)
+        else:
+            if _release_fixture.cm is not cm or cm.layout.name != "c_release_high_step" or cm.shoe != "toe-v1":
+                raise ValueError("Invalid release fixture")
+            self.seed = _release_fixture.seed
         self.cm, self.n = cm, nworld
         self.owner = WarpContactEnv(cm, nworld)
         self.dt = self.owner.dt

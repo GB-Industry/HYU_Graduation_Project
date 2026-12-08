@@ -376,6 +376,23 @@ class WarpContactEnv:
                 present = jp.arange(len(w)) < p.nacon.reshape(-1)[0]
                 moving = (geoms[..., None] == self.free_limb_geoms).any(axis=(1, 2))
                 landing = jp.concatenate((landing, reduce_max((present & moving).astype(jp.float32))[:, None]), axis=1)
+        if getattr(self, "release_pairs", None) is not None:
+            limb, holds = self.release_pairs
+            leg = (p.contact__geom[..., None] == self.free_limb_geoms).any(axis=(1, 2))
+            present = jp.arange(len(w)) < p.nacon.reshape(-1)[0]
+            recognized = matched[:, limb, holds]
+            rows = pair[:, limb, holds] & (fn[:, None] > 0.)
+            reduce = lambda x: jp.zeros((self.nworld, x.shape[1])).at[w].max(x)
+            slip_rf = jp.where(rows, slip[:, limb, None], 0.)
+            bad_rf = rows & (~foot[:, limb-2, holds] | ~touch[:, None] | (slip_rf > MAX_SLIP_SPEED))
+            gap = self.gap(d, jp.broadcast_to(holds, (self.nworld, 2)), jp.array([limb, limb]))
+            center = d.geom_xpos[:, self.eff[limb]]-self.sizes[self.eff[limb],2]*d.geom_xmat[:,self.eff[limb],:,2]
+            vc = self._velocity(d,qvel,self.world[:,0],self.body[self.eff[limb]],0,center,center)
+            landing = jp.concatenate((jp.zeros((self.nworld,2)).at[w].add(jp.where(rows,fn[:,None],0.)),
+                gap, reduce(bad_rf.astype(jp.float32)), reduce(slip_rf),
+                reduce((present & leg & ~recognized.any(1))[:,None].astype(jp.float32)),
+                reduce(jp.where(rows, -jp.sum(velocity[:,limb]*normal[:,limb],1)[:,None],0.)),
+                jp.linalg.norm(vc,axis=1)[:,None]),axis=1)
         return Epoch(contacts, collision, support, hold, eq_force, net, pull, grip_valid, bad,
                      jp.zeros(self.nworld, jp.int32).at[w].max(loaded_other.astype(jp.int32)) != 0, manifold_count, landing)
 
