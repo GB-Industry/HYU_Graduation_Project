@@ -10,3 +10,12 @@ wandb/
 *.pth
 *.ckpt
 MUJOCO_LOG.TXT
+.venv-*/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+*.bundle
+*.tar.gz
+warp-cache/
+jax-cache/
+cuda-cache/

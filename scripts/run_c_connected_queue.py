@@ -41,15 +41,27 @@ BANKS = e.BANKS
 RELEASE_FILES = ("src/boulder_v1/c_release_env.py", "src/boulder_v1/c_release_fixture.py")
 
 
-def release_archive():
+def _relocate_archive_path(raw_path, archive_root):
+    path = Path(raw_path)
+    if path.is_relative_to(archive_root):
+        return path
+    parts = path.parts
+    for idx, part in enumerate(parts[:-1]):
+        if part == "outputs" and parts[idx + 1].startswith("c-release-"):
+            return archive_root.joinpath(*parts[idx:])
+    q.require(False, f"Cannot relocate archived release path outside outputs/c-release-*: {raw_path}")
+
+
+def release_archive(archive_root=None):
     """Read the immutable anchor; never open its queue/Runner locks or call recovery there."""
-    root = ARCHIVE.resolve() / ARCHIVE_QUEUE
+    base = (ARCHIVE if archive_root is None else Path(archive_root)).resolve()
+    root = base / ARCHIVE_QUEUE
     docs = {name: e.pinned_json(root / name, root, checksum)[0] for name, checksum in ARCHIVE_DIGESTS.items()}
     settings = docs[Path("queue-manifest.json")]
     done = docs[ARCHIVE_STAGE / "completed.json"]
     commits = docs[ARCHIVE_STAGE / "train/000001/commits.json"]
     pin = done["budget"]["checkpoint"]
-    cp = Path(pin["path"])
+    cp = _relocate_archive_path(pin["path"], base)
     q.require(commits["checkpoints"] == [pin] and pin["committed_decisions"] == TARGETS["replicate"],
               "Archive does not contain the capped endpoint")
     manifest, _ = e.pinned_json(cp / "manifest.json", root, pin["manifest_sha256"])
@@ -60,12 +72,12 @@ def release_archive():
     environments = {"train": e.pinned_json(cp.parent / "environment.json", root, commits["environment_sha256"])[0]}
     for kind in ("feedback", "initial", "frozen"):
         recorded = done[kind]
-        folder = Path(recorded["run"])
+        folder = _relocate_archive_path(recorded["run"], base)
         for name in ("run", "environment", "result", "evaluation"):
             artifact, _ = e.pinned_json(folder / f"{name}.json", root, recorded[f"{name}_sha256"])
             if kind == "feedback" and name == "environment":
                 environments["development"] = artifact
-    native, warp = [e.pinned_json(Path(p["path"]), ARCHIVE.resolve(), p["sha256"])[0]
+    native, warp = [e.pinned_json(_relocate_archive_path(p["path"], base), base, p["sha256"])[0]
                     for p in settings["release_evidence"]]
     credibility = q.Queue.validate_release_evidence(native, warp)
     return dict(seed=settings["seed"], train_config=train_run["config"], learner_config=manifest["config"],
@@ -84,7 +96,10 @@ def isolated_cli(argv, attempt, run_root, lock_fd, stopping):
     cache = q.REPO / "outputs/c-connected-verification"
     q.require(cache.resolve() == cache, "Compiler cache must remain in this worktree")
     # NVRTC rejects lengthy temporary paths before any simulation runs.
-    with TemporaryDirectory(prefix="c-", dir="/tmp/opencode") as scratch:
+    scratch_parent = Path(os.environ.get("BOULDER_SCRATCH_DIR", "/tmp")).resolve()
+    q.require(scratch_parent.is_dir() and len(str(scratch_parent)) <= 48,
+              f"Scratch directory missing or path too long for NVRTC: {scratch_parent}")
+    with TemporaryDirectory(prefix="c-", dir=scratch_parent) as scratch:
         env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(q.REPO / "src"), str(q.REPO))),
                    PYTHONDONTWRITEBYTECODE="1", CUDA_CACHE_PATH=scratch, XDG_CACHE_HOME=scratch,
                    TMPDIR=scratch, BOULDER_LOCAL_CACHE_ROOT=str(cache))
@@ -103,7 +118,8 @@ class ConnectedQueue(q.Queue):
         self.archive = None
         self.training_admitted = False
         if self.release:
-            self.archive = release_archive()
+            archive_override = getattr(args, "archive_dir", None) or os.environ.get("BOULDER_C_RELEASE_ARCHIVE")
+            self.archive = release_archive(Path(archive_override)) if archive_override is not None else release_archive()
             q.require(args.seed != self.archive["seed"], "Replication seed must differ from the archived seed")
             release_code = {p: q.sha(q.REPO / p) for p in RELEASE_FILES}
             q.require(release_code == self.archive["implementation"], "Archived release plant or controller code changed")
@@ -400,8 +416,9 @@ class ConnectedQueue(q.Queue):
         return 130 if self.stopping() else 0
 
 
-def protect_root(root, readiness):
-    for protected in (ARCHIVE.resolve(), readiness.resolve()):
+def protect_root(root, readiness, archive=None):
+    archive_base = (ARCHIVE if archive is None else Path(archive)).resolve()
+    for protected in (archive_base, readiness.resolve()):
         q.require(not (root.is_relative_to(protected) or protected.is_relative_to(root)),
                   f"Queue output overlaps read-only inputs: {protected}")
     if root.exists():
@@ -420,6 +437,8 @@ def main(argv=None):
     parser.add_argument("--queue-root", required=True, type=lambda p: Path(p).resolve(), help="Output parent")
     parser.add_argument("--readiness-dir", type=lambda p: Path(p).resolve(),
                         default=q.REPO / "outputs/c-connected-readiness")
+    parser.add_argument("--archive-dir", type=Path, default=None,
+                        help="Optional relocated c-release archive root for --route replicate")
     parser.add_argument("--runtime-s", type=float, default=1800, help="Per-job wall-clock cap")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--run", action="store_true", help="Permit training for just the selected route and seed")
@@ -441,7 +460,8 @@ def main(argv=None):
     try:
         e.check_route(args.route)
         q.require(args.queue_root == args.queue_root.resolve(), "Queue path contains a symlink")
-        protect_root(args.queue_root, args.readiness_dir)
+        protect_root(args.queue_root, args.readiness_dir,
+                     archive=args.archive_dir or os.environ.get("BOULDER_C_RELEASE_ARCHIVE"))
         queue = ConnectedQueue(args, None, stopping)
         queue.check_cli()
         queue.check_manifest()

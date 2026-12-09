@@ -3,6 +3,7 @@ import contextlib
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,6 +15,9 @@ from scripts import c_connected_evidence as e
 from scripts import seal_c_connected_readiness as sealer
 from scripts import train_track_a
 from test_c_transfer_queue import FakeTrack
+
+
+_REAL_RELEASE_ARCHIVE = c.release_archive
 
 
 MODEL_XML = b"<mujoco/>"
@@ -509,3 +513,111 @@ class ConnectedQueueTest(unittest.TestCase):
         (seed_root / "queue.jsonl").symlink_to(archive / "queue.jsonl")
         self.assertIn("Unsafe queue artifact", self.command("--run")[1])
         self.assertFalse((archive / "queue.jsonl").exists())
+
+    def test_relocated_release_archive_resolves_recorded_paths_and_verifies_digests(self):
+        archive = self.base / "relocated-c-release"
+        queue_root = archive / c.ARCHIVE_QUEUE
+        stage_root = queue_root / c.ARCHIVE_STAGE
+        train_run_dir = stage_root / "train/000001/cli/run-train"
+        ckpt_dir = train_run_dir / "checkpoint-0000000004"
+        ckpt_dir.mkdir(parents=True)
+        foreign = "/nonexistent/host/boulder_prototype-c-release"
+
+        state_path = ckpt_dir / "state.npz"
+        state_path.write_bytes(b"synthetic-state-bytes")
+        state_sha = q.sha(state_path)
+        manifest_path = ckpt_dir / "manifest.json"
+        q.publish(manifest_path, {"config": {"mode": "scratch"}, "state_sha256": state_sha})
+        manifest_sha = q.sha(manifest_path)
+
+        train_run_path = train_run_dir / "run.json"
+        q.publish(train_run_path, {
+            "config": {"seed": 42, "max_transitions": c.TARGETS["replicate"]},
+            "python": RUNTIME["python"],
+            "dependencies": RUNTIME["packages"],
+            "source": {"sha256": {p: q.sha(q.REPO / p) for p in c.RELEASE_FILES}},
+        })
+        train_env_path = train_run_dir / "environment.json"
+        q.publish(train_env_path, {"contracts": {"kind": "train"}})
+
+        pin = {
+            "path": f"{foreign}/{ckpt_dir.relative_to(archive).as_posix()}",
+            "committed_decisions": c.TARGETS["replicate"],
+            "manifest_sha256": manifest_sha,
+            "state_sha256": state_sha,
+        }
+        commits_path = stage_root / "train/000001/commits.json"
+        q.publish(commits_path, {
+            "checkpoints": [pin],
+            "run_sha256": q.sha(train_run_path),
+            "environment_sha256": q.sha(train_env_path),
+        })
+
+        eval_entries = {}
+        for kind in ("feedback", "initial", "frozen"):
+            run_dir = stage_root / f"eval-{kind}"
+            run_dir.mkdir(parents=True)
+            rec = {"run": f"{foreign}/{run_dir.relative_to(archive).as_posix()}"}
+            for name in ("run", "environment", "result", "evaluation"):
+                p = run_dir / f"{name}.json"
+                q.publish(p, {"kind": kind, "name": name})
+                rec[f"{name}_sha256"] = q.sha(p)
+            eval_entries[kind] = rec
+
+        completed_path = stage_root / "completed.json"
+        q.publish(completed_path, {"budget": {"checkpoint": pin}, **eval_entries})
+
+        ev_dir = archive / "outputs/c-release-verification"
+        ev_dir.mkdir(parents=True)
+        ev_refs = []
+        for stem in ("native", "warp"):
+            ev_path = ev_dir / f"{stem}.json"
+            q.publish(ev_path, {"evidence": stem})
+            ev_refs.append({
+                "path": f"{foreign}/{ev_path.relative_to(archive).as_posix()}",
+                "sha256": q.sha(ev_path),
+            })
+
+        qm_path = queue_root / "queue-manifest.json"
+        q.publish(qm_path, {"seed": 42, "release_evidence": ev_refs})
+
+        digests = {
+            Path("queue-manifest.json"): q.sha(qm_path),
+            c.ARCHIVE_STAGE / "completed.json": q.sha(completed_path),
+            c.ARCHIVE_STAGE / "train/000001/commits.json": q.sha(commits_path),
+        }
+        with patch.object(c, "ARCHIVE_DIGESTS", digests), \
+                patch.object(q.Queue, "validate_release_evidence", return_value={"model_sha256": MODEL}) as check_ev:
+            loaded = _REAL_RELEASE_ARCHIVE(archive)
+            self.assertEqual(loaded["seed"], 42)
+            self.assertEqual(loaded["environments"]["train"], {"contracts": {"kind": "train"}})
+            self.assertEqual(loaded["environments"]["development"], {"kind": "feedback", "name": "environment"})
+            self.assertEqual(loaded["runtime"], RUNTIME)
+            check_ev.assert_called_once_with({"evidence": "native"}, {"evidence": "warp"})
+
+            state_path.write_bytes(b"tampered-state")
+            with self.assertRaisesRegex(q.QueueError, "state digest mismatch"):
+                _REAL_RELEASE_ARCHIVE(archive)
+
+    def test_isolated_cli_uses_portable_scratch_dir_without_tmp_opencode(self):
+        with tempfile.TemporaryDirectory(prefix="bs-", dir="/tmp") as custom_scratch:
+            captured = {}
+
+            def fake_run_cli(argv, attempt, run_root, lock_fd, stopping, *, env=None):
+                captured["env"] = dict(env)
+                captured["scratch_exists"] = Path(env["TMPDIR"]).is_dir()
+                return 0
+
+            with patch.dict(os.environ, {"BOULDER_SCRATCH_DIR": custom_scratch}), \
+                    patch.object(q, "run_cli", side_effect=fake_run_cli):
+                code = c.isolated_cli(["python", "-V"], self.base, self.base, None, lambda: False)
+            self.assertEqual(code, 0)
+            self.assertTrue(captured["scratch_exists"])
+            self.assertTrue(Path(captured["env"]["TMPDIR"]).is_relative_to(Path(custom_scratch).resolve()))
+            self.assertEqual(captured["env"]["CUDA_CACHE_PATH"], captured["env"]["TMPDIR"])
+
+        long_dir = self.base / ("x" * 60)
+        long_dir.mkdir(parents=True)
+        with patch.dict(os.environ, {"BOULDER_SCRATCH_DIR": str(long_dir)}):
+            with self.assertRaisesRegex(q.QueueError, "too long for NVRTC"):
+                c.isolated_cli(["python", "-V"], self.base, self.base, None, lambda: False)

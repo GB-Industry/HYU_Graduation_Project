@@ -1,4 +1,247 @@
-# Bouldering Adaptive Control — Prototype v1
+# Bouldering Adaptive Control — C Core Contracts (`feat/c-core-contracts`)
+
+Physics-grounded 3D humanoid bouldering research platform built on MuJoCo (Native CPU) and
+MJX-Warp / JAX (NVIDIA GPU). Branch `feat/c-core-contracts` consolidates the Variant C
+(`directional-v1`, `toe-v1`) live-state, contact-acceptance v2, policy/checkpoint identity,
+and schema-2 evidence-gating contracts.
+
+For complete interface specifications, Git lineage, artifact SHA-256 inventories, and archive
+distribution tables, see the **[C Core Team Handoff Reference](docs/c-core-handoff.md)**,
+the **[C Core Remediation Report](docs/verification/c-core-contracts.md)**, and the
+**[C Connected Queue Protocol](docs/c-connected-queue.md)**.
+
+---
+
+## Project Objectives
+
+- Develop physically honest 3D free-root climbing control without collision filtering, forced
+  contacts, adhesion, reaction injection, or relaxed slip/registration guards.
+- Consolidate strict Variant C execution boundaries (`c_tread_acceptance_v2`, same-owner live
+  handoff via `LiveEndpoint`/`LiveSkill`, `frozen_identity_v1` normalization, dual-pinned
+  checkpoints, and schema-2 readiness receipts) before authorizing new reinforcement-learning
+  campaigns.
+- Keep **controller-assisted physical witnesses** strictly separated from **demonstrated RL
+  achievements**:
+
+| Category | Demonstrated Status |
+| --- | --- |
+| **Controller-assisted physical witnesses** (`action = 0` / analytic feedback, 0 RL updates) | C core `improved_release` passes `2/2` dev (`1.230 / 1.204 s`, hold `0/2`). Legacy v1 connected transfer passed `24/24` train & dev on a shifted `(-2, -7) mm` disk, but fails canonical v2 registration (`6.593 mm > 3 mm`). Probe-only `--diagnostic-aim` passes v2 forward transfer `2/2` (`0.140–0.148 mm` error, `1.0 s` dwell), while same-owner RF return fails `0/2` in unload. Legacy 25-motor Native baseline completes a deterministic 4-move ascent (`~89 mm` rise). |
+| **Demonstrated RL / imitation results** | **Zero PPO training or BC has run on `unified_c_core_connected_v1`.** Earlier v1 connected ran only a `1,024`-decision smoke (not a learning gain). Historical `32,768`-decision loaded release (`13a9c5c`) gave `0` deterministic gain (`12/24 -> 12/24`) and a `12/72 -> 19/72` Gaussian delta that frozen 2x2 attribution showed required joint actor weights + running observation-variance scaling. Earlier Milestone 2 discrete BC (`36/36`) saw zero PPO gain over BC. **No learned climbing policy or learned Variant C transfer exists today.** |
+
+---
+
+## Actual Architecture
+
+```text
+Plant & Physics Owner (Variant C: 70 kg, 1.738 m free root + 27 bounded hinges, toe-v1 meshes)
+  ├─ GPU batched owner: src/boulder_v1/unified_gpu.py       (WarpContactEnv, State, 3-epoch Step)
+  └─ CPU Native oracle: src/boulder_v1/unified_native.py    (NativeContactEnv)
+         │
+         ▼
+Shared Contact Acceptance (c_tread_acceptance_v2)
+  ├─ Predicates:       src/boulder_v1/c_contact_acceptance.py (TreadKinematics, touchdown, registered)
+  └─ Native adapter:   src/boulder_v1/c_native_tread.py       (measure_tread_kinematics)
+         │
+         ▼
+Specialist Task & Live-Skill Layer
+  ├─ Carriers:         src/boulder_v1/c_core_connected_env.py (CCoreConnectedEnv, 196 obs / 40 act)
+  │                    src/boulder_v1/c_core_landing_env.py   (CCoreLandingEnv v2 reverse probe)
+  │                    src/boulder_v1/c_connected_env.py, c_release_env.py, c_transfer_env.py (preserved v1)
+  └─ Live boundary:    src/boulder_v1/c_live_skill.py         (LiveEndpoint, refresh_live_endpoint, LiveSkill)
+         │
+         ▼
+Policy, Learner & Readiness Gate
+  ├─ Learner & pins:   src/boulder_v1/gpu_learning.py         (JAX/Optax KL-gated PPO, frozen_identity_v1,
+  │                                                            normalized_policy_sha256, dual checkpoint pins)
+  ├─ CLI & workers:    scripts/train_track_a.py, scripts/unified_learning_worker.py
+  └─ Evidence gate:    scripts/c_connected_evidence.py, scripts/seal_c_connected_readiness.py,
+                       scripts/run_c_connected_queue.py
+```
+
+- **Backend & ABI isolation**: Variant C (`directional-v1`, 27 hinges) is **not** interchangeable
+  with the legacy 25-motor Native Track B / Macro 1 / Stage 6 `MotorEnv` / `BoulderEnv` stack.
+  Even within Variant C, equal vector width does not imply ABI compatibility (e.g., `core_connected`
+  `196`-obs/`40`-action with `frozen_identity_v1` cannot load `connected` v1 `running_v1` or
+  `goal_control` `206`-obs/`40`-action checkpoints).
+- Detailed interface contracts (all struct fields, 3-epoch pre-impact contact velocity math,
+  5-phase state machine, failure codes `1/2/3/4/5/7`, 40-channel action map, and checkpoint
+  identity semantics) are documented in [docs/c-core-handoff.md](docs/c-core-handoff.md#3-core-c-interfaces).
+
+---
+
+## Quick Start & Reproducible Environment Setup
+
+Target platform: **Linux `x86_64`** (Ubuntu 24.04 / `manylinux_2_39`) and **CPython 3.12**.
+Setup is completely standalone from a single Git clone and requires **no** sibling worktrees or
+external archives.
+
+### 1. Provision a Local Virtual Environment
+
+```bash
+# Recommended — NVIDIA GPU (CUDA 12.9 wheels: MuJoCo/MJX/Warp 3.14.0, warp-lang 1.17.0, JAX 0.8.2, Optax 0.2.8):
+bash deploy/setup_dev_env.sh cuda12
+
+# Alternative — NVIDIA GPU with R580+ driver (>= 580.95.05, CUDA 13.0 JAX wheels):
+bash deploy/setup_dev_env.sh cuda13
+
+# CPU-only — Native MuJoCo, JAX CPU, live-skill/policy/queue unit tests (no CUDA wheels):
+bash deploy/setup_dev_env.sh cpu
+```
+
+> **Important packaging rule:** Do **not** run `pip install -e .` in this checkout. Setuptools
+> creates `src/boulder_prototype_v1.egg-info/`, which modifies `c_connected_evidence.project_sources()`.
+> `deploy/setup_dev_env.sh` registers `src/` and the repo root via a `.pth` file inside `.venv`
+> without touching `src/`. Also keep root `pyproject.toml` and `requirements*.lock` unmodified
+> because historical Macro 2 configs pin their exact SHA-256 digests.
+
+### 2. Required Runtime Environment Variables & Hardware Limits
+
+```bash
+PY=.venv/bin/python
+export PYTHONPATH="$PWD/src:$PWD"
+export PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export JAX_DEFAULT_MATMUL_PRECISION=highest
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+```
+
+- **NVIDIA GPU requirements**: Compute Capability **SM >= 7.5** (Turing or newer); host driver
+  `>= 575.57.08` recommended for `cuda12` (`>= 580.95.05` for `cuda13`). **Unset `LD_LIBRARY_PATH`**
+  so pip-provided CUDA/cuDNN wheels are used cleanly.
+- **`JAX_DEFAULT_MATMUL_PRECISION=highest` is mandatory**: Default TF32 matmul on `SM >= 8.0` GPUs
+  produces `~4e-4` rotation errors that fail the `8e-6` `ORIENTATION_TOLERANCE` guard.
+- **GPU preflight check** (replace `<GPU-UUID>` from `nvidia-smi -L`):
+  ```bash
+  unset LD_LIBRARY_PATH JAX_SKIP_CUDA_CONSTRAINTS_CHECK CUDA_FORCE_PTX_JIT
+  "$PY" -I -B deploy/track_a/preflight.py cuda12 --gpu <GPU-UUID> --run-root outputs
+  ```
+- **CPU-only limitations**: `WarpContactEnv` requires `jax.default_backend() == "gpu"`. On CPU-only
+  machines, Native MuJoCo probes, `c_tread_acceptance_v2` / `c_native_tread`, queue static preflight,
+  schema-2 sealing, OSMesa rendering (`libosmesa6`), and all C-core CPU unit tests run normally,
+  while MJX-Warp probes (`probe_c_core_contract.py`, `probe_c_reverse_loading.py`,
+  `benchmark_c_diverse.py`, `train_track_a.py` GPU workers) require an NVIDIA CUDA GPU.
+
+---
+
+## Minimal Verified Demo
+
+All demos below run directly from a clean clone with zero sibling worktrees or external artifacts.
+
+### CPU Native Demo 1 — Variant C 4-Contact Qualification (~2 s, no GPU needed)
+
+```bash
+PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  .venv/bin/python -B scripts/qualify_unified_contact.py \
+  --backend native --variant directional-v1 --layout compact_anchor --task rest --settle 1.0
+```
+Expected result: exits `0`, prints JSON with `"qualified": true`, `"best_continuous_s": 0.5`,
+`"outside_contact_intervals": 0`, `"invalid_intervals": 0`, and model SHA-256
+`84e23ec05b479898fd8f5cf5473fd19c4e1329ce3f256a07fbc2878a0f9f074c`.
+
+### CPU Native Demo 2 — Native `c_tread_acceptance_v2` Landing Probe (~15 s, no GPU needed)
+
+```bash
+PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  .venv/bin/python -B scripts/probe_c_landing.py --corrected-tread --out outputs/demo-native-tread-v2
+```
+Expected result: exits `0`, writes `outputs/demo-native-tread-v2/report.json` (`calibration_hover_qualified`
+followed by descent stop at `5.656 s` on `resting_wall_geom/left_foot_geom` — archive diagnosis is
+skipped gracefully when historical archives are absent).
+
+### GPU MJX-Warp Demo — C Core Improved-Release Witness (requires NVIDIA GPU, SM >= 7.5)
+
+```bash
+JAX_PLATFORMS=cuda JAX_DEFAULT_MATMUL_PRECISION=highest XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  .venv/bin/python -B scripts/probe_c_core_contract.py \
+  --family improved_release --hold --output outputs/demo-release-dev.json
+```
+Expected result: exits `0`, verifies `2/2` positive release, `0/2` matched hold, mixed live/frozen
+selective reset preservation, and repeated `refresh_live_endpoint` invariance.
+
+> *Legacy demo note:* Historical v1.6 `scripts/run_demo.py` and `scripts/view_scene.py --headless --mode stance`
+> intentionally exit `1` (`INITIALIZATION_FAILURE`) under strict physical capture gates; use the
+> Variant C commands above instead.
+
+---
+
+## Test Commands
+
+Run the targeted C-core contract, policy/checkpoint, live-skill boundary, Native tread, queue, and
+benchmark test suites on CPU (`JAX_PLATFORMS=cpu`, no GPU or sibling worktrees required; include
+`$PWD/tests` on `PYTHONPATH` because some tests import shared helpers directly from `tests/`):
+
+```bash
+PYTHONPATH="$PWD/src:$PWD/tests:$PWD" PYTHONDONTWRITEBYTECODE=1 JAX_PLATFORMS=cpu \
+  .venv/bin/python -B -m unittest \
+  tests/test_c_core_policy.py \
+  tests/test_c_live_skill.py \
+  tests/test_c_native_tread.py \
+  tests/test_c_connected_queue.py \
+  tests/test_c_transfer_queue.py \
+  tests/test_benchmark_c_diverse.py -v
+```
+
+Expected: **54 tests** pass (`OK`, with `test_real_stop_signal_only_after_worker_progress` skipped
+where Linux `pidfd` signaling is unavailable or sandboxed). Note that full `unittest discover -s tests`
+includes legacy Stage 5/6 and Macro 1/2 archive-verification tests that expect closed historical
+`outputs/` directories; do not treat missing historical archives as C-core failures.
+
+---
+
+## Training and Evaluation Entry Points
+
+- **Zero-update C core contract probes (GPU Warp)**:
+  - `scripts/probe_c_core_contract.py` — default unchanged-aim connected witness; `--family improved_release --hold` for release controls; `--diagnostic-aim --return-attempt --inspect` (with `JAX_PLATFORMS=cuda,cpu`) for diagnostic forward + live return handoff; `--scratch-touchdown` for zero-force/50 mm/s touchdown rejection.
+  - `scripts/probe_c_reverse_loading.py --bank development [--corrected-tread]` — reverse Toe-v1 landing v1 vs v2.
+  - `scripts/benchmark_c_diverse.py --env connected-pair --worlds 16 --horizon 8 --repeats 3 --no-feedback --gpu <GPU-UUID> --output <PATH>` — paired v1 vs core no-update rollout timing.
+- **User-operated Track A CLI (GPU Warp)**:
+  - `.venv/bin/python -B scripts/train_track_a.py presets` — lists all registered presets including `unified_c_core_connected_v1`.
+  - `.venv/bin/python -B scripts/train_track_a.py eval --preset unified_c_core_connected_v1 --initial-policy ...` — frozen zero-update evaluation (requires **both** `--checkpoint-manifest-sha256` and `--checkpoint-state-sha256` when evaluating a saved core checkpoint).
+- **Evidence sealer & gated queue (training remains parked/blocked)**:
+  - `scripts/seal_c_connected_readiness.py` — seals reviewed train + development `c_connected_probe_v2` reports and a `c_connected_handoff_v1` manifest into an exclusive schema-2 receipt.
+  - `scripts/run_c_connected_queue.py --route <route> --seed <seed> --queue-root <dir>` — static preflight by default (creates no outputs); `--readiness-only` runs zero-update feedback/baseline; `--run` is gated on valid schema-2 receipts (or `--archive-dir` for optional historical `--route replicate`). Do not bypass the queue with direct training invocations.
+
+---
+
+## Current Limitations, C Core Findings & Artifact Availability
+
+1. **Connected-transfer registration failure (unchanged controller)**: `CCoreConnectedEnv` restores
+   canonical geometric tread-center registration (`<= 3 mm`, `<= 2°`). The unchanged v1 controller
+   retains its historical `(-2, -7) mm` shifted aim, completing `8.3 s` cleanly (`~99.90 N` load,
+   `8.17 mm/s` touch, `9.57 mm/s` slip) but settling at **`6.593 mm` lateral error** (`0/2` pass,
+   `0.0 s` dwell).
+2. **Diagnostic forward success, failed return**: Moving only the probe's commanded aim
+   (`--diagnostic-aim`) yields **`2/2` v2 forward passes** (`0.140–0.148 mm` error, `1.0 s` dwell)
+   and preserves integration/motor history bitwise across `bind_return`, but **both same-owner RF
+   returns fail (`0/2`, code 1) in Phase 0 unload** (`~11.216 / 11.224 s`). In lane 1, retained
+   left foot (`geom_left_foot` / `left_toe_shoe_geom`, `~171.154 N`) slips at **`10.0012766 mm/s`**,
+   breaching the `10.000 mm/s` `MAX_SLIP_SPEED` guard.
+3. **Parked & blocked training routes**:
+   - `mixed-connected` (`524,288` decisions): **unconditionally blocked in code** across preflight,
+     sealing, and execution.
+   - `connected-pilot` (`32,768` decisions) & `improved-release` (`98,304` decisions): **parked** —
+     no reviewed schema-2 train+dev receipts exist; a separately reviewed controller revision fixing
+     canonical targeting and retained-LF return slip must precede any connected training.
+4. **Scope & parity limits**: Connected fixtures cover one RF hold pair (not multi-limb/diverse-goal
+   climbing). Native and Warp share `c_tread_acceptance_v2` predicates, not bitwise trajectory parity.
+5. **Reconstructible vs external artifacts**: All MJCF models, Toe-v1 meshes, `c_landing_seed.py`
+   calibration arrays, CPU unit tests, and zero-update C-core witnesses can be reconstructed directly
+   from this repository. Only optional historical archive audits (`--route replicate`,
+   `audit_c_release_attribution.py`, `replay_c_release_420.py`, legacy `pack_track_a.py build`, and
+   closed Stage 5–6 / Macro 1–2 archives) require separate out-of-band distribution of git-ignored
+   `outputs/` archives (full inventory and hashes in [docs/c-core-handoff.md](docs/c-core-handoff.md#7-artifact-distribution-matrix-reconstructible-vs-external-distribution)).
+
+---
+
+## Historical Research Chronicle (Archived Milestones)
+
+The sections below are preserved verbatim as the chronological archive of earlier Prototype v1,
+Validated Foundation (Stages 0–5.3), Stage 6, Milestone 2, Macro 1, and Macro 2 milestones. They
+do not override the C core contracts or authorization gates above.
+
+### Bouldering Adaptive Control — Prototype v1 (Archival Header)
 
 `Prototype v0`의 2D route proof-of-concept 다음 단계로, 승인된 프로젝트 설계의 **M0 Physics Foundation** 일부를 코드 형태로 만든 프로토타입입니다.
 
@@ -427,10 +670,10 @@ See [Stage 5.3 evidence, timing, videos and limits](docs/verification/validated-
 
 ### Interactive Stage 5.3 Playback
 
-From this authorized worktree, on a graphical desktop:
+From the checkout, on a graphical desktop:
 
 ```bash
-/home/yuchan/Desktop/project/boulder_prototype/.venv/bin/python scripts/view_ascent.py
+.venv/bin/python scripts/view_ascent.py
 ```
 
 This passive MuJoCo viewer opens **paused on the recorded climbing source pose**,
@@ -457,10 +700,10 @@ automatic recapture. The source recordings are offline/ignored artifacts and
 must be present. A desktop display is required for the GUI; headless use is
 limited to `--check`.
 
-Run from the authorized worktree with the canonical project environment:
+Run from the checkout with the project virtual environment:
 
 ```bash
-source /home/yuchan/Desktop/project/boulder_prototype/.venv/bin/activate
+source .venv/bin/activate
 export PYTHONPATH="$PWD/src"
 export PYTHONDONTWRITEBYTECODE=1
 MUJOCO_GL=egl python scripts/validate_controller.py --render --summary

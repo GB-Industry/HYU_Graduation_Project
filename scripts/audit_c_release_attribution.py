@@ -43,15 +43,28 @@ def dump(path, record):
         stream.write("\n")
 
 
-def read_archive(target):
-    completed = ARCHIVE / "100k/completed.json"
+def _resolve_under_loaded(raw_path, archive_dir):
+    path = Path(raw_path)
+    if path.is_relative_to(archive_dir):
+        resolved = path.resolve(strict=True)
+    else:
+        parts = path.parts
+        require("release_loaded" in parts, f"Cannot relocate archive path outside release_loaded: {raw_path}")
+        idx = len(parts) - 1 - parts[::-1].index("release_loaded")
+        resolved = archive_dir.joinpath(*parts[idx + 1:]).resolve(strict=True)
+    require(resolved.is_relative_to(archive_dir), "Archive run outside loaded release root")
+    return resolved
+
+
+def read_archive(target, archive_dir=ARCHIVE):
+    archive_dir = Path(archive_dir).resolve(strict=True)
+    completed = archive_dir / "100k/completed.json"
     require(hash_file(completed) == COMPLETION_SHA, "Loaded pilot completion pin changed")
     ledger = read_json(completed)
     inputs = {}
     for tag in ("initial", "frozen", "feedback"):
         entry = ledger[tag]
-        run = Path(entry["run"]).resolve(strict=True)
-        require(run.is_relative_to(ARCHIVE), "Archive run outside loaded release root")
+        run = _resolve_under_loaded(entry["run"], archive_dir)
         for stem in ("run", "result", "environment", "evaluation"):
             require(hash_file(run / f"{stem}.json") == entry[f"{stem}_sha256"], f"{tag} {stem} pin changed")
         inputs[tag] = (run, read_json(run / "run.json"), read_json(run / "result.json"),
@@ -74,9 +87,10 @@ def read_archive(target):
     return ledger, inputs, src, len(entries)
 
 
-def audit(target):
+def audit(target, archive_dir=ARCHIVE):
     started = monotonic()
-    ledger, archives, src, entries = read_archive(target)
+    archive_dir = Path(archive_dir).resolve(strict=True)
+    ledger, archives, src, entries = read_archive(target, archive_dir=archive_dir)
     import jax
     import jax.numpy as jp
     import numpy as np
@@ -103,8 +117,8 @@ def audit(target):
                                            for p in profiles), f"Not a complete frozen evaluation: {tag}")
         require(env_record["contracts"] == archived_env["contracts"], f"Archived dev carrier differs: {tag}")
     pin = ledger["budget"]["checkpoint"]
-    folder = Path(pin["path"]).resolve(strict=True)
-    require(folder.is_relative_to(ARCHIVE) and recipe["checkpoint"] == str(folder)
+    folder = _resolve_under_loaded(pin["path"], archive_dir)
+    require(folder.is_relative_to(archive_dir) and recipe["checkpoint"] == pin["path"]
             and pin["committed_decisions"] == 32768, "Wrong archived checkpoint selection")
     manifest_path, state_path = folder / "manifest.json", folder / "state.npz"
     manifest_hash, state_hash = hash_file(manifest_path), hash_file(state_path)
@@ -309,18 +323,21 @@ def audit(target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, help="Fresh direct child of outputs/c-release-attribution")
+    parser.add_argument("--archive-dir", type=Path, default=None,
+                        help="Optional relocated release_loaded archive directory")
     args = parser.parse_args()
     output = ROOT / "outputs/c-release-attribution"
     target = (output / args.name).resolve()
     if not output.resolve().is_relative_to(ROOT) or target.parent != output.resolve():
         parser.error("Use a fresh direct child of the local output root")
+    archive_dir = args.archive_dir or Path(os.environ.get("BOULDER_C_RELEASE_LOADED_ARCHIVE", str(ARCHIVE)))
     target.mkdir(parents=True, exist_ok=False)
     sys.dont_write_bytecode = True
     os.environ.update(JAX_PLATFORMS="cuda", JAX_DEFAULT_MATMUL_PRECISION="highest",
                       XLA_PYTHON_CLIENT_PREALLOCATE="false", WARP_CACHE_PATH=str(output / "warp-cache"),
                       JAX_COMPILATION_CACHE_DIR=str(output / "jax-cache"), CUDA_CACHE_PATH=str(output / "cuda-cache"),
                       BOULDER_LOCAL_CACHE_ROOT=str(output))
-    audit(target)
+    audit(target, archive_dir=archive_dir)
 
 
 if __name__ == "__main__":

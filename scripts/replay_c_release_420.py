@@ -206,7 +206,17 @@ def replay(archive, output):
             if source[key]["archive_sha256"] != source[key]["live_sha256"]:
                 raise ValueError(f"Source differs from archive for {key}; use the historical source tree via PYTHONPATH")
 
-    folder = Path(recipe["checkpoint"]).resolve(strict=True)
+    raw_ckpt = Path(recipe["checkpoint"])
+    if raw_ckpt.exists():
+        folder = raw_ckpt.resolve(strict=True)
+    else:
+        ckpt_parts, archive_parts = raw_ckpt.parts, archive.parts
+        if "release_loaded" not in ckpt_parts or "release_loaded" not in archive_parts:
+            raise FileNotFoundError(f"Cannot locate or relocate archived checkpoint: {raw_ckpt}")
+        ckpt_idx = len(ckpt_parts) - 1 - ckpt_parts[::-1].index("release_loaded")
+        arch_idx = len(archive_parts) - 1 - archive_parts[::-1].index("release_loaded")
+        loaded_root = Path(*archive_parts[:arch_idx + 1])
+        folder = loaded_root.joinpath(*ckpt_parts[ckpt_idx + 1:]).resolve(strict=True)
     manifest = load_json(folder / "manifest.json")
     if manifest["state_sha256"] != recipe["checkpoint_state_sha256"] or any(
             p["checkpoint"]["state_sha256"] != manifest["state_sha256"] for p in archived_profiles):

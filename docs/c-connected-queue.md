@@ -1,31 +1,37 @@
 # C connected queue protocol
 
-Use the `boulder_prototype-c-core` checkout. See the [remediation report](verification/c-core-contracts.md)
-for physical results and limits. This protocol does not schedule a series of
-pilots or declare an improvement. No queue training was launched by the remediation.
+Use a checkout of branch `feat/c-core-contracts`. See the
+[remediation report](verification/c-core-contracts.md) and the
+[team handoff reference](c-core-handoff.md) for physical results, interfaces,
+and limits. This protocol does not schedule a series of pilots or declare an
+improvement. No queue training was launched by the remediation.
 
 | Route | Exact committed decisions | Current status |
 | --- | ---: | --- |
-| `replicate` | 32,768 per seed (4 x 256 x 32) | Seeds 43 and 44 passed static archive preflight. Optional, operator-run historical whole-pipeline replication. |
+| `replicate` | 32,768 per seed (4 x 256 x 32) | Seeds 43 and 44 passed static archive preflight. Optional, operator-run historical whole-pipeline replication (requires separate `c-release` archive). |
 | `improved-release` | 98,304 | Parked: no reviewed corrected receipt for both banks. |
 | `connected-pilot` | 32,768 | Parked: unchanged controller does not meet canonical registration; no corrected receipt. |
 | `mixed-connected` | 524,288 | Unconditionally blocked, including static preflight and sealing. |
 
 ## Operator setup
 
-From the core checkout, use the provisioned Track A environment. The measured
-runtime used Python 3.12.13, MuJoCo/MJX 3.14.0, Warp 1.17.0, JAX 0.8.2 and Optax
-0.2.8 on a GTX 1660. This is a local reproducibility recipe, not a portable lock
-or validated deployment image. Keep the sibling `boulder_prototype-c-release`
-archive read-only. Use new output roots, a short `/tmp/opencode` scratch path,
-and an idle selected GPU. Do not run jobs concurrently on the same GPU.
+Provision a local CPython 3.12 CUDA environment from this checkout using
+`bash deploy/setup_dev_env.sh cuda12` (see [c-core-handoff.md](c-core-handoff.md)
+for CUDA 13 and CPU-only limits). The measured reference runtime used Python
+3.12.13, MuJoCo/MJX/MuJoCo-Warp 3.14.0, Warp 1.17.0, JAX 0.8.2, and Optax 0.2.8
+on a GTX 1660. Keep any separately distributed `c-release` archive read-only.
+Use new output roots, a short scratch directory (defaults to `/tmp`, overridable
+via `BOULDER_SCRATCH_DIR`), and an idle selected GPU. Do not run jobs
+concurrently on the same GPU.
 
 ```bash
-PY=/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/.venv/bin/python
+PY="${PY:-.venv/bin/python}"
 export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1
 Q=outputs/c-core-operator
-"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 43
-"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 44
+# Pass --archive-dir /path/to/c-release-archive (or export BOULDER_C_RELEASE_ARCHIVE)
+# when running --route replicate without an adjacent c-release checkout.
+"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 43 --archive-dir "$C_RELEASE_ARCHIVE"
+"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 44 --archive-dir "$C_RELEASE_ARCHIVE"
 ```
 
 Without `--run` or `--readiness-only`, the command checks routing, archive or
