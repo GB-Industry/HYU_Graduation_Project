@@ -49,7 +49,9 @@ TRANSFER_TASK = "transfer"
 SUPPORT_TASK = "support"
 RELEASE_TASK = "release"
 CONNECTED_TASK = "connected"
-SOURCE_CASE_TASKS = (RELEASE_TASK, CONNECTED_TASK)
+CORE_CONNECTED_TASK = "core_connected"
+CONNECTED_CASE_TASKS = (CONNECTED_TASK, CORE_CONNECTED_TASK)
+SOURCE_CASE_TASKS = (RELEASE_TASK, *CONNECTED_CASE_TASKS)
 DIVERSE_CASE_TASKS = (DIVERSE_FOOT_TASK, ACTIVE_REFERENCE_TASK)
 FIXED_CASE_TASKS = (TRANSFER_TASK, SUPPORT_TASK, *SOURCE_CASE_TASKS)
 CASE_TASK_PRESETS = {task: f"unified_c_{task}_v1" for task in (*DIVERSE_CASE_TASKS, GOAL_CONTROL_TASK, *FIXED_CASE_TASKS)}
@@ -59,7 +61,7 @@ DIVERSE_FOOT_CHOICES = dict(distribution=("nominal", "fixed", "progressive"), ev
 FIXED_CASE_FAMILIES = {TRANSFER_TASK: ("land_near", "land_approach", "land_move"),
                         SUPPORT_TASK: ("support_shift", "unload", "hand_support"),
                          RELEASE_TASK: ("release_ready", "release_light", "release_moderate", "release_loaded"),
-                         CONNECTED_TASK: ("connected", "connected_mixed", "improved_release")}
+                         **{task: ("connected", "connected_mixed", "improved_release") for task in CONNECTED_CASE_TASKS}}
 SUPPORT_LAYOUTS = ("easy_slab", "compact_anchor")
 DIVERSE_FOOT_MAX_DIFFICULTY = 4
 GOAL_HAND_LAYOUT, GOAL_HAND_FAMILY = "slab_hand", "detached_hand"
@@ -399,6 +401,12 @@ PRESETS["unified_c_connected_v1"] = PresetSpec(
     worker=dict(PRESETS["unified_c_landing_v1"].worker, unified_layout=C_CONNECTED_LAYOUT,
                 whole_body=normalize_whole_body(dict(task=CONNECTED_TASK))),
 )
+PRESETS["unified_c_core_connected_v1"] = PresetSpec(
+    name="unified_c_core_connected_v1",
+    description="Opt-in C core connected PPO (40 actions, frozen identity normalization and dual checkpoint pins).",
+    worker=dict(PRESETS["unified_c_connected_v1"].worker, task=CORE_CONNECTED_TASK,
+                whole_body=normalize_whole_body(dict(task=CORE_CONNECTED_TASK))),
+)
 
 
 def case_policy_task(condition: dict) -> str | None:
@@ -409,7 +417,7 @@ def case_policy_task(condition: dict) -> str | None:
 def validate_stance_job(condition: dict, variant: str, operation: str, *, saved_condition: dict | None = None) -> None:
     task = condition["task"]
     label = {GOAL_CONTROL_TASK: "C goal control", SUPPORT_TASK: "C support", RELEASE_TASK: "C release",
-             CONNECTED_TASK: "C connected"}.get(
+             CONNECTED_TASK: "C connected", CORE_CONNECTED_TASK: "C core connected"}.get(
         task, C_HIGH_STEP_TASKS.get(task))
     if label and variant != "directional-v1":
         raise ValueError(f"{label} requires variant C (directional-v1)")
@@ -523,7 +531,8 @@ def _unified_task_config(args, source: dict) -> dict:
         raise ValueError("Unified runs require the optimized rollout backend")
     layout = args.unified_layout or source["unified_layout"]
     operation = "train" if args.command == "start" else "evaluate"
-    cfg = dict(task=WHOLE_BODY_TASK if stance else source["task"],
+    task = case_policy_task(source.get("whole_body", {}))
+    cfg = dict(task=CORE_CONNECTED_TASK if task == CORE_CONNECTED_TASK else WHOLE_BODY_TASK if stance else source["task"],
                unified_variant=source["unified_variant"], unified_layout=layout)
     if stance:
         if limb is not None:
@@ -541,7 +550,7 @@ def _unified_task_config(args, source: dict) -> dict:
         checkpoint_backed = args.resume is not None if operation == "train" else not args.initial_policy
         if checkpoint_backed:
             checkpoint_job = "Exact resume" if operation == "train" else "Frozen evaluation"
-            if (operation == "evaluate" and condition["task"] == CONNECTED_TASK
+            if (operation == "evaluate" and condition["task"] in CONNECTED_CASE_TASKS
                     and condition["goal_family"] != saved["goal_family"]):
                 raise ValueError("Frozen evaluation requires the saved C connected family; only the case bank may change")
             for key, choices in EXPERIMENTAL_STANCE_CHOICES.items():
@@ -563,11 +572,9 @@ def _recorded_config(path: Path, key: str) -> dict:
     return json.loads(path.read_text()).get(key, {}) if path.is_file() else {}
 
 
-def _checkpoint_source(ckpt: Path, fallback: dict) -> dict:
+def _checkpoint_source(ckpt: Path, fallback: dict, manifest: dict) -> dict:
     recorded_run = _recorded_config(ckpt.parent / "run.json", "config")
     source = recorded_run or fallback.copy()
-    manifest_path = ckpt / "manifest.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     worker = manifest.get("contracts", {}).get("unified_worker")
     if worker and "whole_body" in worker:
         # Use the admitted condition even when the checkpoint was copied or the run root reused.
@@ -625,6 +632,36 @@ def _checkpoint_pin(ckpt: Path) -> dict:
     return dict(checkpoint=str(ckpt), checkpoint_state_sha256=_sha256(state))
 
 
+def _checkpoint_inputs(ckpt: Path, args, *, latest: dict | None = None, require_core: bool = False):
+    pins = _checkpoint_pin(ckpt)
+    candidate = ckpt / "manifest.json"
+    raw = candidate.read_bytes() if candidate.is_file() else None
+    supplied = (args.checkpoint_manifest_sha256, args.checkpoint_state_sha256)
+    if any(pin is not None for pin in supplied) and not all(pin is not None for pin in supplied):
+        raise ValueError("Pass both checkpoint SHA-256 pins together")
+    explicit = supplied[0] is not None
+    manifest_sha = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    state_sha = pins["checkpoint_state_sha256"]
+    # If external pins are available, authenticate before inspecting manifest metadata.
+    if explicit and supplied != (manifest_sha, state_sha):
+        raise ValueError("Explicit checkpoint manifest/state pin mismatch")
+    if latest is not None and "manifest_sha256" in latest and (
+            latest.get("manifest_sha256"), latest.get("state_sha256")) != (manifest_sha, state_sha):
+        raise ValueError("latest.json checkpoint manifest/state pin mismatch")
+    manifest = json.loads(raw) if raw is not None else {}
+    condition = manifest.get("contracts", {}).get("unified_worker", {}).get("whole_body", {})
+    core = case_policy_task(condition) == CORE_CONNECTED_TASK
+    if require_core and not core:
+        raise ValueError("Use a matching preset and checkpoint manifest; checkpoints cannot cross the stance task's policy ABI")
+    if core or explicit:
+        if candidate.is_symlink() or (ckpt / "state.npz").is_symlink() or manifest.get("state_sha256") != state_sha:
+            raise ValueError("Invalid checkpoint manifest/state binding")
+        if core and latest is not None and not explicit and latest.get("manifest_sha256") != manifest_sha:
+            raise ValueError("Core latest.json must record both checkpoint pins")
+        pins["checkpoint_manifest_sha256"] = manifest_sha
+    return pins, manifest
+
+
 def build_worker_config(args) -> dict:
     spec = PRESETS[args.preset]
     cfg = json.loads(json.dumps(spec.worker))
@@ -666,8 +703,9 @@ def build_worker_config(args) -> dict:
     ckpt_path = args.resume or args.initialize_from
     if ckpt_path is not None:
         ckpt = ckpt_path.resolve()
-        cfg.update(_checkpoint_pin(ckpt))
-        saved = _checkpoint_source(ckpt, source)
+        pins, manifest = _checkpoint_inputs(ckpt, args, require_core=task == CORE_CONNECTED_TASK)
+        cfg.update(pins)
+        saved = _checkpoint_source(ckpt, source, manifest)
         if case_policy_task(saved.get("whole_body", {})) != case_policy_task(source.get("whole_body", {})):
             raise ValueError("Use a matching preset and checkpoint; checkpoints cannot cross the stance task's policy ABI")
         if args.resume and cfg.get("unified_variant"):
@@ -688,6 +726,8 @@ def build_worker_config(args) -> dict:
                 source["progressive_reach"] = saved["progressive_reach"]
             else:
                 source.pop("progressive_reach", None)
+    elif args.checkpoint_manifest_sha256 is not None or args.checkpoint_state_sha256 is not None:
+        raise ValueError("Checkpoint pins require --resume or --initialize-from")
     unified = _unified_task_config(args, source)
     if unified:
         cfg.update(unified)
@@ -1012,6 +1052,8 @@ def cmd_eval(args) -> int:
     _check_packaged_run_root(run_root)
     eval_root = run_root / "evals"
     if args.initial_policy:
+        if args.checkpoint_manifest_sha256 is not None or args.checkpoint_state_sha256 is not None:
+            raise ValueError("Checkpoint pins cannot be used with --initial-policy")
         if args.preset is not None:
             source = PRESETS[args.preset].worker
         else:
@@ -1026,15 +1068,17 @@ def cmd_eval(args) -> int:
         if args.preset is not None or args.seed is not None:
             raise ValueError("Eval --preset and --seed require --initial-policy")
         ckpt = args.checkpoint
+        latest = None
         if ckpt is None:
             run_dir = _latest_run_dir(run_root)
             if run_dir is None or not (run_dir / "latest.json").exists():
                 raise FileNotFoundError(f"No latest.json checkpoint found under {run_root}; pass --checkpoint")
-            ckpt = Path(json.loads((run_dir / "latest.json").read_text())["checkpoint"])
+            latest = json.loads((run_dir / "latest.json").read_text())
+            ckpt = Path(latest["checkpoint"])
         ckpt = ckpt.resolve()
-        policy_source = _checkpoint_pin(ckpt)
+        policy_source, manifest = _checkpoint_inputs(ckpt, args, latest=latest)
         # A run root can be reused; prefer the configuration recorded with this checkpoint.
-        source = _checkpoint_source(ckpt, _recorded_config(run_root / "session_meta.json", "worker"))
+        source = _checkpoint_source(ckpt, _recorded_config(run_root / "session_meta.json", "worker"), manifest)
     unified = _unified_task_config(args, source)
     if unified and args.release:
         raise ValueError("--release is not supported for unified runs")
@@ -1283,6 +1327,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--bank", type=str)
     checkpoint = p_start.add_mutually_exclusive_group()
     checkpoint.add_argument("--resume", type=Path, help="Exactly resume the supplied checkpoint.")
+    p_start.add_argument("--checkpoint-manifest-sha256", help="Verify an independently recorded manifest pin.")
+    p_start.add_argument("--checkpoint-state-sha256", help="Verify an independently recorded state pin.")
     checkpoint.add_argument("--initialize-from", type=Path, help="Initialize a new unified run from this checkpoint.")
     p_start.add_argument("--unified-layout", choices=(*UNIFIED_TRAIN_LAYOUTS, "easy_slab", GOAL_HAND_LAYOUT,
                                                      C_LANDING_LAYOUT, C_RELEASE_LAYOUT, C_CONNECTED_LAYOUT),
@@ -1325,6 +1371,8 @@ def build_parser() -> argparse.ArgumentParser:
     policy = p_ev.add_mutually_exclusive_group()
     policy.add_argument("--checkpoint", type=Path)
     policy.add_argument("--initial-policy", action="store_true", help="Use a freshly seeded policy, not a checkpoint.")
+    p_ev.add_argument("--checkpoint-manifest-sha256", help="Verify an independently recorded manifest pin.")
+    p_ev.add_argument("--checkpoint-state-sha256", help="Verify an independently recorded state pin.")
     p_ev.add_argument("--preset", choices=tuple(name for name, spec in PRESETS.items()
                                                 if spec.worker.get("unified_variant")),
                       help="Configuration source for --initial-policy (otherwise use the run root).")

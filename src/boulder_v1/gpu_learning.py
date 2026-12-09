@@ -3,12 +3,16 @@
 Dispatch and financial authorization belong to the grant-bound supervisor.
 smoke_update is for an already proven local smoke worker.
 """
+from copy import deepcopy
 from dataclasses import InitVar, asdict, dataclass
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
+import re
+import stat
 import tempfile
 from typing import NamedTuple
 
@@ -22,6 +26,8 @@ WHOLE_BODY_ACTION_SIZE = 30  # 27 joint coordinates, two grips, and support bias
 CHECKPOINT_SCHEMA = "boulder_gpu_learner_v1"
 DEMONSTRATION_SCHEMA = "boulder_gpu_demonstrations_v1"
 MODES = ("scratch", "bc_initialized", "residual")
+RUNNING_NORMALIZATION = "running_v1"
+FROZEN_IDENTITY = "frozen_identity_v1"
 
 
 @dataclass(frozen=True)
@@ -45,8 +51,9 @@ class PPOConfig:
     # Keep legacy asdict() consumers working. Use to_manifest_config() for the full contract.
     action_size: InitVar[int] = ACTION_SIZE
     initial_std_groups: InitVar[tuple | list | None] = None
+    normalization: InitVar[str] = RUNNING_NORMALIZATION
 
-    def __post_init__(self, action_size, initial_std_groups):
+    def __post_init__(self, action_size, initial_std_groups, normalization):
         if self.mode not in MODES:
             raise ValueError("Unknown learner mode")
         if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE, 31, 40):
@@ -57,6 +64,11 @@ class PPOConfig:
             raise ValueError("Whole-body PPO requires scratch mode with all actions active")
         if self.active_actions != action_size and self.mode != "scratch":
             raise ValueError("Reduced action likelihoods are currently explicit scratch-policy contracts only")
+        if (normalization not in (RUNNING_NORMALIZATION, FROZEN_IDENTITY)
+                or (normalization == FROZEN_IDENTITY and self.mode != "scratch")):
+            raise ValueError("Unsupported learner normalization mode")
+        if normalization != RUNNING_NORMALIZATION:
+            object.__setattr__(self, "normalization", normalization)
         for name, value in asdict(self).items():
             if name in ("mode", "epochs", "minibatches"):
                 continue
@@ -107,6 +119,8 @@ class PPOConfig:
             config["action_size"] = self.action_size
         if self.initial_std_groups is not None:
             config["initial_std_groups"] = [[list(indices), std] for indices, std in self.initial_std_groups]
+        if self.normalization != RUNNING_NORMALIZATION:
+            config["normalization"] = self.normalization
         return config
 
 
@@ -180,8 +194,9 @@ def init_learner(observation_size, *, seed=0, config=PPOConfig()):
         actor=layer(keys[2], 128, config.action_size, .01), critic=layer(keys[3], 128, 1),
         log_std=log_std)
     zero = jp.asarray(0, jp.int32)
+    stat_dtype = jp.float32 if config.normalization == FROZEN_IDENTITY else None
     return LearnerState(params, optimizer(config).init(params), keys[4],
-        ObsStats(jp.asarray(0., jp.float32), jp.zeros(observation_size), jp.zeros(observation_size)),
+        ObsStats(jp.asarray(0., jp.float32), jp.zeros(observation_size, stat_dtype), jp.zeros(observation_size, stat_dtype)),
         zero, zero, zero, zero, zero, jp.asarray(0., jp.float32), zero, zero, zero)
 
 
@@ -195,7 +210,11 @@ def update_stats(stats, observations):
         stats.m2 + m2 + jp.square(delta) * stats.count * count / total)
 
 
-def normalize(stats, observations):
+def normalize(stats, observations, *, mode=RUNNING_NORMALIZATION):
+    if mode == FROZEN_IDENTITY:
+        return observations  # No centering, scaling, clipping, or cohort dependency.
+    if mode != RUNNING_NORMALIZATION:
+        raise ValueError("Unsupported learner normalization mode")
     variance = jp.where(stats.count > 1, stats.m2 / jp.maximum(stats.count, 1), jp.ones_like(stats.mean))
     return jp.clip((observations - stats.mean) / jp.sqrt(jp.maximum(variance, 1e-4)), -10., 10.)
 
@@ -232,11 +251,12 @@ def gaussian_kl(old_mean, old_log_std, new_mean, new_log_std, active_actions=Non
         + jp.square(old_mean - new_mean) * jp.exp(-2. * new_log_std) - 1.), axis=-1)
 
 
-def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.,active_actions=None):
+def policy_action(learner, observations, *, key=None, baseline=None, residual_scale=.1,mean_bound=2.,active_actions=None,
+                  normalization=RUNNING_NORMALIZATION):
     """Deterministic without key. A residual baseline is an action, not attachments."""
     if baseline is not None and active_actions not in (None, learner.params["log_std"].shape[-1]):
         raise ValueError("Residual baselines require all policy coordinates to be active")
-    mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations),mean_bound)
+    mean, log_std, value = actor_critic(learner.params, normalize(learner.stats, observations, mode=normalization),mean_bound)
     latent = mean if key is None else mean + jp.exp(log_std) * jax.random.normal(key, mean.shape)
     action = jp.tanh(latent)
     if active_actions is not None:
@@ -252,7 +272,8 @@ def infer(learner, observations, *, config, baseline=None, key=None):
         raise ValueError("Inference must match the restored residual/baseline contract")
     base_action = baseline(observations) if callable(baseline) else baseline
     return policy_action(learner, observations, key=key, baseline=base_action,
-        residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound,active_actions=config.active_actions)[0]
+        residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound,active_actions=config.active_actions,
+        normalization=config.normalization)[0]
 
 
 def evaluate(env,state,learner,steps,*,config=PPOConfig(),baseline=None):
@@ -301,9 +322,11 @@ def collect_rollout(env, state, learner, horizon, config, baseline=None):
         key, action_key = jax.random.split(key)
         base_action = baseline(current if getattr(baseline,"uses_state",False) else current.obs) if callable(baseline) else baseline
         action, latent, log_prob, value, mean, log_std = policy_action(
-            learner, current.obs, key=action_key, baseline=base_action, residual_scale=config.residual_scale,mean_bound=config.actor_mean_bound,active_actions=config.active_actions)
+            learner, current.obs, key=action_key, baseline=base_action, residual_scale=config.residual_scale,
+            mean_bound=config.actor_mean_bound,active_actions=config.active_actions, normalization=config.normalization)
         after = env.step(current, action)
-        _, _, next_value = actor_critic(learner.params, normalize(learner.stats, after.obs),config.actor_mean_bound)
+        _, _, next_value = actor_critic(learner.params, normalize(learner.stats, after.obs, mode=config.normalization),
+                                       config.actor_mean_bound)
         terminated = getattr(after, "terminated", after.done)
         record = Rollout(current.obs, latent, log_prob, mean, log_std, after.reward, value, next_value,
             after.elapsed, terminated, after.done, after.success, after.failure,
@@ -318,7 +341,7 @@ def rollout_batch(rollout, stats, config):
         rollout.terminated, rollout.reset_mask, gamma=config.gamma, gae_lambda=config.gae_lambda,
         discount_dt=config.discount_dt)
     advantage = (advantage - jp.mean(advantage)) / jp.sqrt(jp.var(advantage) + 1e-8)
-    batch = Batch(normalize(stats, rollout.obs), rollout.latent, rollout.log_prob, rollout.mean,
+    batch = Batch(normalize(stats, rollout.obs, mode=config.normalization), rollout.latent, rollout.log_prob, rollout.mean,
         rollout.log_std, rollout.value, advantage, returns)
     return jax.tree.map(lambda x: x.reshape((-1, *x.shape[2:])), batch)
 
@@ -412,6 +435,8 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
         raise ValueError("Invalid explicit BC update count")
     learner = init_learner(env.observation_size, config=config) if learner is None else learner
     _check_action_width(learner.params, config.action_size)
+    if config.normalization == FROZEN_IDENTITY:
+        validate_frozen_identity_stats(learner.stats, env.observation_size)
     initial = learner
     bc_metrics = None
     if config.mode == "bc_initialized":
@@ -430,8 +455,11 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
     for _ in range(updates):
         # Admission boundary only: freeze this snapshot for the entire rollout
         # and all of its epochs. No post-update normalization shift escapes KL.
-        learner = learner._replace(stats=update_stats(learner.stats, state.obs))
+        if config.normalization == RUNNING_NORMALIZATION:
+            learner = learner._replace(stats=update_stats(learner.stats, state.obs))
         state, learner, rollout = collect(state, learner)
+        if config.normalization == FROZEN_IDENTITY:
+            validate_frozen_identity_stats(learner.stats, env.observation_size)
         if bool(jp.any(rollout.operational_abort)):
             raise RuntimeError("Operational simulation overflow; discard rollout, never train it as physical failure")
         batch = rollout_batch(rollout, learner.stats, config)
@@ -448,6 +476,8 @@ def train(env, state, *, updates, horizon, budget, learner=None, config=PPOConfi
                 budget.charge("optimizer_updates")
                 learner, metrics = update(learner, mini, batch)
                 proposals.append(metrics)
+        if config.normalization == FROZEN_IDENTITY:
+            validate_frozen_identity_stats(learner.stats, env.observation_size)
         reward_sum = reward_sum + jp.mean(rollout.reward)
         success_count = success_count + jp.sum(rollout.success & rollout.reset_mask)
         failure_count = failure_count + jp.sum((rollout.failure != 0) & rollout.reset_mask)
@@ -480,6 +510,60 @@ def _sha(path):
 
 def _json_bytes(value):
     return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
+
+
+def checkpoint_manifest_sha256(manifest):
+    """Pin the exact bytes written by save_checkpoint, not a reread of the file."""
+    return hashlib.sha256(_json_bytes(manifest)).hexdigest()
+
+
+def _digest_arrays(domain, metadata, arrays):
+    digest = hashlib.sha256(_json_bytes(dict(domain=domain, metadata=metadata)))
+    for name, array in arrays:
+        array = np.asarray(array)
+        little = array.astype(array.dtype.newbyteorder("<"), copy=False)
+        digest.update(_json_bytes(dict(name=name, shape=list(array.shape), dtype=little.dtype.str)))
+        digest.update(little.tobytes(order="C"))
+    return digest.hexdigest()
+
+
+def validate_frozen_identity_stats(stats, observation_size):
+    """The identity transform's serialized stats must be canonical +0 float32."""
+    arrays = tuple(np.asarray(x) for x in stats)
+    if any(x.shape != shape or x.dtype != np.float32 or np.any(x.view(np.uint32))
+           for x, shape in zip(arrays, ((), (observation_size,), (observation_size,)), strict=True)):
+        raise ValueError("Frozen identity normalization stats drift")
+
+
+def frozen_identity_contract(observation_size):
+    zeros = np.zeros(observation_size, np.float32)
+    arrays = dict(count=np.zeros((), np.float32), mean=zeros, m2=zeros)
+    return dict(id=FROZEN_IDENTITY, source="fixed_no_data",
+                stats_sha256=_digest_arrays(FROZEN_IDENTITY, {}, arrays.items()))
+
+
+def normalized_policy_sha256(learner, *, config, contracts):
+    """Fingerprint pure inference, not critic, optimizer, counters or evaluation geometry."""
+    size = contracts["observation"]["size"]
+    normalization = contracts.get("normalization")
+    if (config.normalization != FROZEN_IDENTITY or normalization != frozen_identity_contract(size)):
+        raise ValueError("Missing or mismatched frozen identity normalization contract")
+    validate_frozen_identity_stats(learner.stats, size)
+    _check_action_width(learner.params, config.action_size)
+    params = {k: learner.params[k] for k in ("hidden", "actor", "log_std")}
+    arrays = ((jax.tree_util.keystr(path), array) for path, array in jax.tree.leaves_with_path(params))
+    semantics = dict(normalization=normalization, observation=contracts["observation"], action=contracts["action"],
+                     active_actions=config.active_actions, actor_mean_bound=float(config.actor_mean_bound),
+                     matmul_precision=contracts.get("unified_worker", {}).get("matmul_precision"))
+    return _digest_arrays("boulder_tanh_gaussian_policy_v1", semantics, arrays)
+
+
+def _uses_frozen_identity(config, contracts):
+    if config.normalization == FROZEN_IDENTITY:
+        return True
+    if "normalization" in contracts:
+        raise ValueError("Normalization contract requires the matching explicit PPO mode")
+    return False
 
 
 def _contracts(contracts, *, action_size=ACTION_SIZE):
@@ -516,6 +600,8 @@ def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, e
     arrays = {f"leaf_{i:04d}": np.asarray(value) for i, value in enumerate(leaves)}
     if any(value.dtype.hasobject or not np.isfinite(value).all() for value in arrays.values()):
         raise ValueError("Cannot checkpoint nonfinite/object training state")
+    policy_sha256 = (normalized_policy_sha256(learner, config=config, contracts=contracts)
+                     if _uses_frozen_identity(config, contracts) else None)
     directory = Path(directory).absolute()
     if directory != directory.resolve():
         raise ValueError("Require canonical checkpoint directory")
@@ -525,6 +611,8 @@ def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, e
         arrays={name: dict(shape=list(value.shape), dtype=str(value.dtype)) for name, value in arrays.items()},
         dynamics_state_saved=False, resume_semantics="fresh_admitted_episode_resets_not_bit_exact_rollout",
         optimizer_step_semantics="Adam attempts, including rejected proposals; optimizer moments advance only on acceptance")
+    if policy_sha256 is not None:
+        manifest["policy_sha256"] = policy_sha256
     _json_bytes(manifest)
     directory.mkdir(exist_ok=False)
     # No rename may replace an existing checkpoint. A crash before manifest.json
@@ -550,19 +638,77 @@ def save_checkpoint(directory, learner, *, config, contracts, curriculum=None, e
     return manifest
 
 
-def load_checkpoint(directory, *, expected_contracts, template_factory=None):
+@dataclass(frozen=True)
+class _CheckpointSnapshot:
+    _manifest: dict
+    state_bytes: bytes
+    manifest_sha256: str | None  # Explicit caller pins, not merely digests computed from disk.
+    state_sha256: str | None
+
+    @property
+    def manifest(self):
+        return deepcopy(self._manifest)
+
+
+def _checkpoint_bytes(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Require regular checkpoint files")
+        return stream.read()
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate checkpoint manifest key")
+    return result
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"Invalid checkpoint manifest number: {token}")
+
+
+def read_checkpoint(directory, *, expected_manifest_sha256=None, expected_state_sha256=None):
+    """Snapshot checkpoint bytes; never hash then reopen a file for parsing."""
     directory = Path(directory).absolute()
     if directory != directory.resolve() or any((directory / name).is_symlink() for name in ("manifest.json", "state.npz")):
         raise ValueError("Require canonical checkpoint files")
-    manifest = json.loads((directory / "manifest.json").read_text())
+    for pin in (expected_manifest_sha256, expected_state_sha256):
+        if pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)):
+            raise ValueError("Invalid checkpoint SHA-256 pin")
+    raw_manifest = _checkpoint_bytes(directory / "manifest.json")
+    if (expected_manifest_sha256 is not None
+            and hashlib.sha256(raw_manifest).hexdigest() != expected_manifest_sha256):
+        raise ValueError("Explicit checkpoint manifest pin mismatch")
+    manifest = (json.loads(raw_manifest, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+                if expected_manifest_sha256 is not None else json.loads(raw_manifest))
+    if (not isinstance(manifest, dict) or manifest.get("schema") != CHECKPOINT_SCHEMA
+            or not isinstance(manifest.get("contracts"), dict) or not isinstance(manifest.get("config"), dict)):
+        raise ValueError("Checkpoint schema mismatch")
+    state_bytes = _checkpoint_bytes(directory / "state.npz")
+    state_sha256 = hashlib.sha256(state_bytes).hexdigest()
+    if expected_state_sha256 is not None and state_sha256 != expected_state_sha256:
+        raise ValueError("Explicit checkpoint state pin mismatch")
+    if manifest.get("state_sha256") != state_sha256:
+        raise ValueError("Checkpoint state hash mismatch")
+    if ("policy_sha256" in manifest or "normalization" in manifest.get("contracts", {})
+            or manifest.get("config", {}).get("normalization") == FROZEN_IDENTITY):
+        if expected_manifest_sha256 is None or expected_state_sha256 is None:
+            raise ValueError("Frozen identity checkpoint requires both manifest and state pins")
+    return _CheckpointSnapshot(manifest, state_bytes, expected_manifest_sha256, expected_state_sha256)
+
+
+def restore_checkpoint(snapshot, *, expected_contracts, template_factory=None):
+    """Restore from the same verified manifest and state used to select the policy ABI."""
+    manifest = snapshot.manifest
     if (manifest.get("schema") != CHECKPOINT_SCHEMA or manifest.get("contracts") != expected_contracts
             or manifest.get("versions") != dict(jax=jax.__version__, optax=optax.__version__)
             or manifest.get("dynamics_state_saved") is not False
-            or manifest.get("resume_semantics") != "fresh_admitted_episode_resets_not_bit_exact_rollout"
-            or manifest.get("state_sha256") != _sha(directory / "state.npz")):
+            or manifest.get("resume_semantics") != "fresh_admitted_episode_resets_not_bit_exact_rollout"):
         raise ValueError("Checkpoint hash/version/model/profile/ABI contract mismatch")
     config = PPOConfig(**manifest["config"])
     _contracts(expected_contracts, action_size=config.action_size)
+    frozen = _uses_frozen_identity(config, expected_contracts)
     if ((config.mode == "residual" and not expected_contracts.get("baseline"))
             or (config.mode == "bc_initialized" and not expected_contracts.get("demonstrations"))):
         raise ValueError("Missing checkpoint baseline/demonstration contract")
@@ -574,8 +720,8 @@ def load_checkpoint(directory, *, expected_contracts, template_factory=None):
     expected = {f"leaf_{i:04d}": dict(shape=list(x.shape), dtype=str(x.dtype)) for i, x in enumerate(leaves)}
     if manifest.get("arrays") != expected:
         raise ValueError("Checkpoint training-state layout mismatch")
-    with np.load(directory / "state.npz", allow_pickle=False) as archive:
-        if set(archive.files) != set(expected):
+    with np.load(io.BytesIO(snapshot.state_bytes), allow_pickle=False) as archive:
+        if len(archive.files) != len(expected) or set(archive.files) != set(expected):
             raise ValueError("Checkpoint array inventory mismatch")
         restored = []
         for name, spec in expected.items():
@@ -583,7 +729,20 @@ def load_checkpoint(directory, *, expected_contracts, template_factory=None):
             if list(value.shape) != spec["shape"] or str(value.dtype) != spec["dtype"] or not np.isfinite(value).all():
                 raise ValueError("Invalid checkpoint array: " + name)
             restored.append(jp.asarray(value))
-    return jax.tree.unflatten(tree, restored), config, manifest
+    learner = jax.tree.unflatten(tree, restored)
+    if frozen:
+        if not snapshot.manifest_sha256 or not snapshot.state_sha256:
+            raise ValueError("Frozen identity checkpoint requires both manifest and state pins")
+        if manifest.get("policy_sha256") != normalized_policy_sha256(learner, config=config, contracts=expected_contracts):
+            raise ValueError("Checkpoint normalized policy identity mismatch")
+    return learner, config, manifest
+
+
+def load_checkpoint(directory, *, expected_contracts, template_factory=None,
+                    expected_manifest_sha256=None, expected_state_sha256=None):
+    snapshot = read_checkpoint(directory, expected_manifest_sha256=expected_manifest_sha256,
+                               expected_state_sha256=expected_state_sha256)
+    return restore_checkpoint(snapshot, expected_contracts=expected_contracts, template_factory=template_factory)
 
 
 @dataclass(frozen=True)

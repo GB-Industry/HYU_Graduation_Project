@@ -18,6 +18,8 @@ else:
     from probe_large_body_motion import (CALM, CLEAR_M, ENTRY_S, EPOCHS, FEET, LABELS, LIMBS, WINDOW,
                                         Command, EntryAuditEnv, Probe, guard, pair, reference_tick,
                                         smooth, speed, trace_digest)
+from boulder_v1 import c_contact_acceptance as acceptance
+from boulder_v1.c_native_tread import measure_tread_kinematics
 from boulder_v1.contact_geometry import Frame, canonical_geometry
 from boulder_v1.motion_support import estimate_support_torques
 from boulder_v1.schema import ClimberProfile
@@ -161,9 +163,23 @@ def diagnose_archive(cm, directory):
 
 
 class LandingEnv(EntryAuditEnv):
-    def __init__(self, cm, pose):
+    def __init__(self, cm, pose, *, corrected_tread=False):
         self.foot_audit = {}
+        self.tread_audit = {}
+        self._tread_step = False
         super().__init__(cm, pose, RF)
+        self._preimpact = mujoco.MjData(self.model) if corrected_tread else None
+
+    def step(self, control, intent, target):
+        if self._preimpact is None:
+            return super().step(control, intent, target)
+        self.tread_audit.clear()
+        mujoco.mj_copyData(self._preimpact, self.model, self.data)
+        self._tread_step = True
+        try:
+            return super().step(control, intent, target)
+        finally:
+            self._tread_step = False
 
     def _measure(self, d, time_s, active_eq, qvel):
         epoch = super()._measure(d, time_s, active_eq, qvel)
@@ -178,6 +194,12 @@ class LandingEnv(EntryAuditEnv):
         foot.update(lf_wall_gap_m=mujoco.mj_geomDistance(m, d, lf, wall, 1., None),
                     lf_wall_force_world_N=wall_force.tolist())
         self.foot_audit[id(epoch)] = foot
+        if self._tread_step and d is self.data:
+            post = time_s > self._preimpact.time  # Endpoint and any release re-solve.
+            self.tread_audit[id(epoch)] = measure_tread_kinematics(
+                m, d, int(cm.collision_geoms[RF]), (int(cm.hold_geoms[cm.destinations[RF]]),),
+                sole_geom=int(cm.limb_geoms[RF]), preimpact=self._preimpact if post else None,
+                qvel=None if post else qvel)
         return epoch
 
 
@@ -211,14 +233,20 @@ def hover_seed(probe):
     return seed, np.array([allocation["torques_Nm"][name] for name in motors.names]), allocation
 
 
-def run_landing(probe, seed, prior, torque, *, hover_only=False):
+def run_landing(probe, seed, prior, torque, *, hover_only=False, corrected_tread=False):
     cm, motors, dt = probe.cm, probe.motors, probe.dt
     report = dict(status="setup_blocked", reset_qualified=False, landing_qualified=False,
                   first_manifold=None, first_loaded_touch=None, first_native_support_s=None,
                   admitted_s=None, failure=None)
     frames, events = [], []
-    env = LandingEnv(cm, seed)
+    env = LandingEnv(cm, seed, corrected_tread=corrected_tread)
     m, d = env.model, env.data
+    admission_n, dwell_s = ADMISSION_LOAD_N, WINDOW
+    was_loaded = np.zeros(1, dtype=bool)
+    if corrected_tread:
+        admission_n = float(acceptance.FUNCTIONAL_BW * m.body_subtreemass[probe.root] * np.linalg.norm(m.opt.gravity))
+        dwell_s = acceptance.STABILIZED_S
+        report.update(physical_acceptance=acceptance.VERSION, functional_load_N=admission_n, dwell_s=dwell_s)
     required = {i: int(h) for i, h in enumerate(cm.source) if i != RF}
     allowed = {pair(cm, i, h) for i, h in required.items()}
     dst, src = int(cm.destinations[RF]), int(cm.source[RF])
@@ -295,15 +323,31 @@ def run_landing(probe, seed, prior, torque, *, hover_only=False):
         if phase != "reset" and (np.any(tangent_error > CENTER_TOL_M) or np.any(angles > ALIGN_RAD)):
             issues["descent_alignment"] = [name for name, r, angle in zip(EPOCHS, tangent_error, angles)
                                             if r > CENTER_TOL_M or angle > ALIGN_RAD]
-        first = report["first_manifold"] is None and np.any(audit[:, 5] > 0)
-        first_loaded = report["first_loaded_touch"] is None and any(
-            dst_pair in e.loaded_pairs for e in epochs)
+        tread_trace = {}
+        first_manifold = (audit[:, 5] > 0).any()
+        any_loaded = any(dst_pair in e.loaded_pairs for e in epochs)
+        load = np.array([e.contacts.normal_N[RF, dst] for e in epochs])
+        if corrected_tread:
+            measured = (env.tread_audit[id(e)] for e in epochs)
+            samples = acceptance.TreadKinematics(*(np.stack(x) for x in zip(*measured)))
+            bad, was_loaded, onset = acceptance.touchdown(np, samples, was_loaded, np.array([phase != "reset"]))
+            if bad[0]:
+                issues["tread_touchdown"] = ["invalid, disallowed or too-fast destination row"]
+            registered = acceptance.registered(np, samples.sole_center, samples.sole_rotation, origin, rot)
+            load = samples.normal_load_n[:, 0]
+            first_manifold, any_loaded = samples.manifold.any(), (load > 0.).any()
+            tread_trace = dict(rf_tread_manifold=samples.manifold[:, 0], rf_tread_touching=samples.touching[:, 0],
+                               rf_tread_invalid=samples.invalid[:, 0], rf_tread_closing_mps=samples.approach_mps[:, 0],
+                               rf_tread_tangent_mps=samples.tangent_mps[:, 0], rf_tread_normal_N=load,
+                               rf_tread_registered=registered, rf_touchdown_closing_mps=onset[0])
+        first = report["first_manifold"] is None and first_manifold
+        first_loaded = report["first_loaded_touch"] is None and any_loaded
         if first or first_loaded:
             event = dict(tick=tick + 1, phase=phase, time_s=float(d.time), epochs=dict(zip(EPOCHS, foot)))
             if first:
                 report["first_manifold"] = event
                 # Check actual approach speed at the first manifold, including the preceding clear epoch.
-                if (np.any(velocity[:, 2] < -ONSET_NORMAL_MPS) or np.any(
+                if not corrected_tread and (np.any(velocity[:, 2] < -ONSET_NORMAL_MPS) or np.any(
                         np.linalg.norm(velocity[:, :2], axis=1) > MAX_SLIP_SPEED) or any(
                         row["velocity_row_mps"][0] < -ONSET_NORMAL_MPS for a in foot for row in a["rows"])):
                     issues["contact_onset_speed"] = ["closest-point tread-frame velocity exceeds landing gate"]
@@ -313,9 +357,11 @@ def run_landing(probe, seed, prior, torque, *, hover_only=False):
         if phase != "reset" and support[:, 1].all() and not issues:
             if report["first_native_support_s"] is None:
                 report["first_native_support_s"] = float(d.time)
-            if report["admitted_s"] is None and all(e.contacts.normal_N[RF, dst] >= ADMISSION_LOAD_N for e in epochs):
+            if report["admitted_s"] is None and (load >= admission_n).all():
                 report["admitted_s"] = float(d.time)
             held = press_N == PRESS_MAX_N and height == -PRESS_DEPTH_M
+            if corrected_tread:
+                held &= registered.all() and (load >= admission_n).all() and not step.violation_s.any()
             stable = stable + 1 if calm and held and report["admitted_s"] is not None else 0
         else:
             stable = 0
@@ -346,7 +392,8 @@ def run_landing(probe, seed, prior, torque, *, hover_only=False):
                            rf_rotation_error_rad=angles, rf_normal_world=[a["sole_normal_world"] for a in foot],
                            rf_raw_normal_N=[a["raw_normal_N"] for a in foot], rf_loaded_row_slip_mps=[a["loaded_row_slip_mps"] for a in foot],
                            rf_collision_power_W=[a["collision_power_W"] for a in foot], motor_torque_Nm=torque_applied,
-                           motor_work_pre_J=joules, com_xyz_m=d.subtree_com[probe.root].copy(), limb_xyz_m=d.site_xpos[cm.limb_sites].copy()))
+                           motor_work_pre_J=joules, com_xyz_m=d.subtree_com[probe.root].copy(),
+                           limb_xyz_m=d.site_xpos[cm.limb_sites].copy(), **tread_trace))
         if first or first_loaded or issues:
             events.append(dict(tick=tick + 1, time_s=float(d.time), phase=phase, reasons=issues, foot=foot))
         if issues:
@@ -368,12 +415,13 @@ def run_landing(probe, seed, prior, torque, *, hover_only=False):
                 break
         elif report["admitted_s"] is not None:
             phase = "stabilize"
-            if stable >= round(WINDOW / dt):
+            if stable >= round(dwell_s / dt) + int(corrected_tread):
                 report.update(status="landing_only_qualified", landing_qualified=True)
                 break
     else:
         report.update(status="landing_timeout", failure=dict(phase=phase, reasons=["no completed four-contact dwell"]))
-    report.update(steps=len(frames), reset_final_contiguous_s=clean_entry * dt, stable_final_contiguous_s=stable * dt,
+    stable_s = (max(0, stable - 1) if corrected_tread else stable) * dt
+    report.update(steps=len(frames), reset_final_contiguous_s=clean_entry * dt, stable_final_contiguous_s=stable_s,
                   abs_motor_work_J=float(work_abs), signed_motor_work_J=float(work_signed), abs_phase_motor_work_J=phase_work)
     arrays = {key: np.stack([row[key] for row in frames]) for key in frames[0]} if frames else {}
     if frames:
@@ -408,6 +456,7 @@ def main(argv=None):
     parser.add_argument("--out", required=True, type=Path, help="new output directory (refuses overwrite)")
     parser.add_argument("--archive", type=Path, default=ARCHIVE, help="read-only archived high-step run")
     parser.add_argument("--hand-entry", action="store_true", help="separate LH and RH unload-only trials from the source")
+    parser.add_argument("--corrected-tread", action="store_true", help="opt into shared C v2 tread acceptance")
     args = parser.parse_args(argv)
     args.out.mkdir(exist_ok=False)
     probe = Probe(Variant.DIRECTIONAL, "asymmetric_high_step")
@@ -422,6 +471,13 @@ def main(argv=None):
                   press_depth_m=PRESS_DEPTH_M, press_cap_N=PRESS_MAX_N, press_rate_N_per_s=PRESS_RATE_N_S,
                   preload_ramp_s=PRELOAD_RAMP_S, slip_mps=MAX_SLIP_SPEED, entry_s=ENTRY_S, dwell_s=WINDOW,
                   calm=CALM.tolist()))
+    if args.corrected_tread:
+        report.update(schema="native_c_landing_tread_v2", physical_acceptance=acceptance.VERSION)
+        report["thresholds"].pop("admission_load_N")
+        report["thresholds"].pop("onset_normal_mps")
+        report["thresholds"].update(functional_load_bw=acceptance.FUNCTIONAL_BW, dwell_s=acceptance.STABILIZED_S,
+                                    touch_row_speed_mps=acceptance.TOUCH_SPEED_MPS,
+                                    registration_m=acceptance.REGISTRATION_M, registration_rad=acceptance.ANGLE_RAD)
     try:
         report["archive"] = diagnose_archive(probe.cm, args.archive)
     except (OSError, KeyError, ValueError) as exc:
@@ -433,7 +489,7 @@ def main(argv=None):
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         result["failure"] = {"setup": [str(exc)]}
     else:
-        cal, arrays, events = run_landing(probe, seed, prior, prior, hover_only=True)
+        cal, arrays, events = run_landing(probe, seed, prior, prior, hover_only=True, corrected_tread=args.corrected_tread)
         save_trial(args.out / "calibration-RF", probe.cm, cal, arrays, events)
         report["calibration"] = cal
         if cal["reset_qualified"]:
@@ -444,7 +500,7 @@ def main(argv=None):
             torque = np.clip(prior + np.clip(measured - prior, -PRELOAD_TRIM_NM, PRELOAD_TRIM_NM), -ceiling, ceiling)
             report["preload_fit"] = dict(measured_mean_Nm=measured.tolist(), fitted_Nm=torque.tolist(),
                                          sample_count=len(samples), trim_limit_Nm=PRELOAD_TRIM_NM)
-            result, arrays, events = run_landing(probe, seed, prior, torque)
+            result, arrays, events = run_landing(probe, seed, prior, torque, corrected_tread=args.corrected_tread)
             save_trial(args.out / "landing-RF", probe.cm, result, arrays, events)
         else:
             result.update(status="calibration_blocked", failure=cal["failure"])

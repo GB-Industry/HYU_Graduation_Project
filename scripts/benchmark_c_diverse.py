@@ -24,7 +24,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENVIRONMENTS = ("nominal", "diverse")
-ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer", "release", "connected")
+CONNECTED = ("connected", "core_connected")
+ENVIRONMENTS = (*DEFAULT_ENVIRONMENTS, "goal", "active_reference", "transfer", "release", *CONNECTED)
 SHOES = ("toe-v1", "stock")
 SCHEMA = "c_diverse_benchmark_v1"
 RESULT_PREFIX = "C_DIVERSE_BENCHMARK_RESULT "
@@ -44,6 +45,8 @@ def _validate(case, timeout_s):
         raise ValueError(f"environment must be one of {ENVIRONMENTS}")
     if case["shoe"] not in SHOES or (case["environment"] != "nominal" and case["shoe"] != "toe-v1"):
         raise ValueError("Only nominal allows stock; all other environments require toe-v1")
+    if case.get("normalize_first_batch") and (case.get("frozen_identity") or case["environment"] == "core_connected"):
+        raise ValueError("Frozen identity cannot fit initial observation stats")
     for key, low, high in (("nworld", 1, 1024), ("horizon", 1, 128), ("repeats", 1, 20),
                            ("warmups", 1, 5), ("seed", 0, 2**32 - 1)):
         value = case[key]
@@ -181,9 +184,10 @@ def _worker(case):
     elif environment == "release":
         from boulder_v1.c_release_env import CReleaseEnv
         from boulder_v1.c_release_fixture import build_c_release_fixture
-    elif environment == "connected":
+    elif environment in CONNECTED:
         from boulder_v1.c_connected_env import CConnectedEnv
         from boulder_v1.c_connected_fixture import build_connected_fixture
+        from boulder_v1.c_core_connected_env import CCoreConnectedEnv
     else:
         from boulder_v1.unified_body import Variant
         from boulder_v1.unified_contact import build_contact_model
@@ -210,10 +214,10 @@ def _worker(case):
         fixture = build_c_release_fixture()
         cm = fixture.cm
         env = CReleaseEnv(fixture,nworld,seed=case["seed"])
-    elif environment == "connected":
+    elif environment in CONNECTED:
         fixture=build_connected_fixture()
         cm=fixture.cm
-        env=CConnectedEnv(fixture,nworld,seed=case["seed"])
+        env=(CCoreConnectedEnv if environment == "core_connected" else CConnectedEnv)(fixture,nworld,seed=case["seed"])
     else:
         cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe=case["shoe"])
         env = Environment(cm, nworld, **({"seed": case["seed"]} if environment in ("active_reference", "transfer") else {}))
@@ -224,8 +228,10 @@ def _worker(case):
     initial = jax.block_until_ready(env.initial())
     horizon = case["horizon"]
     # Match the nominal C preset's scratch exploration; PPO update settings are unused.
+    normalization = (g.FROZEN_IDENTITY if case.get("frozen_identity") or environment == "core_connected"
+                     else g.RUNNING_NORMALIZATION)
     config = g.PPOConfig(action_size=env.action_size, active_actions=env.action_size,
-                         discount_dt=cadence, initial_std=.12)
+                         discount_dt=cadence, initial_std=.12, normalization=normalization)
     learner = jax.block_until_ready(g.init_learner(env.observation_size, seed=case["seed"], config=config))
     if case.get("normalize_first_batch", False):
         # Seed the stats as the training worker does for its first collect, but outside timing.
@@ -234,10 +240,23 @@ def _worker(case):
                   jax_version=jax.__version__, mujoco_version=mujoco.__version__, model_sha256=cm.model_sha256,
                   observation_size=env.observation_size, action_size=env.action_size, initial_std=config.initial_std,
                   dt_s=dt, decision_dt_s=cadence, substeps=substeps, setup_s=time.monotonic() - started,
-                  source_preparation_intervals=env.contracts.get("GPU_source_preparation_intervals"))
+                  source_preparation_intervals=env.contracts.get("GPU_source_preparation_intervals"),
+                  normalization=normalization)
     if environment != "nominal":
         from collections import Counter
         report["initial_case_counts"] = dict(Counter(env.curriculum_report["initial_lane_cases"]))
+    if environment == "core_connected":
+        from boulder_v1.c_live_skill import ArtifactProvenance, capture_live_endpoint, refresh_live_endpoint
+
+        token = capture_live_endpoint(env.owner,initial.dynamics,initial.reference,initial.rate,
+                                      provenance=ArtifactProvenance("live","benchmark admission"))
+        refresh_live_endpoint(env.owner,token)  # Exclude first compilation.
+        walls = []
+        for _ in range(case["repeats"]):
+            start = time.monotonic()
+            refresh_live_endpoint(env.owner,token)
+            walls.append(time.monotonic()-start)
+        report["refresh_batch_wall_s"] = walls
 
     def collect(state, policy):
         return g.collect_rollout(env, state, policy, horizon, config)
@@ -280,12 +299,15 @@ def _worker(case):
 
 
 def run_case(environment, nworld, *, gpu, shoe="toe-v1", horizon=16, repeats=3, warmups=1, seed=0,
-             sample_interval_s=1., timeout_s=600, feedback=True, normalize_first_batch=False, python=sys.executable):
+             sample_interval_s=1., timeout_s=600, feedback=True, normalize_first_batch=False, frozen_identity=False,
+             python=sys.executable):
     """Run one GPU case in an isolated subprocess and return its JSON-ready result."""
     case = dict(environment=environment, nworld=nworld, gpu=gpu, shoe=shoe, horizon=horizon, repeats=repeats,
                 warmups=warmups, seed=seed, sample_interval_s=sample_interval_s, feedback=feedback)
     if normalize_first_batch:
         case["normalize_first_batch"] = True
+    if frozen_identity:
+        case["frozen_identity"] = True
     _validate(case, timeout_s)
     if gpu is None:
         raise ValueError("A physical GPU UUID is required to run")
@@ -319,7 +341,7 @@ def run_case(environment, nworld, *, gpu, shoe="toe-v1", horizon=16, repeats=3, 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env", choices=(*ENVIRONMENTS, "both"), default="both",
+    parser.add_argument("--env", choices=(*ENVIRONMENTS, "both", "connected-pair"), default="both",
                         help="both runs only nominal and diverse (default); goal uses compact_anchor/baseline, mixed difficulty 2")
     parser.add_argument("--nominal-shoe", choices=SHOES, default="toe-v1",
                         help="nominal model shoe; default toe-v1 matches diverse")
@@ -350,13 +372,15 @@ def main(argv=None):
         return 0
     if not 1 <= len(args.worlds) <= 12 or len(set(args.worlds)) != len(args.worlds):
         parser.error("choose 1-12 distinct world counts")
-    envs = DEFAULT_ENVIRONMENTS if args.env == "both" else (args.env,)
+    envs = DEFAULT_ENVIRONMENTS if args.env == "both" else CONNECTED if args.env == "connected-pair" else (args.env,)
     cases = [dict(environment=env, nworld=n, gpu=args.gpu, shoe=args.nominal_shoe if env == "nominal" else "toe-v1",
                   horizon=args.horizon, repeats=args.repeats,
                   warmups=args.warmups, seed=args.seed, sample_interval_s=args.sample_interval_s,
                   feedback=not args.no_feedback) for n in args.worlds for env in envs]
     try:
         for case in cases:
+            if args.env == "connected-pair":
+                case["frozen_identity"] = True
             if args.normalize_first_batch:
                 case["normalize_first_batch"] = True
             _validate(case, args.timeout_s)

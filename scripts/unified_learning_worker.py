@@ -17,7 +17,8 @@ from typing import NamedTuple
 
 from scripts.local_training_runner import atomic_json
 from scripts.train_track_a import (
-    ACTIVE_REFERENCE_TASK, CASE_TASK_PRESETS, CONNECTED_TASK, DIVERSE_CASE_TASKS, DIVERSE_FOOT_TASK, GOAL_CHOICES,
+    ACTIVE_REFERENCE_TASK, CASE_TASK_PRESETS, CONNECTED_CASE_TASKS, CORE_CONNECTED_TASK, DIVERSE_CASE_TASKS,
+    DIVERSE_FOOT_TASK, GOAL_CHOICES,
     FIXED_CASE_TASKS, GOAL_CONTROL_TASK, GOAL_DEFAULT_RETENTION, GOAL_STAGE_FAMILIES, SUPPORT_TASK,
     RELEASE_TASK, SOURCE_CASE_TASKS, TRANSFER_TASK, WHOLE_BODY_TASK, case_policy_task, validate_stance_job,
 )
@@ -55,7 +56,7 @@ _DIVERSE_SAMPLING_SETTINGS = ("distribution", "eval_bank", "difficulty")
 _GOAL_SAMPLING_SETTINGS = (*GOAL_CHOICES, "difficulty", "retention")
 _FIXED_SAMPLING_SETTINGS = ("goal_family", "eval_bank")
 _CASE_ACTION_WIDTHS = {ACTIVE_REFERENCE_TASK: 31, GOAL_CONTROL_TASK: 40, TRANSFER_TASK: 31, SUPPORT_TASK: 40,
-                       RELEASE_TASK: 31, CONNECTED_TASK: 40}
+                       RELEASE_TASK: 31, **dict.fromkeys(CONNECTED_CASE_TASKS, 40)}
 _GOAL_EXPLORATION_MIX = .1
 _DIVERSE_PROMOTION_STREAK = 2
 _DIVERSE_PROMOTION_MIN_EPISODES = 4
@@ -99,7 +100,7 @@ def frozen_contract(saved, live):
     case_task = _contract_case_task(saved)
     if case_task != _contract_case_task(live):
         raise ValueError("Checkpoints cannot cross the stance task's policy ABI")
-    connected_bank_change = (case_task == CONNECTED_TASK and
+    connected_bank_change = (case_task in CONNECTED_CASE_TASKS and
                              saved["unified_worker"]["whole_body"].get("eval_bank") !=
                              live["unified_worker"]["whole_body"].get("eval_bank"))
 
@@ -110,7 +111,7 @@ def frozen_contract(saved, live):
         if "whole_body" in out["unified_worker"]:
             worker_geometry += ("nworld", "seed")
             condition = dict(out["unified_worker"]["whole_body"])
-            if case_task != CONNECTED_TASK:
+            if case_task not in CONNECTED_CASE_TASKS:
                 condition.pop("reset_bank", None)
             if condition.get("task") == "foot_motion":
                 for key, field in (("motion_duration", "motion_duration_s"), ("motion_distance", "motion_distance_m")):
@@ -145,7 +146,7 @@ def frozen_contract(saved, live):
                 # equal widths do not make these policies interchangeable.
                 _validate_fixed_action_contract(out, case_task)
                 env = out["environment"]
-                if case_task == CONNECTED_TASK:
+                if case_task in CONNECTED_CASE_TASKS:
                     # Switching banks changes prep loads, not the family or its controller.
                     if connected_bank_change:
                         condition.pop("eval_bank")
@@ -190,7 +191,8 @@ def _fixed_case_cohort(report, lane_cases, stance, layout, *, evaluate):
     if (not ids or len(set(ids)) != len(ids) or report.get("bank") != bank or report.get("layout") != layout
             or any(row.get("family") != family or row.get("split") != bank
                    or (stance["task"] == RELEASE_TASK and row.get("layout", layout) != layout)
-                   or (stance["task"] == CONNECTED_TASK and (row.get("layout") != layout or row.get("admitted") is not True))
+                   or (stance["task"] in CONNECTED_CASE_TASKS
+                       and (row.get("layout") != layout or row.get("admitted") is not True))
                    for row in rows)):
         raise ValueError("Invalid fixed-case curriculum report for the requested fixture, family and bank")
     if not set(lane_cases) <= set(ids) or report.get("initial_lane_cases", lane_cases) != lane_cases:
@@ -233,6 +235,8 @@ def initialization_contract(saved, live):
 def _policy_source(c, operation):
     checkpoint = Path(c["checkpoint"]) if c.get("checkpoint") else None
     pin = c.get("checkpoint_state_sha256")
+    manifest_pin = c.get("checkpoint_manifest_sha256")
+    core = case_policy_task(c.get("whole_body", {})) == CORE_CONNECTED_TASK
     initial_policy = c.get("initial_policy", False)
     if type(initial_policy) is not bool or (initial_policy and (operation != "evaluate" or checkpoint is not None)):
         raise ValueError("initial_policy requires evaluation without a checkpoint")
@@ -240,11 +244,80 @@ def _policy_source(c, operation):
     if mode not in ("resume", "initialize") or (mode == "initialize" and (operation != "train" or checkpoint is None)):
         raise ValueError("checkpoint_mode=initialize requires a training checkpoint")
     if checkpoint is not None:
-        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+        if not _sha256_pin(pin):
             raise ValueError("A checkpoint requires its explicit checkpoint_state_sha256 pin")
-    elif pin is not None or (operation == "evaluate" and not initial_policy):
+        if (core or manifest_pin is not None) and not _sha256_pin(manifest_pin):
+            raise ValueError("A core or manifest-pinned checkpoint requires its explicit checkpoint_manifest_sha256 pin")
+    elif pin is not None or manifest_pin is not None or (operation == "evaluate" and not initial_policy):
         raise ValueError("Frozen evaluation requires a checkpoint or initial_policy; pins require a checkpoint")
     return checkpoint, pin, mode
+
+
+def _sha256_pin(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+_LEARNER_COUNTERS = ("step", "accepted", "rejected", "rollouts", "environment_transitions",
+                     "bc_attempts", "bc_accepted", "bc_samples")
+
+
+def _learner_counters(policy):
+    return {k: int(getattr(policy, k)) for k in _LEARNER_COUNTERS}
+
+
+def _validate_core_checkpoint(learner, cfg, contracts, provenance, costs, policy_sha256):
+    """Check committed learner counts separately from work discarded by this job."""
+    worker = contracts["unified_worker"]
+    samples = _integer(worker.get("nworld"), "saved world count", 1, 4096) * _integer(
+        worker.get("rollout_horizon"), "saved rollout horizon")
+    proposals = cfg.epochs * cfg.minibatches
+    if not isinstance(provenance, dict) or (provenance.get("teacher_free") is not True
+            or "stance_bc_lineage" in provenance or provenance.get("whole_body") != worker["whole_body"]
+            or worker["whole_body"].get("eval_bank") != "train"):
+        raise ValueError("Invalid core teacher-free training lineage")
+    current = _learner_counters(learner)
+    start = provenance.get("start_learner_counters")
+    if not isinstance(start, dict) or start.keys() != current.keys():
+        raise ValueError("Missing core checkpoint start counts")
+    for row in (start, current):
+        for key, val in row.items():
+            _integer(val, f"core checkpoint {key}", 0, 2**31 - 1)
+        if (row["step"] != row["accepted"] + row["rejected"] or row["step"] != row["rollouts"] * proposals
+                or row["environment_transitions"] != row["rollouts"] * samples
+                or any(row[key] for key in ("bc_attempts", "bc_accepted", "bc_samples"))):
+            raise ValueError("Inconsistent core learner counts")
+    elapsed = float(learner.simulated_seconds)
+    if (any(start[k] > current[k] for k in current) or int(learner.opt_state[1][0].count) != current["accepted"]
+            or not math.isfinite(elapsed) or elapsed < 0. or (not current["rollouts"] and elapsed != 0.)):
+        raise ValueError("Inconsistent core committed learner counts")
+    parent = provenance.get("initialization")
+    if not isinstance(parent, dict) or parent.get("teacher_free") is not True:
+        raise ValueError("Missing core checkpoint initialization lineage")
+    path, manifest_pin, state_pin, policy_pin = (parent.get(k) for k in
+        ("path", "manifest_sha256", "state_sha256", "policy_sha256"))
+    if (not _sha256_pin(policy_pin)
+            or (path is None and (manifest_pin is not None or state_pin is not None or any(start.values())))
+            or (path is not None and (not isinstance(path, str) or not Path(path).is_absolute()
+                 or not _sha256_pin(manifest_pin) or not _sha256_pin(state_pin)))
+            or (start["accepted"] == current["accepted"] and policy_pin != policy_sha256)):
+        raise ValueError("Invalid core checkpoint initialization lineage")
+    if not isinstance(costs, dict):
+        raise ValueError("Missing core checkpoint job counts")
+    for key in ("evaluation_interactions", "BC_samples", "BC_heldout_samples", "BC_interactions",
+                "BC_native_intervals", "BC_optimizer_attempts", "BC_optimizer_accepted"):
+        _integer(costs.get(key), f"core checkpoint {key}", 0, 0)
+    for cost, count, slack in (("training_interactions", "environment_transitions", samples),
+                               ("optimizer_attempts", "step", proposals), ("optimizer_accepted", "accepted", proposals),
+                               ("optimizer_rejected", "rejected", proposals)):
+        delta = current[count] - start[count]
+        _integer(costs.get(cost), f"core checkpoint {cost}", delta, delta + slack)
+    _integer(costs.get("actor_calls"), "core checkpoint actor calls", costs["training_interactions"],
+             costs["training_interactions"])
+    for key in ("native_intervals", "source_preparation_intervals"):
+        _integer(costs.get(key), f"core checkpoint {key}", 0)
+    if ((costs["training_interactions"] - (current["environment_transitions"] - start["environment_transitions"]))
+            not in (0, samples) or costs["optimizer_attempts"] != costs["optimizer_accepted"] + costs["optimizer_rejected"]):
+        raise ValueError("Inconsistent core checkpoint job counts")
 
 
 def _fresh_policy_parameters(g, learner, source, cfg):
@@ -426,13 +499,16 @@ def run(c, output):
 
 def _stance_carrier(layout, variant, stance, nworld, seed):
     task = stance["task"]
-    if task == CONNECTED_TASK:
-        from boulder_v1.c_connected_env import CConnectedEnv
+    if task in CONNECTED_CASE_TASKS:
+        if task == CORE_CONNECTED_TASK:
+            from boulder_v1.c_core_connected_env import CCoreConnectedEnv as ConnectedEnv
+        else:
+            from boulder_v1.c_connected_env import CConnectedEnv as ConnectedEnv
         from boulder_v1.c_connected_fixture import build_connected_fixture
 
         fixture = build_connected_fixture()
-        return fixture.cm, CConnectedEnv(fixture, nworld, family=stance["goal_family"],
-                                         eval_bank=stance["eval_bank"], seed=seed)
+        return fixture.cm, ConnectedEnv(fixture, nworld, family=stance["goal_family"],
+                                        eval_bank=stance["eval_bank"], seed=seed)
     if task == RELEASE_TASK:
         from boulder_v1.c_release_env import CReleaseEnv
         from boulder_v1.c_release_fixture import build_c_release_fixture
@@ -498,9 +574,14 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     stance = c.get("whole_body")
     case_task = case_policy_task(stance or {})
     release = case_task == RELEASE_TASK
-    saved_manifest = json.loads((checkpoint / "manifest.json").read_text()) if checkpoint is not None else None
-    if saved_manifest is not None and _contract_case_task(saved_manifest["contracts"]) != case_task:
-        raise ValueError("Checkpoints cannot cross the stance task's policy ABI")
+    core = case_task == CORE_CONNECTED_TASK
+    manifest_pin = c.get("checkpoint_manifest_sha256")
+    saved_manifest = snapshot = None
+    if checkpoint is not None and manifest_pin is None:
+        # Preserve the historical state-only source path; core never reaches it.
+        saved_manifest = json.loads((checkpoint / "manifest.json").read_text())
+        if _contract_case_task(saved_manifest["contracts"]) != case_task:
+            raise ValueError("Checkpoints cannot cross the stance task's policy ABI")
     precision = os.environ.setdefault("JAX_DEFAULT_MATMUL_PRECISION", "highest")
     if precision != "highest":
         raise ValueError("Unified PPO requires JAX_DEFAULT_MATMUL_PRECISION=highest")
@@ -514,6 +595,12 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     from boulder_v1.unified_body import Variant
     from boulder_v1.unified_contact import build_contact_model
     from boulder_v1.unified_layouts import make_unified_layout
+
+    if checkpoint is not None and manifest_pin is not None:
+        snapshot = g.read_checkpoint(checkpoint, expected_manifest_sha256=manifest_pin, expected_state_sha256=pin)
+        saved_manifest = snapshot.manifest
+        if _contract_case_task(saved_manifest["contracts"]) != case_task:
+            raise ValueError("Checkpoints cannot cross the stance task's policy ABI")
 
     jax.config.update("jax_default_matmul_precision", precision)
     started = time.monotonic()
@@ -553,7 +640,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
         condition = dict(whole_body=stance, seed=seed, nworld=nworld)
         width = _CASE_ACTION_WIDTHS.get(case_task, g.WHOLE_BODY_ACTION_SIZE)
         expected_actions = width, width
-        if not release and env.contracts["environment"].get("task") != WHOLE_BODY_TASK:
+        if not release and env.contracts["environment"].get("task") not in (
+                (WHOLE_BODY_TASK, CORE_CONNECTED_TASK) if core else (WHOLE_BODY_TASK,)):
             raise ValueError("Invalid whole-body stance task contract")
         if fixed_cases:
             _validate_fixed_action_contract(env.contracts, case_task)
@@ -681,6 +769,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                             for row in fixed_report["cases"]}
     if not bool(finite_state(initial)) or bool(jp.any(initial.done | initial.operational_abort)):
         raise RuntimeError("Unified initial state is nonfinite, terminal, or operationally aborted")
+    if core:
+        contracts["normalization"] = g.frozen_identity_contract(observation_size)
     (output / "model.xml").write_bytes(cm.xml.encode("utf-8"))
     preparation = dict(positive_action=positive.tolist(), seconds=time.monotonic() - preparation_at)
     if stance is None:
@@ -715,26 +805,37 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                      discount_dt=decision_dt, active_actions=env.active_actions) | overrides
     if stance is not None:
         fresh_cfg["action_size"] = env.action_size
+    if core:
+        fresh_cfg["normalization"] = g.FROZEN_IDENTITY
     if checkpoint is not None:
         expected = contracts
         if operation == "evaluate":
             expected = frozen_contract(saved, contracts)
         elif checkpoint_mode == "initialize":
             expected = initialization_contract(saved, contracts)
-        restored, saved_cfg, manifest = g.load_checkpoint(checkpoint, expected_contracts=expected)
-        if manifest["state_sha256"] != pin:
-            raise ValueError("Explicit checkpoint pin mismatch")
+        if snapshot is not None:
+            restored, saved_cfg, manifest = g.restore_checkpoint(snapshot, expected_contracts=expected)
+        else:
+            restored, saved_cfg, manifest = g.load_checkpoint(checkpoint, expected_contracts=expected,
+                                                              expected_state_sha256=pin)
         if (saved_cfg.mode != "scratch" or saved_cfg.active_actions != env.active_actions
                 or restored.params["log_std"].shape != (env.action_size,)):
             raise ValueError("Checkpoint is not unified PPO")
         provenance = manifest.get("curriculum") or {}
-        bc_lineage = provenance.get("stance_bc_lineage", [])
-        bc_used = any(int(getattr(restored, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))
-        if (not isinstance(bc_lineage, list) or provenance.get("teacher_free", True) is not (not bc_lineage)
-                or (bc_lineage and stance is None)
-                or bool(bc_lineage) != bc_used):
-            raise ValueError("Checkpoint stance BC lineage is inconsistent")
+        if core:
+            _validate_core_checkpoint(restored, saved_cfg, expected, provenance, manifest.get("external_cost_totals"),
+                                      manifest["policy_sha256"])
+        else:
+            bc_lineage = provenance.get("stance_bc_lineage", [])
+            bc_used = any(int(getattr(restored, k)) for k in ("bc_attempts", "bc_accepted", "bc_samples"))
+            if (not isinstance(bc_lineage, list) or provenance.get("teacher_free", True) is not (not bc_lineage)
+                    or (bc_lineage and stance is None) or bool(bc_lineage) != bc_used):
+                raise ValueError("Checkpoint stance BC lineage is inconsistent")
         initial_identity.update(path=str(checkpoint.absolute()), state_sha256=pin, teacher_free=not bc_lineage)
+        if manifest_pin is not None:
+            initial_identity["manifest_sha256"] = manifest_pin
+        if core:
+            initial_identity["policy_sha256"] = manifest["policy_sha256"]
         if checkpoint_mode == "initialize":
             cfg = g.PPOConfig(**fresh_cfg)
             if saved_cfg.actor_mean_bound != cfg.actor_mean_bound:
@@ -760,6 +861,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     else:
         cfg = g.PPOConfig(**fresh_cfg)
         learner = g.init_learner(observation_size, seed=seed, config=cfg)
+        if core:
+            initial_identity.update(manifest_sha256=None,
+                                    policy_sha256=g.normalized_policy_sha256(learner, config=cfg, contracts=contracts))
         if operation == "evaluate":
             initial_identity.update(mode="seeded_initial_policy", seed=seed)
 
@@ -767,12 +871,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
     if checkpoint is None:
         log("learner_initialized", seed=seed, config=config_report)
 
-    def counters(policy):
-        return {k: int(getattr(policy, k)) for k in ("step", "accepted", "rejected", "rollouts", "environment_transitions",
-                                                    "bc_attempts", "bc_accepted", "bc_samples")}
-
-    baseline = counters(learner)
+    baseline = _learner_counters(learner)
     final_checkpoint = None
+    final_identity = None
     planned_updates = 0
     last_training = None
     reports = []
@@ -811,7 +912,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             raise
 
     def save():
-        nonlocal final_checkpoint
+        nonlocal final_checkpoint, final_identity
         path = output / f"checkpoint-{int(learner.rollouts):010d}"
         if final_checkpoint == str(path):
             return
@@ -822,12 +923,20 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             provenance["curriculum_dynamics"] = preparation["curriculum_dynamics"]
         if bc_lineage:
             provenance["stance_bc_lineage"] = bc_lineage
+        if core:
+            provenance["start_learner_counters"] = baseline
+            _validate_core_checkpoint(learner, cfg, contracts, provenance, counts,
+                                      g.normalized_policy_sha256(learner, config=cfg, contracts=contracts))
         manifest = g.save_checkpoint(path, learner, config=cfg, contracts=contracts, curriculum=provenance,
                                      external_cost_totals=counts)
         final_checkpoint = str(path)
-        atomic_json(output / "latest.json", dict(checkpoint=final_checkpoint,
-                    state_sha256=manifest["state_sha256"], counts=counts))
-        log("checkpoint", path=final_checkpoint, state_sha256=manifest["state_sha256"], teacher_free=not bc_lineage)
+        pins = dict(state_sha256=manifest["state_sha256"])
+        if core:
+            pins.update(manifest_sha256=g.checkpoint_manifest_sha256(manifest),
+                        policy_sha256=manifest["policy_sha256"])
+            final_identity = dict(path=final_checkpoint, **pins)
+        atomic_json(output / "latest.json", dict(checkpoint=final_checkpoint, counts=counts, **pins))
+        log("checkpoint", path=final_checkpoint, teacher_free=not bc_lineage, **pins)
 
     def warm_rates():
         if not warm_samples:
@@ -903,7 +1012,8 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
 
         @jax.jit
         def collect(state, policy, age, reset_levels, curriculum_level, case_weights):
-            policy = policy._replace(stats=g.update_stats(policy.stats, state.obs))
+            if not core:
+                policy = policy._replace(stats=g.update_stats(policy.stats, state.obs))
             start = _RolloutCarry(state, jp.zeros_like(state.episode_metrics[0]), jp.asarray(True),
                                   jp.asarray(0, jp.int32), age, jp.zeros(3, state.reward.dtype),
                                   jp.zeros((2, len(_EARLY_DECISIONS)), jp.int32), jp.asarray(0, jp.int32),
@@ -959,6 +1069,11 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             aborts = physical.pop("aborts")
             if aborts or not physical.pop("finite") or not math.isfinite(physical["simulated_seconds"]):
                 reject(cycle, "Operational abort or nonfinite rollout; discarded before PPO", aborts)
+            if core:
+                try:
+                    g.validate_frozen_identity_stats(candidate.stats, observation_size)
+                except ValueError as exc:
+                    reject(cycle, str(exc))
             if stopping():
                 log("rollout_discarded", cycle=cycle, reason="signal before optimizer")
                 break
@@ -975,6 +1090,11 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
             counts["optimizer_rejected"] += metrics["rejected_count"]
             if not metrics["all_finite"] or not all(map(math.isfinite, metrics.values())):
                 reject(cycle, "Nonfinite fused PPO proposal; discarded learner update")
+            if core:
+                try:
+                    g.validate_frozen_identity_stats(candidate.stats, observation_size)
+                except ValueError as exc:
+                    reject(cycle, str(exc))
 
             completed = physical["episode_resets"]
             terminal = physical.pop("terminal_totals")
@@ -1251,7 +1371,7 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                     directory=folder.name, world=example, frames=len(frames))
             atomic_json(output / "evaluation.json", reports)
 
-    current = counters(learner)
+    current = _learner_counters(learner)
     interrupted = stopping()
     elapsed_s = time.monotonic() - started
     result = dict(complete=not interrupted, status=("interrupted_checkpointed" if final_checkpoint else "interrupted")
@@ -1263,6 +1383,9 @@ def _run_job(c, output, operation, checkpoint, pin, checkpoint_mode, profiles, n
                   last_training=last_training, evaluations=reports, cumulative_learner_counters=current,
                   fresh_learner_counter_deltas={k: v - baseline[k] for k, v in current.items()})
     result.update(teacher_free=not bc_lineage, stance_bc=bc_report, stance_bc_lineage=bc_lineage)
+    if core:
+        result["final_checkpoint_identity"] = final_identity
+        result["policy_sha256"] = (final_identity or initial_identity)["policy_sha256"]
     if case_tracked:
         result.update(curriculum_report=preparation["curriculum_report"], **(progress or {}))
     if goal:

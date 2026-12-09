@@ -84,7 +84,9 @@ def run(env, output, inspect=False, continue_loaded=False):
             metrics=dict(zip(env.metric_names,np.asarray(ep.episode_metrics[lane]).tolist(),strict=True)),
             guard_rows={epoch: row for (w, epoch), row in failures.items() if w == lane}))
     (output / "report.json").write_text(json.dumps(dict(admission=env.curriculum_report, episodes=rows, optimizer_updates=0,
-                                                      loaded_continuation=continuation),
+                                                       loaded_continuation=continuation, **({"physical_acceptance":
+                                                       env.contracts["environment"]["physical_acceptance"]}
+                                                       if env.core_acceptance else {})),
                                                      indent=2, allow_nan=False))
     print(json.dumps(rows))
 
@@ -97,9 +99,15 @@ def main():
     p.add_argument("--hold-control", action="store_true")
     p.add_argument("--inspect", action="store_true")
     p.add_argument("--continue-loaded", action="store_true")
+    p.add_argument("--corrected-tread", action="store_true", help="Use the opt-in v2 landing probe")
     args = p.parse_args()
     cm = build_contact_model(make_unified_layout("asymmetric_high_step"), Variant.DIRECTIONAL, shoe="toe-v1")
-    run(CTransferEnv(cm, 4 if args.hold_control else 2, family=args.family, eval_bank=args.bank),
+    carrier = CTransferEnv
+    if args.corrected_tread:
+        from boulder_v1.c_core_landing_env import CCoreLandingEnv
+
+        carrier = CCoreLandingEnv
+    run(carrier(cm, 4 if args.hold_control else 2, family=args.family, eval_bank=args.bank),
         args.output, args.inspect, args.continue_loaded)
 
 

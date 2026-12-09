@@ -271,6 +271,24 @@ class LearningMathTests(unittest.TestCase):
             same_tree(updated.opt_state,learner.opt_state)
             """)
 
+    def test_frozen_identity_reject_all_preserves_effective_actions(self):
+        self.cpu("""
+            config=g.PPOConfig(learning_rate=1.,max_kl=1e-8,normalization=g.FROZEN_IDENTITY)
+            learner=g.init_learner(3,config=config)
+            raw=jp.asarray([[30.,-11.,.2],[-29.,.5,-31.],[17.,14.,-13.],[2.,-20.,4.]])
+            batch=batch_for(learner,raw)
+            gradient=jax.tree.map(jp.zeros_like,learner.params)
+            gradient['actor']['b']=jp.ones(26)
+            updated,metrics=jax.jit(lambda s: g.transactional_update(s,gradient,batch,config))(learner)
+            assert not bool(metrics['accepted']) and int(updated.rejected)==1
+            same_tree(updated.opt_state,learner.opt_state)
+            same_tree(updated.stats,learner.stats)
+            np.testing.assert_array_equal(g.infer(updated,raw,config=config),g.infer(learner,raw,config=config))
+            key=jax.random.PRNGKey(44)
+            np.testing.assert_array_equal(g.infer(updated,raw,config=config,key=key),
+                                          g.infer(learner,raw,config=config,key=key))
+            """)
+
     def test_transaction_accepts_small_finite_update_and_rejects_nonfinite_state(self):
         self.cpu("""
             config=g.PPOConfig(learning_rate=1e-6)

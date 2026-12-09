@@ -80,6 +80,8 @@ class CTransferEnv(CLandingEnv):
                     "terminal_retained_lf_n", "reward_approach", "reward_load", "reward_dwell", "reward_success",
                     "reward_work", "reward_time", "reward_failure", "terminal_dwell_s")
 
+    core_acceptance = False
+
     def __init__(self, cm, nworld, *, family="land_near", eval_bank="train", seed=0):
         if cm.shoe != "toe-v1" or family not in FAMILIES or eval_bank not in BANKS:
             raise ValueError("C transfer requires the calibrated Toe-v1 model and a named reverse bank")
@@ -220,7 +222,7 @@ class CTransferEnv(CLandingEnv):
 
     def initial(self):
         if self._initial is None:
-            probe = CTransferEnv(self.cm, 2, family=self.family, eval_bank=self.bank_name)
+            probe = type(self)(self.cm, 2, family=self.family, eval_bank=self.bank_name)
             with jax.default_matmul_precision("highest"):
                 s, ref, rate, _, fail, calm = jax.jit(probe._prepare)(probe.owner.reset(probe.seed.qpos),
                     jp.asarray(self.heights), jp.asarray(self.retreat))
@@ -232,7 +234,8 @@ class CTransferEnv(CLandingEnv):
                 idx = (jp.arange(self.n)+self.episode_seed)%len(self.case_ids)
                 self._initial = self._restore_jit(self.owner.reset(self.seed.qpos), None, idx, self.keys, jp.ones(self.n,bool))
             self.curriculum_report = dict(bank=self.bank_name, distribution="fixed", layout=self.cm.layout.name,
-                family=self.family, functional_n=self.functional_n, dwell_s=.5, reverse_entry=True,
+                family=self.family, functional_n=self.functional_n,
+                dwell_s=(self.stable_count-1)*self.dt if self.core_acceptance else .5, reverse_entry=True,
                 initial_lane_cases=np.asarray(self._initial.task.case).tolist(),
                 cases=[dict(case_id=int(k), family=self.family, split=self.bank_name, layout=self.cm.layout.name,
                             height_m=float(h), actual_gap_m=float(g), retreat_m=float(r), admitted=True, probability=.5)
@@ -292,10 +295,15 @@ class CTransferEnv(CLandingEnv):
                     occupied = jp.any(jp.stack([e.landing[:,7] > 0. for e in (r.applied,r.endpoint,r.current)]), axis=0)
                     reason = jp.where(swinging & ((reason == 0) | (reason == 9)), jp.where(occupied, 6, 0), reason)
                     first = touch & (p[:,1]==0.)
-                    reason = jp.where(invalid,3,jp.where((reason==0)&first&((normal>GUARD_SPEED)|(tangent>GUARD_SPEED)),7,reason))
+                    impact = first & ((normal>GUARD_SPEED)|(tangent>GUARD_SPEED))
+                    if self.core_acceptance:
+                        impact, loaded_latch, normal, pose_valid = self._landing_checks(r,p[:,-1]>0.,~swinging)
+                    reason = jp.where(invalid,3,jp.where((reason==0)&impact,7,reason))
                     load = r.current.contacts.normal_N[:,RF,self.target_id]
                     force_min = jp.min(jp.stack([e.contacts.normal_N[:,RF,self.target_id] for e in (r.applied,r.endpoint,r.current)]),0)
                     function = supported & (force_min>=self.functional_n) & (path>=1.)
+                    if self.core_acceptance:
+                        function &= pose_valid & (new.violation_s==0.).all(1) & (press>=press_target)
                     angle = jp.max(jp.stack([e.landing[:,4] for e in (r.applied,r.endpoint,r.current)]),0)
                     clean = (reason==0)&~new.bad
                     stable = jp.where(clean&function&self._calm(old.data)&self._calm(new.data),cur.stable_ticks+1,0)
@@ -322,6 +330,8 @@ class CTransferEnv(CLandingEnv):
                     p = p.at[:,13].max(angle).at[:,14].set((t.stamina-new.stamina).sum(1))
                     p = p.at[:,17].min(gap).at[:,18].set(angle).at[:,19].set(r.current.contacts.normal_N[:,LF,self.targets[LF]])
                     p = p.at[:,20:27].add(terms).at[:,27].set(dwell)
+                    if self.core_acceptance:
+                        p = p.at[:,-1].set(loaded_latch)
                     obs = self._obs(new,r.current,ref,rate,ticks,stable,t,load)
                     dyn = new._replace(data=_mask_integration_fields(new.data,old.data,freeze),
                         **{k:_lanes(~freeze,getattr(new,k),getattr(old,k)) for k in new._fields[1:]})

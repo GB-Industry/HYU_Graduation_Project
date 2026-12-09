@@ -44,6 +44,7 @@ class Epoch(NamedTuple):
     loaded_other: object
     manifold_count: object
     landing: object = None
+    tread_kinematics: object = None
 
 
 class Step(NamedTuple):
@@ -252,7 +253,7 @@ class WarpContactEnv:
                     & (jp.linalg.norm(vel, axis=-1) <= self.cm.rules.approach_speed_mps))
         return point, eligible
 
-    def measure(self, d, active_eq, qvel):
+    def measure(self, d, active_eq, qvel, *, preimpact=None):
         p, w, row, valid, sign, match, other = self._rows(d)
         shape = (self.nworld, 4, self.holds.size)
         dim = p.contact__dim
@@ -350,6 +351,7 @@ class WarpContactEnv:
             grip_valid &= jp.linalg.norm(eq_pos, axis=-1) <= MAX_HELD_SURFACE_DISTANCE
         bad = self._bad_solve(d) | (jp.zeros(self.nworld, jp.int32).at[w].max(badrow.astype(jp.int32)) != 0)
         landing = None
+        tread_kinematics = None
         if getattr(self, "landing_pair", None) is not None:
             limb, dest = self.landing_pair
             rows = pair[:, limb, dest]
@@ -388,13 +390,36 @@ class WarpContactEnv:
             gap = self.gap(d, jp.broadcast_to(holds, (self.nworld, 2)), jp.array([limb, limb]))
             center = d.geom_xpos[:, self.eff[limb]]-self.sizes[self.eff[limb],2]*d.geom_xmat[:,self.eff[limb],:,2]
             vc = self._velocity(d,qvel,self.world[:,0],self.body[self.eff[limb]],0,center,center)
-            landing = jp.concatenate((jp.zeros((self.nworld,2)).at[w].add(jp.where(rows,fn[:,None],0.)),
+            release_measure = jp.concatenate((jp.zeros((self.nworld,2)).at[w].add(jp.where(rows,fn[:,None],0.)),
                 gap, reduce(bad_rf.astype(jp.float32)), reduce(slip_rf),
                 reduce((present & leg & ~recognized.any(1))[:,None].astype(jp.float32)),
                 reduce(jp.where(rows, -jp.sum(velocity[:,limb]*normal[:,limb],1)[:,None],0.)),
-                jp.linalg.norm(vc,axis=1)[:,None]),axis=1)
+                 jp.linalg.norm(vc,axis=1)[:,None]),axis=1)
+            if landing is None or not getattr(self, "measure_tread_kinematics", False):
+                landing = release_measure
+            if getattr(self, "measure_tread_kinematics", False):
+                from .c_contact_acceptance import TreadKinematics, point_speeds
+
+                geometric = present[:,None] & recognized
+                touching = geometric & ((p.contact__dist <= 0.)[:,None] | rows)
+                # On endpoint/current, project the pre-step rigid-body velocity
+                # field at the new contact point, rather than a post-impact qvel.
+                v = velocity[:,limb] if preimpact is None else self._velocity(
+                    preimpact,preimpact.qvel,w,self.body[self.eff[limb]],self.body[other[:,limb]],
+                    p.contact__pos,p.contact__pos)
+                n = normal[:,limb]
+                closing, tangent = point_speeds(jp,v,n)
+                valid_motion = (jp.isfinite(p.contact__dist)&jp.isfinite(p.contact__pos).all(1)&
+                                jp.isfinite(n).all(1)&(jp.abs(jp.linalg.norm(n,axis=1)-1.)<=.002)&
+                                jp.isfinite(v).all(1))
+                tread_kinematics = TreadKinematics(reduce(geometric.astype(jp.float32))>0.,
+                    reduce(touching.astype(jp.float32))>0.,reduce((geometric&~valid_motion[:,None]).astype(jp.float32))>0.,
+                    reduce(jp.where(touching&valid_motion[:,None],closing[:,None],0.)),
+                    reduce(jp.where(touching&valid_motion[:,None],tangent[:,None],0.)),
+                    center,d.geom_xmat[:,self.eff[limb]],release_measure[:,:2])
         return Epoch(contacts, collision, support, hold, eq_force, net, pull, grip_valid, bad,
-                     jp.zeros(self.nworld, jp.int32).at[w].max(loaded_other.astype(jp.int32)) != 0, manifold_count, landing)
+                     jp.zeros(self.nworld, jp.int32).at[w].max(loaded_other.astype(jp.int32)) != 0, manifold_count,
+                     landing,tread_kinematics)
 
     def _flags(self, active):
         return jp.any(active[..., None] == jp.arange(self.cm.native.neq), axis=1)
@@ -471,7 +496,11 @@ class WarpContactEnv:
         advanced = self.physics(d.replace(eq_active=self._flags(active)), anchors)
         applied = self.measure(advanced, active, d.qvel)
         end = self.forward(advanced, anchors)
-        endpoint = self.measure(end, active, end.qvel)
+        def measure_endpoint(data, active):
+            if getattr(self, "measure_tread_kinematics", False):
+                return self.measure(data, active, data.qvel, preimpact=d)
+            return self.measure(data, active, data.qvel)
+        endpoint = measure_endpoint(end, active)
         stamina, a_time, a_cd, a_reason, _ = grip_update(jp, rules, dt, s.stamina, violation, cooldown, active >= 0, *self._law(applied)[1:])
         _, e_time, e_cd, e_reason, _ = grip_update(jp, rules, dt, s.stamina, violation, cooldown, active >= 0, *self._law(endpoint)[1:])
         reason = jp.minimum(jp.where(a_reason > 0, a_reason, 5), jp.where(e_reason > 0, e_reason, 5))
@@ -481,7 +510,7 @@ class WarpContactEnv:
 
         def detached(_):
             updated = self.forward(end.replace(eq_active=self._flags(active)), anchors)
-            return updated, self.measure(updated, active, updated.qvel)
+            return updated, measure_endpoint(updated, active)
 
         # Opt-in probe sees the original solves, not kinematics reconstructed later.
         inspect = getattr(self, "_inspect_step", None)

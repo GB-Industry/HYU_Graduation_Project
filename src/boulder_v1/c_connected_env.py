@@ -28,6 +28,7 @@ def damped_delta(jac, error, damping):
 
 
 class CConnectedEnv(CReleaseEnv):
+    core_acceptance = False
     action_size = active_actions = 40
     metric_names = (*CReleaseEnv.metric_names, "lf_wall_gap_m", "min_lf_wall_gap_m", "min_cross_destination_gap_m",
         "destination_dwell_s", "retained_ankle_excursion_rad", "peak_com_m", "peak_pelvis_rotation_rad",
@@ -155,7 +156,7 @@ class CConnectedEnv(CReleaseEnv):
     def initial(self):
         if self._initial is not None:
             return self._initial
-        probe=CConnectedEnv(self.fixture,3,family=self.family,eval_bank=self.bank_name,clearance_control=self.clearance_control,
+        probe=type(self)(self.fixture,3,family=self.family,eval_bank=self.bank_name,clearance_control=self.clearance_control,
                             ankle_prior=self.ankle_prior,unload_relief=self.unload_relief)
         press=jp.asarray(np.r_[self.prepare_press,94.],jp.float32)
         with jax.default_matmul_precision("highest"):
@@ -244,8 +245,14 @@ class CConnectedEnv(CReleaseEnv):
                     first=(phase>=3)&touched&(p[:,31]==0.)
                     normal_speed=vel[:,:,1].max(0)
                     dest_tangent=jp.stack([e.landing[:,6 if self.reverse_roles else 7] for e in (r.applied,r.endpoint,r.current)]).max(0)
+                    if self.core_acceptance:
+                        impact, loaded_now, new_impact_speed, reg_all = self._landing_checks(r,p[:,36]>0.,phase>=3)
+                        first=(phase>=3)&(new_impact_speed>0.)&(p[:,31]==0.)
+                        normal_speed=new_impact_speed
+                    else:
+                        impact=first&((normal_speed>.010)|(dest_tangent>.010))
                     reason=jp.where(invalid,3,jp.where((reason==0)&(early|reload|(t.separated&~clear)),5,reason))
-                    reason=jp.where((reason==0)&first&((normal_speed>.010)|(dest_tangent>.010)),7,reason)
+                    reason=jp.where((reason==0)&impact,7,reason)
                     clean=(reason==0)&~new.bad
                     low_n=jp.where(low_tick&(phase==0),t.unload_ticks+1,0)
                     go_up=(phase==0)&(low_n>=round(.10/self.dt)+1)&(u>=.8)&(speeds>0.)
@@ -258,6 +265,10 @@ class CConnectedEnv(CReleaseEnv):
                     dst_load=load[:,:,1].min(0)
                     dst_support=jp.stack([e.foot_support[:,1,self.destination] for e in (r.applied,r.endpoint,r.current)]).all(0)
                     steady=clean&(phase>=3)&dst_support&(dst_load>=.12*self.bw)&(measured<=.003)&(angle<=np.deg2rad(2.))
+                    if self.core_acceptance:
+                        # Start stabilization only after ramp-in. Recontact is
+                        # checked with preimpact velocities, not a prior latch.
+                        steady=clean&(phase==4)&(u>=1.)&dst_support&(dst_load>=.12*self.bw)&reg_all
                     steady&=self._calm(d)&self._calm(new.data)&(new.violation_s==0.).all(1)
                     stable=jp.where(phase>=3,jp.where(steady,cur.stable_ticks+1,0),cleared)
                     dwell=jp.maximum(stable-1,0)*self.dt
@@ -265,6 +276,13 @@ class CConnectedEnv(CReleaseEnv):
                     go_approach=(phase==2)&(u>=1.)
                     go_load=(phase==3)&(u>=1.)&touched
                     change=go_up|(connect&(go_cross|go_approach|go_load))
+                    if self.core_acceptance:
+                        seated_low=low_tick & (man[:,:,0]>0).all(0)
+                        low_n=jp.where(seated_low&(phase==0),t.unload_ticks+1,0)
+                        go_up=(phase==0)&(low_n>=round(.10/self.dt)+1)&(u>=.8)&(speeds>0.)
+                        go_approach &= (gap[:,:,1]>CLEAR).all(0) & (jp.linalg.norm(current_center-self.above,axis=1)<=.012)
+                        go_load &= (man[:,:,1]>0).all(0)&(dst_load>0.)
+                        change=clean&(go_up|(connect&(go_cross|go_approach|go_load)))
                     success=((phase==4)&(stable>=self.stable_count)) if connect else departure
                     terminal=success|(reason!=0)
                     ticks=cur.ticks+1
@@ -289,6 +307,12 @@ class CConnectedEnv(CReleaseEnv):
                     p=p.at[:,27].set(jp.where(phase>=3,dwell,0.)).at[:,28].max(jp.abs(new.data.qpos[:,self.qadr[self.lf_ankle]]-cur.joints_at_reset[:,self.lf_ankle]))
                     p=p.at[:,29].max(com_move).at[:,30].max(pelvis_rotation).at[:,31].set(jp.where(first,jp.maximum(normal_speed,1e-8),p[:,31]))
                     p=p.at[:,32].max(jp.where(clean,dst_load,0.)).at[:,33].max(jp.where(phase==1,dwell,0.)).at[:,34].add(terms[:,5])
+                    if self.core_acceptance:
+                        # Check continuity of the consumed phase and actual solver clock.
+                        discontinuity = (phase != cur.episode_metrics[:,10]) | (
+                            jp.abs(new.data.time-d.time-self.dt)>2e-6)
+                        p=p.at[:,35].add(discontinuity)
+                        p=p.at[:,36].set(loaded_now).at[:,37].set(phase).at[:,38].max(normal_speed)
                     t=t._replace(progress=u,lift=jp.where(change,0.,u),phase=phase+change,unload_ticks=low_n,
                                  separated=separated,best_unload=jp.maximum(t.best_unload,quality))
                     obs=self._observations(new,r.current,ref,rate,ticks,stable,t)
@@ -303,12 +327,7 @@ class CConnectedEnv(CReleaseEnv):
     def trace_fields(self,s):
         return {**super().trace_fields(s),"lf_wall_gap_m":s.episode_metrics[:,24],"destination_dwell_s":s.episode_metrics[:,27]}
 
-    def bind_transfer(self, ep, *, moving_limb, target_hold, supports, capability):
-        """Bind a same-owner RF return attempt from a successful loaded endpoint.
-
-        The compiled plant only supports this pair of RF treads. State and
-        reference objects are carried directly; only task counters/roles change.
-        """
+    def _return_carrier(self, ep, *, moving_limb, target_hold, supports, capability):
         cm=self.cm
         if self.family=="improved_release" or self.reverse_roles or moving_limb!="RIGHT_FOOT" or (
                 target_hold!=cm.hold_ids[self.source] or tuple(supports)!=tuple(cm.hold_ids[h] for h in self.targets[:3])
@@ -330,6 +349,12 @@ class CConnectedEnv(CReleaseEnv):
         bound.above=bound.dest+.0125*self.normal
         bound._step_jit=jax.jit(bound._step)
         bound._connected_jit=bound._step_jit
+        return bound
+
+    def bind_transfer(self, ep, *, moving_limb, target_hold, supports, capability):
+        """Historical same-owner return binding for v1 replay."""
+        bound = self._return_carrier(ep,moving_limb=moving_limb,target_hold=target_hold,
+                                     supports=supports,capability=capability)
         d=ep.dynamics.data
         old=ep.episode_metrics
         z=jp.zeros(self.n); b=jp.zeros(self.n,bool); i=jp.zeros(self.n,jp.int32)

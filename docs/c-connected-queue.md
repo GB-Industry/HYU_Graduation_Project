@@ -1,103 +1,103 @@
 # C connected queue protocol
 
-Run from the `boulder_prototype-c-connected` checkout with the Track A Python
-environment. With neither `--run` nor `--readiness-only`, the command checks the
-inputs and constructs the Track A config without creating outputs or launching jobs.
+Use the `boulder_prototype-c-core` checkout. See the [remediation report](verification/c-core-contracts.md)
+for physical results and limits. This protocol does not schedule a series of
+pilots or declare an improvement. No queue training was launched by the remediation.
+
+| Route | Exact committed decisions | Current status |
+| --- | ---: | --- |
+| `replicate` | 32,768 per seed (4 x 256 x 32) | Seeds 43 and 44 passed static archive preflight. Optional, operator-run historical whole-pipeline replication. |
+| `improved-release` | 98,304 | Parked: no reviewed corrected receipt for both banks. |
+| `connected-pilot` | 32,768 | Parked: unchanged controller does not meet canonical registration; no corrected receipt. |
+| `mixed-connected` | 524,288 | Unconditionally blocked, including static preflight and sealing. |
+
+## Operator setup
+
+From the core checkout, use the provisioned Track A environment. The measured
+runtime used Python 3.12.13, MuJoCo/MJX 3.14.0, Warp 1.17.0, JAX 0.8.2 and Optax
+0.2.8 on a GTX 1660. This is a local reproducibility recipe, not a portable lock
+or validated deployment image. Keep the sibling `boulder_prototype-c-release`
+archive read-only. Use new output roots, a short `/tmp/opencode` scratch path,
+and an idle selected GPU. Do not run jobs concurrently on the same GPU.
 
 ```bash
-cd /home/yuchan/Desktop/project/boulder_prototype-c-connected
 PY=/home/yuchan/Desktop/project/boulder_prototype-adaptive-natural/.venv/bin/python
 export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1
-Q=outputs/c-connected-user
+Q=outputs/c-core-operator
 "$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 43
-"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 43 --readiness-only
-# Operator opt-in: run the 43 replication, then the independent seed 44 replication.
-"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 43 --run
-"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 44 --run
+"$PY" -B scripts/run_c_connected_queue.py --queue-root "$Q" --seed 44
 ```
 
-**Replication.** Choose at least two new training seeds before inspecting new
-outcomes; report all chosen seeds, including blocked or incomplete runs. Each
-invocation selects one seed and uses a separate directory. The archive is the
-sibling `boulder_prototype-c-release` checkout's completed loaded pilot (seed 42).
-The queue checks its digests, reads its Native/Warp evidence, and never launches
-into it or restores its weights. A new seed changes learner initialization and
-the reset RNG together; sampled evaluation seeds stay `3101 3102 3103`. The
-train and development cohorts, release ABI and scratch PPO settings are matched
-to the archive. Ordered lanes follow the archived seed-parity recipe.
-
-First run zero-update positive feedback over both banks (at least one successful
-case per bank for this unresolved loaded-release pilot), then the 24-lane seeded
-development baseline: mean, Gaussian and matched-scale random. `--run` then
-adds scratch PPO at exactly **32,768 committed decisions** (4 x 256 x 32), and
-frozen development evaluation from the exact endpoint. `--readiness-only`
-stops before PPO. Report per-seed and per-case changes and guard failures, with
-the trained Gaussian compared against both initial Gaussian and trained-policy
-matched random. The archive was 12/24 mean both before and after, 12/72 to 19/72
-Gaussian, and 12/72 matched random at the endpoint. A repeated direction is a
-development signal, not independent evidence per lane, an improvement claim,
-or evidence on a final bank. This protocol does not use the final bank.
-
-**Conditional routes.** Select `--route improved-release` (**98,304**),
-`--route connected-pilot` (**32,768**), or `--route mixed-connected` (**524,288**)
-explicitly, with a seed and `--run` to train. Each is a separate scratch pilot,
-not a continuation or a scheduled promotion. Replication counts alone cannot
-open these routes. They require
-`unified_c_connected_v1` on `c_connected_high_step` registered in Track A,
-plus valid `<route>-readiness.json` in `--readiness-dir` (default
-`outputs/c-connected-readiness`). Measured receipts for the first two routes
-are present in this worktree. Mixed-connected remains blocked: two source
-loads for one moving limb/target do not satisfy the distinct-goal criterion.
-Require a replicated development benefit and newly qualified goal diversity
-before considering that budget. Do not run pilots concurrently on the same GPU.
+Without `--run` or `--readiness-only`, the command checks routing, archive or
+evidence, and the CLI config without creating outputs or launching jobs.
+`--readiness-only` runs feedback and frozen baseline with no PPO. Any training
+invocation must select one route and seed explicitly. For optional historical
+replication, first run zero-update readiness, then authorize each seed separately
+if still desirable:
 
 ```bash
-# Optional no-update preflight, verified on Warp; 310 s is a per-job limit.
-"$PY" -B scripts/run_c_connected_queue.py --route connected-pilot --seed 43 --queue-root "$Q" --readiness-only --runtime-s 310
-# User-operated sequence: retry with the same command to recover a partial queue.
-for job in replicate:43 replicate:44 improved-release:43 connected-pilot:43; do
-  "$PY" -B scripts/run_c_connected_queue.py --route "${job%:*}" --seed "${job#*:}" --queue-root "$Q" --run || break
-done
+# Operator-only; do not launch as part of the remediation.
+"$PY" -B scripts/run_c_connected_queue.py --route replicate --queue-root "$Q" --seed 43 --readiness-only
+"$PY" -B scripts/run_c_connected_queue.py --route replicate --queue-root "$Q" --seed 43 --run
+# After completion and with the GPU idle, repeat for the preselected seed 44.
 ```
 
-**Receipt v1.** Produce the receipt from audited, zero-update Warp episodes;
-retain the underlying logs/traces for review. The runner validates the receipt
-as data, not as an independent attestation that the traces were collected.
+Report all preselected seeds, including blocked or incomplete runs. The archive
+is the seed-42 loaded pilot (32,768 actual decisions despite the `100k` folder).
+Its state is pinned at `00855ebb1bcb0624cf9a02e4f690dee0ecfa2cd6d44a64b4fa49a7c090125945`
+and manifest at `642cb57f5dcdc31c82a15e68b61418b0d921834484c0fea0ab7acb31eac308c3`.
+New runs are scratch on the historical release carrier, **not** a warm start.
+Seed changes initialization and reset RNG together. Keep ordered cohorts and
+Gaussian evaluation seeds 3101-3103. Report matched per-case mean, Gaussian,
+and matched-scale random outcomes, with measured failures and time/work where
+applicable. Original mean 12/24 -> 12/24, Gaussian 12/72 -> 19/72 and endpoint
+random 12/72 are descriptive development values. Do not attribute differences
+to PPO alone or treat repeated lanes as independent cases. Do not access the
+final bank for these experiments.
 
-- Header: `schema: 1`, exact `route`, `backend: "warp"`, `training_interactions: 0`,
-  `optimizer_updates: 0`, and `implementation`, a map from repo-relative paths
-  to the current SHA-256 of the CLI, worker, connected carrier and fixture.
-- `carrier`: `preset`, `layout`, `task`, `family`, `distribution` (`fixed` for
-  improved-release; `fixed` or `mixed` for mixed-connected), `model_sha256`,
-  `observation` (`id`, `size`), and `action` (`id`, `size`, `active`). The live
-  worker must match the model and ABI before PPO.
-- `banks.train` and `banks.development`: each has the ordered live curriculum
-  `cases` (2-24 admitted cases, disjoint IDs across banks) and `positive`/`hold`
-  arrays in that same order. Mixed cases must include at least two distinct
-  `moving_limb`/`goal_id` pairs per bank. Live positive feedback must pass
-  every case without guard failures before either larger pilot can train.
-- Episode rows: `case_id`, `complete`, `guard_failures`, `phase_resets`,
-  `success`, `source_separated`, `full_reference_n`, `initial_source_n`,
-  `source_normal_n`, `source_manifolds`. Both witnesses start comparably loaded
-  (at least 80% of reference), with no guard faults or phase resets. Positive
-  rows require `source_gap_m` > 0.2 mm and `separated_dwell_s` >= 0.20 s with
-  no source normal force or manifold; hold rows must retain source support.
-  Connected positives additionally require `destination_normal_n` >= 82.404 N
-  and `destination_dwell_s` >= 1.0 s in the same episode, both zero for holds.
-  These are measured feedback requirements, not a learned-transfer claim.
+## Corrected gates
 
-**Stop and recover.** Ctrl-C, SIGTERM, or a `STOP` file inside
-`$Q/<route>/seed-<seed>` requests a graceful stop. Remove `STOP` and rerun the
-same command to recover; only `--runtime-s` may vary. Check `queue.jsonl`,
-numbered Track A attempts, `budget.json` and `completed.json`. A partial run
-never produces the scheduled frozen endpoint. It resumes from the pinned
-learner state with fresh admitted episodes, not bit-exact physics playback;
-only committed decisions count toward the target. Exit `0` means the requested
-mode completed, `1` means blocked/failed/incomplete, and `130` means stopped.
+Conditional routes require the core preset `unified_c_core_connected_v1`, layout
+`c_connected_high_step`, task `core_connected`, fixed distribution, and exact
+family `improved_release` or `connected` respectively. `frozen_identity_v1` does
+not fit or update observation statistics and is a different experiment from the
+historical replication. There is no supported v1-to-core warm start or core BC.
 
-```bash
-# Use the path for the currently running route and seed.
-touch "$Q/connected-pilot/seed-43/STOP"
-"$HOME/.venvs/tensorboard/bin/tensorboard" --logdir "$Q"
-jq '{budget,development_comparison}' "$Q/connected-pilot/seed-43/completed.json"
-```
+The schema-2 sealer requires production, zero-update Warp reports for train and
+development and a reviewed handoff linking the exact route, cap, measurement
+schema, and both report SHA-256 digests. All links are relative to a single
+readiness directory; the receipt is published exclusively. The queue reopens
+and rehashes the inputs, reconstructs the receipt, compares the transitive
+source/runtime versions and model, acceptance, normalization and ABI, then
+rechecks current individual live feedback lanes before starting training.
+Each physical case requires a complete feedback and a matched nondeparting hold
+witness. Source departure and (only for Connected) destination dwell are checked
+from physical columns, not inferred from reward or success counts. See
+`scripts/seal_c_connected_readiness.py` for the producer/report schema and
+`scripts/c_connected_evidence.py` for the required physical columns.
+
+Worktree fingerprints include `src/`, `scripts/`, `configs/` and root dependency
+manifests; runtime fingerprints record Python and relevant package versions, not
+the driver or binary bytes. Hashes establish byte consistency, not that a claim
+in a report is true. Keep reviewed raw traces and logs with the reports. Old
+schema-1 receipts, scratch probes, and the changed-aim diagnostic handoff are
+**not accepted inputs**. Do not relabel the existing outputs or bypass the queue
+with a direct training invocation. There is no auto-promotion and no complete
+qualifying evidence for either conditional route today.
+
+For a direct core checkpoint evaluation or resume, supply independent
+`--checkpoint-manifest-sha256` and `--checkpoint-state-sha256` pins together.
+The worker requires both pins for core restores. The separate `policy_sha256`
+does not bind the critic, Adam state, or counters and is not a replacement for
+either checkpoint pin. Direct `eval` does not grant training readiness.
+
+## Stop and resume
+
+Ctrl-C, SIGTERM or a `STOP` file at `$Q/<route>/seed-<seed>/STOP` asks for a
+graceful stop. Remove `STOP` and rerun the identical command (only `--runtime-s`
+may vary) against the same source, runtime and evidence. Inspect `queue.jsonl`,
+numbered attempts, `budget.json` and `completed.json`. Only sealed committed
+decisions count; remaining work resumes from the pinned checkpoint with fresh
+admitted physics, not the abandoned simulator batch. Partial work does not
+publish a scheduled frozen endpoint. Exit `0` means requested mode completed,
+`1` means blocked/failed/incomplete and `130` means stopped.

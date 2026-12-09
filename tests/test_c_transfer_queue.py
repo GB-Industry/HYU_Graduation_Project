@@ -62,6 +62,8 @@ class FakeTrack:
         identity = dict(q.pin_source(source), teacher_free=True)
         if source:
             cfg.update(checkpoint=source["path"], checkpoint_state_sha256=source["state_sha256"])
+            if "--checkpoint-manifest-sha256" in argv:
+                cfg["checkpoint_manifest_sha256"] = identity["manifest_sha256"] = arg("--checkpoint-manifest-sha256")
         elif not training:
             identity.update(mode="seeded_initial_policy", seed=seed)
         contracts = dict(unified_worker=worker, environment=dict(seed_sha256="1" * 64))

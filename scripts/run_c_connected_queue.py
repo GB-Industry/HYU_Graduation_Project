@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Explicit scratch replications and evidence-gated C connected pilots."""
+"""Explicit scratch replications and evidence-gated C connected pilots.
+
+Release replication intentionally uses the archive's historical whole-pipeline
+protocol, including adaptive observation statistics; it is not a PPO-only
+comparison. Old archives stay read-only. Use a fresh queue root for schema 2.
+Connected/improved routes need newly collected schema-2 core evidence and a
+live core worker with corrected telemetry; the 524288-decision route is disabled.
+"""
 
 import argparse
-from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import sys
 from tempfile import TemporaryDirectory
@@ -15,7 +20,7 @@ from tempfile import TemporaryDirectory
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts import run_c_transfer_queue as q
+from scripts import c_connected_evidence as e, run_c_transfer_queue as q, seal_c_connected_readiness as sealer
 
 
 ARCHIVE = q.REPO.with_name("boulder_prototype-c-release")
@@ -26,58 +31,20 @@ ARCHIVE_DIGESTS = {
     ARCHIVE_STAGE / "completed.json": "b4972577ab4bf81a1404bf16d422db74976db969b73b923b50cf33a68bb94b01",
     ARCHIVE_STAGE / "train/000001/commits.json": "a8c415d1fadd851efdc07d3990641daf2b1b623e59df65cac58c4441f79f8e45",
 }
-TARGETS = {"replicate": 32_768, "improved-release": 98_304, "connected-pilot": 32_768, "mixed-connected": 524_288}
-RECEIPTS = {"improved-release": "improved-release-readiness.json",
-             "connected-pilot": "connected-pilot-readiness.json",
-             "mixed-connected": "mixed-connected-readiness.json"}
-CONNECTED_PRESET, CONNECTED_LAYOUT = "unified_c_connected_v1", "c_connected_high_step"
+TARGETS = e.TARGETS
+RECEIPTS = {route: f"{route}-readiness.json" for route in e.FAMILIES}
+CONNECTED_PRESET, CONNECTED_LAYOUT = e.CONNECTED_PRESET, e.CONNECTED_LAYOUT
 RELEASE_FAMILY = "release_loaded"
 WORLDS, HORIZON, DEV_WORLDS, CHECKPOINT_EVERY = 256, 32, 24, 5
 SAMPLE_SEEDS = (3101, 3102, 3103)
-BANKS = ("train", "development")
-SOURCE_FILES = ("scripts/train_track_a.py", "scripts/unified_learning_worker.py")
-CONNECTED_FILES = ("src/boulder_v1/c_connected_env.py", "src/boulder_v1/c_connected_fixture.py")
+BANKS = e.BANKS
 RELEASE_FILES = ("src/boulder_v1/c_release_env.py", "src/boulder_v1/c_release_fixture.py")
-
-
-def digest(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
-def label(value):
-    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]*", value) is not None
-
-
-def number(value):
-    q.require(type(value) in (float, int) and math.isfinite(value), f"Not a finite physical measurement: {value!r}")
-    return value
-
-
-def strict_json(data):
-    def pairs(items):
-        out = dict(items)
-        q.require(len(out) == len(items), "Duplicate JSON field")
-        return out
-
-    def nonfinite(value):
-        raise q.QueueError(f"Non-finite JSON constant: {value}")
-
-    return json.loads(data, object_pairs_hook=pairs, parse_constant=nonfinite, parse_float=lambda x: number(float(x)))
-
-
-def pinned_json(path, root, expected=None):
-    q.require(path.is_relative_to(root) and path == path.resolve() and path.is_file(),
-              f"Missing or unsafe evidence file: {path}")
-    data = path.read_bytes()
-    actual = sha256(data).hexdigest()
-    q.require(expected is None or actual == expected, f"Evidence digest mismatch: {path}")
-    return strict_json(data), actual
 
 
 def release_archive():
     """Read the immutable anchor; never open its queue/Runner locks or call recovery there."""
     root = ARCHIVE.resolve() / ARCHIVE_QUEUE
-    docs = {name: pinned_json(root / name, root, checksum)[0] for name, checksum in ARCHIVE_DIGESTS.items()}
+    docs = {name: e.pinned_json(root / name, root, checksum)[0] for name, checksum in ARCHIVE_DIGESTS.items()}
     settings = docs[Path("queue-manifest.json")]
     done = docs[ARCHIVE_STAGE / "completed.json"]
     commits = docs[ARCHIVE_STAGE / "train/000001/commits.json"]
@@ -85,93 +52,27 @@ def release_archive():
     cp = Path(pin["path"])
     q.require(commits["checkpoints"] == [pin] and pin["committed_decisions"] == TARGETS["replicate"],
               "Archive does not contain the capped endpoint")
-    manifest, _ = pinned_json(cp / "manifest.json", root, pin["manifest_sha256"])
+    manifest, _ = e.pinned_json(cp / "manifest.json", root, pin["manifest_sha256"])
     state = cp / "state.npz"
     q.require(state == state.resolve() and state.is_file() and q.sha(state) == pin["state_sha256"],
               "Archive checkpoint state digest mismatch")
-    train_run, _ = pinned_json(cp.parent / "run.json", root, commits["run_sha256"])
-    environments = {"train": pinned_json(cp.parent / "environment.json", root, commits["environment_sha256"])[0]}
+    train_run, _ = e.pinned_json(cp.parent / "run.json", root, commits["run_sha256"])
+    environments = {"train": e.pinned_json(cp.parent / "environment.json", root, commits["environment_sha256"])[0]}
     for kind in ("feedback", "initial", "frozen"):
         recorded = done[kind]
         folder = Path(recorded["run"])
         for name in ("run", "environment", "result", "evaluation"):
-            artifact, _ = pinned_json(folder / f"{name}.json", root, recorded[f"{name}_sha256"])
+            artifact, _ = e.pinned_json(folder / f"{name}.json", root, recorded[f"{name}_sha256"])
             if kind == "feedback" and name == "environment":
                 environments["development"] = artifact
-    native, warp = [pinned_json(Path(p["path"]), ARCHIVE.resolve(), p["sha256"])[0]
+    native, warp = [e.pinned_json(Path(p["path"]), ARCHIVE.resolve(), p["sha256"])[0]
                     for p in settings["release_evidence"]]
     credibility = q.Queue.validate_release_evidence(native, warp)
     return dict(seed=settings["seed"], train_config=train_run["config"], learner_config=manifest["config"],
-                environments=environments, credibility=credibility,
-                implementation={p: train_run["source"]["sha256"][p] for p in RELEASE_FILES},
-                pins={str(root / p): h for p, h in ARCHIVE_DIGESTS.items()})
-
-
-def validate_readiness(receipt, route, implementation):
-    """Validate physical measurements, not an operator-provided 'ready' flag."""
-    q.require(type(receipt["schema"]) is int and receipt["schema"] == 1 and receipt["route"] == route
-              and receipt["backend"] == "warp" and receipt["implementation"] == implementation,
-              "Wrong readiness schema, route, backend or implementation")
-    for field in ("training_interactions", "optimizer_updates"):
-        q.require(q.integer(receipt[field], field) == 0, "Readiness must be zero-update and non-training")
-    carrier = receipt["carrier"]
-    q.require(carrier["preset"] == CONNECTED_PRESET and carrier["layout"] == CONNECTED_LAYOUT
-              and label(carrier["task"]) and label(carrier["family"]) and digest(carrier["model_sha256"])
-              and carrier["distribution"] in (("fixed",) if route == "improved-release" else ("fixed", "mixed")),
-              "Wrong connected carrier binding")
-    for key in ("observation", "action"):
-        abi = carrier[key]
-        q.require(label(abi["id"]), f"Invalid {key} ABI ID")
-        q.integer(abi["size"], f"{key} size", 1)
-    q.require(1 <= q.integer(carrier["action"]["active"], "active actions") <= carrier["action"]["size"],
-              "Invalid active action count")
-    q.require(set(receipt["banks"]) == set(BANKS), "Readiness needs exactly train and development banks")
-    seen = set()
-    mixed = route == "mixed-connected"
-    connected = mixed or route == "connected-pilot"
-    for bank in BANKS:
-        entry = receipt["banks"][bank]
-        cases = entry["cases"]
-        ids = [q.integer(case["case_id"], "case ID") for case in cases]
-        q.require(2 <= len(ids) <= DEV_WORLDS and len(set(ids)) == len(ids) and not seen.intersection(ids),
-                  "Readiness banks need unique, disjoint cases")
-        seen.update(ids)
-        pairs = set()
-        for case in cases:
-            q.require(case["admitted"] is True and case["split"] == bank and case["layout"] == CONNECTED_LAYOUT
-                      and label(case["family"]), "Unadmitted or out-of-bank readiness case")
-            if mixed:
-                q.require(label(case["moving_limb"]) and label(case["goal_id"]), "Missing mixed limb/goal labels")
-                pairs.add((case["moving_limb"], case["goal_id"]))
-        q.require(not mixed or len(pairs) >= 2, "Mixed readiness requires distinct limb/goal pairs in each bank")
-        for mode in ("positive", "hold"):
-            rows = entry[mode]
-            q.require([q.integer(row["case_id"], "episode case ID") for row in rows] == ids,
-                      "Readiness episodes must cover each case exactly once and in order")
-            for row in rows:
-                q.require(row["complete"] is True and q.integer(row["guard_failures"], "guard failures") == 0
-                          and q.integer(row["phase_resets"], "phase resets") == 0
-                          and row["success"] is (mode == "positive") and row["source_separated"] is (mode == "positive"),
-                          "Readiness needs clean continuous positive passes and nondeparting hold controls")
-                reference = number(row["full_reference_n"])
-                q.require(reference > 0 and number(row["initial_source_n"]) >= .8 * reference,
-                          "Readiness must start from a measured loaded source")
-                if mode == "hold":
-                    q.require(number(row["source_normal_n"]) >= .2 * reference
-                              and q.integer(row["source_manifolds"], "source manifolds", 1), "Hold lost source support")
-                else:
-                    q.require(number(row["separated_dwell_s"]) >= .2 and number(row["source_gap_m"]) > .0002
-                              and number(row["source_normal_n"]) == 0
-                              and q.integer(row["source_manifolds"], "source manifolds") == 0,
-                              "Positive witness lacks physical source departure")
-                if connected:
-                    load, dwell = number(row["destination_normal_n"]), number(row["destination_dwell_s"])
-                    q.require((load >= 82.404 and dwell >= 1.) if mode == "positive" else load == dwell == 0,
-                              "Connected witness lacks a loaded destination dwell or clean hold control")
-        for positive, hold in zip(entry["positive"], entry["hold"], strict=True):
-            q.require(abs(positive["full_reference_n"] - hold["full_reference_n"]) <= .05
-                      and abs(positive["initial_source_n"] - hold["initial_source_n"]) <= 2,
-                      "Positive and hold did not start from comparable source loads")
+                 environments=environments, credibility=credibility,
+                 implementation={p: train_run["source"]["sha256"][p] for p in RELEASE_FILES},
+                 runtime=e.runtime_identity(train_run["python"], train_run["dependencies"].items()),
+                 pins={str(root / p): h for p, h in ARCHIVE_DIGESTS.items()})
 
 
 def normalized_contract(contracts):
@@ -192,6 +93,7 @@ def isolated_cli(argv, attempt, run_root, lock_fd, stopping):
 
 class ConnectedQueue(q.Queue):
     def __init__(self, args, fd, stopping, *, execute=isolated_cli):
+        e.check_route(args.route)
         args.release = args.route == "replicate"
         args.worlds, args.horizon, args.dev_worlds = WORLDS, HORIZON, DEV_WORLDS
         args.sample_seeds, args.checkpoint_every = list(SAMPLE_SEEDS), CHECKPOINT_EVERY
@@ -199,27 +101,47 @@ class ConnectedQueue(q.Queue):
         super().__init__(args, fd, stopping, execute)
         self.route, self.target = args.route, TARGETS[args.route]
         self.archive = None
-        implementation = {p: q.sha(q.REPO / p) for p in SOURCE_FILES}
+        self.training_admitted = False
         if self.release:
             self.archive = release_archive()
             q.require(args.seed != self.archive["seed"], "Replication seed must differ from the archived seed")
             release_code = {p: q.sha(q.REPO / p) for p in RELEASE_FILES}
             q.require(release_code == self.archive["implementation"], "Archived release plant or controller code changed")
-            implementation.update(release_code)
             self.family_name, self.task = RELEASE_FAMILY, "release"
             self.settings["archive"] = self.archive["pins"]
+            self.settings["protocol"] = "historical_release_whole_pipeline_replication_not_ppo_attribution"
         else:
-            implementation.update({p: q.sha(q.REPO / p) for p in CONNECTED_FILES})
             path = args.readiness_dir / RECEIPTS[self.route]
-            self.receipt, checksum = pinned_json(path, args.readiness_dir)
-            validate_readiness(self.receipt, self.route, implementation)
+            receipt, checksum = e.pinned_json(path, args.readiness_dir)
+            q.require(type(receipt.get("schema")) is int and receipt["schema"] == 2,
+                      "Corrected schema-2 readiness required; legacy evidence is historical only")
+        implementation, runtime = e.project_sources(q.REPO), e.runtime_versions()
+        if self.archive:
+            q.require(runtime == self.archive["runtime"], "Runtime versions differ from the historical release protocol")
+        else:
+            self.receipt = sealer.validate_receipt(receipt, args.readiness_dir, self.route,
+                                                  implementation=implementation, runtime=runtime)
             carrier = self.receipt["carrier"]
             self.preset, self.layout, self.distribution = carrier["preset"], carrier["layout"], carrier["distribution"]
             self.family_name, self.task = carrier["family"], carrier["task"]
-            self.settings["physical_readiness"] = dict(path=str(path), sha256=checksum)
-        self.settings.update(schema="c-connected-queue-v1", route=self.route, target=self.target,
-                             implementation=implementation, preset=self.preset, layout=self.layout,
+            self.settings["physical_readiness"] = dict(path=str(path), sha256=checksum, evidence=self.receipt["evidence"],
+                                                       handoff=self.receipt["handoff"])
+        self.settings.update(schema="c-connected-queue-v2", route=self.route, target=self.target,
+                             implementation=implementation, runtime=runtime, preset=self.preset, layout=self.layout,
                              distribution=self.distribution, families=[self.family_name], task=self.task)
+
+    def revalidate(self):
+        e.check_route(self.route)
+        q.require(self.target == TARGETS[self.route] and self.target % self.batch == 0,
+                  "Route requires the exact decision cap in full batches")
+        implementation, runtime = e.project_sources(q.REPO), e.runtime_versions()
+        q.require(implementation == self.settings["implementation"] and runtime == self.settings["runtime"],
+                  "Queue project sources or runtime changed")
+        if not self.release:
+            pin = self.settings["physical_readiness"]
+            receipt, _ = e.pinned_json(Path(pin["path"]), self.args.readiness_dir, pin["sha256"])
+            sealer.validate_receipt(receipt, self.args.readiness_dir, self.route,
+                                    implementation=implementation, runtime=runtime)
 
     def check_cli(self):
         # No cmd_start/cmd_eval: these helpers only construct/validate configs.
@@ -236,21 +158,35 @@ class ConnectedQueue(q.Queue):
                 raise q.QueueError("Track A does not accept the pinned route") from exc
             if kind == "train":
                 cfg = track.build_worker_config(parsed)
-                q.require(cfg["operation"] == "train" and cfg["max_transitions"] == self.target
-                          and not cfg.get("checkpoint") and not cfg.get("checkpoint_state_sha256")
+                q.require(cfg["operation"] == "train" and q.integer(cfg["max_transitions"], "max_transitions") == self.target
+                          and cfg["unified_layout"] == self.layout and cfg["seed"] == self.args.seed
+                          and cfg["nworld"] == WORLDS and cfg["rollout_horizon"] == HORIZON
+                           and cfg["checkpoint_every"] == CHECKPOINT_EVERY
+                           and not cfg.get("checkpoint") and not cfg.get("checkpoint_state_sha256")
+                           and not cfg.get("checkpoint_manifest_sha256")
                           and not any(k.startswith("stance_bc_") for k in cfg) and "updates" not in cfg,
                           "Carrier preset is not a bounded scratch initializer")
                 self.scratch_config = cfg
                 self.settings["scratch_config"] = cfg
                 if self.archive:
                     expected = dict(self.archive["train_config"], seed=self.args.seed)
-                    q.require(cfg == expected, "Scratch configuration differs from the archived protocol")
+                    q.require(e.same_json(cfg, expected), "Scratch configuration differs from the archived protocol")
             else:
                 cfg = track._unified_task_config(parsed, track.PRESETS[self.preset].worker)
             self.condition(cfg["whole_body"], spec, kind == "train")
             q.require(cfg["unified_variant"] == "directional-v1", "Carrier is not variant C")
             q.require(track.case_policy_task(cfg["whole_body"]) == self.task,
                       "Track A does not register the carrier as case-tracked")
+            if not self.release:
+                q.require(cfg.get("task") == self.task, "Track A does not select the core worker task")
+
+    def command(self, spec, cli_root, runtime):
+        argv = super().command(spec, cli_root, runtime)
+        pin = spec["source"]
+        if not self.release and pin is not None:
+            argv += ["--checkpoint-manifest-sha256", pin["manifest_sha256"],
+                     "--checkpoint-state-sha256", pin["state_sha256"]]
+        return argv
 
     @staticmethod
     def bank(spec, train):
@@ -261,7 +197,8 @@ class ConnectedQueue(q.Queue):
         q.require(stance.get("task") == self.task, "Worker task differs from pinned carrier")
 
     def case_condition(self, case, spec, bank):
-        return case["split"] == bank and case["layout"] == self.layout and case["admitted"] is True
+        return (case["family"] == self.family_name and case["split"] == bank and case["layout"] == self.layout
+                and case["admitted"] is True)
 
     def reset_cohort(self, run, spec, train):
         contracts, report, ids = super().reset_cohort(run, spec, train)
@@ -277,45 +214,144 @@ class ConnectedQueue(q.Queue):
                       "Release reset lane ordering differs from the seed-parity recipe")
         else:
             carrier = self.receipt["carrier"]
+            environment = contracts["environment"]
+            xml = run / "model.xml"
             q.require(contracts["unified_worker"]["model_sha256"] == carrier["model_sha256"]
-                      and all(contracts[abi].get(k) == v for abi in ("action", "observation")
-                              for k, v in carrier[abi].items()), "Live carrier model or ABI differs from readiness")
+                      and xml == xml.resolve() and xml.is_file() and q.sha(xml) == carrier["model_sha256"]
+                      and all(e.same_json({k: contracts[abi][k] for k in carrier[abi]}, carrier[abi])
+                               for abi in ("action", "observation")), "Live carrier model or ABI differs from readiness")
+            q.require(environment.get("physical_acceptance") == carrier["physical_acceptance"]
+                      and e.same_json(contracts.get("normalization"), carrier["normalization"]),
+                      "Live core acceptance or frozen identity normalization differs from readiness")
+            q.require(environment.get("measurement_schema") == e.MEASUREMENT_SCHEMA
+                      and environment.get("backend") == "mjx-warp"
+                      and environment.get("connected") is (self.route == "connected-pilot")
+                      and environment.get("clearance_control") is True,
+                      "Live worker lacks the corrected Warp physical handoff for this route")
+            if spec["kind"] == "feedback":
+                preparation = q.read(run / "environment.json")["preparation"]
+                action = preparation.get("positive_action")
+                q.require(isinstance(action, list) and [e.number(x) for x in action] == [0.] * carrier["action"]["size"],
+                          "Live feedback must use the all-zero action")
             archived = self.receipt["banks"][bank]["cases"]
         q.require(q.same_cases(report["cases"], archived) and set(report["initial_lane_cases"]) == set(ids),
                   f"Live {bank} cohort differs from pinned evidence")
         return contracts, report, ids
 
     def worker_run(self, attempt, spec):
-        recorded = q.read(attempt / "attempt.json")["argv"]
+        recorded = e.pinned_json(attempt / "attempt.json", self.root)[0]["argv"]
         expected = self.command(spec, attempt / "cli", self.args.runtime_s)
         at = expected.index("--runtime-s") + 1
         q.require(recorded[:at] == expected[:at] and recorded[at + 1:] == expected[at + 1:]
                   and len(recorded) == len(expected) and math.isfinite(float(recorded[at])) and float(recorded[at]) > 0,
                   f"Attempt command changed: {attempt}")
         run = super().worker_run(attempt, spec)
-        if run and spec["kind"] == "train" and spec["source"] is None:
-            config = q.read(run / "run.json")["config"]
-            q.require(config == self.scratch_config, "Recorded scratch configuration differs from the pinned protocol")
+        if run:
+            recorded = e.pinned_json(run / "run.json", self.root)[0]
+            # Runner records a subset of the conservative queue source inventory.
+            q.require(e.runtime_identity(recorded["python"], recorded["dependencies"].items()) == self.settings["runtime"],
+                      "Live Runner runtime differs from the pinned protocol")
+            sources = recorded["source"]["sha256"]
+            q.require(all(sources.get(p) == h for p, h in self.settings["implementation"].items()
+                          if Path(p).suffix in (".py", ".json", ".toml", ".yaml", ".yml")
+                           or p.startswith("requirements")), "Live Runner project sources differ from the pinned protocol")
+            config = recorded["config"]
+            if not self.release:
+                pin = spec["source"]
+                q.require(config.get("task") == self.task and config.get("unified_variant") == "directional-v1",
+                          "Runner does not select the pinned core worker task")
+                q.require(config.get("checkpoint_manifest_sha256") == (pin["manifest_sha256"] if pin else None),
+                          "Runner checkpoint manifest pin mismatch")
+            if spec["kind"] == "train":
+                q.require(q.integer(config["max_transitions"], "worker max_transitions") == spec["remaining_decisions"]
+                          and not any(k.startswith("stance_bc_") for k in config) and "updates" not in config,
+                          "Worker training config does not enforce the exact remaining cap")
+                if spec["source"] is None:
+                    q.require(e.same_json(config, self.scratch_config),
+                              "Recorded scratch configuration differs from the pinned protocol")
         return run
+
+    def evaluation(self, run, spec, cohort):
+        """Check corrected feedback rows before eval_stage seals the completed stage.
+
+        The corrected worker advertises measurement_schema and backend in its
+        environment contract and emits named episode_metrics, simulated_seconds
+        and operational_abort per lane. Legacy result rows are not upgraded here.
+        """
+        checked = super().evaluation(run, spec, cohort)
+        if checked is None or self.release or spec["kind"] != "feedback":
+            return checked
+        summary, cohort = checked
+        bank = self.bank(spec, False)
+        result, _ = e.pinned_json(run / "result.json", self.root, summary["result_sha256"])
+        profiles, _ = e.pinned_json(run / "evaluation.json", self.root, summary["evaluation_sha256"])
+        q.require(e.same_json(result["evaluations"], profiles), "Live evaluation files disagree")
+        expected = {row["case_id"]: row for row in self.receipt["banks"][bank]["positive"]}
+        rows = profiles[0]["rows"]
+        failures = []
+        for row in rows:
+            case = row["reset_case"]
+            try:
+                q.require(row["done"] is True and row["success"] is True and row["terminated"] is True
+                          and row.get("operational_abort") is False and row["failure"] == 0,
+                          "Feedback lane did not complete a guard-clean transfer or release")
+                metrics = e.check_physical(row["episode_metrics"], self.route, positive=True,
+                                           elapsed=row["simulated_seconds"])
+                e.comparable_start(expected[case], metrics)
+            except (q.QueueError, KeyError, TypeError, OverflowError) as exc:
+                failures.append(dict(world=row["world"], case_id=case, reason=str(exc)))
+        physical = dict(bank=bank, measurement_schema=e.MEASUREMENT_SCHEMA, lanes=len(rows),
+                        passed=len(rows) - len(failures), failures=failures)
+        if failures:
+            self.event("feedback_physical_gate_failed", **physical)
+            raise q.QueueError(f"Live {bank} physical feedback failed: {failures[0]['reason']}")
+        return dict(summary, physical_feedback=physical), cohort
 
     def checkpoints(self, run, spec):
         pins, best = super().checkpoints(run, spec)
-        if self.archive:
-            for pin in pins:
-                q.require(q.read(Path(pin["path"]) / "manifest.json")["config"] == self.archive["learner_config"],
-                          "Learner settings differ from the archived protocol")
+        for pin in pins:
+            manifest, _ = e.pinned_json(Path(pin["path"]) / "manifest.json", self.root, pin["manifest_sha256"])
+            if self.archive:
+                q.require(manifest["config"] == self.archive["learner_config"],
+                           "Learner settings differ from the archived protocol")
+            else:
+                source = spec["source"]
+                q.require(manifest["config"].get("normalization") == e.NORMALIZATION["id"],
+                          "Core checkpoint does not use frozen identity normalization")
+                q.require(manifest["curriculum"]["initialization"].get("manifest_sha256")
+                          == (source["manifest_sha256"] if source else None),
+                          "Core checkpoint source manifest pin mismatch")
         return pins, best
 
     def launch(self, stage, spec):
+        self.revalidate()
+        q.require(spec["family"] == self.family_name, "Launch family differs from pinned route")
         pin = spec["source"]
+        if spec["kind"] == "train":
+            committed = q.integer(pin["committed_decisions"], "source decisions", 1) if pin else 0
+            remaining = q.integer(spec["remaining_decisions"], "remaining decisions", 1)
+            q.require(not self.args.readiness_only and committed + remaining == self.target
+                      and committed % self.batch == remaining % self.batch == 0,
+                      "Launch must enforce the exact remaining route budget")
+            q.require(self.training_admitted, "Training requires verified feedback and baseline from this queue")
         if pin:
             path = Path(pin["path"])
             q.require(path.is_relative_to(self.root) and path == path.resolve()
                       and q.sha(path / "state.npz") == pin["state_sha256"]
                       and q.sha(path / "manifest.json") == pin["manifest_sha256"], "Launch checkpoint pin changed")
         super().launch(stage, spec)
+        self.revalidate()
+
+    def check_manifest(self):
+        path = self.root / "queue-manifest.json"
+        if path.exists():
+            recorded, _ = e.pinned_json(path, self.root)
+            q.require(e.same_json(recorded, self.settings),
+                      "Pinned record changed; historical queue roots cannot be upgraded in place")
 
     def run(self):
+        self.revalidate()
+        self.check_manifest()
         q.seal(self.root / "queue-manifest.json", self.settings)
         family = self.family_name
         feedback = {}
@@ -326,19 +362,24 @@ class ConnectedQueue(q.Queue):
             feedback[bank], cohort = self.eval_stage(self.root / f"feedback-{bank}", spec)
             if feedback[bank] is None:
                 return 130
-            rows = feedback[bank]["scores"]["positive"]["by_case"].values()
-            passes = [row["success"] > 0 and (self.release or row["guard_failures"] == 0) for row in rows]
-            # The archived loaded pilot is unresolved, not qualified on every case.
-            q.require((any if self.release else all)(passes), f"{bank} feedback did not meet the route readiness gate")
+            if self.release:
+                # Historical comparison uses the original at-least-one-case gate.
+                rows = feedback[bank]["scores"]["positive"]["by_case"].values()
+                q.require(any(row["success"] > 0 for row in rows), f"{bank} feedback did not meet the historical gate")
         initial, _ = self.eval_stage(self.root / "initial", self.spec(family, "initial"), cohort)
         if initial is None or self.stopping():
             return 130
         if self.args.readiness_only:
             self.event("readiness_complete", route=self.route, seed=self.args.seed, feedback=feedback, initial=initial)
             return 0
+        self.revalidate()
         plan = dict(target_decisions=self.target, source=None, seed=self.args.seed, route=self.route)
         q.seal(self.root / "plan.json", plan)
-        pin = self.train_stage(self.root / "train", family, None, self.target, launch=True)
+        self.training_admitted = True
+        try:
+            pin = self.train_stage(self.root / "train", family, None, self.target, launch=True)
+        finally:
+            self.training_admitted = False
         committed = pin["committed_decisions"] if pin else 0
         budget = dict(plan, committed_decisions=committed, remaining_decisions=self.target - committed, checkpoint=pin)
         q.publish(self.root / "budget.json", budget)
@@ -352,7 +393,9 @@ class ConnectedQueue(q.Queue):
         comparison = self.promotion(initial, frozen)
         comparison.pop("eligible")  # No development score schedules or qualifies any downstream route.
         q.seal(self.root / "completed.json", dict(budget=budget, feedback=feedback, initial=initial,
-               frozen=frozen, development_comparison=comparison, scope="descriptive_development_not_qualification"))
+               frozen=frozen, development_comparison=comparison,
+               protocol=self.settings.get("protocol", e.MEASUREMENT_SCHEMA),
+               scope="descriptive_development_not_qualification"))
         self.event("completed", **budget, development_comparison=comparison)
         return 130 if self.stopping() else 0
 
@@ -396,13 +439,13 @@ def main(argv=None):
 
     handlers = {sig: signal.signal(sig, handle) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1)}
     try:
+        e.check_route(args.route)
         q.require(args.queue_root == args.queue_root.resolve(), "Queue path contains a symlink")
         protect_root(args.queue_root, args.readiness_dir)
         queue = ConnectedQueue(args, None, stopping)
         queue.check_cli()
+        queue.check_manifest()
         if not (args.run or args.readiness_only):
-            manifest = args.queue_root / "queue-manifest.json"
-            q.require(not manifest.exists() or q.read(manifest) == queue.settings, "Pinned queue settings changed")
             print(json.dumps(dict(queue.settings, status="static_preflight_only", wrote_outputs=False)))
             return 0
         args.queue_root.mkdir(parents=True, exist_ok=True)
