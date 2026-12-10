@@ -196,7 +196,8 @@ class CConnectedEnv(CReleaseEnv):
             sole_orientation_error(sole,self.rot),lf,jp.column_stack((wall_gap*10.,loads/self.bw,
             e.landing[:,1]/self.bw,e.landing[:,3]*10.))),1)
 
-    def _step(self,ep,action,*,connect=True):
+    def _step(self,ep,action,*,connect=True,capture=None,capture_state=None):
+        """Advance one decision; an opt-in tap may carry state across live physics ticks."""
         if action.shape!=(self.n,40):
             raise ValueError("Connected actions must have shape (worlds, 40)")
         connect=connect and self.family!="improved_release"
@@ -212,7 +213,7 @@ class CConnectedEnv(CReleaseEnv):
             waypoint=(action[:,31:34]*jp.asarray([.017,.016,.014]))@self.rot.T
             zero_trim=jp.zeros_like(trims)
             def tick(i,carry):
-                cur,support_trim,support_ff=carry
+                cur,support_trim,support_ff=carry[:3]
                 def live():
                     old,t,p,freeze=cur.dynamics,cur.task,cur.episode_metrics,cur.done
                     d=old.data
@@ -233,9 +234,10 @@ class CConnectedEnv(CReleaseEnv):
                     press=jp.where(phase==0,t.initial_press*(1.-ramp),jp.where(phase>=4,108.*ramp,0.))
                     dtrim,add_ff=jax.lax.cond(i%5==0,lambda:self._support(d,action,t),lambda:(support_trim,support_ff))
                     corr=jax.lax.cond((press>0.).any(),lambda:self._balanced_press(d,t,press),lambda:zero_trim)
-                    ref,rate,invalid,ctrl=self._pose_controller(d,cur.reference,cur.rate,pos,z,
-                        trims+dtrim,self.ff+corr+add_ff)
-                    new,r=self.owner._step_impl(old,ctrl,jp.where(freeze[:,None],0.,action[:,27:29]),hands,"continuous")
+                    ff=self.ff+corr+add_ff
+                    ref,rate,invalid,ctrl=self._pose_controller(d,cur.reference,cur.rate,pos,z,trims+dtrim,ff)
+                    grip=jp.where(freeze[:,None],0.,action[:,27:29])
+                    new,r=self.owner._step_impl(old,ctrl,grip,hands,"continuous")
                     reason,load,gap,man,slip,lf,vel,hand=self._frames(new,r,(phase<=1)&~t.separated,phase>=3)
                     clean=(reason==0)&~new.bad&~invalid
                     low_tick,clear=gates(load[:,:,0],t.f0,gap[:,:,0],man[:,:,0],clean)
@@ -320,8 +322,21 @@ class CConnectedEnv(CReleaseEnv):
                         **{k:_lanes(~freeze,getattr(new,k),getattr(old,k)) for k in new._fields[1:]})
                     nxt=ReleaseEpisode(dyn,ref,rate,cur.joints_at_reset,obs,ticks,stable,p,cur.reward+terms.sum(1),cur.elapsed+self.dt,
                         terminal|new.bad|(ticks>=self.max_ticks),success,reason,new.bad,terminal,t)
-                    return ReleaseEpisode(dyn,*jax.tree.map(lambda a,b:_lanes(~freeze,a,b),nxt[1:],cur[1:])),dtrim,add_ff
+                    nxt=ReleaseEpisode(dyn,*jax.tree.map(lambda a,b:_lanes(~freeze,a,b),nxt[1:],cur[1:]))
+                    result=nxt,dtrim,add_ff
+                    if capture is not None:
+                        result=(*result,capture(carry[3],cur,nxt,r,dict(
+                            reference=ref,rate=rate,feedforward_nm=ff,grip=grip,grip_target=hands,
+                            control=new.data.ctrl,press_estimate_n=press,
+                            support_updated=jp.broadcast_to(i%5==0,(self.n,)),swing_target_m=pos,
+                            controller_invalid=invalid),dict(
+                            rf_normal_n=load,rf_gap_m=gap,rf_manifolds=man,hand_demand_n=hand,
+                            retained_lf_n=lf,slip_mps=slip,closing_mps=vel)))
+                    return result
                 return jax.lax.cond(cur.done.all(),lambda:carry,live)
+            if capture is not None:
+                result=jax.lax.fori_loop(0,self.substeps,tick,(ep,zero_trim,zero_trim,capture_state))
+                return result[0],result[3]
             return jax.lax.fori_loop(0,self.substeps,tick,(ep,zero_trim,zero_trim))[0]
 
     def trace_fields(self,s):

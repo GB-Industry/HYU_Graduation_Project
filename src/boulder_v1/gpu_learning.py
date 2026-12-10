@@ -23,6 +23,7 @@ import optax
 
 ACTION_SIZE = 26
 WHOLE_BODY_ACTION_SIZE = 30  # 27 joint coordinates, two grips, and support bias.
+INDEPENDENT_ACTION_SIZE = 56  # C: 27 joint targets, 27 feedforward efforts, two grips.
 CHECKPOINT_SCHEMA = "boulder_gpu_learner_v1"
 DEMONSTRATION_SCHEMA = "boulder_gpu_demonstrations_v1"
 MODES = ("scratch", "bc_initialized", "residual")
@@ -56,8 +57,10 @@ class PPOConfig:
     def __post_init__(self, action_size, initial_std_groups, normalization):
         if self.mode not in MODES:
             raise ValueError("Unknown learner mode")
-        if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE, 31, 40):
+        if type(action_size) is not int or action_size not in (ACTION_SIZE, WHOLE_BODY_ACTION_SIZE, 31, 40, INDEPENDENT_ACTION_SIZE):
             raise ValueError("Unsupported learner action_size")
+        if action_size == INDEPENDENT_ACTION_SIZE and normalization != FROZEN_IDENTITY:
+            raise ValueError("Independent C PPO requires frozen identity normalization")
         if type(self.active_actions) is not int or not 1 <= self.active_actions <= action_size:
             raise ValueError("Require a bounded number of active policy coordinates")
         if action_size != ACTION_SIZE and (self.mode != "scratch" or self.active_actions != action_size):
